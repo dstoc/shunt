@@ -33,6 +33,19 @@ const SEED: &str = "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a
 const WAIT: Duration = Duration::from_secs(15);
 
 struct Process(Child);
+impl Process {
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "tracer process failed to exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();

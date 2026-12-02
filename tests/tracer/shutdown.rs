@@ -2,21 +2,9 @@ use super::*;
 use rustix::process::{Pid, Signal, kill_process};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::ExitStatus;
 
 fn signal(server: &Process, signal: Signal) {
     kill_process(Pid::from_child(&server.0), signal).unwrap();
-}
-
-fn exit(server: &mut Process) -> ExitStatus {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        if let Some(status) = server.0.try_wait().unwrap() {
-            return status;
-        }
-        assert!(Instant::now() < deadline, "server failed to exit");
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn assert_clean(db: &Path) {
@@ -34,14 +22,14 @@ fn sigterm_after_cli_create_closes_sqlite_before_restart() {
     let (mut server, url) = f.server("");
     let created = cli(&url, &["create", "--task", "offline backup"]);
     signal(&server, Signal::TERM);
-    assert!(exit(&mut server).success());
+    assert!(server.wait_for_exit().success());
     assert_clean(&f.db);
 
     let (mut server, url) = f.server("");
     let id = created["issue_id"].as_str().unwrap();
     assert_eq!(cli(&url, &["show", id])["task"], "offline backup");
     signal(&server, Signal::INT);
-    assert!(exit(&mut server).success());
+    assert!(server.wait_for_exit().success());
     assert_clean(&f.db);
 }
 
@@ -90,7 +78,7 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     assert!(headers.starts_with("HTTP/1.1 200 OK"));
     let created: Value = serde_json::from_str(response).unwrap();
     let queued = created["issue_id"].as_str().unwrap();
-    assert!(exit(&mut server).success());
+    assert!(server.wait_for_exit().success());
     assert_clean(&f.db);
 
     let (_restarted, url) = f.server("");
@@ -122,7 +110,7 @@ fn incomplete_body_cannot_hold_shutdown_open() {
     let (mut server, url) = f.server("");
     let mut pending = incomplete_create(&url, 128);
     signal(&server, Signal::INT);
-    assert_eq!(exit(&mut server).code(), Some(1));
+    assert_eq!(server.wait_for_exit().code(), Some(1));
     assert_clean(&f.db);
     assert_eq!(pending.read(&mut [0; 1]).unwrap(), 0);
     let db = Connection::open(&f.db).unwrap();

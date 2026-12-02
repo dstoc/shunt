@@ -88,7 +88,7 @@ fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion()
         .to_owned();
     let marker = fixture.root.path().join("old-harness");
     let mut process = run_executor(&url, &old, "touch \"$1\"", &[&marker]);
-    assert!(!process.0.wait().unwrap().success());
+    assert!(!process.wait_for_exit().success());
     assert!(!marker.exists());
     let view = cli(&url, &["show", &dependent]);
     assert_eq!(view["status"], "blocked");
@@ -136,10 +136,17 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     let release = fixture.root.path().join("release");
     let script = "cat >/dev/null; touch \"$1\"; for i in $(seq 1 300); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
     let mut child = run_executor(&url, &assigned, script, &[&started, &release]);
-    let mut nonce = String::new();
-    BufReader::new(child.0.stdout.take().unwrap())
-        .read_line(&mut nonce)
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let nonce = rx
+        .recv_timeout(WAIT)
+        .expect("executor ID deadline")
+        .expect("executor closed stdout before announcing its ID")
         .unwrap();
+    Uuid::parse_str(&nonce).expect("executor announced an invalid ID");
     wait_until(|| started.exists());
     let prerequisite = new_issue(&url, "prerequisite");
     let queued = new_issue(&url, "eligible after stop");
@@ -161,7 +168,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
         json!([{"issue_id":prerequisite,"complete":false}])
     );
     fs::write(release, "go").unwrap();
-    assert!(child.0.wait().unwrap().success());
+    assert!(child.wait_for_exit().success());
     let settled = cli(&url, &["show", &dependent]);
     assert_eq!(settled["status"], "blocked");
     assert_eq!(settled["run"]["result"]["outcome"], "stalled");
@@ -195,7 +202,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
         true
     );
     assert!(cli(&url, &["show", &queued])["run"].is_null());
-    stopped(nonce.trim());
+    stopped(&nonce);
     let mut messages = BufReader::new(connection);
     let next = frame(&mut messages);
     assert_eq!(cli(&url, &["show", &queued])["run"]["id"], next["run_id"]);
