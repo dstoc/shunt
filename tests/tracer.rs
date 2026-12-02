@@ -890,3 +890,7 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
 #[cfg(target_os = "linux")]
 #[path = "tracer/supervision.rs"]
 mod supervision;
+
+#[cfg(target_os = "linux")]
+#[path = "tracer/inherited_output.rs"]
+mod inherited_output;

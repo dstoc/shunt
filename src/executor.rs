@@ -1,8 +1,10 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, PipeWriter, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -103,32 +105,35 @@ fn run_command(
     checkout: &Checkout,
     launch: &Launch,
 ) -> Result<(ProcessResult, Vec<LogChunk>)> {
-    let mut command = Command::new(&config.command[0]);
-    let mut child = command
+    let input = serde_json::to_vec(launch)?;
+    let (stdin_reader, stdin) = io::pipe()?;
+    let (stdout, stdout_writer) = std::io::pipe()?;
+    let (stderr, stderr_writer) = std::io::pipe()?;
+    #[cfg(unix)]
+    {
+        rustix::io::ioctl_fionbio(&stdin, true)?;
+        rustix::io::ioctl_fionbio(&stdout, true)?;
+        rustix::io::ioctl_fionbio(&stderr, true)?;
+    }
+    let mut child = Command::new(&config.command[0])
         .args(&config.command[1..])
         .current_dir(checkout.path())
         .env_clear()
         .env("PATH", crate::path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(stdin_reader)
+        .stdout(stdout_writer)
+        .stderr(stderr_writer)
         .spawn()
         .context("start fixture command")?;
-    let stdout = child.stdout.take().context("open command stdout")?;
-    let stderr = child.stderr.take().context("open command stderr")?;
+    let exited = AtomicBool::new(false);
     let (status, chunks) = std::thread::scope(|threads| -> Result<_> {
-        let output = threads.spawn(move || capture(stdout, OutputStream::Stdout));
-        let errors = threads.spawn(move || capture(stderr, OutputStream::Stderr));
-        let mut stdin = child.stdin.take().context("open command stdin")?;
-        let input = serde_json::to_vec(launch)?;
-        let sent = stdin.write_all(&input);
-        drop(stdin);
-        let status = child.wait()?;
-        if let Err(e) = sent
-            && e.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(e.into());
-        }
+        let output = threads.spawn(|| capture(stdout, OutputStream::Stdout, &exited));
+        let errors = threads.spawn(|| capture(stderr, OutputStream::Stderr, &exited));
+        let sent = send_input(stdin, &input, &mut child);
+        let status = child.wait();
+        exited.store(true, Ordering::Release);
+        let status = status?;
+        sent?;
         let mut logs = Vec::new();
         for handle in [output, errors] {
             let mut chunk = handle
@@ -149,15 +154,56 @@ fn run_command(
     Ok((result, chunks))
 }
 
-fn capture(mut reader: impl Read, stream: OutputStream) -> Result<LogChunk> {
+// Drop the writer at EOF or when the direct harness can no longer consume input.
+fn send_input(mut stdin: PipeWriter, mut input: &[u8], child: &mut Child) -> io::Result<()> {
+    while !input.is_empty() {
+        match stdin.write(input) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => input = &input[n..],
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn capture(mut reader: impl Read, stream: OutputStream, exited: &AtomicBool) -> Result<LogChunk> {
     let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take(LOG_LIMIT as u64)
-        .read_to_end(&mut bytes)?;
-    let extra = std::io::copy(&mut reader, &mut std::io::sink())?;
+    let mut buffer = [0; 8192];
+    let mut truncated = false;
+    loop {
+        // Before exit, drain even after the log fills so the harness can keep writing.
+        // After exit, keep the available prefix and at most one extra read to detect overflow.
+        let final_drain = exited.load(Ordering::Acquire);
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                let keep = n.min(LOG_LIMIT - bytes.len());
+                bytes.extend_from_slice(&buffer[..keep]);
+                truncated |= keep < n;
+                if final_drain && truncated {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if final_drain {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    let truncated = extra != 0 || text.len() > LOG_LIMIT;
+    truncated |= text.len() > LOG_LIMIT;
     text.truncate(text.floor_char_boundary(LOG_LIMIT.min(text.len())));
     Ok(LogChunk {
         sequence: 0,
