@@ -60,12 +60,13 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         &crate::secret("SHUNT_USER_KEY")?,
         &crate::secret("SHUNT_RUNNER_KEY")?,
     )?;
-    let store = Store::open(
-        &o.database,
-        keys,
-        Repository::local(o.repository, o.revision)?,
-        o.guidance,
-    )?;
+    // An unavailable configured ref holds new work. Existing assignments and
+    // history use the snapshots already stored in SQLite.
+    let repository = Repository::local(o.repository, o.revision).map_err(|e| e.to_string());
+    if let Err(reason) = &repository {
+        eprintln!("new assignments held: {reason}");
+    }
+    let store = Store::open(&o.database, keys, repository, o.guidance)?;
     let app = App {
         store: Arc::new(Mutex::new(store)),
         wake: watch::channel(()).0,

@@ -60,28 +60,48 @@ impl Api {
     }
 }
 
-// Every caller supplies an idempotent operation with a stable request body.
-// Include reading the complete acknowledgement in the retry boundary.
-pub fn request(build: impl Fn() -> RequestBuilder) -> Result<Vec<u8>> {
-    for attempt in 0..4 {
-        let result = build().timeout(Duration::from_secs(10)).send();
-        match result {
+/// CLI calls have a finite retry budget so the caller can recover interactively.
+pub fn request(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, Some(4))
+}
+
+/// The live executor owns this request until acknowledgement or permanent rejection.
+/// Retrying a cloned, already encoded body keeps an ambiguous write replayable.
+pub fn until_acknowledged(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, None)
+}
+
+fn send(request: RequestBuilder, limit: Option<usize>) -> Result<Vec<u8>> {
+    let mut delay = Duration::from_millis(100);
+    let request = request.timeout(Duration::from_secs(10));
+    for attempt in 1.. {
+        let response = request
+            .try_clone()
+            .context("request body cannot be replayed")?
+            .send();
+        match response {
             Ok(response) if response.status().is_success() => {
                 if let Ok(body) = response.bytes() {
                     return Ok(body.to_vec());
                 }
             }
-            Ok(response) if !response.status().is_server_error() => {
-                bail!(
-                    "Shunt request rejected (HTTP {})",
-                    response.status().as_u16()
-                );
+            Ok(response) => {
+                let status = response.status();
+                if !status.is_server_error()
+                    && status != StatusCode::REQUEST_TIMEOUT
+                    && status != StatusCode::TOO_MANY_REQUESTS
+                {
+                    bail!("Shunt request rejected (HTTP {})", status.as_u16());
+                }
             }
-            _ => (),
+            Err(error) if error.is_builder() => bail!("invalid Shunt request"),
+            Err(_) => (),
         }
-        if attempt < 3 {
-            std::thread::sleep(Duration::from_millis(100 << attempt));
+        if limit == Some(attempt) {
+            break;
         }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(2));
     }
     bail!("Shunt request did not receive a complete acknowledgement")
 }

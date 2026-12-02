@@ -24,10 +24,12 @@ pub enum Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
+const RUNNER_ID: &str = "runner";
+
 pub struct Store {
     db: Connection,
     keys: Keys,
-    repository: Repository,
+    repository: std::result::Result<Repository, String>,
     guidance: String,
 }
 
@@ -35,7 +37,7 @@ impl Store {
     pub fn open(
         path: &Path,
         keys: Keys,
-        repository: Repository,
+        repository: std::result::Result<Repository, String>,
         guidance: String,
     ) -> anyhow::Result<Self> {
         let mut db = Connection::open(path)?;
@@ -114,8 +116,8 @@ impl Store {
         let tx = self.db.transaction()?;
         let active = tx
             .query_row(
-                "SELECT id,execution_id,launch FROM runs WHERE runner='runner' AND finish IS NULL",
-                [],
+                "SELECT id,execution_id,launch FROM runs WHERE runner=? AND finish IS NULL",
+                [RUNNER_ID],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -129,6 +131,9 @@ impl Store {
             Some((_, Some(_), _)) => return Ok(None),
             Some((id, None, launch)) => (parse_id(&id)?, serde_json::from_str(&launch)?),
             None => {
+                let Ok(repository) = &self.repository else {
+                    return Ok(None);
+                };
                 let issue = tx.query_row(
                     "SELECT id,task FROM issues WHERE NOT EXISTS (SELECT 1 FROM runs WHERE runs.issue_id=issues.id) ORDER BY number LIMIT 1", [],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
@@ -139,7 +144,7 @@ impl Store {
                 let launch = Launch {
                     issue_id: parse_id(&issue)?,
                     task,
-                    repository: self.repository.clone(),
+                    repository: repository.clone(),
                     workflow_state: STATE.into(),
                     workflow_revision: 1,
                     guidance: self.guidance.clone(),
@@ -147,15 +152,16 @@ impl Store {
                     effort: EFFORT.into(),
                 };
                 tx.execute(
-                    "INSERT INTO runs(id,issue_id,runner,seed_id,launch) VALUES (?,?,'runner',?,?)",
+                    "INSERT INTO runs(id,issue_id,runner,seed_id,launch) VALUES (?,?,?,?,?)",
                     params![
                         id.to_string(),
                         issue,
+                        RUNNER_ID,
                         self.keys.fingerprint(),
                         serde_json::to_string(&launch)?
                     ],
                 )?;
-                changed(&tx, "run_assigned", "runner", &issue, &id.to_string())?;
+                changed(&tx, "run_assigned", RUNNER_ID, &issue, &id.to_string())?;
                 (id, launch)
             }
         };
@@ -180,9 +186,9 @@ impl Store {
         }
         let run = tx.query_row(
             "SELECT id,issue_id,execution_id,launch,finish,receipt FROM runs WHERE id=? AND seed_id=?",
-            params![id.to_string(), self.keys.fingerprint()], |r| Ok(Run {
-                id: r.get(0)?, issue: r.get(1)?, execution: r.get(2)?, launch: r.get(3)?, finish: r.get(4)?, receipt: r.get(5)?,
-            })).optional()?.ok_or(Error::Unauthorized)?;
+            params![id.to_string(), self.keys.fingerprint()],
+            Run::from_row,
+        ).optional()?.ok_or(Error::Unauthorized)?;
         let result = operation(&tx, &run)?;
         tx.commit()?;
         Ok(result)
@@ -302,33 +308,64 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
-        let row = self.db.query_row("SELECT id,runner,launch,execution_id IS NOT NULL,receipt FROM runs WHERE issue_id=?", [&issue], |r|
-            Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, bool>(3)?,r.get::<_, Option<String>>(4)?))
-        ).optional()?;
-        let mut status = "waiting";
+        let run = self
+            .db
+            .query_row(
+                "SELECT id,issue_id,execution_id,launch,finish,receipt FROM runs WHERE issue_id=?",
+                [&issue],
+                Run::from_row,
+            )
+            .optional()?;
+        let hold = self.repository.as_ref().err().filter(|_| run.is_none());
+        let mut status = String::from(if hold.is_some() {
+            "repository_unavailable"
+        } else {
+            "waiting"
+        });
         let mut view = Value::Null;
-        if let Some((run_id, runner, launch, started, receipt)) = row {
+        if let Some(run) = run {
             let mut stmt = self
                 .db
                 .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?;
             let logs = stmt
-                .query_map([&run_id], |r| r.get::<_, String>(0))?
+                .query_map([&run.id], |r| r.get::<_, String>(0))?
                 .map(|s| Ok(serde_json::from_str::<LogChunk>(&s?)?))
                 .collect::<Result<Vec<_>>>()?;
-            status = if receipt.is_some() {
+            let result = run
+                .receipt
+                .map(|s| serde_json::from_str::<Receipt>(&s))
+                .transpose()?;
+            let phase = if result.is_some() {
                 "settled"
-            } else if started {
+            } else if run.execution.is_some() {
                 "running"
             } else {
                 "assigned"
             };
-            view = json!({"id":run_id,"runner":runner,"phase":status,"launch":serde_json::from_str::<Launch>(&launch)?,
-                "logs":logs,"result":receipt.map(|s| serde_json::from_str::<Receipt>(&s)).transpose()?});
+            status = result
+                .as_ref()
+                .map(|r| r.outcome.as_str())
+                .unwrap_or(phase)
+                .to_owned();
+            view = json!({
+                "id": run.id,
+                "runner": RUNNER_ID,
+                "phase": phase,
+                "launch": serde_json::from_str::<Launch>(&run.launch)?,
+                "logs": logs,
+                "result": result,
+            });
         }
-        Ok(
-            json!({"issue_id":id,"number":number,"task":task,"version":version,"workflow_state":STATE,"run":view,
-            "status":if status == "settled" { "one_shot_complete" } else { status }}),
-        )
+        Ok(json!({
+            "issue_id": id,
+            "number": number,
+            "task": task,
+            "version": version,
+            "workflow_state": STATE,
+            "status": status,
+            "hold_reason": hold,
+            "run": view,
+        }))
     }
 }
 
@@ -342,6 +379,17 @@ struct Run {
 }
 
 impl Run {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            issue: row.get(1)?,
+            execution: row.get(2)?,
+            launch: row.get(3)?,
+            finish: row.get(4)?,
+            receipt: row.get(5)?,
+        })
+    }
+
     fn running(&self) -> Result<()> {
         if self.finish.is_some() {
             return Err(Error::Unauthorized);

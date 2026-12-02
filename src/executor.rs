@@ -9,7 +9,7 @@ use serde_json::Value;
 use shunt::{protocol::*, workspace::Checkout};
 use uuid::Uuid;
 
-use crate::client::{Api, request};
+use crate::client::{Api, until_acknowledged};
 
 #[derive(clap::Args)]
 pub struct CommandConfig {
@@ -47,9 +47,10 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     let start = Start {
         execution_id: Uuid::new_v4(),
     };
-    request(|| api.post(&format!("{route}/start"), key, &start))?;
-    let launch: Launch =
-        serde_json::from_slice(&request(|| api.get(&format!("{route}/launch"), key))?)?;
+    until_acknowledged(api.post(&format!("{route}/start"), key, &start))?;
+    let launch: Launch = serde_json::from_slice(&until_acknowledged(
+        api.get(&format!("{route}/launch"), key),
+    )?)?;
     ensure!(
         launch.model == assignment.model && launch.effort == assignment.effort,
         "inconsistent frozen launch decision"
@@ -61,18 +62,15 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
         revision = Some(checkout.revision.clone());
         run_command(&config, &checkout, &launch)
     })();
-    let process = match execution {
-        Ok((result, logs)) => {
-            for chunk in logs {
-                request(|| api.post(&format!("{route}/logs"), key, &chunk))?;
-            }
-            result
-        }
-        Err(error) => ProcessResult::LaunchFailed {
-            error: error.to_string(),
-            revision,
-        },
-    };
+    let (process, logs) = execution.unwrap_or_else(|error| {
+        (
+            ProcessResult::LaunchFailed {
+                error: error.to_string(),
+                revision,
+            },
+            Vec::new(),
+        )
+    });
     // A malformed or unreadable optional fixture cannot suppress the process result.
     let usage = config.usage_file.as_ref().and_then(|file| {
         File::open(file)
@@ -81,7 +79,11 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
     });
     let report = Finish { process, usage };
-    request(|| api.post(&format!("{route}/finish"), key, &report))?;
+    let finish = api.post(&format!("{route}/finish"), key, &report);
+    for chunk in logs {
+        until_acknowledged(api.post(&format!("{route}/logs"), key, &chunk))?;
+    }
+    until_acknowledged(finish)?;
     Ok(())
 }
 

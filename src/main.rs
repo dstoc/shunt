@@ -76,11 +76,9 @@ fn main() -> Result<()> {
             let bytes = match command {
                 Issue::Create { task, request_id } => {
                     let body = CreateIssue { task, request_id };
-                    client::request(|| api.post("/v1/issues", &key, &body))?
+                    client::request(api.post("/v1/issues", &key, &body))?
                 }
-                Issue::Show { id } => {
-                    client::request(|| api.get(&format!("/v1/issues/{id}"), &key))?
-                }
+                Issue::Show { id } => client::request(api.get(&format!("/v1/issues/{id}"), &key))?,
             };
             let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             println!("{}", serde_json::to_string_pretty(&value)?);

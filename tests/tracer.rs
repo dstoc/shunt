@@ -84,12 +84,16 @@ impl Fixture {
     }
 
     fn server(&self, guidance: &str) -> (Process, String) {
+        self.server_at(guidance, "127.0.0.1:0")
+    }
+
+    fn server_at(&self, guidance: &str, listen: &str) -> (Process, String) {
         let mut child = Process(
             command()
                 .env("SHUNT_USER_KEY", USER)
                 .env("SHUNT_RUNNER_KEY", RUNNER)
                 .env("SHUNT_SERVER_SEED", SEED)
-                .args(["serve", "--listen", "127.0.0.1:0", "--database"])
+                .args(["serve", "--listen", listen, "--database"])
                 .arg(&self.db)
                 .arg("--repository")
                 .arg(&self.repo)
@@ -101,8 +105,9 @@ impl Fixture {
         let stdout = child.0.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let line = BufReader::new(stdout).lines().next().unwrap().unwrap();
-            let _ = tx.send(line);
+            if let Some(Ok(line)) = BufReader::new(stdout).lines().next() {
+                let _ = tx.send(line);
+            }
         });
         (child, rx.recv_timeout(WAIT).expect("server readiness"))
     }
@@ -263,6 +268,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         json!({"status":"exited","code":7,"revision":fixture.revision})
     );
     assert_eq!(run["result"]["outcome"], "stalled");
+    assert_eq!(view["status"], "stalled");
     assert_eq!(view["workflow_state"], "implement");
     let usage = &run["result"]["usage"];
     assert_eq!(usage["raw"], fixture_usage);
@@ -773,4 +779,81 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
             assert_eq!(chunk["text"], format!("{prefix}-{seq}"));
         }
     }
+}
+
+#[test]
+fn live_executor_reports_after_server_outage_and_releases_slot() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let gate = f.root.path().join("release");
+    let invocations = f.root.path().join("invocations");
+    let done = f.root.path().join("command-exited");
+    let usage = f.root.path().join("usage.json");
+    fs::write(&usage, r#"{"input_tokens":11}"#).unwrap();
+    let _runner = run_runner(
+        &url,
+        r#"
+        echo "$PWD" >> "$1"
+        while test ! -e "$2"; do sleep 0.02; done
+        echo outage-marker
+        echo error-marker >&2
+        touch "$3"
+    "#,
+        &[&invocations, &gate, &done],
+        Some(&usage),
+    );
+    let first = cli(&url, &["create", "--task", "survive outage"]);
+    let first_id = first["issue_id"].as_str().unwrap();
+    wait_until(|| invocations.exists());
+    let run = cli(&url, &["show", first_id])["run"]["id"].clone();
+    let second = cli(&url, &["create", "--task", "use released slot"]);
+    let second_id = second["issue_id"].as_str().unwrap();
+    assert!(cli(&url, &["show", second_id])["run"].is_null());
+    drop(server);
+    fs::write(&gate, "").unwrap();
+    wait_until(|| done.exists());
+    // With loopback disconnected the original four sends exhausted their
+    // 100/200/400 ms backoffs in under one second.
+    thread::sleep(Duration::from_secs(2));
+    fs::write(&usage, r#"{"input_tokens":19}"#).unwrap();
+    let (_server, restarted) = f.server_at("", url.strip_prefix("http://").unwrap());
+    assert_eq!(restarted, url);
+    wait_until(|| cli(&url, &["show", second_id])["run"]["phase"] == "settled");
+    let first = cli(&url, &["show", first_id]);
+    assert_eq!(first["run"]["id"], run);
+    let second = cli(&url, &["show", second_id]);
+    assert_eq!(first["run"]["result"]["usage"]["input_tokens"], 11);
+    assert_eq!(second["run"]["result"]["usage"]["input_tokens"], 19);
+    for view in [&first, &second] {
+        assert_eq!(view["run"]["result"]["process"]["code"], 0);
+        let logs = view["run"]["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0]["text"], "outage-marker\n");
+        assert_eq!(logs[1]["text"], "error-marker\n");
+    }
+    let dirs = fs::read_to_string(invocations).unwrap();
+    let dirs: Vec<_> = dirs.lines().collect();
+    assert_eq!(dirs.len(), 2);
+    assert_ne!(dirs[0], dirs[1]);
+}
+
+#[test]
+fn settled_history_reopens_when_configured_branch_repository_disappears() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let runner = run_runner(&url, "echo history-marker", &[], None);
+    let created = cli(&url, &["create", "--task", "retain history"]);
+    let id = created["issue_id"].as_str().unwrap();
+    wait_until(|| cli(&url, &["show", id])["run"]["phase"] == "settled");
+    let before = cli(&url, &["show", id]);
+    drop(runner);
+    drop(server);
+    fs::rename(&f.repo, f.root.path().join("offline-repository")).unwrap();
+    let (_restarted, url) = f.server("");
+    assert_eq!(cli(&url, &["show", id]), before);
+    let waiting = cli(&url, &["create", "--task", "hold unresolved repository"]);
+    let waiting_id = waiting["issue_id"].as_str().unwrap();
+    let _runner = run_runner(&url, "echo unexpected", &[], None);
+    wait_until(|| cli(&url, &["show", waiting_id])["status"] == "repository_unavailable");
+    assert!(cli(&url, &["show", waiting_id])["run"].is_null());
 }
