@@ -875,3 +875,7 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
     wait_until(|| cli(&url, &["show", waiting_id])["status"] == "repository_unavailable");
     assert!(cli(&url, &["show", waiting_id])["run"].is_null());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "tracer/supervision.rs"]
+mod supervision;
