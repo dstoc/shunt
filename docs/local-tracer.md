@@ -123,9 +123,9 @@ server_pid=
 
 The completed issue keeps its earlier attempt and receipt. A repeated write with the old version returns HTTP 409. Read the workflow again and decide whether the action still applies. The state entry version identifies the visit to the state. Issue updates such as starting a run can advance the issue version during the same visit.
 
-An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /v1/runs/{id}/workflow/complete` with its run key and a JSON body such as `{"base_version":3}`. Use the issue version from the current workflow read. The launch snapshot keeps the workflow revision and state entry from assignment. The external CLI uses the corresponding `/v1/issues/{id}/workflow` routes. These routes expose the issue ID, current workflow revision, state, entry version, issue version and available actions. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
+An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /v1/runs/{id}/workflow/complete` with its run key and a JSON body such as `{"execution_id":"<admitted UUID>","report":{"base_version":3}}`. Use the issue version from the current workflow read. The launch snapshot keeps the workflow revision and state entry from assignment. The external CLI uses the corresponding `/v1/issues/{id}/workflow` routes. These routes expose the issue ID, current workflow revision, state, entry version, issue version and available actions. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
 
-If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its own run key committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
+If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its admitted execution committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
 
 ## Check the server
 
@@ -139,7 +139,9 @@ Readiness covers the local API. A server can still accept issues and show histor
 
 An assignment must start within five minutes of its committed claim. On expiry the server closes that attempt with `run.recovery` set to `launch_timeout`. It holds the runner for five minutes before assigning a fresh attempt. `previous_attempts` preserves the earlier ID and frozen launch inputs.
 
-After admission, the daemon checks its supervised executor and renews ownership every 20 seconds using its runner credential and the execution ID received on a private pipe. A renewal has no activity event. If the daemon reports that executor's exit without an accepted finish, or an admitted owner goes five minutes without renewing, Shunt records `interrupted` once. The interrupted run has a null result and keeps the prior strike count. Its key loses authority. Only an executor finish accepted before interruption creates a receipt or contributes usage.
+The executor generates one execution ID before its first start request and reuses it across retries. Each log append, finish report, and run-authored workflow completion carries that ID in an envelope with fields `execution_id` and `report`. After a lost finish acknowledgement, resend the same report with the admitted ID and run key to retrieve the recorded receipt. The server rejects a different execution ID even when the report matches. Proposals and handoffs retain their existing `execution_id` field. The external actor’s workflow completion uses only `base_version`.
+
+After admission, the daemon checks its supervised executor and renews ownership every 20 seconds using its runner credential and the execution ID received on a private pipe. A renewal has no activity event. A settled execution can retry its accepted finish while the daemon verifies local stop. After that proof, a delayed liveness report receives the stop directive. If the daemon reports that executor's exit without an accepted finish, or an admitted owner goes five minutes without renewing, Shunt records `interrupted` once. The interrupted run has a null result and keeps the prior strike count. Its key loses authority. Only an executor finish accepted before interruption creates a receipt or contributes usage.
 
 On server restart, an admitted owner gets one persisted five-minute window to renew or deliver a retained report. Another restart keeps the same deadline until the matching live owner renews. A settled run stays closed. The one-shot tracer leaves an interrupted issue idle so an ambiguous command does not run again.
 
@@ -312,6 +314,12 @@ The stored receipt identifies the blockers at confirmation. An identical retry w
 To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$run_id"` with the direct user key. Use the ID from `previous_attempts`. The response contains the issue ID and one run with its launch, ordered log chunks, result, handoff and stop status. The corresponding API is `GET /v1/issues/{issue_id}/runs/{run_id}`. A run belonging to another issue returns HTTP 404.
 
 Use `issue usage "$issue_id" --run "$run_id"` with the direct user key to inspect usage for one attempt. The API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns the issue ID, run ID, phase, and usage from the accepted receipt. Usage is null until a finish records evidence. Unknown counters are null. A reported zero remains zero. Read the reported scope before interpreting cumulative counts. The raw report is JSON and is limited to 16 KiB at ingestion.
+
+### Updating executors that send run reports
+
+Drain active executions before the upgrade. Use `issue show` to confirm each run has settled and its daemon has reported `stop_pending: false`. Stop the old daemon, upgrade the server, daemon, and executors together, then resume assignments. The new server requires the admitted execution ID and a `report` body for log appends, finish reports, and run-authored workflow completion. Old executors send a flat body and receive HTTP 422.
+
+A matching finish retry can retrieve its recorded receipt after restart. A workflow completion returns the workflow view at commit. Repeating that completion with its original base version returns HTTP 409. Inspect the current workflow before deciding on another action.
 
 ## Store one file as issue evidence
 

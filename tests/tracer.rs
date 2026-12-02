@@ -8,6 +8,8 @@ mod blockers;
 mod declarations;
 #[path = "tracer/duplicates.rs"]
 mod duplicates;
+#[path = "tracer/execution_identity.rs"]
+mod execution_identity;
 #[path = "tracer/health.rs"]
 mod health;
 #[path = "tracer/policy.rs"]
@@ -438,8 +440,20 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         assert!(!denied.text().unwrap().contains("cumulative_provider_total"));
     }
     assert_eq!(read_usage(&Uuid::new_v4().to_string(), USER).status(), 404);
+    let execution = report["execution_id"].clone();
+    let mut wrong_owner = report.clone();
+    wrong_owner["execution_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        api.post(format!("{route}/finish"))
+            .bearer_auth(&key)
+            .json(&wrong_owner)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
     let mut changed = report;
-    changed["process"]["code"] = json!(0);
+    changed["report"]["process"]["code"] = json!(0);
     assert_eq!(
         api.post(format!("{route}/finish"))
             .bearer_auth(&key)
@@ -460,7 +474,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     assert_eq!(
         api.post(format!("{route}/logs"))
             .bearer_auth(&key)
-            .json(&run["logs"][0])
+            .json(&json!({"execution_id":execution,"report":run["logs"][0]}))
             .send()
             .unwrap()
             .status(),
@@ -542,10 +556,11 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
             204
         );
     }
+    let losing_execution = Uuid::new_v4();
     assert_eq!(
         api.post(format!("{route}/start"))
             .bearer_auth(key)
-            .json(&json!({"execution_id": Uuid::new_v4()}))
+            .json(&json!({"execution_id": losing_execution}))
             .send()
             .unwrap()
             .status(),
@@ -560,10 +575,38 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
         .unwrap();
     assert_eq!(snapshot["guidance"], "original guidance");
     let chunk = json!({"sequence":1,"stream":"stdout","text":"first","truncated":false});
+    let before = cli(&url, &["show", issue]);
+    for (path, body) in [
+        ("logs", chunk.clone()),
+        (
+            "workflow/complete",
+            json!({"base_version":before["version"]}),
+        ),
+        (
+            "finish",
+            json!({"process":{"status":"exited","code":0,"revision":fixture.revision},"usage":null}),
+        ),
+    ] {
+        let post = |value: &Value| {
+            api.post(format!("{route}/{path}"))
+                .bearer_auth(key)
+                .json(value)
+                .send()
+                .unwrap()
+                .status()
+        };
+        assert_eq!(
+            post(&json!({"execution_id":losing_execution,"report":body})),
+            403
+        );
+        assert_eq!(post(&body), 422);
+        assert_eq!(post(&json!({"report":body})), 422);
+    }
+    assert_eq!(cli(&url, &["show", issue]), before);
     let append = |body: &Value| {
         api.post(format!("{route}/logs"))
             .bearer_auth(key)
-            .json(body)
+            .json(&json!({"execution_id":start["execution_id"],"report":body}))
             .send()
             .unwrap()
             .status()
@@ -696,11 +739,12 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
     let key = a["run_key"].as_str().unwrap();
     let id = a["run_id"].as_str().unwrap();
     let api = http();
+    let execution = Uuid::new_v4();
     let route = format!("/v1/runs/{id}");
     assert_eq!(
         api.post(format!("{url}{route}/start"))
             .bearer_auth(key)
-            .json(&json!({"execution_id":Uuid::new_v4()}))
+            .json(&json!({"execution_id":execution}))
             .send()
             .unwrap()
             .status(),
@@ -715,7 +759,7 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
     let finish = |url: &str, key: &str, body: &Value| {
         api.post(format!("{url}{route}/finish"))
             .bearer_auth(key)
-            .json(body)
+            .json(&json!({"execution_id":execution,"report":body}))
             .send()
             .unwrap()
     };
@@ -839,10 +883,10 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
             .unwrap();
         execution
     };
-    let log_chunk = |route: &str, key: &str, seq, marker| {
+    let log_chunk = |route: &str, key: &str, execution: Uuid, seq, marker| {
         api.post(format!("{route}/logs"))
             .bearer_auth(key)
-            .json(&json!({"sequence":seq, "stream":"stdout", "text":marker,"truncated":false}))
+            .json(&json!({"execution_id":execution,"report":{"sequence":seq, "stream":"stdout", "text":marker,"truncated":false}}))
             .send()
             .unwrap()
             .error_for_status()
@@ -854,10 +898,10 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     let route = format!("{url}/v1/runs/{run}");
     let execution = start(&route, key);
     for seq in [1, 1, 2] {
-        log_chunk(&route, key, seq, format!("first-{seq}"));
+        log_chunk(&route, key, execution, seq, format!("first-{seq}"));
     }
     let late_body =
-        json!({"sequence":3, "stream":"stderr", "text":"late write", "truncated":false})
+        json!({"execution_id":execution,"report":{"sequence":3, "stream":"stderr", "text":"late write", "truncated":false}})
             .to_string();
     let mut pending = TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
     pending.set_read_timeout(Some(WAIT)).unwrap();
@@ -873,7 +917,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
         json!({"process":{"status":"exited","code":0,"revision":fixture.revision},"usage":null});
     api.post(format!("{route}/finish"))
         .bearer_auth(key)
-        .json(&report)
+        .json(&json!({"execution_id":execution,"report":report}))
         .send()
         .unwrap()
         .error_for_status()
@@ -894,7 +938,10 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     let (_stream, second) = assignment(&url);
     let second_key = second["run_key"].as_str().unwrap();
     let next = format!("{url}/v1/runs/{}", second["run_id"].as_str().unwrap());
-    start(&next, second_key);
+    let second_execution = start(&next, second_key);
+    assert_eq!(api.post(format!("{next}/logs")).bearer_auth(second_key)
+        .json(&json!({"execution_id":execution,"report":{"sequence":1,"stream":"stdout","text":"stale","truncated":false}}))
+        .send().unwrap().status(),403);
     for (route, key) in [(&route, second_key), (&next, key)] {
         assert_eq!(
             api.get(format!("{route}/launch"))
@@ -914,7 +961,13 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
         200
     );
     for seq in [1, 1, 2] {
-        log_chunk(&next, second_key, seq, format!("second-{seq}"));
+        log_chunk(
+            &next,
+            second_key,
+            second_execution,
+            seq,
+            format!("second-{seq}"),
+        );
     }
     assert_eq!(cli(&url, &["show", &first_issue]), before);
     let second_view = cli(&url, &["show", &second_issue]);

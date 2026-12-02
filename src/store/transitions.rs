@@ -34,14 +34,20 @@ impl Store {
     }
 
     pub fn run_workflow(&mut self, id: Uuid, key: &str) -> Result<WorkflowView> {
-        self.with_run(id, key, |tx, run, _| {
+        self.with_run(id, key, RunAccess::Read, |tx, run, _| {
             run.running()?;
             workflow(tx, &run.issue, Actor::Run)
         })
     }
 
-    pub fn run_complete(&mut self, id: Uuid, key: &str, body: TakeAction) -> Result<WorkflowView> {
-        self.with_run(id, key, |tx, run, _| {
+    pub fn run_complete(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        execution: Uuid,
+        body: TakeAction,
+    ) -> Result<WorkflowView> {
+        self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
             run.running()?;
             change_state(tx, &run.issue, Some(&run.id), Action::Complete, body)
         })

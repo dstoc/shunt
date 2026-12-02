@@ -163,6 +163,14 @@ pub enum OutputStream {
     Stderr,
 }
 
+/// Wire envelope for writes made by an admitted executor. Only the report is persisted.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionReport<T> {
+    pub execution_id: Uuid,
+    pub report: T,
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LogChunk {

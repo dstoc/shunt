@@ -101,6 +101,7 @@ fn report(s: &mut Store, a: &Assignment, execution_id: Uuid, observation: Owners
         },
     )
     .unwrap()
+    .0
 }
 fn finish() -> Finish {
     Finish {
@@ -161,6 +162,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
         s.run_complete(
             a.run_id,
             &a.run_key,
+            Uuid::new_v4(),
             TakeAction {
                 base_version: version
             }
@@ -202,7 +204,7 @@ fn only_exact_live_owner_renews_a_quiet_execution() {
     );
     assert!(s.launch(a.run_id, &a.run_key).is_ok());
     f.at(898);
-    assert!(s.finish(a.run_id, &a.run_key, finish()).is_err());
+    assert!(s.finish(a.run_id, &a.run_key, owner, finish()).is_err());
     let v = s.show(USER, first).unwrap();
     assert_eq!(v["run"]["recovery"], "interrupted");
     assert_eq!(v["strikes"], 0);
@@ -248,7 +250,7 @@ fn outage_grants_one_persisted_reconciliation_window() {
         "interrupted"
     );
     assert!(report(&mut s, &a, owner, Ownership::Live) == Directive::Stop);
-    assert!(s.finish(a.run_id, &a.run_key, finish()).is_err());
+    assert!(s.finish(a.run_id, &a.run_key, owner, finish()).is_err());
     assert_eq!(events(&s, "run_finished"), 1);
 }
 
@@ -263,15 +265,16 @@ fn retained_finish_wins_before_restart_window_closes() {
     f.at(900);
     let mut s = f.open();
     f.at(1199);
-    let receipt = s.finish(a.run_id, &a.run_key, finish()).unwrap();
+    let settlement = s.finish(a.run_id, &a.run_key, owner, finish()).unwrap();
     f.at(1201);
     s.tick().unwrap();
     report(&mut s, &a, owner, Ownership::Exited);
     assert_eq!(s.show(USER, first).unwrap()["strikes"], 1);
-    assert_eq!(receipt.usage.unwrap().input_tokens, Some(11));
+    assert_eq!(settlement.receipt.usage.unwrap().input_tokens, Some(11));
     assert_eq!(
-        s.finish(a.run_id, &a.run_key, finish())
+        s.finish(a.run_id, &a.run_key, owner, finish())
             .unwrap()
+            .receipt
             .usage
             .unwrap()
             .input_tokens,
@@ -309,7 +312,7 @@ fn stopped_owner_is_required_even_after_success_and_restart() {
     issue(&mut s);
     let a = claim(&mut s);
     let owner = start(&mut s, &a);
-    s.finish(a.run_id, &a.run_key, finish()).unwrap();
+    s.finish(a.run_id, &a.run_key, owner, finish()).unwrap();
     let next = issue(&mut s);
     assert!(assignment(&mut s).is_none());
     drop(s);
@@ -366,9 +369,10 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
         params![issue_id.to_string(), Uuid::new_v4().to_string(), "v1"],
     )
     .unwrap();
+    let execution_id = Uuid::new_v4();
     db.execute("INSERT INTO runs(id,issue_id,runner,seed_id,launch,execution_id,finish,receipt) VALUES(?,?,?,?,?,?,?,?)",
         params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),legacy_launch.to_string(),
-            Uuid::new_v4().to_string(),serde_json::to_string(&finish).unwrap(),receipt.to_string()]).unwrap();
+            execution_id.to_string(),serde_json::to_string(&finish).unwrap(),receipt.to_string()]).unwrap();
     db.execute(
         "INSERT INTO run_logs VALUES(?,1,?)",
         params![
@@ -386,7 +390,13 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
     assert_eq!(view["state_entry_version"], 1);
     assert_eq!(view["run"]["logs"][0]["text"], "saved");
     assert_eq!(view["strikes"], 1);
-    assert_eq!(s.finish(run_id, &key, finish).unwrap().outcome, "stalled");
+    assert_eq!(
+        s.finish(run_id, &key, execution_id, finish)
+            .unwrap()
+            .receipt
+            .outcome,
+        "stalled"
+    );
     let fk: bool =
         s.db.pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
@@ -515,11 +525,14 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
         (2, 1, 5)
     );
     let done = s
-        .run_complete(run_id, &key, TakeAction { base_version: 5 })
+        .run_complete(run_id, &key, execution_id, TakeAction { base_version: 5 })
         .unwrap();
     assert_eq!(done.entry.as_ref().unwrap().entry_version, 6);
     assert_eq!(
-        s.finish(run_id, &key, finish()).unwrap().outcome,
+        s.finish(run_id, &key, execution_id, finish())
+            .unwrap()
+            .receipt
+            .outcome,
         "progress"
     );
     let view = s.show(USER, issue_id).unwrap();
@@ -530,7 +543,10 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
     drop(s);
     let mut s = f.open();
     assert_eq!(
-        s.finish(run_id, &key, finish()).unwrap().outcome,
+        s.finish(run_id, &key, execution_id, finish())
+            .unwrap()
+            .receipt
+            .outcome,
         "progress"
     );
     let stop = s
@@ -543,7 +559,7 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
             },
         )
         .unwrap();
-    assert!(stop == Directive::Stop);
+    assert!(stop.0 == Directive::Stop);
     assert_eq!(
         s.show(USER, issue_id).unwrap()["run"]["stop_pending"],
         false
@@ -817,8 +833,9 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
     )
     .unwrap();
     assert_eq!(
-        s.finish(first.run_id, &first.run_key, finish())
+        s.finish(first.run_id, &first.run_key, execution, finish())
             .unwrap()
+            .receipt
             .outcome,
         "progress"
     );
@@ -850,8 +867,9 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
     assert_ne!(third.run_id, second.run_id);
     let execution = start(&mut s, &third);
     assert_eq!(
-        s.finish(third.run_id, &third.run_key, finish())
+        s.finish(third.run_id, &third.run_key, execution, finish())
             .unwrap()
+            .receipt
             .outcome,
         "stalled"
     );
@@ -1227,4 +1245,71 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     assert_eq!(view["workflow_state"], "intake");
     assert_eq!(events(&store, "issue_transitioned"), 0);
     assert!(store.next_work().unwrap().is_none());
+}
+
+#[test]
+fn receipt_replay_and_late_ownership_reports_leave_an_unrelated_due_claim_untouched() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    issue(&mut store);
+    let a = claim(&mut store);
+    let owner = start(&mut store, &a);
+    assert!(
+        store
+            .finish(a.run_id, &a.run_key, owner, finish())
+            .unwrap()
+            .recorded
+    );
+    report(&mut store, &a, owner, Ownership::Stopped);
+    issue(&mut store);
+    let _pending = claim(&mut store);
+    fixture.at(300);
+    let changes = store.db.total_changes();
+    assert!(matches!(
+        store.finish(a.run_id, &a.run_key, Uuid::new_v4(), finish()),
+        Err(Error::Unauthorized)
+    ));
+    assert!(
+        !store
+            .finish(a.run_id, &a.run_key, owner, finish())
+            .unwrap()
+            .recorded
+    );
+    assert!(report(&mut store, &a, owner, Ownership::Live) == Directive::Stop);
+    assert!(report(&mut store, &a, owner, Ownership::Stopped) == Directive::Stop);
+    assert!(report(&mut store, &a, Uuid::new_v4(), Ownership::Exited) == Directive::Stop);
+    assert_eq!(store.db.total_changes(), changes);
+    assert_eq!(events(&store, "run_finished"), 1);
+    store.tick().unwrap();
+    assert_eq!(events(&store, "run_finished"), 2);
+}
+
+#[test]
+fn competing_execution_cannot_trigger_recovery_or_renew_the_owner() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let id = issue(&mut store);
+    let a = claim(&mut store);
+    let owner = start(&mut store, &a);
+    let other = Uuid::new_v4();
+    fixture.at(300);
+    let changes = store.db.total_changes();
+    assert!(matches!(
+        store.start(
+            a.run_id,
+            &a.run_key,
+            Start {
+                execution_id: other
+            }
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert!(report(&mut store, &a, other, Ownership::Stopped) == Directive::Stop);
+    assert_eq!(store.db.total_changes(), changes);
+    assert_eq!(store.show(USER, id).unwrap()["run"]["phase"], "running");
+    assert!(report(&mut store, &a, owner, Ownership::Live) == Directive::Stop);
+    assert_eq!(
+        store.show(USER, id).unwrap()["run"]["recovery"],
+        "interrupted"
+    );
 }

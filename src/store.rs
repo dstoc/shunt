@@ -43,6 +43,17 @@ type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
 
+enum RunAccess {
+    Read,
+    Start(Uuid),
+    Report(Uuid),
+}
+
+pub struct Settlement {
+    pub receipt: Receipt,
+    pub recorded: bool,
+}
+
 pub struct Store {
     db: Connection,
     clock: Box<dyn Fn() -> i64 + Send>,
@@ -229,71 +240,78 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Return the runner directive and whether this observation changed dispatch eligibility.
     pub fn ownership(
         &mut self,
         id: Uuid,
         bearer: &str,
         report: OwnershipReport,
-    ) -> Result<Directive> {
+    ) -> Result<(Directive, bool)> {
         self.runner(bearer)?;
         let tx = self.db.transaction()?;
         let now = (self.clock)();
-        let expired = recovery::expire(&tx, now)?;
-        let run = tx.query_row(
-            "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE id=? AND runner=?",
-            params![id.to_string(),RUNNER_ID], Run::from_row).optional()?;
-        let directive = Self::observe(&tx, run, report, now)?;
+        // Before admission the daemon can ask about a possibly delayed start.
+        // After admission only this execution's outstanding stop hold can be reconciled.
+        let load = || {
+            tx.query_row(
+                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs
+                 WHERE id=? AND runner=? AND ((execution_id IS NULL AND recovery IS NULL)
+                 OR (execution_id=? AND stop_pending=1))",
+                params![id.to_string(), RUNNER_ID, report.execution_id.to_string()],
+                Run::from_row,
+            ).optional()
+        };
+        let Some(run) = load()? else {
+            return Ok((Directive::Stop, false));
+        };
+        let expired = run.finish.is_none() && run.recovery.is_none() && recovery::expire(&tx, now)?;
+        let current = if expired { load()? } else { Some(run) };
+        let (directive, changed) = Self::observe(&tx, current, report.observation, now)?;
         tx.commit()?;
-        self.dispatch_changed |= expired;
-        Ok(directive)
+        Ok((directive, expired || changed))
     }
 
     fn observe(
         tx: &Transaction<'_>,
         run: Option<Run>,
-        report: OwnershipReport,
+        observation: Ownership,
         now: i64,
-    ) -> Result<Directive> {
+    ) -> Result<(Directive, bool)> {
         let Some(run) = run else {
-            return Ok(Directive::Stop);
+            return Ok((Directive::Stop, false));
         };
-        if run.execution.is_none() && run.recovery.is_none() {
-            // A delayed start can still admit this nonce. Do not acknowledge
-            // its stop until admission or the assignment deadline resolves it.
-            return Ok(match report.observation {
+        if run.execution.is_none() {
+            let directive = match observation {
                 Ownership::Live => Directive::Continue,
                 Ownership::Exited | Ownership::Stopped => Directive::AwaitAdmission,
-            });
-        }
-        if run.execution.as_deref() != Some(&report.execution_id.to_string()) {
-            return Ok(Directive::Stop);
+            };
+            return Ok((directive, false));
         }
         let active = run.finish.is_none() && run.recovery.is_none();
-        let mut directive = if run.recovery.is_some() {
-            Directive::Stop
-        } else {
-            Directive::Continue
-        };
-        match report.observation {
-            Ownership::Live if active => {
+        if matches!(observation, Ownership::Live) {
+            if active {
                 tx.execute(
                     "UPDATE runs SET owner_deadline=?,reconcile_deadline=NULL WHERE id=?",
                     params![now + recovery::GRACE, run.id],
                 )?;
             }
-            Ownership::Exited | Ownership::Stopped => {
-                if active {
-                    recovery::interrupt(tx, &run.id, &run.issue)?;
-                }
-                if matches!(report.observation, Ownership::Stopped) && run.stop_pending {
-                    tx.execute("UPDATE runs SET stop_pending=0 WHERE id=?", [&run.id])?;
-                    changed(tx, "local_stop_verified", RUNNER_ID, &run.issue, &run.id)?;
-                }
-                directive = Directive::Stop;
-            }
-            Ownership::Live => (),
+            // A settled executor may still be waiting for its finish acknowledgement.
+            let directive = if run.recovery.is_some() {
+                Directive::Stop
+            } else {
+                Directive::Continue
+            };
+            return Ok((directive, false));
         }
-        Ok(directive)
+        if active {
+            recovery::interrupt(tx, &run.id, &run.issue)?;
+        }
+        let stopped = matches!(observation, Ownership::Stopped);
+        if stopped {
+            tx.execute("UPDATE runs SET stop_pending=0 WHERE id=?", [&run.id])?;
+            changed(tx, "local_stop_verified", RUNNER_ID, &run.issue, &run.id)?;
+        }
+        Ok((Directive::Stop, active || stopped))
     }
 
     pub fn runner(&self, bearer: &str) -> Result<()> {
@@ -307,6 +325,7 @@ impl Store {
         &mut self,
         id: Uuid,
         bearer: &str,
+        access: RunAccess,
         operation: impl FnOnce(&Transaction<'_>, &Run, i64) -> Result<T>,
     ) -> Result<T> {
         if !self.keys.valid_run(id, bearer) {
@@ -314,11 +333,28 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         let now = (self.clock)();
-        let expired = recovery::expire(&tx, now)?;
-        let run = tx.query_row(
-            "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE id=? AND seed_id=? AND recovery IS NULL",
-            params![id.to_string(), self.keys.fingerprint()], Run::from_row).optional()?;
-        // Commit an expired claim even when this is the late request that discovered it.
+        let load = || {
+            tx.query_row(
+                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending
+                 FROM runs WHERE id=? AND seed_id=? AND recovery IS NULL",
+                params![id.to_string(), self.keys.fingerprint()],
+                Run::from_row,
+            )
+            .optional()
+        };
+        let run = load()?.ok_or(Error::Unauthorized)?;
+        match access {
+            RunAccess::Report(execution) => run.require_execution(execution)?,
+            RunAccess::Start(execution) if run.execution.is_some() && run.finish.is_none() => {
+                run.require_execution(execution)
+                    .map_err(|_| Error::Conflict("another executor owns this start"))?;
+            }
+            RunAccess::Read | RunAccess::Start(_) => (),
+        }
+        // Replays of an accepted finish must not settle another claim or advance its clock.
+        let expired = run.finish.is_none() && recovery::expire(&tx, now)?;
+        let run = if expired { load()? } else { Some(run) };
+        // Commit a deadline that was reached before the authenticated operation.
         let result = match run {
             Some(run) => Ok(operation(&tx, &run, now)?),
             None => Err(Error::Unauthorized),
@@ -330,39 +366,35 @@ impl Store {
 
     pub fn start(&mut self, id: Uuid, key: &str, start: Start) -> Result<()> {
         let connection = self.connection.clone();
-        self.with_run(id, key, |tx, run, now| {
+        let access = RunAccess::Start(start.execution_id);
+        self.with_run(id, key, access, |tx, run, now| {
             let deadline = now + recovery::GRACE;
             if run.finish.is_some() {
                 return Err(Error::Unauthorized);
             }
-            let execution = start.execution_id.to_string();
-            if let Some(existing) = &run.execution {
-                return if existing == &execution {
-                    Ok(())
-                } else {
-                    Err(Error::Conflict("another executor owns this start"))
-                };
+            if run.execution.is_some() {
+                return Ok(());
             }
             if !dispatch::pending_can_start(tx, &connection, &run.id)? {
                 return Err(Error::CapabilityUnavailable);
             }
             tx.execute(
                 "UPDATE runs SET execution_id=?,owner_deadline=?,stop_pending=1 WHERE id=?",
-                params![execution, deadline, run.id],
+                params![start.execution_id.to_string(), deadline, run.id],
             )?;
             changed(tx, "run_started", &run.id, &run.issue, &run.id)
         })
     }
 
     pub fn launch(&mut self, id: Uuid, key: &str) -> Result<Launch> {
-        self.with_run(id, key, |_, run, _| {
+        self.with_run(id, key, RunAccess::Read, |_, run, _| {
             run.running()?;
             Ok(serde_json::from_str(&run.launch)?)
         })
     }
 
-    pub fn log(&mut self, id: Uuid, key: &str, chunk: LogChunk) -> Result<()> {
-        self.with_run(id, key, |tx, run, _| {
+    pub fn log(&mut self, id: Uuid, key: &str, execution: Uuid, chunk: LogChunk) -> Result<()> {
+        self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
             run.running()?;
             if chunk.sequence == 0 || chunk.sequence > 128 || chunk.text.len() > LOG_LIMIT {
                 return Err(Error::Invalid("log chunk exceeds run limits"));
@@ -398,14 +430,20 @@ impl Store {
         })
     }
 
-    pub fn finish(&mut self, id: Uuid, key: &str, report: Finish) -> Result<Receipt> {
-        self.with_run(id, key, |tx, run, _| {
+    pub fn finish(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        execution: Uuid,
+        report: Finish,
+    ) -> Result<Settlement> {
+        self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
             let encoded = serde_json::to_string(&report)?;
             if let (Some(finish), Some(receipt)) = (&run.finish, &run.receipt) {
                 if &encoded != finish {
                     return Err(Error::Unauthorized);
                 }
-                return Ok(serde_json::from_str(receipt)?);
+                return Ok(Settlement {receipt: serde_json::from_str(receipt)?, recorded:false});
             }
             run.running()?;
             if let Some(usage) = &report.usage
@@ -444,7 +482,7 @@ impl Store {
                 )?;
             }
             changed(tx, "run_finished", &run.id, &run.issue, &run.id)?;
-            Ok(receipt)
+            Ok(Settlement {receipt,recorded:true})
         })
     }
 
@@ -730,6 +768,14 @@ impl Run {
             recovery: row.get(6)?,
             stop_pending: row.get(7)?,
         })
+    }
+
+    fn require_execution(&self, execution: Uuid) -> Result<()> {
+        match self.execution.as_deref() {
+            None => Err(Error::Conflict("start acknowledgement required")),
+            Some(stored) if stored == execution.to_string() => Ok(()),
+            Some(_) => Err(Error::Unauthorized),
+        }
     }
 
     fn running(&self) -> Result<()> {
