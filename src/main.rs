@@ -1,3 +1,90 @@
-fn main() {
-    println!("Shunt is not implemented yet.");
+mod auth;
+mod client;
+mod executor;
+mod server;
+mod store;
+
+use std::ffi::OsString;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use shunt::protocol::CreateIssue;
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(version, about = "Self-hosted work orchestration")]
+struct Cli {
+    /// Shunt API origin for client commands.
+    #[arg(
+        long,
+        env = "SHUNT_SERVER",
+        default_value = "http://127.0.0.1:3000",
+        global = true
+    )]
+    server: String,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Serve(server::Options),
+    Runner(executor::CommandConfig),
+    /// Receive one assignment on stdin and execute it.
+    Executor(executor::CommandConfig),
+    Issue {
+        #[command(subcommand)]
+        command: Issue,
+    },
+}
+
+#[derive(Subcommand)]
+enum Issue {
+    Create {
+        #[arg(long)]
+        task: String,
+        /// Reuse this ID when retrying the same create across CLI invocations.
+        #[arg(long, default_value_t = Uuid::new_v4())]
+        request_id: Uuid,
+    },
+    Show {
+        id: Uuid,
+    },
+}
+
+fn secret(name: &str) -> Result<String> {
+    std::env::var(name).with_context(|| format!("configure {name} in the environment"))
+}
+
+fn path() -> OsString {
+    std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?
+            .block_on(server::serve(options)),
+        Command::Runner(config) => client::runner(&cli.server, config),
+        Command::Executor(config) => executor::execute(&cli.server, config),
+        Command::Issue { command } => {
+            let api = client::Api::new(&cli.server)?;
+            let key = secret("SHUNT_USER_KEY")?;
+            let bytes = match command {
+                Issue::Create { task, request_id } => {
+                    let body = CreateIssue { task, request_id };
+                    client::request(|| api.post("/v1/issues", &key, &body))?
+                }
+                Issue::Show { id } => {
+                    client::request(|| api.get(&format!("/v1/issues/{id}"), &key))?
+                }
+            };
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            Ok(())
+        }
+    }
 }

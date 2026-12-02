@@ -1,0 +1,257 @@
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use shunt::protocol::*;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::{
+    auth::Keys,
+    store::{Error, Store},
+};
+
+#[derive(clap::Args)]
+pub struct Options {
+    #[arg(long)]
+    database: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:3000")]
+    listen: SocketAddr,
+    /// Absolute path available to the local executor.
+    #[arg(long)]
+    repository: PathBuf,
+    /// Branch, HEAD, or full commit ID. Named refs resolve on this host at startup.
+    /// The frozen commit must remain reachable in a fresh executor clone.
+    #[arg(long)]
+    revision: String,
+    #[arg(long, default_value = "")]
+    guidance: String,
+}
+
+pub async fn serve(o: Options) -> anyhow::Result<()> {
+    ensure!(
+        o.listen.ip().is_loopback(),
+        "the tracer requires a loopback listen address"
+    );
+    ensure!(
+        o.repository.is_absolute(),
+        "repository path must be absolute"
+    );
+    ensure!(
+        !o.revision.is_empty() && o.revision.len() <= 1024 && o.guidance.len() <= 8192,
+        "invalid launch configuration"
+    );
+    let keys = Keys::new(
+        &crate::secret("SHUNT_SERVER_SEED")?,
+        &crate::secret("SHUNT_USER_KEY")?,
+        &crate::secret("SHUNT_RUNNER_KEY")?,
+    )?;
+    let store = Store::open(
+        &o.database,
+        keys,
+        Repository::local(o.repository, o.revision)?,
+        o.guidance,
+    )?;
+    let app = App {
+        store: Arc::new(Mutex::new(store)),
+        wake: watch::channel(()).0,
+    };
+    let routes = Router::new()
+        .route("/v1/issues", post(create))
+        .route("/v1/issues/{id}", get(show))
+        .route("/v1/assignments", get(assignments))
+        .route("/v1/runs/{id}/start", post(start))
+        .route("/v1/runs/{id}/launch", get(launch))
+        .route("/v1/runs/{id}/logs", post(log))
+        .route("/v1/runs/{id}/finish", post(finish))
+        .layer(DefaultBodyLimit::max(512 * 1024))
+        .with_state(app);
+    let listener = tokio::net::TcpListener::bind(o.listen)
+        .await
+        .context("bind Shunt server")?;
+    println!("http://{}", listener.local_addr()?);
+    std::io::stdout().flush()?;
+    axum::serve(listener, routes).await?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct App {
+    store: Arc<Mutex<Store>>,
+    wake: watch::Sender<()>,
+}
+
+impl App {
+    async fn db<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut lock = store.lock().map_err(|_| ApiError::Internal)?;
+            op(&mut lock).map_err(ApiError::Domain)
+        })
+        .await
+        .map_err(|_| ApiError::Internal)?
+    }
+}
+
+enum ApiError {
+    Domain(Error),
+    Internal,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (code, message) = match self {
+            Self::Domain(e) => {
+                let code = match e {
+                    Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                    Error::Missing => StatusCode::NOT_FOUND,
+                    Error::Conflict(_) => StatusCode::CONFLICT,
+                    Error::Unauthorized => StatusCode::FORBIDDEN,
+                    Error::Database(_) | Error::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (code, e.to_string())
+            }
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database worker unavailable".into(),
+            ),
+        };
+        (code, message).into_response()
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned)
+        .ok_or(ApiError::Domain(Error::Unauthorized))
+}
+
+async fn create(
+    State(app): State<App>,
+    h: HeaderMap,
+    Json(req): Json<CreateIssue>,
+) -> Result<Json<Created>, ApiError> {
+    let key = bearer(&h)?;
+    let result = app.db(move |db| db.create(&key, req)).await?;
+    app.wake.send_replace(());
+    Ok(Json(result))
+}
+
+async fn show(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.db(move |db| db.show(&key, id)).await?))
+}
+
+#[derive(Deserialize)]
+struct Capacity {
+    model: String,
+    effort: String,
+    slots: u32,
+}
+
+async fn assignments(
+    State(app): State<App>,
+    Query(cap): Query<Capacity>,
+    h: HeaderMap,
+) -> Result<Response, ApiError> {
+    let key = bearer(&h)?;
+    let authentication = key.clone();
+    app.db(move |db| db.runner(&authentication)).await?;
+    if (cap.model.as_str(), cap.effort.as_str(), cap.slots) != (MODEL, EFFORT, 1) {
+        return Err(ApiError::Domain(Error::Invalid(
+            "unsupported tracer capability or capacity",
+        )));
+    }
+    let mut wake = app.wake.subscribe();
+    let stream = async_stream::stream! {
+        yield Ok(Event::default().comment("connected"));
+        let mut last = None;
+        loop {
+            // Subscribe before reading so a concurrent commit cannot be lost.
+            let key = key.clone();
+            match app.db(move |db| db.assignment(&key)).await {
+                Ok(Some(a)) if last != Some(a.run_id) => {
+                    last = Some(a.run_id);
+                    yield Event::default().json_data(a).map_err(std::io::Error::other);
+                }
+                Ok(_) => (),
+                Err(_) => {
+                    yield Err(std::io::Error::other("assignment unavailable"));
+                    break;
+                }
+            }
+            if wake.changed().await.is_err() { break; }
+        }
+    };
+    let mut response = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    Ok(response)
+}
+
+async fn start(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<Start>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&h)?;
+    app.db(move |db| db.start(id, &key, body)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn launch(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+) -> Result<Json<Launch>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.db(move |db| db.launch(id, &key)).await?))
+}
+async fn log(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<LogChunk>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&h)?;
+    app.db(move |db| db.log(id, &key, body)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn finish(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<Finish>,
+) -> Result<Json<Receipt>, ApiError> {
+    let key = bearer(&h)?;
+    let receipt = app.db(move |db| db.finish(id, &key, body)).await?;
+    app.wake.send_replace(());
+    Ok(Json(receipt))
+}

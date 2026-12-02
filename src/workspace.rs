@@ -1,11 +1,78 @@
-//! Local Git materialization for the command executor.
+//! Resolve the tracer's local repository configuration and materialize a fresh checkout.
 
-use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tempfile::TempDir;
+
+use crate::protocol::Repository;
+
+impl Repository {
+    /// Freeze a named ref when loading local configuration. Exact IDs need only
+    /// be reachable on the executor. Shunt does not create refs to retain them.
+    pub fn local(path: PathBuf, requested: String) -> Result<Self> {
+        ensure!(
+            path.is_absolute(),
+            "expected an absolute local repository path"
+        );
+        let commit = if is_object_id(&requested) {
+            requested.to_ascii_lowercase()
+        } else {
+            let reference = if requested == "HEAD" {
+                "HEAD".to_owned()
+            } else {
+                let branch = format!("refs/heads/{requested}");
+                ensure!(
+                    git()
+                        .args(["check-ref-format", &branch])
+                        .status()?
+                        .success(),
+                    "invalid Git branch name"
+                );
+                branch
+            };
+            ensure!(path.is_dir(), "configured local repository is unavailable");
+            git_text(
+                &path,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{reference}^{{commit}}"),
+                ],
+            )
+            .with_context(|| {
+                format!(
+                    "configured repository has no commit for {}",
+                    display_revision(&requested)
+                )
+            })?
+        };
+        ensure!(is_object_id(&commit), "invalid resolved commit ID");
+        Ok(Self {
+            path,
+            revision: requested,
+            commit,
+        })
+    }
+}
+
+fn is_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn display_revision(value: &str) -> &str {
+    if value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+    {
+        value
+    } else {
+        "the requested ref"
+    }
+}
 
 pub struct Checkout {
     directory: TempDir,
@@ -13,50 +80,43 @@ pub struct Checkout {
 }
 
 impl Checkout {
-    /// Clone committed content into a new directory, including for a repeated run.
-    pub fn create(repository: &Path, requested: &str) -> Result<Self> {
+    /// The configured commit must be available from a normal, fresh clone.
+    pub fn create(repository: &Repository) -> Result<Self> {
         ensure!(
-            repository.is_absolute(),
+            repository.path.is_absolute(),
             "expected an absolute local repository path"
         );
-        ensure!(!requested.is_empty(), "missing Git revision");
+        ensure!(is_object_id(&repository.commit), "invalid frozen commit ID");
+        ensure!(
+            repository.path.is_dir(),
+            "configured local repository is unavailable"
+        );
         let directory = tempfile::tempdir().context("create executor workspace")?;
         let clone = git()
             .args(["clone", "--no-local", "--no-checkout", "--quiet", "--"])
-            .arg(repository)
+            .arg(&repository.path)
             .arg(directory.path())
             .status()?;
-        ensure!(clone.success(), "Git clone failed");
-        let is_oid =
-            matches!(requested.len(), 40 | 64) && requested.bytes().all(|c| c.is_ascii_hexdigit());
-        let reference = if is_oid {
-            requested.to_owned()
-        } else {
-            let branch = format!("refs/heads/{requested}");
-            ensure!(
-                git()
-                    .args(["check-ref-format", &branch])
-                    .status()?
-                    .success(),
-                "invalid branch name"
-            );
-            format!("refs/remotes/origin/{requested}")
-        };
-        let revision = git_text(
-            directory.path(),
-            [
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{reference}^{{commit}}"),
-            ],
-        )?;
+        ensure!(
+            clone.success(),
+            "cannot clone configured local Git repository"
+        );
         let checkout = git()
             .current_dir(directory.path())
-            .args(["checkout", "--quiet", "--detach", &revision, "--"])
+            .args(["checkout", "--quiet", "--detach", &repository.commit, "--"])
             .status()?;
-        ensure!(checkout.success(), "Git checkout failed");
+        if !checkout.success() {
+            bail!(
+                "frozen commit {} for {} is unavailable in a fresh checkout",
+                repository.commit,
+                display_revision(&repository.revision)
+            );
+        }
         let revision = git_text(directory.path(), ["rev-parse", "--verify", "HEAD"])?;
+        ensure!(
+            revision == repository.commit,
+            "Git checkout differs from frozen commit"
+        );
         Ok(Self {
             directory,
             revision,
@@ -73,7 +133,7 @@ fn git() -> Command {
     cmd.env_clear()
         .env(
             "PATH",
-            std::env::var_os("PATH").unwrap_or_else(|| OsStr::new("/usr/bin:/bin").into()),
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
         )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
