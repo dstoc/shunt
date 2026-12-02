@@ -1,6 +1,6 @@
 //! The JSON contracts shared by the CLI, assignment stream, and executor.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,7 +10,7 @@ pub const FIXED_CHOICE: crate::routing::ModelEffort<'static> = crate::routing::M
     model: "local-command",
     effort: "fixed",
 };
-pub const STATE: &str = "implement";
+pub const STATE: WorkflowStateId = WorkflowStateId(Cow::Borrowed("implement"));
 pub const LOG_LIMIT: usize = 64 * 1024;
 pub const USAGE_LIMIT: usize = 16 * 1024;
 
@@ -43,11 +43,21 @@ pub struct Repository {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WorkflowStateId(Cow<'static, str>);
+
+impl WorkflowStateId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Launch {
     pub issue_id: Uuid,
     pub task: String,
     pub repository: Repository,
-    pub workflow_state: String,
+    pub workflow_state: WorkflowStateId,
     pub workflow_revision: u32,
     pub guidance: String,
     pub model: String,

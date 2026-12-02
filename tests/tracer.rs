@@ -268,8 +268,9 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         json!({"status":"exited","code":7,"revision":fixture.revision})
     );
     assert_eq!(run["result"]["outcome"], "stalled");
-    assert_eq!(view["status"], "stalled");
+    assert_eq!(view["status"], "idle");
     assert_eq!(view["workflow_state"], "implement");
+    assert_eq!(run["launch"]["workflow_state"], "implement");
     let usage = &run["result"]["usage"];
     assert_eq!(usage["raw"], fixture_usage);
     assert_eq!(usage["input_tokens"], 13);
@@ -363,13 +364,20 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     let (first, url) = fixture.server("original guidance");
     let created = cli(&url, &["create", "--task", "inspect snapshot"]);
     let issue = created["issue_id"].as_str().unwrap();
+    let waiting = cli(&url, &["show", issue]);
+    assert_eq!(waiting["status"], "waiting");
+    assert!(waiting["run"].is_null());
     let assigned = assignment(&url);
     let id = assigned["run_id"].as_str().unwrap();
-    assert_eq!(cli(&url, &["show", issue])["run"]["phase"], "assigned");
+    let before_restart = cli(&url, &["show", issue]);
+    assert_eq!(before_restart["workflow_state"], "implement");
+    assert_eq!(before_restart["status"], "assigned");
+    assert_eq!(before_restart["run"]["phase"], "assigned");
     drop(first);
 
     let (_restarted, url) = fixture.server("new guidance");
     assert!(assignment(&url) == assigned);
+    assert_eq!(cli(&url, &["show", issue]), before_restart);
     let api = http();
     let key = assigned["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{id}");
@@ -666,7 +674,9 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
     let marker = fixture.root.path().join("should-never-exist");
     let _runner = run_runner(&url, "touch \"$1\"", &[&marker], None);
     wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
-    let result = &cli(&url, &["show", issue])["run"]["result"];
+    let view = cli(&url, &["show", issue]);
+    assert_eq!(view["status"], "idle");
+    let result = &view["run"]["result"];
     assert_eq!(result["process"]["status"], "launch_failed");
     let error = result["process"]["error"].as_str().unwrap();
     assert!(error.contains(&fixture.revision) && error.contains("unavailable"));
@@ -805,7 +815,11 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     let first = cli(&url, &["create", "--task", "survive outage"]);
     let first_id = first["issue_id"].as_str().unwrap();
     wait_until(|| invocations.exists());
-    let run = cli(&url, &["show", first_id])["run"]["id"].clone();
+    let running = cli(&url, &["show", first_id]);
+    assert_eq!(running["workflow_state"], "implement");
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["run"]["phase"], "running");
+    assert!(running["run"]["result"].is_null());
     let second = cli(&url, &["create", "--task", "use released slot"]);
     let second_id = second["issue_id"].as_str().unwrap();
     assert!(cli(&url, &["show", second_id])["run"].is_null());
@@ -820,11 +834,15 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     assert_eq!(restarted, url);
     wait_until(|| cli(&url, &["show", second_id])["run"]["phase"] == "settled");
     let first = cli(&url, &["show", first_id]);
-    assert_eq!(first["run"]["id"], run);
+    assert_eq!(first["run"]["id"], running["run"]["id"]);
     let second = cli(&url, &["show", second_id]);
     assert_eq!(first["run"]["result"]["usage"]["input_tokens"], 11);
     assert_eq!(second["run"]["result"]["usage"]["input_tokens"], 19);
     for view in [&first, &second] {
+        assert_eq!(view["workflow_state"], "implement");
+        assert_eq!(view["status"], "idle");
+        assert_eq!(view["run"]["phase"], "settled");
+        assert_eq!(view["run"]["result"]["outcome"], "stalled");
         assert_eq!(view["run"]["result"]["process"]["code"], 0);
         let logs = view["run"]["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2);

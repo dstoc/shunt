@@ -71,12 +71,13 @@ for ((i=0; i<100; i++)); do
     sleep 0.1
 done
 jq -e --arg rev "$(git -C "$work/repo" rev-parse HEAD)" '
-    .run.phase == "settled" and .run.result.process.code == 0 and
+    .workflow_state == "implement" and .status == "idle" and .run.phase == "settled" and
+    .run.result.outcome == "stalled" and .run.result.process.code == 0 and
     .run.result.process.revision == $rev and .run.logs[0].text == "checkout-ok\n"
 ' "$work/result.json"
 ```
 
-Expect `true`. The workflow outcome can be `stalled` even with exit code zero because the fixture takes no transition.
+Expect `true`. The issue stays in `implement`. Its status is `idle` because its one attempt has settled. The command exits with code zero. The run records `stalled` because it made no workflow progress.
 
 ## Reopen the result
 
