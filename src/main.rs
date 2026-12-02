@@ -10,7 +10,7 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use shunt::protocol::CreateIssue;
+use shunt::protocol::{Complete, CreateIssue};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -34,9 +34,27 @@ enum Command {
     Runner(executor::CommandConfig),
     /// Receive one assignment on stdin and execute it.
     Executor(executor::CommandConfig),
+    /// Inspect workflow state or take a named action with the external actor key.
+    Workflow {
+        #[command(subcommand)]
+        command: Workflow,
+    },
     Issue {
         #[command(subcommand)]
         command: Issue,
+    },
+}
+
+#[derive(Subcommand)]
+enum Workflow {
+    Inspect {
+        id: Uuid,
+    },
+    Complete {
+        id: Uuid,
+        /// Issue version returned by workflow inspection.
+        #[arg(long)]
+        base_version: i64,
     },
 }
 
@@ -72,6 +90,24 @@ fn main() -> Result<()> {
             .block_on(server::serve(options)),
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Executor(config) => executor::execute(&cli.server, config),
+        Command::Workflow { command } => {
+            let api = client::Api::new(&cli.server)?;
+            let key = secret("SHUNT_EXTERNAL_KEY")?;
+            let bytes = match command {
+                Workflow::Inspect { id } => {
+                    client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
+                }
+                Workflow::Complete { id, base_version } => client::request(api.post(
+                    &format!("/v1/issues/{id}/workflow/complete"),
+                    &key,
+                    &Complete { base_version },
+                ))
+                .context(
+                    "complete failed; inspect the workflow before deciding whether to try again",
+                )?,
+            };
+            print_json(&bytes)
+        }
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_USER_KEY")?;
@@ -82,9 +118,13 @@ fn main() -> Result<()> {
                 }
                 Issue::Show { id } => client::request(api.get(&format!("/v1/issues/{id}"), &key))?,
             };
-            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
-            Ok(())
+            print_json(&bytes)
         }
     }
+}
+
+fn print_json(bytes: &[u8]) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
 }

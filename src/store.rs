@@ -1,9 +1,12 @@
+mod transitions;
+
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use shunt::protocol::*;
 use shunt::routing::{self, ModelEffort, RunnerCapacity, Selection};
+use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 use uuid::Uuid;
 
 use crate::{auth::Keys, recovery};
@@ -73,18 +76,21 @@ impl Store {
         if version == 0 {
             tx.execute_batch(include_str!("schema.sql"))?;
         }
+        if version <= 1 {
+            tx.execute_batch(include_str!("recovery-schema.sql"))?;
+        }
         match version {
-            0 | 1 => {
-                tx.execute_batch(include_str!("recovery-schema.sql"))?;
+            0..=2 => {
+                tx.execute_batch(include_str!("workflow-schema.sql"))?;
                 anyhow::ensure!(
                     tx.prepare("PRAGMA foreign_key_check")?
                         .query([])?
                         .next()?
                         .is_none(),
-                    "invalid references after recovery migration"
+                    "invalid references after migration"
                 );
             }
-            2 => (),
+            3 => (),
             _ => anyhow::bail!("unsupported Shunt schema version"),
         }
         let floor: i64 = tx.query_row(
@@ -280,10 +286,24 @@ impl Store {
                 let Ok(repository) = &self.repository else {
                     return Ok(None);
                 };
-                let issue = tx.query_row(
-                    "SELECT id,task FROM issues WHERE NOT EXISTS (SELECT 1 FROM runs WHERE runs.issue_id=issues.id AND COALESCE(recovery,'')!='launch_timeout') ORDER BY number LIMIT 1", [],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
-                let Some((issue, task)) = issue else {
+                let issue = tx
+                    .query_row(
+                        "SELECT id,task,state_entry_version FROM issues
+                     WHERE workflow_state=? AND NOT EXISTS (
+                         SELECT 1 FROM runs WHERE runs.issue_id=issues.id
+                         AND COALESCE(recovery,'')!='launch_timeout'
+                     ) ORDER BY number LIMIT 1",
+                        [WorkflowStateId::IMPLEMENT.as_str()],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((issue, task, state_entry_version)) = issue else {
                     return Ok(None);
                 };
                 // This connection advertises one slot. The active-run read above
@@ -305,8 +325,9 @@ impl Store {
                     issue_id: parse_id(&issue)?,
                     task,
                     repository: repository.clone(),
-                    workflow_state: STATE,
-                    workflow_revision: 1,
+                    workflow_state: WorkflowStateId::IMPLEMENT,
+                    state_entry_version,
+                    workflow_revision: WORKFLOW_REVISION,
                     guidance: self.guidance.clone(),
                     model: choice.model.into(),
                     effort: choice.effort.into(),
@@ -446,9 +467,16 @@ impl Store {
                 return Err(Error::Invalid("usage report exceeds the limit"));
             }
             let launch = serde_json::from_str(&run.launch)?;
-            let outcome = match report.process {
-                ProcessResult::LaunchFailed { .. } => "launch_failed",
-                _ => "stalled", // The one-shot workflow has no transition or blocker handoff.
+            let progressed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM activity WHERE kind='issue_transitioned'
+                    AND issue_id=? AND run_id=?)",
+                params![run.issue, run.id],
+                |row| row.get(0),
+            )?;
+            let outcome = match (progressed, &report.process) {
+                (true, _) => "progress",
+                (false, ProcessResult::LaunchFailed { .. }) => "launch_failed",
+                (false, _) => "stalled",
             };
             let receipt = Receipt {
                 run_id: id,
@@ -460,7 +488,9 @@ impl Store {
                 "UPDATE runs SET finish=?,receipt=? WHERE id=?",
                 params![encoded, serde_json::to_string(&receipt)?, run.id],
             )?;
-            if receipt.outcome == "stalled" {
+            if progressed {
+                tx.execute("UPDATE issues SET strikes=0 WHERE id=?", [&run.issue])?;
+            } else if receipt.outcome == "stalled" {
                 tx.execute(
                     "UPDATE issues SET strikes=strikes+1 WHERE id=?",
                     [&run.issue],
@@ -476,12 +506,12 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = id.to_string();
-        let (number, task, version, strikes): (u64, String, u64, u32) = self
+        let (number, task, version, strikes, state, entry): (u64, String, u64, u32, String, i64) = self
             .db
             .query_row(
-                "SELECT number,task,version,strikes FROM issues WHERE id=?",
+                "SELECT number,task,version,strikes,workflow_state,state_entry_version FROM issues WHERE id=?",
                 [&issue],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?
             .ok_or(Error::Missing)?;
@@ -493,11 +523,13 @@ impl Store {
                 Run::from_row,
             )
             .optional()?;
+        let state = WorkflowStateId::from(state);
+        let done = state == WorkflowStateId::DONE;
         let repository_hold = self
             .repository
             .as_ref()
             .err()
-            .filter(|_| run.is_none())
+            .filter(|_| run.is_none() && !done)
             .cloned();
         let held_run = self.db.query_row(
             "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
@@ -507,8 +539,8 @@ impl Store {
             [RUNNER_ID],
             |r| r.get::<_, Option<i64>>(0),
         )?;
-        let hold = if run.as_ref().is_none_or(|attempt| {
-            attempt.stop_pending || attempt.recovery.as_deref() == Some("launch_timeout")
+        let hold = if run.as_ref().map_or(!done, |attempt| {
+            attempt.stop_pending || (!done && attempt.recovery.as_deref() == Some("launch_timeout"))
         }) {
             held_run
                 .map(|id| format!("awaiting verified local stop for run {id}"))
@@ -518,7 +550,9 @@ impl Store {
             None
         };
         let mut previous = Vec::new();
-        let mut status = if repository_hold.is_some() {
+        let mut status = if done {
+            "idle"
+        } else if repository_hold.is_some() {
             "repository_unavailable"
         } else {
             "waiting"
@@ -575,7 +609,9 @@ impl Store {
             "version": version,
             "strikes": strikes,
             "previous_attempts": previous,
-            "workflow_state": STATE,
+            "workflow_state": state,
+            "state_entry_version": entry,
+            "workflow_revision": WORKFLOW_REVISION,
             "status": status,
             "hold_reason": hold,
             "run": view,
@@ -642,8 +678,9 @@ fn event(
     run: Option<&str>,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO activity(kind,actor,issue_id,run_id,workflow_state) VALUES (?,?,?,?,?)",
-        params![kind, actor, issue, run, STATE.as_str()],
+        "INSERT INTO activity(kind,actor,issue_id,run_id,workflow_state,issue_version)
+        SELECT ?,?,id,?,workflow_state,version FROM issues WHERE id=?",
+        params![kind, actor, run, issue],
     )?;
     Ok(())
 }
@@ -654,7 +691,7 @@ mod tests {
 
     #[test]
     fn a_fresh_claim_requires_a_selected_capability() -> anyhow::Result<()> {
-        let keys = Keys::new(&"ab".repeat(32), "fixture-user", "fixture-runner")?;
+        let keys = Keys::new(&"ab".repeat(32), "fixture-user", "fixture-runner", None)?;
         let mut store = Store::open(
             Path::new(":memory:"),
             keys,

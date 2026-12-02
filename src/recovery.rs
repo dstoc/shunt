@@ -59,3 +59,18 @@ pub fn interrupt(tx: &Transaction<'_>, id: &str, issue: &str) -> Result<(), Erro
     tx.execute("UPDATE runs SET recovery='interrupted' WHERE id=?", [id])?;
     changed(tx, "run_finished", "server", issue, id)
 }
+
+/// A terminal transition releases only a reservation that has never admitted a start.
+/// Existing run-key and runner-slot queries both fence a recovered attempt.
+pub fn cancel_before_start(tx: &Transaction<'_>, issue: &str) -> Result<Option<String>, Error> {
+    use rusqlite::OptionalExtension;
+    Ok(tx
+        .query_row(
+            "UPDATE runs SET recovery='cancelled_before_start'
+         WHERE issue_id=? AND execution_id IS NULL AND finish IS NULL AND recovery IS NULL
+         RETURNING id",
+            [issue],
+            |row| row.get(0),
+        )
+        .optional()?)
+}

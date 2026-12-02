@@ -56,10 +56,16 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         !o.revision.is_empty() && o.revision.len() <= 1024 && o.guidance.len() <= 8192,
         "invalid launch configuration"
     );
+    let external = match std::env::var("SHUNT_EXTERNAL_KEY") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => anyhow::bail!("SHUNT_EXTERNAL_KEY must be valid UTF-8"),
+    };
     let keys = Keys::new(
         &crate::secret("SHUNT_SERVER_SEED")?,
         &crate::secret("SHUNT_USER_KEY")?,
         &crate::secret("SHUNT_RUNNER_KEY")?,
+        external.as_deref(),
     )?;
     // An unavailable configured ref holds new work. Existing assignments and
     // history use the snapshots already stored in SQLite.
@@ -89,6 +95,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let routes = Router::new()
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
+        .route("/v1/issues/{id}/workflow", get(external_workflow))
+        .route("/v1/issues/{id}/workflow/complete", post(external_complete))
+        .route("/v1/runs/{id}/workflow", get(run_workflow))
+        .route("/v1/runs/{id}/workflow/complete", post(run_complete))
         .route("/v1/assignments", get(assignments))
         .route("/v1/runner/holds", get(holds))
         .route("/v1/runs/{id}/ownership", post(ownership))
@@ -298,4 +308,49 @@ async fn ownership(
         app.wake.send_replace(());
     }
     Ok(Json(reply))
+}
+
+async fn external_workflow(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+) -> Result<Json<WorkflowView>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.db(move |db| db.external_workflow(id, &key)).await?,
+    ))
+}
+
+async fn external_complete(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<Complete>,
+) -> Result<Json<WorkflowView>, ApiError> {
+    let key = bearer(&h)?;
+    let view = app
+        .db(move |db| db.external_complete(id, &key, body))
+        .await?;
+    app.wake.send_replace(());
+    Ok(Json(view))
+}
+
+async fn run_workflow(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+) -> Result<Json<WorkflowView>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.db(move |db| db.run_workflow(id, &key)).await?))
+}
+
+async fn run_complete(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<Complete>,
+) -> Result<Json<WorkflowView>, ApiError> {
+    let key = bearer(&h)?;
+    let view = app.db(move |db| db.run_complete(id, &key, body)).await?;
+    Ok(Json(view))
 }

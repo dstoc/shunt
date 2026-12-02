@@ -26,7 +26,7 @@ impl Fixture {
         let clock = self.now.clone();
         Store::open_at(
             &self.dir.path().join("db"),
-            Keys::new(&"ab".repeat(32), USER, RUNNER).unwrap(),
+            Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap(),
             Ok(Repository {
                 path: "/fixture".into(),
                 revision: "main".into(),
@@ -124,6 +124,19 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
         a.run_id.to_string()
     );
     assert!(s.launch(a.run_id, &a.run_key).is_err());
+    let version = s.show(USER, id).unwrap()["version"].as_i64().unwrap();
+    assert!(matches!(
+        s.run_complete(
+            a.run_id,
+            &a.run_key,
+            Complete {
+                base_version: version
+            }
+        ),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(s.show(USER, id).unwrap()["version"], version);
+    assert_eq!(events(&s, "issue_transitioned"), 0);
     assert_eq!(events(&s, "run_assigned"), 2);
 }
 
@@ -286,7 +299,7 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
     db.execute_batch(include_str!("../schema.sql")).unwrap();
     let issue_id = Uuid::new_v4();
     let run_id = Uuid::new_v4();
-    let keys = Keys::new(&"ab".repeat(32), USER, RUNNER).unwrap();
+    let keys = Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap();
     let key = keys.issue(run_id);
     let requested = finish();
     let launch = Launch {
@@ -297,12 +310,18 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
             revision: "main".into(),
             commit: "old".into(),
         },
-        workflow_state: STATE,
+        workflow_state: WorkflowStateId::IMPLEMENT,
+        state_entry_version: 1,
         workflow_revision: 1,
         guidance: String::new(),
         model: FIXED_CHOICE.model.into(),
         effort: FIXED_CHOICE.effort.into(),
     };
+    let mut legacy_launch = serde_json::to_value(launch).unwrap();
+    legacy_launch
+        .as_object_mut()
+        .unwrap()
+        .remove("state_entry_version");
     let receipt =
         json!({"run_id":run_id,"process":requested.process,"outcome":"stalled","usage":null});
     let finish = Finish {
@@ -315,7 +334,7 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
     )
     .unwrap();
     db.execute("INSERT INTO runs(id,issue_id,runner,seed_id,launch,execution_id,finish,receipt) VALUES(?,?,?,?,?,?,?,?)",
-        params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),serde_json::to_string(&launch).unwrap(),
+        params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),legacy_launch.to_string(),
             Uuid::new_v4().to_string(),serde_json::to_string(&finish).unwrap(),receipt.to_string()]).unwrap();
     db.execute(
         "INSERT INTO run_logs VALUES(?,1,?)",
@@ -329,6 +348,9 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
     let mut s = f.open();
     let view = s.show(USER, issue_id).unwrap();
     assert_eq!(view["run"]["result"], receipt);
+    assert_eq!(view["run"]["launch"]["state_entry_version"], 1);
+    assert_eq!(view["run"]["launch"]["workflow_revision"], 1);
+    assert_eq!(view["state_entry_version"], 1);
     assert_eq!(view["run"]["logs"][0]["text"], "saved");
     assert_eq!(view["strikes"], 1);
     assert_eq!(s.finish(run_id, &key, finish).unwrap().outcome, "stalled");
@@ -408,4 +430,87 @@ fn stop_before_delayed_start_is_acknowledged_only_after_admission_or_expiry() {
         .is_err()
     );
     assert_eq!(events(&s, "local_stop_verified"), 1);
+}
+
+#[test]
+fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision() {
+    let f = Fixture::new();
+    let db = Connection::open(f.dir.path().join("db")).unwrap();
+    db.execute_batch(include_str!("../schema.sql")).unwrap();
+    db.execute_batch(include_str!("../recovery-schema.sql"))
+        .unwrap();
+    let issue_id = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
+    let execution_id = Uuid::new_v4();
+    let keys = Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap();
+    let launch = json!({"issue_id":issue_id, "task":"migration", "repository":{
+        "path":"/fixture","revision":"main","commit":"frozen"}, "workflow_state":"implement",
+        "workflow_revision":1,"guidance":"old guidance","model":"local-command","effort":"fixed"});
+    db.execute(
+        "INSERT INTO issues(id,request_id,task,version,strikes) VALUES(?,?,?,5,2)",
+        params![
+            issue_id.to_string(),
+            Uuid::new_v4().to_string(),
+            "migration"
+        ],
+    )
+    .unwrap();
+    db.execute("INSERT INTO runs(id,issue_id,runner,seed_id,launch,execution_id,assignment_deadline,owner_deadline,stop_pending)
+        VALUES(?,?,?,?,?,?,1300,1300,1)", params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),
+        launch.to_string(),execution_id.to_string()]).unwrap();
+    drop(db);
+    let mut s = f.open();
+    let key = keys.issue(run_id);
+    let frozen = s.launch(run_id, &key).unwrap();
+    assert_eq!(
+        (
+            frozen.workflow_revision,
+            frozen.state_entry_version,
+            frozen.guidance.as_str()
+        ),
+        (1, 1, "old guidance")
+    );
+    let current = s.run_workflow(run_id, &key).unwrap();
+    assert_eq!(
+        (
+            current.workflow_revision,
+            current.entry.entry_version,
+            current.version
+        ),
+        (2, 1, 5)
+    );
+    let done = s
+        .run_complete(run_id, &key, Complete { base_version: 5 })
+        .unwrap();
+    assert_eq!(done.entry.entry_version, 6);
+    assert_eq!(
+        s.finish(run_id, &key, finish()).unwrap().outcome,
+        "progress"
+    );
+    let view = s.show(USER, issue_id).unwrap();
+    assert_eq!(view["strikes"], 0);
+    assert_eq!(view["run"]["stop_pending"], true);
+    assert_eq!(view["run"]["launch"]["workflow_revision"], 1);
+    assert!(s.assignment(RUNNER, FIXED_CHOICE).unwrap().is_none());
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(
+        s.finish(run_id, &key, finish()).unwrap().outcome,
+        "progress"
+    );
+    let stop = s
+        .ownership(
+            run_id,
+            RUNNER,
+            OwnershipReport {
+                execution_id,
+                observation: Ownership::Stopped,
+            },
+        )
+        .unwrap();
+    assert!(stop == Directive::Stop);
+    assert_eq!(
+        s.show(USER, issue_id).unwrap()["run"]["stop_pending"],
+        false
+    );
 }
