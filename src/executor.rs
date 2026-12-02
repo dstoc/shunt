@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, PipeWriter, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -106,10 +106,12 @@ fn run_command(
     launch: &Launch,
 ) -> Result<(ProcessResult, Vec<LogChunk>)> {
     let input = serde_json::to_vec(launch)?;
+    let (stdin_reader, stdin) = io::pipe()?;
     let (stdout, stdout_writer) = std::io::pipe()?;
     let (stderr, stderr_writer) = std::io::pipe()?;
     #[cfg(unix)]
     {
+        rustix::io::ioctl_fionbio(&stdin, true)?;
         rustix::io::ioctl_fionbio(&stdout, true)?;
         rustix::io::ioctl_fionbio(&stderr, true)?;
     }
@@ -118,26 +120,20 @@ fn run_command(
         .current_dir(checkout.path())
         .env_clear()
         .env("PATH", crate::path())
-        .stdin(Stdio::piped())
+        .stdin(stdin_reader)
         .stdout(stdout_writer)
         .stderr(stderr_writer)
         .spawn()
         .context("start fixture command")?;
     let exited = AtomicBool::new(false);
-    let mut stdin = child.stdin.take().context("open command stdin")?;
     let (status, chunks) = std::thread::scope(|threads| -> Result<_> {
         let output = threads.spawn(|| capture(stdout, OutputStream::Stdout, &exited));
         let errors = threads.spawn(|| capture(stderr, OutputStream::Stderr, &exited));
-        let sent = stdin.write_all(&input);
-        drop(stdin);
+        let sent = send_input(stdin, &input, &mut child);
         let status = child.wait();
         exited.store(true, Ordering::Release);
         let status = status?;
-        if let Err(e) = sent
-            && e.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(e.into());
-        }
+        sent?;
         let mut logs = Vec::new();
         for handle in [output, errors] {
             let mut chunk = handle
@@ -156,6 +152,26 @@ fn run_command(
         None => ProcessResult::Interrupted { revision },
     };
     Ok((result, chunks))
+}
+
+// Drop the writer at EOF or when the direct harness can no longer consume input.
+fn send_input(mut stdin: PipeWriter, mut input: &[u8], child: &mut Child) -> io::Result<()> {
+    while !input.is_empty() {
+        match stdin.write(input) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => input = &input[n..],
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn capture(mut reader: impl Read, stream: OutputStream, exited: &AtomicBool) -> Result<LogChunk> {
