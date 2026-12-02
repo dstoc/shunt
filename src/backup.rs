@@ -228,6 +228,7 @@ pub fn backup(source: &Path, target: &Path, reference: &Connection) -> Result<Re
 
 fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Report> {
     let names: Vec<_> = fs::read_dir(bundle)?
+        .take(3)
         .map(|e| e.map(|e| e.file_name()))
         .collect::<std::io::Result<_>>()?;
     ensure!(

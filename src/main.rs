@@ -1,4 +1,6 @@
 mod auth;
+#[cfg(test)]
+mod backup;
 mod client;
 mod executor;
 mod recovery;
