@@ -2,12 +2,24 @@
 use std::{
     io::{BufRead, BufReader},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shunt"));
@@ -31,24 +43,32 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
     let database = root.path().join("original.sqlite");
     let bundle = root.path().join("bundle");
     let destination = root.path().join("restored");
-    let mut server = cli()
-        .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-        .arg(&database)
-        .arg("--repository")
-        .arg(root.path())
-        .args(["--revision", "HEAD"])
-        .env("SHUNT_SERVER_SEED", "ab".repeat(32))
-        .env("SHUNT_USER_KEY", "synthetic-test-user")
-        .env("SHUNT_RUNNER_KEY", "synthetic-test-runner")
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut ready = String::new();
-    BufReader::new(server.stdout.take().unwrap()).read_line(&mut ready)?;
-    if ready.is_empty() {
-        anyhow::bail!("fixture server exited: {}", server.wait()?);
-    }
-    server.kill()?;
-    server.wait()?;
+    let mut server = Server(
+        cli()
+            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
+            .arg(&database)
+            .arg("--repository")
+            .arg(root.path())
+            .args(["--revision", "HEAD"])
+            .env("SHUNT_SERVER_SEED", "ab".repeat(32))
+            .env("SHUNT_USER_KEY", "synthetic-test-user")
+            .env("SHUNT_RUNNER_KEY", "synthetic-test-runner")
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let output = server.0.stdout.take().expect("server stdout was piped");
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(output).read_line(&mut line).map(|_| line);
+        let _ = ready_tx.send(result);
+    });
+    let ready = ready_rx.recv_timeout(Duration::from_secs(15))??;
+    ensure!(
+        ready.starts_with("http://127.0.0.1:"),
+        "fixture server did not announce its address"
+    );
+    drop(server);
     let source = Connection::open(&database)?;
     source.execute(
         "INSERT INTO issues(id,request_id,task) VALUES('i','q','preserved')",
