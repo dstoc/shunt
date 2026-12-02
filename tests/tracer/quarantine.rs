@@ -21,12 +21,12 @@ fn ok(output: std::process::Output) -> Value {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 }
-fn run_cli(url: &str, key: &str, args: &[&str]) -> Value {
+pub(super) fn run_cli(url: &str, key: &str, args: &[&str]) -> Value {
     let mut full = vec!["run"];
     full.extend_from_slice(args);
     ok(invoke(url, "SHUNT_RUN_KEY", key, &full))
 }
-fn post(url: &str, key: &str, body: Value) -> reqwest::blocking::Response {
+pub(super) fn post(url: &str, key: &str, body: Value) -> reqwest::blocking::Response {
     http()
         .post(url)
         .bearer_auth(key)
@@ -34,7 +34,7 @@ fn post(url: &str, key: &str, body: Value) -> reqwest::blocking::Response {
         .send()
         .unwrap()
 }
-fn stop(url: &str, run: &str, execution: &str) {
+pub(super) fn stop(url: &str, run: &str, execution: &str) {
     post(
         &format!("{url}/v1/runs/{run}/ownership"),
         RUNNER,

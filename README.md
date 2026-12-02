@@ -8,9 +8,10 @@ Shunt currently supports one Linux runner with one slot, model `local-command`, 
 
 ## Operator guide
 
+- [Import an activation workflow](docs/local-tracer.md#import-an-activation-workflow) to hold selected issues until the configured external actor activates them.
 - [Configure Rego routing](docs/local-tracer.md#instance-routing-policy). Read or replace the instance policy and inspect why an issue is waiting.
 - [Follow issue activity](docs/issue-activity.md). Stream changes for one issue and resume from a saved checkpoint after a disconnect.
-- Manage prerequisites with [direct blockers](docs/local-tracer.md#direct-blockers) and resolve [duplicate issues](docs/local-tracer.md#duplicate-issues). A blocker clears when its canonical issue reaches `done`.
+- Manage prerequisites with [direct blockers](docs/local-tracer.md#direct-blockers) and resolve [duplicate issues](docs/local-tracer.md#duplicate-issues). A blocker clears when its canonical issue enters its terminal state.
 - [Review quarantined work and inspect a handoff](docs/local-tracer.md#propose-work-review-it-and-confirm-a-handoff). After reassignment, use the direct user key with `shunt issue show ISSUE_ID --run RUN_ID` to read the earlier attempt’s logs and result.
 - [Stop the server cleanly](docs/local-tracer.md#reopen-the-result) and wait for it to exit before you [create, verify or restore an offline backup](docs/offline-backup.md).
 

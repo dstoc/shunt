@@ -78,6 +78,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         )?,
         "missing routing policy"
     );
+    crate::store::definitions::verify(db)?;
     Ok(Report {
         schema,
         live_claims: db.query_row(

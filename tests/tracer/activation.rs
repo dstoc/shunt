@@ -1,0 +1,545 @@
+use super::*;
+
+const DEFINITION: &str = r#"{"revision":13,"initial_external_wait":"intake",
+    "activate":{"actor":"external:tracer","to_work":"build"},"complete":{"to_terminal":"shipped"}}"#;
+
+fn workflow(url: &str, args: &[&str]) -> std::process::Output {
+    command()
+        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+        .args(["--server", url, "workflow"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn installed(f: &Fixture) -> (Process, String) {
+    let file = f.root.path().join("definition.json");
+    fs::write(&file, DEFINITION).unwrap();
+    f.server_with_workflow("", "127.0.0.1:0", Some(&file))
+}
+
+fn imported(url: &str, task: &str) -> String {
+    cli(
+        url,
+        &["create", "--task", task, "--workflow-revision", "13"],
+    )["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn backup(action: &str, paths: &[&Path]) {
+    let output = command()
+        .args(["backup", action])
+        .args(paths)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
+    let mut f = Fixture::new();
+    let (mut server, url) = installed(&f);
+    let issue = imported(&url, "wait for assessment");
+    let dependent = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "after completion",
+            "--blocked-by",
+            &issue,
+        ],
+    );
+    let dependent = dependent["issue_id"].as_str().unwrap();
+    let before = cli(&url, &["show", dependent]);
+    let runner = run_runner(&url, "cat >/dev/null", &[], None);
+    // A younger, eligible issue traverses the runner while the older wait is skipped.
+    let control = cli(&url, &["create", "--task", "prove runner capacity"]);
+    let control = control["issue_id"].as_str().unwrap();
+    wait_until(|| {
+        let issue = cli(&url, &["show", control]);
+        issue["run"]["stop_pending"] == false && issue["run"]["phase"] == "settled"
+    });
+    let initial = cli(&url, &["show", &issue]);
+    assert_eq!(initial["status"], "external_wait");
+    assert!(initial["run"].is_null());
+    let route = format!("{url}/v1/issues/{issue}/activity");
+    let mut stream = activity::stream(&format!(
+        "{route}?state=intake&snapshot=true&kind=log_appended"
+    ));
+    let snapshot = frame(&mut stream);
+    assert_eq!(snapshot["issue"]["available_actions"], json!(["activate"]));
+    let base = snapshot["issue"]["version"].as_i64().unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let results = thread::scope(|scope| {
+        let call = || {
+            barrier.wait();
+            workflow(
+                &url,
+                &["activate", &issue, "--base-version", &base.to_string()],
+            )
+        };
+        let first = scope.spawn(call);
+        [call(), first.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.status.success()).count(), 1);
+    let rejected = results.iter().find(|r| !r.status.success()).unwrap();
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 409"));
+    let response: Value =
+        serde_json::from_slice(&results.iter().find(|r| r.status.success()).unwrap().stdout)
+            .unwrap();
+    assert_eq!(response["available_actions"], json!([]));
+    let exit = frame(&mut stream);
+    assert_eq!(exit["type"], "tail");
+    let change = &exit["event"];
+    assert_eq!(change["membership"], "exited");
+    assert_eq!(change["actor"], "external:tracer");
+    assert_eq!(change["action"], "activate");
+    assert_eq!(change["from_entry_version"], 1);
+    assert_eq!(change["issue_version"], base + 1);
+    assert!(change["run_id"].is_null());
+    drop(stream);
+    let mut replay = activity::stream(&format!(
+        "{route}?state=build&kind=run_finished&after={}",
+        snapshot["high_water"]
+    ));
+    assert_eq!(frame(&mut replay)["type"], "opened");
+    let entered = frame(&mut replay);
+    assert_eq!(entered["type"], "replay");
+    assert_eq!(entered["event"]["membership"], "entered");
+    assert_eq!(entered["event"]["sequence"], change["sequence"]);
+    drop(replay);
+    wait_until(|| {
+        let run = cli(&url, &["show", &issue])["run"].clone();
+        run["phase"] == "settled" && run["stop_pending"] == false
+    });
+    let settled = cli(&url, &["show", &issue]);
+    assert_eq!(settled["run"]["launch"]["workflow_state"], "build");
+    assert_eq!(settled["run"]["launch"]["workflow_revision"], 13);
+    assert_eq!(settled["run"]["launch"]["state_entry_version"], base + 1);
+    assert_eq!(settled["run"]["result"]["outcome"], "stalled");
+    assert_eq!(cli(&url, &["show", dependent]), before);
+    drop(runner);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+    let dir = f.root.path().join("bundle");
+    let restored = f.root.path().join("restored");
+    backup("create", &[&f.db, &dir]);
+    backup("verify", &[&dir]);
+    backup("restore", &[&dir, &restored]);
+    f.db = restored.join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    assert_eq!(cli(&url, &["show", &issue]), settled);
+    let fresh = imported(&url, "use restored revision");
+    assert_eq!(cli(&url, &["show", &fresh])["workflow_state"], "intake");
+}
+
+#[test]
+fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
+    let f = Fixture::new();
+    let (server, url) = installed(&f);
+    let issue = imported(&url, "wait");
+    let dep = cli(
+        &url,
+        &["create", "--task", "dependent", "--blocked-by", &issue],
+    );
+    let dep = dep["issue_id"].as_str().unwrap();
+    let path = format!("{url}/v1/issues/{issue}/workflow");
+    let base = cli(&url, &["show", &issue])["version"].as_i64().unwrap();
+    let post = |path: &str, key: &str, body: Value| {
+        http()
+            .post(path)
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    for key in [USER, RUNNER] {
+        assert_eq!(
+            post(
+                &format!("{path}/activate"),
+                key,
+                json!({"base_version":base})
+            )
+            .status(),
+            403
+        );
+    }
+    assert_eq!(
+        post(
+            &format!("{path}/activate"),
+            EXTERNAL,
+            json!({"base_version":base-1})
+        )
+        .status(),
+        409
+    );
+    assert_eq!(
+        post(
+            &format!("{path}/activate"),
+            EXTERNAL,
+            json!({"base_version":base})
+        )
+        .status(),
+        200
+    );
+    let (_a_stream, a) = assignment(&url);
+    let run = a["run_id"].as_str().unwrap();
+    let key = a["run_key"].as_str().unwrap();
+    let run_url = format!("{url}/v1/runs/{run}");
+    post(
+        &format!("{run_url}/start"),
+        key,
+        json!({"execution_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap();
+    let work: Value = http()
+        .get(format!("{run_url}/workflow"))
+        .bearer_auth(key)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(work["available_actions"], json!(["complete"]));
+    let body = json!({"base_version":work["version"]});
+    assert_eq!(
+        post(&format!("{path}/complete"), EXTERNAL, body.clone()).status(),
+        409
+    );
+    let terminal: Value = post(&format!("{run_url}/workflow/complete"), key, body)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(terminal["workflow_state"], "shipped");
+    assert_eq!(terminal["available_actions"], json!([]));
+    assert_eq!(cli(&url, &["show", dep])["blockers"][0]["complete"], true);
+    let receipt: Value = post(
+        &format!("{run_url}/finish"),
+        key,
+        json!({"process":{"status":"exited","code":7,"revision":f.revision}}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(receipt["outcome"], "progress");
+    drop(server);
+    let db = Connection::open(&f.db).unwrap();
+    let effects:Vec<String>=db.prepare("SELECT a.action FROM activity_related r JOIN activity a USING(sequence) WHERE r.issue_id=? AND r.kind='blocker_completed'").unwrap().query_map([dep],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(effects, ["complete"]);
+}
+
+#[test]
+fn imported_work_resumes_after_rejection_and_preserves_history_through_restore() {
+    use super::blockers::{issue_activity, set};
+    use super::quarantine::{post, run_cli, stop};
+    use reqwest::Method;
+    let mut f = Fixture::new();
+    let (mut server, url) = installed(&f);
+    let parent = imported(&url, "activated parent");
+    let wait = imported(&url, "waiting for assessment");
+    assert!(
+        workflow(&url, &["activate", &parent, "--base-version", "1"])
+            .status
+            .success()
+    );
+    let (_a_stream, a) = assignment(&url);
+    let run = a["run_id"].as_str().unwrap();
+    let key = a["run_key"].as_str().unwrap();
+    let owner = Uuid::new_v4().to_string();
+    let route = format!("{url}/v1/runs/{run}");
+    post(
+        &format!("{route}/start"),
+        key,
+        json!({"execution_id":owner}),
+    )
+    .error_for_status()
+    .unwrap();
+    let created = run_cli(
+        &url,
+        key,
+        &[
+            "propose",
+            run,
+            "--execution-id",
+            &owner,
+            "--task",
+            "proposed",
+            "--blocks-parent",
+        ],
+    );
+    let child = created["issue_id"].as_str().unwrap();
+    assert!(set(&url, Method::PUT, &wait, child, USER).is_success());
+    assert_eq!(cli(&url, &["show", &wait])["status"], "blocked");
+    let base = run_cli(&url, key, &["inspect", run])["version"].to_string();
+    let confirmed = run_cli(
+        &url,
+        key,
+        &[
+            "handoff",
+            run,
+            "--execution-id",
+            &owner,
+            "--base-version",
+            &base,
+        ],
+    );
+    let ver = cli(&url, &["show", child])["version"].to_string();
+    let reject = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server",
+            &url,
+            "issue",
+            "reject",
+            child,
+            "--base-version",
+            &ver,
+        ])
+        .output()
+        .unwrap();
+    assert!(reject.status.success());
+    let rejected = cli(&url, &["show", child]);
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["workflow_revision"], 2);
+    assert!(rejected["workflow_state"].is_null());
+    let waiting = cli(&url, &["show", &wait]);
+    assert_eq!(waiting["status"], "external_wait");
+    assert_eq!(waiting["state_entry_version"], 1);
+    assert!(waiting["run"].is_null());
+    let last = issue_activity(&url, &wait, 0).pop().unwrap();
+    assert_eq!(last["kind"], "blocker_resolution_changed");
+    assert_eq!(last["workflow_state"], "intake");
+    post(
+        &format!("{route}/finish"),
+        key,
+        json!({"process":{"status":"exited","code":7,"revision":f.revision}}),
+    )
+    .error_for_status()
+    .unwrap();
+    stop(&url, run, &owner);
+    let history = cli(&url, &["show", &parent, "--run", run]);
+    assert_eq!(history["run"]["handoff"], confirmed);
+    assert_eq!(history["run"]["result"]["outcome"], "progress");
+    assert_eq!(history["run"]["launch"]["workflow_revision"], 13);
+    let (_next_stream, next) = assignment(&url);
+    assert!(set(&url, Method::PUT, &parent, &wait, USER).is_success());
+    assert_eq!(
+        post(
+            &format!("{url}/v1/runs/{}/start", next["run_id"].as_str().unwrap()),
+            next["run_key"].as_str().unwrap(),
+            json!({"execution_id":Uuid::new_v4()})
+        )
+        .status(),
+        403
+    );
+    let fenced = cli(&url, &["show", &parent]);
+    assert_eq!(fenced["run"]["recovery"], "blocked_before_start");
+    assert_eq!(fenced["run"]["launch"]["workflow_state"], "build");
+    assert_eq!(
+        fenced["state_entry_version"],
+        history["run"]["launch"]["state_entry_version"]
+    );
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+    let bundle = f.root.path().join("bundle");
+    let restored = f.root.path().join("restored");
+    backup("create", &[&f.db, &bundle]);
+    backup("verify", &[&bundle]);
+    backup("restore", &[&bundle, &restored]);
+    f.db = restored.join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    assert_eq!(cli(&url, &["show", child]), rejected);
+    assert_eq!(cli(&url, &["show", &parent, "--run", run]), history);
+    assert_eq!(cli(&url, &["show", &parent])["run"], fenced["run"]);
+    assert!(set(&url, Method::DELETE, &parent, &wait, USER).is_success());
+    let (_fresh_stream, fresh) = assignment(&url);
+    let key = fresh["run_key"].as_str().unwrap();
+    let route = format!("{url}/v1/runs/{}", fresh["run_id"].as_str().unwrap());
+    post(
+        &format!("{route}/start"),
+        key,
+        json!({"execution_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap();
+    let base = cli(&url, &["show", &parent])["version"].clone();
+    let terminal: Value = post(
+        &format!("{route}/workflow/complete"),
+        key,
+        json!({"base_version":base}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(terminal["workflow_state"], "shipped");
+}
+
+#[test]
+fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
+    let f = Fixture::new();
+    let (mut server, url) = installed(&f);
+    let id = imported(&url, "retained entry");
+    assert!(
+        workflow(&url, &["activate", &id, "--base-version", "1"])
+            .status
+            .success()
+    );
+    let (_assignment_stream, assignment) = assignment(&url);
+    let run = assignment["run_id"].as_str().unwrap();
+    super::quarantine::post(
+        &format!("{url}/v1/runs/{run}/start"),
+        assignment["run_key"].as_str().unwrap(),
+        json!({"execution_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap();
+    let view = cli(&url, &["show", &id]);
+    let frozen = view["run"]["launch"].clone();
+    assert!(
+        !workflow(
+            &url,
+            &[
+                "activate",
+                &id,
+                "--base-version",
+                &view["version"].to_string()
+            ]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !workflow(
+            &url,
+            &[
+                "complete",
+                &id,
+                "--base-version",
+                &view["version"].to_string()
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(cli(&url, &["show", &id]), view);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+    let deadline = || {
+        Connection::open(&f.db)
+            .unwrap()
+            .query_row(
+                "SELECT reconcile_deadline FROM runs WHERE id=?",
+                [run],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(deadline(), None);
+    let definition = f.root.path().join("definition.json");
+    for invalid in [
+        DEFINITION.replace("external:tracer", "other"),
+        DEFINITION.replace("13", "2"),
+        DEFINITION.replace("build", "intake"),
+        DEFINITION.replace("build", "two words"),
+        DEFINITION.replace("to_work", "to_other"),
+        " ".repeat(8193),
+        DEFINITION.replace("build", "revised"),
+    ] {
+        fs::write(&definition, invalid).unwrap();
+        let mut failed = Process(
+            command()
+                .env("SHUNT_SERVER_SEED", SEED)
+                .env("SHUNT_USER_KEY", USER)
+                .env("SHUNT_RUNNER_KEY", RUNNER)
+                .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+                .args([
+                    "serve",
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--revision",
+                    "main",
+                    "--repository",
+                ])
+                .arg(&f.repo)
+                .arg("--database")
+                .arg(&f.db)
+                .arg("--workflow-definition")
+                .arg(&definition)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(!failed.wait_for_exit().success());
+        assert!(
+            BufReader::new(failed.0.stdout.take().unwrap())
+                .lines()
+                .next()
+                .is_none()
+        );
+        assert_eq!(deadline(), None, "failed startup changed the active run");
+    }
+    let (mut restarted, url) = f.server("");
+    assert_eq!(cli(&url, &["show", &id])["run"]["launch"], frozen);
+    assert_eq!(cli(&url, &["show", &id])["workflow_state"], "build");
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&restarted.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(restarted.wait_for_exit().success());
+    fs::write(
+        &definition,
+        DEFINITION.replace("13", "14").replace("build", "revised"),
+    )
+    .unwrap();
+    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    assert_eq!(cli(&url, &["show", &id])["run"]["launch"], frozen);
+    let fresh = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "new revision",
+            "--workflow-revision",
+            "14",
+        ],
+    );
+    let changed = workflow(
+        &url,
+        &[
+            "activate",
+            fresh["issue_id"].as_str().unwrap(),
+            "--base-version",
+            "1",
+        ],
+    );
+    assert!(changed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&changed.stdout).unwrap()["workflow_state"],
+        "revised"
+    );
+}

@@ -1,6 +1,6 @@
 //! Both credential domains commit the same versioned workflow operation.
 use super::*;
-use shunt::workflow::{Action, StateEntry, TransitionError};
+use shunt::workflow::{Action, Actor, StateEntry, TransitionError, available_actions};
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
@@ -9,14 +9,15 @@ impl Store {
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
         }
-        workflow(&self.db, &id.to_string())
+        workflow(&self.db, &id.to_string(), Actor::External)
     }
 
-    pub fn external_complete(
+    pub fn external_action(
         &mut self,
         id: Uuid,
         key: &str,
-        body: Complete,
+        action: Action,
+        body: TakeAction,
     ) -> Result<WorkflowView> {
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
@@ -24,7 +25,10 @@ impl Store {
         // An already expired claim keeps its actual deadline-based disposition.
         self.sweep_at((self.clock)())?;
         let tx = self.db.transaction()?;
-        let result = complete(&tx, &id.to_string(), None, body)?;
+        if !self.keys.external(key) {
+            return Err(Error::Unauthorized);
+        }
+        let result = change_state(&tx, &id.to_string(), None, action, body)?;
         tx.commit()?;
         Ok(result)
     }
@@ -32,27 +36,25 @@ impl Store {
     pub fn run_workflow(&mut self, id: Uuid, key: &str) -> Result<WorkflowView> {
         self.with_run(id, key, |tx, run, _| {
             run.running()?;
-            let mut view = workflow(tx, &run.issue)?;
-            view.effective_blockers = proposals::effective_blockers(tx, &run.issue)?;
-            Ok(view)
+            workflow(tx, &run.issue, Actor::Run)
         })
     }
 
-    pub fn run_complete(&mut self, id: Uuid, key: &str, body: Complete) -> Result<WorkflowView> {
+    pub fn run_complete(&mut self, id: Uuid, key: &str, body: TakeAction) -> Result<WorkflowView> {
         self.with_run(id, key, |tx, run, _| {
             run.running()?;
-            complete(tx, &run.issue, Some(&run.id), body)
+            change_state(tx, &run.issue, Some(&run.id), Action::Complete, body)
         })
     }
 }
 
-pub(super) fn workflow(db: &Connection, issue: &str) -> Result<WorkflowView> {
-    let (state, entry_version, version, status) = db
+pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<WorkflowView> {
+    let (state, entry_version, version, revision, kind, status) = db
         .query_row(
-            "SELECT i.workflow_state,i.state_entry_version,i.version,
-            CASE WHEN i.workflow_state IS NULL THEN
-                CASE WHEN p.decision='rejected' THEN 'rejected' ELSE 'quarantined' END END
-         FROM issues i LEFT JOIN proposals p ON p.child=i.id WHERE i.id=?",
+            "SELECT i.workflow_state,i.state_entry_version,i.version,i.workflow_revision,s.kind,
+              CASE WHEN i.workflow_state IS NULL THEN CASE WHEN p.decision='rejected' THEN 'rejected' ELSE 'quarantined' END END
+             FROM issues i LEFT JOIN proposals p ON p.child=i.id LEFT JOIN workflow_states s
+               ON (s.revision,s.id)=(i.workflow_revision,i.workflow_state) WHERE i.id=?",
             [issue],
             |r| {
                 Ok((
@@ -60,6 +62,8 @@ pub(super) fn workflow(db: &Connection, issue: &str) -> Result<WorkflowView> {
                     r.get::<_, Option<i64>>(1)?,
                     r.get(2)?,
                     r.get(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get(5)?,
                 ))
             },
         )
@@ -69,12 +73,16 @@ pub(super) fn workflow(db: &Connection, issue: &str) -> Result<WorkflowView> {
     Ok(WorkflowView {
         issue_id: parse_id(issue)?,
         version,
-        workflow_revision: WORKFLOW_REVISION,
-        effective_blockers: vec![],
+        workflow_revision: revision,
+        available_actions: kind
+            .as_deref()
+            .map_or(&[][..], |k| available_actions(revision, k, actor)),
+        effective_blockers: if actor == Actor::Run {
+            proposals::effective_blockers(db, issue)?
+        } else {
+            vec![]
+        },
         status,
-        available_actions: state
-            .as_ref()
-            .map_or(&[][..], WorkflowStateId::available_actions),
         entry: state
             .zip(entry_version)
             .map(|(state, entry_version)| StateEntry {
@@ -84,39 +92,56 @@ pub(super) fn workflow(db: &Connection, issue: &str) -> Result<WorkflowView> {
     })
 }
 
-fn complete(
+fn change_state(
     tx: &Transaction<'_>,
     issue: &str,
     author_run: Option<&str>,
-    body: Complete,
+    action: Action,
+    body: TakeAction,
 ) -> Result<WorkflowView> {
-    let current = workflow(tx, issue)?;
+    let role = if author_run.is_some() {
+        Actor::Run
+    } else {
+        Actor::External
+    };
+    let current = workflow(tx, issue, role)?;
     let entry = current
         .entry
         .as_ref()
         .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
+    let destination = if current.available_actions.contains(&action) {
+        let state: String = tx.query_row(
+            "SELECT id FROM workflow_states WHERE revision=? AND kind=?",
+            params![current.workflow_revision, action.destination_kind()],
+            |r| r.get(0),
+        )?;
+        Some(WorkflowStateId::from(state))
+    } else {
+        None
+    };
     let next = entry
-        .transition(Action::Complete, current.version, body.base_version)
+        .transition(destination, current.version, body.base_version)
         .map_err(|e| match e {
             TransitionError::StaleVersion => {
                 Error::Conflict("stale base_version; GET the workflow again")
             }
             TransitionError::ActionUnavailable => {
-                Error::Conflict("complete is unavailable in this state")
+                Error::Conflict("action unavailable for this actor and state")
             }
             TransitionError::VersionExhausted => Error::Conflict("issue version exhausted"),
         })?;
     let actor = author_run.unwrap_or(EXTERNAL_ACTOR);
     let changed = tx.execute(
         "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
-         WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6",
+         WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6 AND workflow_revision=?7",
         params![
             next.entry_version,
             next.state.as_str(),
             issue,
             body.base_version,
             entry.state.as_str(),
-            entry.entry_version
+            entry.entry_version,
+            current.workflow_revision
         ],
     )?;
     if changed != 1 {
@@ -125,21 +150,24 @@ fn complete(
     tx.execute(
         "INSERT INTO activity(kind,issue_id,actor,run_id,workflow_state,issue_version,
             action,from_state,from_entry_version,workflow_revision)
-        VALUES('issue_transitioned',?,?,?,?,?,'complete',?,?,?)",
+        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?)",
         params![
             issue,
             actor,
             author_run,
             next.state.as_str(),
             next.entry_version,
+            action.name(),
             entry.state.as_str(),
             entry.entry_version,
-            WORKFLOW_REVISION
+            current.workflow_revision
         ],
     )?;
-    blockers::completed(tx, tx.last_insert_rowid(), issue)?;
-    if let Some(run) = recovery::cancel_before_start(tx, issue)? {
-        event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
+    if action.destination_kind() == "terminal" {
+        blockers::completed(tx, tx.last_insert_rowid(), issue)?;
+        if let Some(run) = recovery::cancel_before_start(tx, issue)? {
+            event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
+        }
     }
-    workflow(tx, issue)
+    workflow(tx, issue, role)
 }

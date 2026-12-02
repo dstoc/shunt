@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use shunt::protocol::{
-    ChangeDuplicate, Complete, ConfirmHandoff, CreateIssue, ProposeChild, Review, ReviewDecision,
+    ChangeDuplicate, ConfirmHandoff, CreateIssue, ProposeChild, Review, ReviewDecision, TakeAction,
 };
 use uuid::Uuid;
 
@@ -62,6 +62,11 @@ enum Command {
 enum Workflow {
     Inspect {
         id: Uuid,
+    },
+    Activate {
+        id: Uuid,
+        #[arg(long)]
+        base_version: i64,
     },
     Complete {
         id: Uuid,
@@ -113,6 +118,9 @@ enum Issue {
     Create {
         #[arg(long)]
         task: String,
+        /// Pin the issue to an installed workflow revision.
+        #[arg(long)]
+        workflow_revision: Option<u32>,
         /// Existing prerequisite, repeatable.
         #[arg(long)]
         blocked_by: Vec<Uuid>,
@@ -189,10 +197,16 @@ fn main() -> Result<()> {
                 Workflow::Inspect { id } => {
                     client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
                 }
+                Workflow::Activate { id, base_version } => client::request(api.post(
+                    &format!("/v1/issues/{id}/workflow/activate"),
+                    &key,
+                    &TakeAction { base_version },
+                ))
+                .context("activation failed; inspect the workflow again")?,
                 Workflow::Complete { id, base_version } => client::request(api.post(
                     &format!("/v1/issues/{id}/workflow/complete"),
                     &key,
-                    &Complete { base_version },
+                    &TakeAction { base_version },
                 ))
                 .context(
                     "complete failed; inspect the workflow before deciding whether to try again",
@@ -260,6 +274,7 @@ fn main() -> Result<()> {
                 }
                 Issue::Create {
                     task,
+                    workflow_revision,
                     request_id,
                     blocked_by,
                     blocks,
@@ -267,6 +282,7 @@ fn main() -> Result<()> {
                 } => {
                     let body = CreateIssue {
                         task,
+                        workflow_revision,
                         duplicate_of,
                         request_id,
                         blocked_by: blocked_by.into_iter().collect(),

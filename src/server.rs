@@ -1,8 +1,9 @@
 mod activity;
 mod health;
 
+use shunt::workflow::{Action, Definition};
 use std::future::IntoFuture;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -39,6 +40,9 @@ use crate::{
 pub struct Options {
     #[arg(long)]
     database: PathBuf,
+    /// Install an immutable external-activation workflow from a local JSON definition.
+    #[arg(long)]
+    workflow_definition: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:3000")]
     listen: SocketAddr,
     /// Absolute path available to the local executor.
@@ -86,7 +90,32 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (shutdown, stopped) = watch::channel(());
-    let store = Store::open(&o.database, keys, repository, o.guidance)?;
+    let definition = if let Some(file) = o.workflow_definition {
+        ensure!(
+            external.is_some(),
+            "configure SHUNT_EXTERNAL_KEY for the activation actor"
+        );
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)?
+            .take(8193)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 8192,
+            "workflow definition exceeds 8192 bytes"
+        );
+        let definition: Definition = serde_json::from_slice(&bytes)?;
+        definition.validate()?;
+        Some(definition)
+    } else {
+        None
+    };
+    let store = Store::open(
+        &o.database,
+        keys,
+        repository,
+        o.guidance,
+        definition.as_ref(),
+    )?;
     let app = App {
         store: Arc::new(Mutex::new(store)),
         stopped: Stopped(stopped),
@@ -111,7 +140,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/runs/{id}/handoff", post(confirm_handoff))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
-        .route("/v1/issues/{id}/workflow/complete", post(external_complete))
+        .route("/v1/issues/{id}/workflow/{action}", post(external_action))
         .route("/v1/runs/{id}/workflow", get(run_workflow))
         .route("/v1/runs/{id}/workflow/complete", post(run_complete))
         .route(
@@ -642,15 +671,15 @@ async fn external_workflow(
     ))
 }
 
-async fn external_complete(
+async fn external_action(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path((id, action)): Path<(Uuid, Action)>,
     h: HeaderMap,
-    Json(body): Json<Complete>,
+    Json(body): Json<TakeAction>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
-        .change(move |db| db.external_complete(id, &key, body))
+        .change(move |db| db.external_action(id, &key, action, body))
         .await?;
     Ok(Json(view))
 }
@@ -668,7 +697,7 @@ async fn run_complete(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-    Json(body): Json<Complete>,
+    Json(body): Json<TakeAction>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app

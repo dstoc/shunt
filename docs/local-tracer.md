@@ -34,7 +34,7 @@ git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
     -c commit.gpgsign=false commit -qm fixture
 ```
 
-Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The optional external actor key permits workflow inspection and the named transition in this tracer instance. Keep the same values across the restart.
+Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The optional external actor key permits workflow inspection and the action advertised to that actor in this tracer instance. Keep the same values across the restart.
 
 ```bash
 user_key=$(openssl rand -hex 32)
@@ -143,7 +143,7 @@ On server restart, an admitted owner gets one persisted five-minute window to re
 
 Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
 
-Shunt upgrades tracer database versions 1 through 7 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Schema version 8 records the capacity group charged to each run. Earlier runs keep their frozen launch and use the original `local` group. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+Shunt upgrades tracer database versions 1 through 8 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Schema version 8 records the capacity group charged to each run. Earlier runs keep their frozen launch and use the original `local` group. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. Schema version 9 pins existing issues to built-in workflow revision 2 and stores imported workflow revisions. Each new assignment freezes the workflow revision pinned to its issue. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
 
 ## Declare the runner’s slot
 
@@ -200,6 +200,45 @@ Inspect the issue with `shunt issue show`. An empty, malformed, or failed evalua
 
 Each new launch records its policy revision and selected pair at claim. A replacement leaves that run's assignment and launch available for replay. Runs created before programmable routing have no policy revision. This tracer has one instance, one direct user, and one runner with one fixed capability and one slot. Labels, metadata and shared-user consent will need their own input and eligibility checks when implemented.
 
+## Import an activation workflow
+
+With the external tracer key configured, pass `--workflow-definition path.json` to
+`shunt serve`. This example declares a wait, a work state, and a terminal state.
+
+```json
+{
+  "revision": 13,
+  "initial_external_wait": "intake",
+  "activate": {"actor": "external:tracer", "to_work": "build"},
+  "complete": {"to_terminal": "shipped"}
+}
+```
+
+Choose a revision from 3 through 4294967295. State IDs must be distinct and
+contain 1 through 64 lowercase ASCII letters, digits, hyphens or underscores.
+SQLite retains the definition across restart and restore. Run-created proposals use the built-in revision, including proposals created by a run in an imported workflow. A rejected proposal retains its requested destination without entering a state. Reimporting the
+same revision requires identical state IDs and edges. Use a fresh revision
+for a different definition.
+
+The direct user selects the revision when creating the issue. Omission selects
+the built-in revision 2. Retrying a create requires the original revision.
+
+```sh
+id=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue create \
+  --task "Assess the fixture" --workflow-revision 13 | jq -er .issue_id)
+version=$(workflow inspect "$id" | jq -er .version)
+workflow activate "$id" --base-version "$version"
+```
+
+The issue begins in `intake` with effective status `external_wait` when it has
+no other hold. The external actor can activate that entry. A stale write
+returns HTTP 409. Activation makes the issue eligible for normal routing
+subject to its other holds and available runner capacity. It records no runner
+consent and earns no run progress. In `build`, an admitted run can take
+`complete`. That transition enters `shipped` and completes the canonical
+prerequisite for dependent issues. A command that simply exits can still
+settle as stalled in the work state.
+
 An external actor can also observe workflow changes and resume from a saved activity sequence. [Follow one issue's activity](issue-activity.md)
 
 ## Direct blockers
@@ -214,7 +253,7 @@ issue blocker remove "$d" "$p"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-`issue show` lists each declared prerequisite, its current canonical issue and its effective completion in prerequisite-ID order. A prerequisite clears its hold when the canonical issue reaches `done`. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
+`issue show` lists each declared prerequisite, its current canonical issue and its effective completion in prerequisite-ID order. A prerequisite clears its hold when the canonical issue reaches its terminal state. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
 
 ## Duplicate issues
 
