@@ -112,9 +112,6 @@ impl Store {
             return Err(Error::Invalid("task must contain 1 to 8192 bytes"));
         }
         let intention = serde_json::to_string(&(&request.blocked_by, &request.blocks))?;
-        if !request.blocks.is_empty() {
-            self.sweep_at((self.clock)())?;
-        }
         let tx = self.db.transaction()?;
         let existing = tx
             .query_row(
@@ -139,6 +136,7 @@ impl Store {
                 issue_id: parse_id(&id)?,
             });
         }
+        let expired = !request.blocks.is_empty() && recovery::expire(&tx, (self.clock)())?;
         let issue_id = Uuid::new_v4();
         let issue = issue_id.to_string();
         tx.execute(
@@ -172,6 +170,7 @@ impl Store {
             fence_unstarted(&tx, &peer.to_string())?;
         }
         tx.commit()?;
+        self.dispatch_changed |= expired;
         Ok(Created { issue_id })
     }
 
@@ -184,9 +183,6 @@ impl Store {
     ) -> Result<()> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
-        }
-        if add {
-            self.sweep_at((self.clock)())?;
         }
         let tx = self.db.transaction()?;
         let dependent = dependent.to_string();
@@ -207,6 +203,7 @@ impl Store {
         if add {
             validate(&tx, &dependent)?;
         }
+        let expired = add && recovery::expire(&tx, (self.clock)())?;
         let kind = if add { ADDED } else { REMOVED };
         tx.execute(
             "UPDATE issues SET version=version+1 WHERE id=?",
@@ -218,6 +215,7 @@ impl Store {
             fence_unstarted(&tx, &dependent)?;
         }
         tx.commit()?;
+        self.dispatch_changed |= expired;
         Ok(())
     }
 }
