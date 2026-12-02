@@ -1,5 +1,6 @@
 mod activity;
 
+use std::future::IntoFuture;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,9 +17,11 @@ use axum::{
     },
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 use shunt::protocol::*;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -77,27 +80,17 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     if let Err(reason) = &repository {
         eprintln!("new assignments held: {reason}");
     }
+    // Install handlers before opening SQLite or publishing the listening address.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (shutdown, stopped) = watch::channel(());
     let store = Store::open(&o.database, keys, repository, o.guidance)?;
     let app = App {
         store: Arc::new(Mutex::new(store)),
+        stopped: Stopped(stopped),
         wake: watch::channel(()).0,
         delivery: watch::channel(Delivery::Ready).0,
     };
-    tokio::spawn(app.clone().schedule());
-    let timer = app.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            interval.tick().await;
-            match timer.db(Store::tick).await {
-                Ok(true) => {
-                    timer.wake.send_replace(());
-                }
-                Ok(false) => (),
-                Err(_) => eprintln!("recovery sweep failed; retrying"),
-            }
-        }
-    });
     let routes = Router::new()
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
@@ -115,13 +108,33 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/runs/{id}/logs", post(log))
         .route("/v1/runs/{id}/finish", post(finish))
         .layer(DefaultBodyLimit::max(512 * 1024))
-        .with_state(app);
+        .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(o.listen)
         .await
         .context("bind Shunt server")?;
     println!("http://{}", listener.local_addr()?);
     std::io::stdout().flush()?;
-    axum::serve(listener, routes).await?;
+    let server = axum::serve(listener, routes)
+        .with_graceful_shutdown(app.stopped.clone().wait())
+        .into_future();
+    tokio::pin!(server);
+    // Own the scheduling and recovery loops here so neither starts more work
+    // while HTTP drains. SQLite operations already admitted can finish.
+    tokio::select! {
+        biased;
+        _ = terminate.recv() => (),
+        _ = interrupt.recv() => (),
+        result = &mut server => return Ok(result?),
+        _ = app.clone().schedule() => anyhow::bail!("scheduler exited unexpectedly"),
+        _ = app.sweep() => anyhow::bail!("recovery timer exited unexpectedly"),
+    }
+    drop(shutdown);
+    // An incomplete request or a client that never reads its response cannot
+    // hold the server forever. On return, main drops the dedicated runtime,
+    // which cancels remaining connections and joins started blocking jobs.
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .context("HTTP shutdown grace expired")??;
     Ok(())
 }
 
@@ -132,13 +145,41 @@ enum Delivery {
 }
 
 #[derive(Clone)]
+struct Stopped(watch::Receiver<()>);
+
+impl Stopped {
+    fn is_stopped(&self) -> bool {
+        self.0.has_changed().is_err()
+    }
+
+    async fn wait(mut self) {
+        let _ = self.0.changed().await;
+    }
+}
+
+#[derive(Clone)]
 struct App {
     store: Arc<Mutex<Store>>,
+    stopped: Stopped,
     wake: watch::Sender<()>,
     delivery: watch::Sender<Delivery>,
 }
 
 impl App {
+    async fn sweep(&self) {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            match self.db(Store::tick).await {
+                Ok(true) => {
+                    self.wake.send_replace(());
+                }
+                Ok(false) => (),
+                Err(_) => eprintln!("recovery sweep failed; retrying"),
+            }
+        }
+    }
+
     // A single worker coalesces schedule changes. Store guards are released
     // before running the guest. A new wake during a scan triggers another pass.
     async fn schedule(self) {
@@ -166,7 +207,17 @@ impl App {
             })
             .await
             .map_err(|_| ApiError::Internal)?;
-            match self.db(move |db| db.apply(work, result)).await? {
+            let stopped = self.stopped.clone();
+            match self
+                .db(move |db| {
+                    // This blocking job may have waited for the Store across the signal.
+                    if stopped.is_stopped() {
+                        return Ok(Applied::Stale);
+                    }
+                    db.apply(work, result)
+                })
+                .await?
+            {
                 Applied::Assigned => {
                     self.delivery.send_replace(Delivery::Ready);
                 }
@@ -350,6 +401,7 @@ async fn assignments(
     }
     let session = RunnerStream(app.clone());
     let mut delivery = app.delivery.subscribe();
+    let stopped = app.stopped.clone();
     let stream = async_stream::stream! {
         let _session = session;
         yield Ok(Event::default().comment("connected"));
@@ -376,7 +428,7 @@ async fn assignments(
             }
         }
     };
-    let mut response = Sse::new(stream)
+    let mut response = Sse::new(stream.take_until(stopped.wait()))
         .keep_alive(KeepAlive::default())
         .into_response();
     response

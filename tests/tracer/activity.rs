@@ -18,15 +18,6 @@ fn stream(route: &str) -> BufReader<Response> {
     BufReader::new(read(route, EXTERNAL).error_for_status().unwrap())
 }
 
-fn frame(input: &mut BufReader<Response>) -> Value {
-    for line in input.lines() {
-        if let Some(data) = line.unwrap().strip_prefix("data:") {
-            return serde_json::from_str(data).unwrap();
-        }
-    }
-    panic!("stream ended before expected frame")
-}
-
 fn checkpoint(phase: &str, through: i64) -> Value {
     json!({"type":"checkpoint","phase":phase,"through":through})
 }
