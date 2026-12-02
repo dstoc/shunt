@@ -184,13 +184,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
             .error_for_status()
             .unwrap()
     };
-    let connection = http()
-        .get(format!(
-            "{url}/v1/assignments?model=local-command&effort=fixed&slots=1"
-        ))
-        .bearer_auth(RUNNER)
-        .send()
-        .unwrap();
+    let mut connection = assignments(&url);
     stopped(&Uuid::new_v4().to_string());
     assert_eq!(
         cli(&url, &["show", &dependent])["run"]["stop_pending"],
@@ -198,8 +192,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     );
     assert!(cli(&url, &["show", &queued])["run"].is_null());
     stopped(&nonce);
-    let mut messages = BufReader::new(connection);
-    let next = frame(&mut messages);
+    let next = frame(&mut connection);
     assert_eq!(cli(&url, &["show", &queued])["run"]["id"], next["run_id"]);
     assert_eq!(
         cli(&url, &["show", &dependent])["run"]["stop_pending"],
@@ -208,7 +201,11 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
 }
 
 pub(super) fn issue_activity(url: &str, issue: &str, after: i64) -> Vec<Value> {
-    let mut sub = activity::stream(&format!("{url}/v1/issues/{issue}/activity?after={after}"));
+    let mut sub = sse_stream(
+        &format!("{url}/v1/issues/{issue}/activity?after={after}"),
+        EXTERNAL,
+        WAIT,
+    );
     let open = frame(&mut sub);
     let high = open["high_water"].as_i64().unwrap();
     let mut events = Vec::new();

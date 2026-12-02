@@ -209,16 +209,29 @@ fn assignment(url: &str) -> Value {
 }
 
 fn assignments(url: &str) -> BufReader<reqwest::blocking::Response> {
-    let response = http()
-        .get(format!(
-            "{url}/v1/assignments?model=local-command&effort=fixed&slots=1"
-        ))
-        .bearer_auth(RUNNER)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    BufReader::new(response)
+    sse_stream(
+        &format!("{url}/v1/assignments?model=local-command&effort=fixed&slots=1"),
+        RUNNER,
+        WAIT,
+    )
+}
+
+fn sse_stream(
+    route: &str,
+    key: &str,
+    deadline: Duration,
+) -> BufReader<reqwest::blocking::Response> {
+    // A request timeout covers the entire response body, including gaps between SSE data frames.
+    BufReader::new(
+        http()
+            .get(route)
+            .bearer_auth(key)
+            .timeout(deadline)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap(),
+    )
 }
 
 fn frame(input: &mut impl BufRead) -> Value {

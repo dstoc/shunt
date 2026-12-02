@@ -370,13 +370,7 @@ fn admitted_alias_keeps_its_report_and_exact_stop_barrier_through_retarget_and_r
     drop(server);
     let (_server, url) = f.server("");
     assert_eq!(view(&url, &a)["run"], settled["run"]);
-    let stream = http()
-        .get(format!(
-            "{url}/v1/assignments?model=local-command&effort=fixed&slots=1"
-        ))
-        .bearer_auth(RUNNER)
-        .send()
-        .unwrap();
+    let mut stream = assignments(&url);
     let stop = |owner: &str| {
         http()
             .post(format!(
@@ -394,7 +388,7 @@ fn admitted_alias_keeps_its_report_and_exact_stop_barrier_through_retarget_and_r
     assert_eq!(view(&url, &a)["run"]["stop_pending"], true);
     assert!(view(&url, &b)["run"].is_null());
     stop(&nonce);
-    let next = frame(&mut BufReader::new(stream));
+    let next = frame(&mut stream);
     assert_eq!(view(&url, &b)["run"]["id"], next["run_id"]);
     assert_eq!(view(&url, &a)["run"]["stop_pending"], false);
     assert_eq!(view(&url, &a)["run"]["result"], settled["run"]["result"]);
@@ -600,4 +594,56 @@ fn version_five_create_receipt_and_activity_remain_replayable_after_upgrade() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn sse_deadline_expires_while_keepalives_arrive_without_data() {
+    use std::io::{ErrorKind, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let end = Instant::now() + Duration::from_secs(4);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("fixture accept: {error}"),
+                }
+            };
+            socket.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            while Instant::now() < end && socket.write_all(b": keepalive\n\n").is_ok() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let stream = sse_stream(&url, RUNNER, Duration::from_millis(500));
+        let mut comments = 0;
+        let error = stream
+            .lines()
+            .find_map(|line| match line {
+                Ok(text) => {
+                    assert!(!text.starts_with("data:"));
+                    comments += usize::from(text.starts_with(':'));
+                    None
+                }
+                Err(error) => Some(error),
+            })
+            .expect("stream ended before the request deadline fired");
+        assert!(comments >= 2);
+        assert!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<reqwest::Error>())
+                .is_some_and(|e| e.is_timeout()),
+            "{error}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+    });
 }
