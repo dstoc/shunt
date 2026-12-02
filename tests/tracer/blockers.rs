@@ -57,11 +57,24 @@ pub(super) fn run_executor(
     script: &str,
     paths: &[&Path],
 ) -> Process {
+    run_executor_with_usage(url, assignment, script, paths, None)
+}
+
+pub(super) fn run_executor_with_usage(
+    url: &str,
+    assignment: &Value,
+    script: &str,
+    paths: &[&Path],
+    usage: Option<&Path>,
+) -> Process {
+    let mut executor = command();
+    executor.args(["--server", url, "executor"]);
+    if let Some(file) = usage {
+        executor.arg("--usage-file").arg(file);
+    }
     let mut child = Process(
-        command()
-            .args([
-                "--server", url, "executor", "--", "/bin/sh", "-ec", script, "fixture",
-            ])
+        executor
+            .args(["--", "/bin/sh", "-ec", script, "fixture"])
             .args(paths)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

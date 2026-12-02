@@ -1,4 +1,4 @@
-use super::blockers::{issue_activity, new_issue, run_executor, set};
+use super::blockers::{issue_activity, new_issue, run_executor_with_usage, set};
 use super::*;
 
 fn invoke(url: &str, credential: &str, key: &str, args: &[&str]) -> std::process::Output {
@@ -56,7 +56,11 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
         let release = f.root.path().join("release");
         let started = f.root.path().join("started");
         let script = "cat >/dev/null; echo first-handoff-stdout; echo first-handoff-stderr >&2; touch \"$1\"; for i in $(seq 1 400); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
-        let mut harness = run_executor(&url, &a, script, &[&started, &release]);
+        let raw = json!({"input_tokens":0,"output_tokens":"unknown","scope":"per_attempt"});
+        let usage_file = f.root.path().join("usage.json");
+        fs::write(&usage_file, raw.to_string()).unwrap();
+        let mut harness =
+            run_executor_with_usage(&url, &a, script, &[&started, &release], Some(&usage_file));
         let execution_id = harness.execution_id();
         let owner = execution_id.as_str();
         wait_until(|| started.exists());
@@ -227,6 +231,16 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
             &["show", &parent, "--run", next["run_id"].as_str().unwrap()],
         );
         assert_eq!(current["run"], fresh["run"]);
+        assert_eq!(
+            cli(&url, &["usage", &parent, "--run", run]),
+            json!({"issue_id": parent, "run_id": run, "phase": "settled", "usage": fresh["previous_attempts"][0]["result"]["usage"]})
+        );
+        assert_eq!(settled["run"]["result"]["usage"]["raw"], raw);
+        let pending = next["run_id"].as_str().unwrap();
+        assert_eq!(
+            cli(&url, &["usage", &parent, "--run", pending]),
+            json!({"issue_id": parent, "run_id": pending, "phase": "assigned", "usage": null})
+        );
         let selected = cli(&url, &["show", &parent, "--run", run]);
         assert_eq!(selected["issue_id"], parent);
         let mut expected = settled["run"].clone();
@@ -254,6 +268,13 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
             (&parent, key, 403),
             (&parent, next["run_key"].as_str().unwrap(), 403),
         ] {
+            let usage_response = http()
+                .get(format!("{url}/v1/issues/{issue}/runs/{run}/usage"))
+                .bearer_auth(credential)
+                .send()
+                .unwrap();
+            assert_eq!(usage_response.status().as_u16(), status);
+            assert!(!usage_response.text().unwrap().contains("input_tokens"));
             let response = http()
                 .get(format!("{url}/v1/issues/{issue}/runs/{run}"))
                 .bearer_auth(credential)

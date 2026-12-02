@@ -96,6 +96,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
+        .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(
             "/v1/issues/{id}/blockers/{prerequisite}",
@@ -400,6 +401,17 @@ async fn show(
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.show(&key, id)).await?))
+}
+
+async fn run_usage(
+    State(app): State<App>,
+    Path((issue, run)): Path<(Uuid, Uuid)>,
+    h: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.db(move |db| db.run_usage(&key, issue, run)).await?,
+    ))
 }
 
 async fn show_run(

@@ -136,6 +136,12 @@ enum Issue {
         #[command(subcommand)]
         command: Duplicate,
     },
+    /// Inspect recorded usage for one exact issue attempt.
+    Usage {
+        id: Uuid,
+        #[arg(long)]
+        run: Uuid,
+    },
     Show {
         id: Uuid,
         /// Inspect one attempt, including its ordered log chunks.
@@ -304,6 +310,9 @@ fn main() -> Result<()> {
                         &edit,
                     ))?;
                     return Ok(());
+                }
+                Issue::Usage { id, run } => {
+                    client::request(api.get(&format!("/v1/issues/{id}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
                     let path = match run {
