@@ -26,3 +26,5 @@ Compilation (including parsing and structural validation) and evaluation (includ
 ## Build and verify
 
 Run `scripts/all-checks.sh` from the repository root. The pinned toolchain includes `wasm32-unknown-unknown`. Cargo builds the guest from `guest/src` and its own lockfile, then embeds that artifact in the host crate. Native tests execute the same guest with Wasmtime and check that it imports nothing. The build uses the workspace release toolchain and the guest release profile.
+
+The host and guest share Cargo’s registry cache and inherit `CARGO_NET_OFFLINE`. See the [offline verification instructions](../docs/verification.md#offline-verification).

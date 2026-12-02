@@ -8,10 +8,11 @@ The local tracer runs an issue through one Linux runner and a command executor, 
 - [Manifesto](manifesto.md)
 - [Contributor guidelines](AGENTS.md)
 
-Run the same checks as GitHub Actions:
+From the repository root, use rustup to install the pinned toolchain, including rustfmt, Clippy, and the `wasm32-unknown-unknown` policy guest target. Then run the same checks as GitHub Actions.
 
 ```sh
+rustup toolchain install
 scripts/all-checks.sh
 ```
 
-The repository pins its Rust toolchain with `rust-toolchain.toml`. Install Rust through rustup to use it.
+For builds with cached dependencies, see [offline verification](docs/verification.md#offline-verification).

@@ -2,9 +2,10 @@
 
 ## Executable checks
 
-From the repository root, run the full formatting, lint, and test suite with the pinned Rust toolchain:
+From the repository root, install the pinned Rust toolchain with rustfmt, Clippy, and the `wasm32-unknown-unknown` guest target. Then run the full suite.
 
 ```sh
+rustup toolchain install
 scripts/all-checks.sh
 ```
 
@@ -15,6 +16,21 @@ cargo test --locked --test tracer --test tracer_checkout
 ```
 
 These tests exercise CLI creation and readback, real executor processes, replay, transaction rollback, server restart, and fresh Git checkouts. For a manual round trip, follow the [local tracer guide](local-tracer.md). The later delivery gates remain pending. The [proposal](proposal.md#implementation-and-acceptance) defines their scope.
+
+### Offline verification
+
+While online, run `rustup toolchain install` from the repository root. Cache both locked dependency graphs in the Cargo home you will use offline.
+
+```sh
+cargo fetch --locked
+cargo fetch --locked --manifest-path policy/guest/Cargo.toml
+```
+
+With that toolchain and cache installed, run the following command on Linux with Bash, Git and a native C build toolchain. The host build script passes its environment to the guest Cargo process, so both builds use offline mode. The tracer tests use loopback connections and local Git repositories.
+
+```sh
+CARGO_NET_OFFLINE=true scripts/all-checks.sh
+```
 
 ## First end-to-end milestone
 

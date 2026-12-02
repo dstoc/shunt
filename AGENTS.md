@@ -12,6 +12,6 @@ Read [the manifesto](manifesto.md) and [the proposal](docs/proposal.md) before s
 ## Engineering and workflow
 
 - Use the `engineering-discipline`, `design-gates`, and `precise-writing` skills when available. Test behavior and failure cases at the appropriate boundary. Keep the default tests deterministic and independent of external services.
-- Pin the toolchain and commit `Cargo.lock`. Run `scripts/all-checks.sh` before opening or updating a PR. Use the real entry points for end-to-end tests as they are implemented.
+- Pin the toolchain and commit `Cargo.lock`. Install the pinned `wasm32-unknown-unknown` guest target along with rustfmt and Clippy. Run `scripts/all-checks.sh` before opening or updating a PR. Use the real entry points for end-to-end tests as they are implemented.
 - Update affected docs and tests in the same change. Distinguish what is implemented and verified from what the proposal describes. Do not commit build outputs, live data, or secrets.
 - Use a branch and PR rather than pushing directly to `main`. Use Conventional Commits for commit subjects and PR titles.
