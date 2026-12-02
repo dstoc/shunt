@@ -1,0 +1,191 @@
+use super::*;
+use std::os::unix::fs::symlink;
+
+fn schema(db: &Connection) -> Result<()> {
+    for sql in [
+        include_str!("../schema.sql"),
+        include_str!("../recovery-schema.sql"),
+        include_str!("../workflow-schema.sql"),
+    ] {
+        db.execute_batch(sql)?;
+    }
+    Ok(())
+}
+
+struct Fixture {
+    root: TempDir,
+    reference: Connection,
+    source: PathBuf,
+    bundle: PathBuf,
+    restored: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.db");
+        let bundle = root.path().join("backup");
+        let restored = root.path().join("restore");
+        let reference = Connection::open_in_memory()?;
+        schema(&reference)?;
+        let db = Connection::open(&source)?;
+        schema(&db)?;
+        db.execute_batch("INSERT INTO issues(id,request_id,task) VALUES('i','q','fixture');
+        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES('r','i','runner','fingerprint','{}',15);
+        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending) VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);")?;
+        Ok(Self {
+            root,
+            reference,
+            source,
+            bundle,
+            restored,
+        })
+    }
+    fn backup(&self) -> Result<Report> {
+        backup(&self.source, &self.bundle, &self.reference)
+    }
+    fn restore(&self) -> Result<Report> {
+        restore(&self.bundle, &self.restored, &self.reference)
+    }
+}
+
+#[test]
+fn snapshot_round_trip_preserves_claims_and_original_bytes() -> Result<()> {
+    let f = Fixture::new()?;
+    let original = fs::read(&f.source)?;
+    let report = f.backup()?;
+    assert_eq!((report.live_claims, report.stop_holds), (1, 1));
+    assert_eq!(verify(&f.bundle, &f.reference)?, report);
+    assert_eq!(f.restore()?, report);
+    assert_eq!(fs::read(&f.source)?, original);
+    assert_eq!(
+        fs::read(f.bundle.join(DATABASE))?,
+        fs::read(f.restored.join(DATABASE))?
+    );
+    for (p, mode) in [
+        (&f.bundle, 0o700),
+        (&f.restored, 0o700),
+        (&f.bundle.join(MANIFEST), 0o600),
+        (&f.restored.join(DATABASE), 0o600),
+    ] {
+        assert_eq!(p.metadata()?.mode() & 0o777, mode);
+    }
+    Ok(())
+}
+
+#[test]
+fn live_or_missing_source_fails_without_publication() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(&f.source)?;
+    db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")?;
+    assert!(f.backup().is_err());
+    let missing = f.root.path().join("missing");
+    assert!(backup(&missing, &f.bundle, &f.reference).is_err());
+    assert!(!missing.exists() && !f.bundle.exists());
+    Ok(())
+}
+
+#[test]
+fn invalid_schema_or_orphan_is_rejected_before_publication() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = Connection::open(&f.source)?;
+    db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO run_logs VALUES('absent',1,'{}')")?;
+    assert!(f.backup().is_err());
+    db.execute_batch("DELETE FROM run_logs; DROP INDEX one_runner_slot")?;
+    assert!(f.backup().is_err());
+    assert!(!f.bundle.exists());
+    Ok(())
+}
+
+#[test]
+fn changed_or_truncated_bundle_never_publishes_restore() -> Result<()> {
+    let f = Fixture::new()?;
+    f.backup()?;
+    let image = f.bundle.join(DATABASE);
+    let mut bytes = fs::read(&image)?;
+    bytes[0] ^= 1;
+    fs::write(&image, &bytes)?;
+    assert!(f.restore().is_err());
+    fs::write(&image, &bytes[..100])?;
+    assert!(verify(&f.bundle, &f.reference).is_err());
+    assert!(f.restore().is_err());
+    assert!(!f.restored.exists());
+    Ok(())
+}
+
+#[test]
+fn rejects_existing_destinations_and_aliases() -> Result<()> {
+    let f = Fixture::new()?;
+    assert!(backup(&f.source, &f.source, &f.reference).is_err());
+    f.backup()?;
+    assert!(f.backup().is_err());
+    assert!(restore(&f.bundle, &f.bundle.join("nested"), &f.reference).is_err());
+    symlink(&f.bundle, &f.restored)?;
+    assert!(f.restore().is_err());
+    let alias = f.root.path().join("alias");
+    fs::hard_link(&f.source, &alias)?;
+    assert!(backup(&alias, &f.root.path().join("second"), &f.reference).is_err());
+    Ok(())
+}
+
+#[test]
+fn no_replace_when_target_appears_after_staging() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("published");
+    let staging = stage(&target)?;
+    fs::create_dir(&target)?;
+    let inode = target.metadata()?.ino();
+    assert!(publish(staging, &target).is_err());
+    assert_eq!(target.metadata()?.ino(), inode);
+    Ok(())
+}
+
+#[test]
+fn manifest_cannot_select_another_file_or_schema() -> Result<()> {
+    let f = Fixture::new()?;
+    f.backup()?;
+    let manifest = f.bundle.join(MANIFEST);
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    for (field, value) in [
+        ("database", serde_json::json!("../source.db")),
+        ("schema", serde_json::json!(0)),
+        ("format", serde_json::json!(99)),
+    ] {
+        let mut changed = original.clone();
+        changed[field] = value;
+        fs::write(&manifest, serde_json::to_vec(&changed)?)?;
+        assert!(f.restore().is_err());
+    }
+    assert!(!f.restored.exists());
+    Ok(())
+}
+
+#[test]
+fn matching_manifest_hash_does_not_hide_invalid_references() -> Result<()> {
+    let f = Fixture::new()?;
+    f.backup()?;
+    let image = f.bundle.join(DATABASE);
+    Connection::open(&image)?
+        .execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO run_logs VALUES('absent',2,'{}')")?;
+    let (bytes, sha256) = fingerprint(regular(&image)?)?;
+    let path = f.bundle.join(MANIFEST);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+    manifest.bytes = bytes;
+    manifest.sha256 = sha256;
+    fs::write(path, serde_json::to_vec(&manifest)?)?;
+    assert!(f.restore().unwrap_err().to_string().contains("references"));
+    assert!(!f.restored.exists());
+    Ok(())
+}
+
+#[test]
+fn sidecar_paths_remain_reserved_for_sqlite() -> Result<()> {
+    let f = Fixture::new()?;
+    let journal = f.source.with_file_name("source.db-journal");
+    assert!(backup(&f.source, &journal, &f.reference).is_err());
+    assert!(!journal.exists());
+    fs::write(&journal, b"fixture")?;
+    assert!(f.backup().is_err());
+    assert_eq!(fs::read(&journal)?, b"fixture");
+    Ok(())
+}
