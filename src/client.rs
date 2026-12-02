@@ -1,7 +1,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
@@ -113,6 +114,12 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     let api = Api::new(endpoint)?;
     loop {
         crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
+        // A restarted daemon has no child handle for another incarnation's
+        // run. Display the reservation and leave its stop proof outstanding.
+        let holds = until_acknowledged(api.get("/v1/runner/holds", &key))?;
+        for id in serde_json::from_slice::<Vec<Uuid>>(&holds)? {
+            eprintln!("runner capacity held for {id}: local stop evidence unavailable");
+        }
         let response = api
             .get("/v1/assignments", &key)
             .query(&[
@@ -123,7 +130,7 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
             .send();
         match response {
             Ok(r) if r.status() == StatusCode::OK => {
-                if receive(r, endpoint, &config).is_err() {
+                if receive(r, &api, &key, &config).is_err() {
                     eprintln!("assignment stream interrupted");
                 }
             }
@@ -136,7 +143,7 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     }
 }
 
-fn receive(response: Response, endpoint: &str, config: &CommandConfig) -> Result<()> {
+fn receive(response: Response, api: &Api, runner_key: &str, config: &CommandConfig) -> Result<()> {
     let mut reader = BufReader::new(response);
     let mut line = String::new();
     let mut pending = None;
@@ -161,17 +168,22 @@ fn receive(response: Response, endpoint: &str, config: &CommandConfig) -> Result
                 assignment.model == FIXED_CHOICE.model && assignment.effort == FIXED_CHOICE.effort,
                 "unsupported assignment"
             );
-            handoff(endpoint, &assignment, config)?;
+            handoff(api, runner_key, &assignment, config)?;
         }
     }
 }
 
-fn handoff(endpoint: &str, assignment: &Assignment, config: &CommandConfig) -> Result<()> {
+fn handoff(
+    api: &Api,
+    runner_key: &str,
+    assignment: &Assignment,
+    config: &CommandConfig,
+) -> Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .env_clear()
         .env("PATH", crate::path())
-        .args(["--server", endpoint, "executor"]);
+        .args(["--server", &api.endpoint, "executor"]);
     if let Some(file) = &config.usage_file {
         command.arg("--usage-file").arg(file);
     }
@@ -179,14 +191,80 @@ fn handoff(endpoint: &str, assignment: &Assignment, config: &CommandConfig) -> R
         .arg("--")
         .args(&config.command)
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .context("start executor process")?;
     let mut input = child.stdin.take().context("open executor handoff")?;
     let sent = serde_json::to_writer(&mut input, assignment)
         .and_then(|()| input.flush().map_err(serde_json::Error::io));
     drop(input);
-    let status = child.wait()?;
+    let control = child.stdout.take().context("open executor control pipe")?;
+    let mut message = String::new();
+    BufReader::new(control).take(38).read_line(&mut message)?;
+    let execution = message
+        .strip_suffix('\n')
+        .and_then(|value| Uuid::parse_str(value).ok());
+    let route = format!("/v1/runs/{}/ownership", assignment.run_id);
+    let report = |id, observation| {
+        api.post(
+            &route,
+            runner_key,
+            &OwnershipReport {
+                execution_id: id,
+                observation,
+            },
+        )
+    };
+    let status = if let Some(id) = execution {
+        let mut next_renewal = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= next_renewal {
+                let response = report(id, Ownership::Live)
+                    .timeout(Duration::from_secs(2))
+                    .send();
+                if let Ok(response) = response
+                    && response.status().is_success()
+                    && response.json::<Directive>().ok() == Some(Directive::Stop)
+                {
+                    // Child still pins the numeric PID until it is reaped.
+                    child.kill()?;
+                    break child.wait()?;
+                }
+                next_renewal = Instant::now() + Duration::from_secs(20);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    } else {
+        // No valid control message, so admission cannot be attributed to
+        // this invocation. Never submit local evidence for a guessed owner.
+        child.kill()?;
+        child.wait()?
+    };
+
+    if let Some(id) = execution
+        && !status.success()
+    {
+        // Keep the stop path independent of the availability of the server.
+        let _ = report(id, Ownership::Exited)
+            .timeout(Duration::from_secs(2))
+            .send();
+    }
     crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
+    if let Some(id) = execution {
+        // Stopped also carries the exit evidence if the preceding report
+        // was lost. Hold this slot until the exact report is acknowledged.
+        loop {
+            let reply = until_acknowledged(report(id, Ownership::Stopped))?;
+            match serde_json::from_slice::<Directive>(&reply)? {
+                Directive::Stop => break,
+                Directive::AwaitAdmission => std::thread::sleep(Duration::from_secs(1)),
+                Directive::Continue => bail!("server did not confirm local stop"),
+            }
+        }
+    }
     sent?;
     ensure!(status.success(), "executor did not acknowledge completion");
     Ok(())

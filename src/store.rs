@@ -6,7 +6,8 @@ use shunt::protocol::*;
 use shunt::routing::{self, ModelEffort, RunnerCapacity, Selection};
 use uuid::Uuid;
 
-use crate::auth::Keys;
+use crate::{auth::Keys, recovery};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -29,6 +30,8 @@ const RUNNER_ID: &str = "runner";
 
 pub struct Store {
     db: Connection,
+    clock: Box<dyn Fn() -> i64 + Send>,
+    dispatch_changed: bool,
     keys: Keys,
     repository: std::result::Result<Repository, String>,
     guidance: String,
@@ -41,27 +44,67 @@ impl Store {
         repository: std::result::Result<Repository, String>,
         guidance: String,
     ) -> anyhow::Result<Self> {
+        let origin = Instant::now();
+        let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        Self::open_at(
+            path,
+            keys,
+            repository,
+            guidance,
+            Box::new(move || epoch + origin.elapsed().as_secs() as i64),
+        )
+    }
+
+    fn open_at(
+        path: &Path,
+        keys: Keys,
+        repository: std::result::Result<Repository, String>,
+        guidance: String,
+        clock: Box<dyn Fn() -> i64 + Send>,
+    ) -> anyhow::Result<Self> {
         let mut db = Connection::open(path)?;
+        // SQLite's table-rebuild procedure disables foreign keys on this
+        // exclusive connection, verifies every reference, then enables them.
         db.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
+            "PRAGMA foreign_keys=OFF; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
         )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
-        match tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? {
-            0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1 => (),
+        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        match version {
+            0 | 1 => {
+                tx.execute_batch(include_str!("recovery-schema.sql"))?;
+                anyhow::ensure!(
+                    tx.prepare("PRAGMA foreign_key_check")?
+                        .query([])?
+                        .next()?
+                        .is_none(),
+                    "invalid references after recovery migration"
+                );
+            }
+            2 => (),
             _ => anyhow::bail!("unsupported Shunt schema version"),
         }
-        let mismatch: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE finish IS NULL AND seed_id != ?)",
-            [keys.fingerprint()],
+        let floor: i64 = tx.query_row(
+            "SELECT observed FROM recovery_clock WHERE singleton=1",
+            [],
             |r| r.get(0),
         )?;
+        let offset = (floor - clock()).max(0);
+        let clock = Box::new(move || clock() + offset);
+        recovery::restart(&tx, clock())?;
+        let mismatch: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE finish IS NULL AND recovery IS NULL AND seed_id != ?)", [keys.fingerprint()], |r|r.get(0))?;
         anyhow::ensure!(
             !mismatch,
             "drain active runs before replacing the server seed"
         );
         tx.commit()?;
+        db.execute_batch("PRAGMA foreign_keys=ON")?;
         Ok(Self {
+            dispatch_changed: false,
+            clock,
             db,
             keys,
             repository,
@@ -104,6 +147,96 @@ impl Store {
         Ok(Created { issue_id: id })
     }
 
+    fn sweep_at(&mut self, now: i64) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        let changes = recovery::expire(&tx, now)?;
+        tx.commit()?;
+        self.dispatch_changed |= changes;
+        Ok(changes)
+    }
+
+    pub fn tick(&mut self) -> Result<bool> {
+        self.sweep_at((self.clock)())?;
+        Ok(std::mem::take(&mut self.dispatch_changed))
+    }
+
+    pub fn holds(&self, bearer: &str) -> Result<Vec<String>> {
+        self.runner(bearer)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT id FROM runs WHERE runner=? AND stop_pending=1")?;
+        Ok(stmt
+            .query_map([RUNNER_ID], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn ownership(
+        &mut self,
+        id: Uuid,
+        bearer: &str,
+        report: OwnershipReport,
+    ) -> Result<Directive> {
+        self.runner(bearer)?;
+        let tx = self.db.transaction()?;
+        let now = (self.clock)();
+        let expired = recovery::expire(&tx, now)?;
+        let run = tx.query_row(
+            "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE id=? AND runner=?",
+            params![id.to_string(),RUNNER_ID], Run::from_row).optional()?;
+        let directive = Self::observe(&tx, run, report, now)?;
+        tx.commit()?;
+        self.dispatch_changed |= expired;
+        Ok(directive)
+    }
+
+    fn observe(
+        tx: &Transaction<'_>,
+        run: Option<Run>,
+        report: OwnershipReport,
+        now: i64,
+    ) -> Result<Directive> {
+        let Some(run) = run else {
+            return Ok(Directive::Stop);
+        };
+        if run.execution.is_none() && run.recovery.is_none() {
+            // A delayed start can still admit this nonce. Do not acknowledge
+            // its stop until admission or the assignment deadline resolves it.
+            return Ok(match report.observation {
+                Ownership::Live => Directive::Continue,
+                Ownership::Exited | Ownership::Stopped => Directive::AwaitAdmission,
+            });
+        }
+        if run.execution.as_deref() != Some(&report.execution_id.to_string()) {
+            return Ok(Directive::Stop);
+        }
+        let active = run.finish.is_none() && run.recovery.is_none();
+        let mut directive = if run.recovery.is_some() {
+            Directive::Stop
+        } else {
+            Directive::Continue
+        };
+        match report.observation {
+            Ownership::Live if active => {
+                tx.execute(
+                    "UPDATE runs SET owner_deadline=?,reconcile_deadline=NULL WHERE id=?",
+                    params![now + recovery::GRACE, run.id],
+                )?;
+            }
+            Ownership::Exited | Ownership::Stopped => {
+                if active {
+                    recovery::interrupt(tx, &run.id, &run.issue)?;
+                }
+                if matches!(report.observation, Ownership::Stopped) && run.stop_pending {
+                    tx.execute("UPDATE runs SET stop_pending=0 WHERE id=?", [&run.id])?;
+                    changed(tx, "local_stop_verified", RUNNER_ID, &run.issue, &run.id)?;
+                }
+                directive = Directive::Stop;
+            }
+            Ownership::Live => (),
+        }
+        Ok(directive)
+    }
+
     pub fn runner(&self, bearer: &str) -> Result<()> {
         self.keys
             .runner(bearer)
@@ -118,10 +251,18 @@ impl Store {
         capability: ModelEffort<'_>,
     ) -> Result<Option<Assignment>> {
         self.runner(bearer)?;
+        let now = (self.clock)();
+        // Commit any due expiry even if this selector finds no eligible work.
+        // The exclusive store keeps that decision serialized with this claim.
+        self.sweep_at(now)?;
         let tx = self.db.transaction()?;
+        let held: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE runner=? AND (stop_pending=1 OR retry_after IS NOT NULL))",[RUNNER_ID], |r|r.get(0))?;
+        if held {
+            return Ok(None);
+        }
         let active = tx
             .query_row(
-                "SELECT id,execution_id,launch FROM runs WHERE runner=? AND finish IS NULL",
+                "SELECT id,execution_id,launch FROM runs WHERE runner=? AND finish IS NULL AND recovery IS NULL",
                 [RUNNER_ID],
                 |r| {
                     Ok((
@@ -140,7 +281,7 @@ impl Store {
                     return Ok(None);
                 };
                 let issue = tx.query_row(
-                    "SELECT id,task FROM issues WHERE NOT EXISTS (SELECT 1 FROM runs WHERE runs.issue_id=issues.id) ORDER BY number LIMIT 1", [],
+                    "SELECT id,task FROM issues WHERE NOT EXISTS (SELECT 1 FROM runs WHERE runs.issue_id=issues.id AND COALESCE(recovery,'')!='launch_timeout') ORDER BY number LIMIT 1", [],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
                 let Some((issue, task)) = issue else {
                     return Ok(None);
@@ -171,14 +312,19 @@ impl Store {
                     effort: choice.effort.into(),
                 };
                 tx.execute(
-                    "INSERT INTO runs(id,issue_id,runner,seed_id,launch) VALUES (?,?,?,?,?)",
+                    "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES (?,?,?,?,?,?)",
                     params![
                         id.to_string(),
                         issue,
                         runner_id,
                         self.keys.fingerprint(),
-                        serde_json::to_string(&launch)?
+                        serde_json::to_string(&launch)?,
+                        now+recovery::GRACE,
                     ],
+                )?;
+                tx.execute(
+                    "UPDATE recovery_clock SET observed=max(observed,?) WHERE singleton=1",
+                    [now],
                 )?;
                 changed(&tx, "run_assigned", runner_id, &issue, &id.to_string())?;
                 (id, launch)
@@ -197,24 +343,30 @@ impl Store {
         &mut self,
         id: Uuid,
         bearer: &str,
-        operation: impl FnOnce(&Transaction<'_>, &Run) -> Result<T>,
+        operation: impl FnOnce(&Transaction<'_>, &Run, i64) -> Result<T>,
     ) -> Result<T> {
-        let tx = self.db.transaction()?;
         if !self.keys.valid_run(id, bearer) {
             return Err(Error::Unauthorized);
         }
+        let tx = self.db.transaction()?;
+        let now = (self.clock)();
+        let expired = recovery::expire(&tx, now)?;
         let run = tx.query_row(
-            "SELECT id,issue_id,execution_id,launch,finish,receipt FROM runs WHERE id=? AND seed_id=?",
-            params![id.to_string(), self.keys.fingerprint()],
-            Run::from_row,
-        ).optional()?.ok_or(Error::Unauthorized)?;
-        let result = operation(&tx, &run)?;
+            "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE id=? AND seed_id=? AND recovery IS NULL",
+            params![id.to_string(), self.keys.fingerprint()], Run::from_row).optional()?;
+        // Commit an expired claim even when this is the late request that discovered it.
+        let result = match run {
+            Some(run) => Ok(operation(&tx, &run, now)?),
+            None => Err(Error::Unauthorized),
+        };
         tx.commit()?;
-        Ok(result)
+        self.dispatch_changed |= expired;
+        result
     }
 
     pub fn start(&mut self, id: Uuid, key: &str, start: Start) -> Result<()> {
-        self.with_run(id, key, |tx, run| {
+        self.with_run(id, key, |tx, run, now| {
+            let deadline = now + recovery::GRACE;
             if run.finish.is_some() {
                 return Err(Error::Unauthorized);
             }
@@ -227,22 +379,22 @@ impl Store {
                 };
             }
             tx.execute(
-                "UPDATE runs SET execution_id=? WHERE id=?",
-                params![execution, run.id],
+                "UPDATE runs SET execution_id=?,owner_deadline=?,stop_pending=1 WHERE id=?",
+                params![execution, deadline, run.id],
             )?;
             changed(tx, "run_started", &run.id, &run.issue, &run.id)
         })
     }
 
     pub fn launch(&mut self, id: Uuid, key: &str) -> Result<Launch> {
-        self.with_run(id, key, |_, run| {
+        self.with_run(id, key, |_, run, _| {
             run.running()?;
             Ok(serde_json::from_str(&run.launch)?)
         })
     }
 
     pub fn log(&mut self, id: Uuid, key: &str, chunk: LogChunk) -> Result<()> {
-        self.with_run(id, key, |tx, run| {
+        self.with_run(id, key, |tx, run, _| {
             run.running()?;
             if chunk.sequence == 0 || chunk.sequence > 128 || chunk.text.len() > LOG_LIMIT {
                 return Err(Error::Invalid("log chunk exceeds run limits"));
@@ -279,7 +431,7 @@ impl Store {
     }
 
     pub fn finish(&mut self, id: Uuid, key: &str, report: Finish) -> Result<Receipt> {
-        self.with_run(id, key, |tx, run| {
+        self.with_run(id, key, |tx, run, _| {
             let encoded = serde_json::to_string(&report)?;
             if let (Some(finish), Some(receipt)) = (&run.finish, &run.receipt) {
                 if &encoded != finish {
@@ -308,6 +460,12 @@ impl Store {
                 "UPDATE runs SET finish=?,receipt=? WHERE id=?",
                 params![encoded, serde_json::to_string(&receipt)?, run.id],
             )?;
+            if receipt.outcome == "stalled" {
+                tx.execute(
+                    "UPDATE issues SET strikes=strikes+1 WHERE id=?",
+                    [&run.issue],
+                )?;
+            }
             changed(tx, "run_finished", &run.id, &run.issue, &run.id)?;
             Ok(receipt)
         })
@@ -318,31 +476,68 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = id.to_string();
-        let (number, task, version): (u64, String, u64) = self
+        let (number, task, version, strikes): (u64, String, u64, u32) = self
             .db
             .query_row(
-                "SELECT number,task,version FROM issues WHERE id=?",
+                "SELECT number,task,version,strikes FROM issues WHERE id=?",
                 [&issue],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
             .ok_or(Error::Missing)?;
         let run = self
             .db
             .query_row(
-                "SELECT id,issue_id,execution_id,launch,finish,receipt FROM runs WHERE issue_id=?",
+                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE issue_id=? ORDER BY rowid DESC LIMIT 1",
                 [&issue],
                 Run::from_row,
             )
             .optional()?;
-        let hold = self.repository.as_ref().err().filter(|_| run.is_none());
-        let mut status = if hold.is_some() {
+        let repository_hold = self
+            .repository
+            .as_ref()
+            .err()
+            .filter(|_| run.is_none())
+            .cloned();
+        let held_run = self.db.query_row(
+            "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
+            [RUNNER_ID], |r|r.get::<_,String>(0)).optional()?;
+        let retry_after = self.db.query_row(
+            "SELECT max(retry_after) FROM runs WHERE runner=?",
+            [RUNNER_ID],
+            |r| r.get::<_, Option<i64>>(0),
+        )?;
+        let hold = if run.as_ref().is_none_or(|attempt| {
+            attempt.stop_pending || attempt.recovery.as_deref() == Some("launch_timeout")
+        }) {
+            held_run
+                .map(|id| format!("awaiting verified local stop for run {id}"))
+                .or_else(|| retry_after.map(|end| format!("runner backoff until {end}")))
+                .or_else(|| repository_hold.clone())
+        } else {
+            None
+        };
+        let mut previous = Vec::new();
+        let mut status = if repository_hold.is_some() {
             "repository_unavailable"
         } else {
             "waiting"
         };
         let mut view = Value::Null;
         if let Some(run) = run {
+            let mut past = self.db.prepare(
+                "SELECT id, recovery, launch FROM runs WHERE issue_id=? AND id!=? ORDER BY rowid",
+            )?;
+            for row in past.query_map(params![issue, run.id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (id, outcome, launch) = row?;
+                previous.push(json!({"id":id,"recovery":outcome,"launch":serde_json::from_str::<Launch>(&launch)?}));
+            }
             let mut stmt = self
                 .db
                 .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?;
@@ -354,7 +549,7 @@ impl Store {
                 .receipt
                 .map(|s| serde_json::from_str::<Receipt>(&s))
                 .transpose()?;
-            let (phase, issue_status) = if result.is_some() {
+            let (phase, issue_status) = if result.is_some() || run.recovery.is_some() {
                 ("settled", "idle")
             } else if run.execution.is_some() {
                 ("running", "running")
@@ -369,6 +564,8 @@ impl Store {
                 "launch": serde_json::from_str::<Launch>(&run.launch)?,
                 "logs": logs,
                 "result": result,
+                "recovery": run.recovery,
+                "stop_pending": run.stop_pending,
             });
         }
         Ok(json!({
@@ -376,6 +573,8 @@ impl Store {
             "number": number,
             "task": task,
             "version": version,
+            "strikes": strikes,
+            "previous_attempts": previous,
             "workflow_state": STATE,
             "status": status,
             "hold_reason": hold,
@@ -391,6 +590,8 @@ struct Run {
     launch: String,
     finish: Option<String>,
     receipt: Option<String>,
+    recovery: Option<String>,
+    stop_pending: bool,
 }
 
 impl Run {
@@ -402,6 +603,8 @@ impl Run {
             launch: row.get(3)?,
             finish: row.get(4)?,
             receipt: row.get(5)?,
+            recovery: row.get(6)?,
+            stop_pending: row.get(7)?,
         })
     }
 
@@ -420,7 +623,13 @@ fn parse_id(value: &str) -> Result<Uuid> {
     Uuid::parse_str(value).map_err(|_| Error::Invalid("invalid stored identifier"))
 }
 
-fn changed(tx: &Transaction<'_>, kind: &str, actor: &str, issue: &str, run: &str) -> Result<()> {
+pub(crate) fn changed(
+    tx: &Transaction<'_>,
+    kind: &str,
+    actor: &str,
+    issue: &str,
+    run: &str,
+) -> Result<()> {
     tx.execute("UPDATE issues SET version=version+1 WHERE id=?", [issue])?;
     event(tx, kind, actor, issue, Some(run))
 }
@@ -478,3 +687,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

@@ -154,3 +154,27 @@ impl Usage {
         }
     }
 }
+
+/// Runner-authenticated observations bind local evidence to one admitted attempt.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ownership {
+    Live,
+    Exited,
+    Stopped,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnershipReport {
+    pub execution_id: Uuid,
+    pub observation: Ownership,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Directive {
+    Continue,
+    AwaitAdmission,
+    Stop,
+}

@@ -232,6 +232,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
             .get("finish")
             .is_some_and(|w| w.len() == 2)
     });
+    wait_until(|| cli(&url, &["show", issue])["run"]["stop_pending"] == false);
     let view = cli(&url, &["show", issue]);
     let (run_id, key, report) = {
         let t = proxy.traffic.lock().unwrap();
@@ -700,13 +701,15 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     let second_issue = create("second run");
     let api = http();
     let start = |route: &str, key: &str| {
+        let execution = Uuid::new_v4();
         api.post(format!("{route}/start"))
             .bearer_auth(key)
-            .json(&json!({"execution_id":Uuid::new_v4()}))
+            .json(&json!({"execution_id":execution}))
             .send()
             .unwrap()
             .error_for_status()
             .unwrap();
+        execution
     };
     let log_chunk = |route: &str, key: &str, seq, marker| {
         api.post(format!("{route}/logs"))
@@ -721,7 +724,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     let run = first["run_id"].as_str().unwrap();
     let key = first["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{run}");
-    start(&route, key);
+    let execution = start(&route, key);
     for seq in [1, 1, 2] {
         log_chunk(&route, key, seq, format!("first-{seq}"));
     }
@@ -743,6 +746,13 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     api.post(format!("{route}/finish"))
         .bearer_auth(key)
         .json(&report)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    api.post(format!("{route}/ownership"))
+        .bearer_auth(RUNNER)
+        .json(&json!({"execution_id":execution,"observation":"stopped"}))
         .send()
         .unwrap()
         .error_for_status()
@@ -863,6 +873,7 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
     let created = cli(&url, &["create", "--task", "retain history"]);
     let id = created["issue_id"].as_str().unwrap();
     wait_until(|| cli(&url, &["show", id])["run"]["phase"] == "settled");
+    wait_until(|| cli(&url, &["show", id])["run"]["stop_pending"] == false);
     let before = cli(&url, &["show", id]);
     drop(runner);
     drop(server);
