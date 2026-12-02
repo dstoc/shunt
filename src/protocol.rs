@@ -175,5 +175,6 @@ pub struct OwnershipReport {
 #[serde(rename_all = "snake_case")]
 pub enum Directive {
     Continue,
+    AwaitAdmission,
     Stop,
 }

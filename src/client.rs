@@ -256,7 +256,14 @@ fn handoff(
     if let Some(id) = execution {
         // Stopped also carries the exit evidence if the preceding report
         // was lost. Hold this slot until the exact report is acknowledged.
-        until_acknowledged(report(id, Ownership::Stopped))?;
+        loop {
+            let reply = until_acknowledged(report(id, Ownership::Stopped))?;
+            match serde_json::from_slice::<Directive>(&reply)? {
+                Directive::Stop => break,
+                Directive::AwaitAdmission => std::thread::sleep(Duration::from_secs(1)),
+                Directive::Continue => bail!("server did not confirm local stop"),
+            }
+        }
     }
     sent?;
     ensure!(status.success(), "executor did not acknowledge completion");

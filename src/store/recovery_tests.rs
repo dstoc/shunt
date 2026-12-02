@@ -366,3 +366,46 @@ fn failed_stop_acknowledgement_rolls_back_settlement_and_reservation_release() {
     assert_eq!(s.show(USER, id).unwrap()["strikes"], 0);
     assert_eq!(events(&s, "run_finished"), 1);
 }
+
+#[test]
+fn stop_before_delayed_start_is_acknowledged_only_after_admission_or_expiry() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let first = issue(&mut s);
+    let a = claim(&mut s);
+    let owner = Uuid::new_v4();
+    assert!(report(&mut s, &a, owner, Ownership::Stopped) == Directive::AwaitAdmission);
+    assert_eq!(events(&s, "local_stop_verified"), 0);
+    s.start(
+        a.run_id,
+        &a.run_key,
+        Start {
+            execution_id: owner,
+        },
+    )
+    .unwrap();
+    assert!(report(&mut s, &a, owner, Ownership::Stopped) == Directive::Stop);
+    assert_eq!(
+        s.show(USER, first).unwrap()["run"]["recovery"],
+        "interrupted"
+    );
+    assert!(s.holds(RUNNER).unwrap().is_empty());
+    assert!(s.launch(a.run_id, &a.run_key).is_err());
+
+    issue(&mut s);
+    let b = claim(&mut s);
+    assert!(report(&mut s, &b, owner, Ownership::Stopped) == Directive::AwaitAdmission);
+    f.at(300);
+    assert!(report(&mut s, &b, owner, Ownership::Stopped) == Directive::Stop);
+    assert!(
+        s.start(
+            b.run_id,
+            &b.run_key,
+            Start {
+                execution_id: owner
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(events(&s, "local_stop_verified"), 1);
+}

@@ -199,7 +199,12 @@ impl Store {
             return Ok(Directive::Stop);
         };
         if run.execution.is_none() && run.recovery.is_none() {
-            return Ok(Directive::Continue);
+            // A delayed start can still admit this nonce. Do not acknowledge
+            // its stop until admission or the assignment deadline resolves it.
+            return Ok(match report.observation {
+                Ownership::Live => Directive::Continue,
+                Ownership::Exited | Ownership::Stopped => Directive::AwaitAdmission,
+            });
         }
         if run.execution.as_deref() != Some(&report.execution_id.to_string()) {
             return Ok(Directive::Stop);
