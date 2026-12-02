@@ -3,6 +3,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use shunt::protocol::*;
+use shunt::routing::{self, ModelEffort, RunnerCapacity, Selection};
 use uuid::Uuid;
 
 use crate::auth::Keys;
@@ -111,7 +112,11 @@ impl Store {
     }
 
     // Called on a compatible runner connection and again on a scheduling wake-up.
-    pub fn assignment(&mut self, bearer: &str) -> Result<Option<Assignment>> {
+    pub fn assignment(
+        &mut self,
+        bearer: &str,
+        capability: ModelEffort<'_>,
+    ) -> Result<Option<Assignment>> {
         self.runner(bearer)?;
         let tx = self.db.transaction()?;
         let active = tx
@@ -140,6 +145,20 @@ impl Store {
                 let Some((issue, task)) = issue else {
                     return Ok(None);
                 };
+                // This connection advertises one slot. The active-run read above
+                // established that it is free in this claim transaction.
+                let snapshot = RunnerCapacity {
+                    runner_id: RUNNER_ID,
+                    free_slots: 1,
+                    capabilities: &[capability],
+                };
+                let (runner_id, choice) = match routing::select(&[FIXED_CHOICE], &[snapshot]) {
+                    Selection::Candidate { runner_id, choice } => (runner_id, choice),
+                    Selection::Waiting => return Ok(None),
+                    Selection::InvalidPolicy => {
+                        return Err(Error::Invalid("invalid fixed routing policy"));
+                    }
+                };
                 let id = Uuid::new_v4();
                 let launch = Launch {
                     issue_id: parse_id(&issue)?,
@@ -148,20 +167,20 @@ impl Store {
                     workflow_state: STATE.into(),
                     workflow_revision: 1,
                     guidance: self.guidance.clone(),
-                    model: MODEL.into(),
-                    effort: EFFORT.into(),
+                    model: choice.model.into(),
+                    effort: choice.effort.into(),
                 };
                 tx.execute(
                     "INSERT INTO runs(id,issue_id,runner,seed_id,launch) VALUES (?,?,?,?,?)",
                     params![
                         id.to_string(),
                         issue,
-                        RUNNER_ID,
+                        runner_id,
                         self.keys.fingerprint(),
                         serde_json::to_string(&launch)?
                     ],
                 )?;
-                changed(&tx, "run_assigned", RUNNER_ID, &issue, &id.to_string())?;
+                changed(&tx, "run_assigned", runner_id, &issue, &id.to_string())?;
                 (id, launch)
             }
         };
@@ -422,4 +441,44 @@ fn event(
         params![kind, actor, issue, run, STATE],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_claim_requires_a_selected_capability() -> anyhow::Result<()> {
+        let keys = Keys::new(&"ab".repeat(32), "fixture-user", "fixture-runner")?;
+        let mut store = Store::open(
+            Path::new(":memory:"),
+            keys,
+            Ok(Repository {
+                path: "repo".into(),
+                revision: "main".into(),
+                commit: "fixture".into(),
+            }),
+            String::new(),
+        )?;
+        let issue = store.create(
+            "fixture-user",
+            CreateIssue {
+                request_id: Uuid::new_v4(),
+                task: "exercise selection".into(),
+            },
+        )?;
+        let unsupported = ModelEffort {
+            effort: "unsupported",
+            ..FIXED_CHOICE
+        };
+        assert!(store.assignment("fixture-runner", unsupported)?.is_none());
+        assert!(store.show("fixture-user", issue.issue_id)?["run"].is_null());
+
+        let assignment = store
+            .assignment("fixture-runner", FIXED_CHOICE)?
+            .expect("matching candidate");
+        assert_eq!(assignment.model, FIXED_CHOICE.model);
+        assert_eq!(assignment.effort, FIXED_CHOICE.effort);
+        Ok(())
+    }
 }

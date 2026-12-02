@@ -38,7 +38,7 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     let assignment: Assignment =
         serde_json::from_slice(&read_bounded(std::io::stdin().lock(), 8192)?)?;
     ensure!(
-        assignment.model == MODEL && assignment.effort == EFFORT,
+        assignment.model == FIXED_CHOICE.model && assignment.effort == FIXED_CHOICE.effort,
         "unsupported assignment"
     );
     let api = Api::new(endpoint)?;

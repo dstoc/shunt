@@ -113,7 +113,11 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     loop {
         let response = api
             .get("/v1/assignments", &key)
-            .query(&[("model", MODEL), ("effort", EFFORT), ("slots", "1")])
+            .query(&[
+                ("model", FIXED_CHOICE.model),
+                ("effort", FIXED_CHOICE.effort),
+                ("slots", "1"),
+            ])
             .send();
         match response {
             Ok(r) if r.status() == StatusCode::OK => {
@@ -152,7 +156,7 @@ fn receive(response: Response, endpoint: &str, config: &CommandConfig) -> Result
             && let Some(assignment) = pending.take()
         {
             ensure!(
-                assignment.model == MODEL && assignment.effort == EFFORT,
+                assignment.model == FIXED_CHOICE.model && assignment.effort == FIXED_CHOICE.effort,
                 "unsupported assignment"
             );
             handoff(endpoint, &assignment, config)?;
