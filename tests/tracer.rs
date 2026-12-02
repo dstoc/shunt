@@ -1,3 +1,5 @@
+#[path = "tracer/policy.rs"]
+mod policy;
 #[path = "tracer/proxy.rs"]
 mod proxy;
 #[path = "tracer/transitions.rs"]
@@ -522,6 +524,7 @@ fn failed_claim_commits_no_assignment_or_activity() {
     let (server, url) = fixture.server("");
     let created = cli(&url, &["create", "--task", "transactional claim"]);
     let issue = created["issue_id"].as_str().unwrap();
+    wait_until(|| cli(&url, &["show", issue])["hold_reason"] == "no eligible runner capacity");
     let before = cli(&url, &["show", issue]);
     drop(server);
     fail_activity(&fixture.db, "run_assigned");
@@ -542,6 +545,8 @@ fn failed_claim_commits_no_assignment_or_activity() {
             "assignment escaped a failed claim"
         );
     }
+    // The dropped stream returns the runner to the same observed offline state.
+    wait_until(|| cli(&url, &["show", issue]) == before);
     assert_eq!(cli(&url, &["show", issue]), before);
     drop(server);
     let db = Connection::open(&fixture.db).unwrap();

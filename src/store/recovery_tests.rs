@@ -26,7 +26,7 @@ impl Fixture {
         let clock = self.now.clone();
         Store::open_at(
             &self.dir.path().join("db"),
-            Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap(),
+            Keys::new(&"ab".repeat(32), USER, RUNNER, Some("ext_test")).unwrap(),
             Ok(Repository {
                 path: "/fixture".into(),
                 revision: "main".into(),
@@ -50,8 +50,27 @@ fn issue(s: &mut Store) -> Uuid {
     .unwrap()
     .issue_id
 }
+// Each fixture models an independent server. Unit tests share one host
+// evaluator, so serialize their guest calls even on high-core test machines.
+fn guest<T>(operation: impl FnOnce() -> T) -> T {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap();
+    operation()
+}
+
+// Drive the production scheduler boundaries with the fixture's clock.
+fn assignment(s: &mut Store) -> Option<Assignment> {
+    if s.streams == 0 {
+        s.stream_opened();
+    }
+    while let Some(work) = s.next_work().unwrap() {
+        let result = guest(|| work.evaluate());
+        s.apply(work, result).unwrap();
+    }
+    s.delivery(RUNNER).unwrap()
+}
 fn claim(s: &mut Store) -> Assignment {
-    s.assignment(RUNNER, FIXED_CHOICE).unwrap().unwrap()
+    assignment(s).unwrap()
 }
 fn start(s: &mut Store, a: &Assignment) -> Uuid {
     let execution_id = Uuid::new_v4();
@@ -114,7 +133,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
     drop(s);
     f.at(599);
     let mut s = f.open();
-    assert!(s.assignment(RUNNER, FIXED_CHOICE).unwrap().is_none());
+    assert!(assignment(&mut s).is_none());
     f.at(600);
     let b = claim(&mut s);
     assert_ne!(a.run_id, b.run_id);
@@ -182,7 +201,7 @@ fn only_exact_live_owner_renews_a_quiet_execution() {
             .unwrap()
             .contains("local stop")
     );
-    assert!(s.assignment(RUNNER, FIXED_CHOICE).unwrap().is_none());
+    assert!(assignment(&mut s).is_none());
     report(&mut s, &a, Uuid::new_v4(), Ownership::Stopped);
     assert_eq!(s.holds(RUNNER).unwrap(), [a.run_id.to_string()]);
     for _ in 0..2 {
@@ -279,13 +298,13 @@ fn stopped_owner_is_required_even_after_success_and_restart() {
     let owner = start(&mut s, &a);
     s.finish(a.run_id, &a.run_key, finish()).unwrap();
     let next = issue(&mut s);
-    assert!(s.assignment(RUNNER, FIXED_CHOICE).unwrap().is_none());
+    assert!(assignment(&mut s).is_none());
     drop(s);
     let mut s = f.open();
     assert_eq!(s.holds(RUNNER).unwrap(), [a.run_id.to_string()]);
     let unknown = Uuid::new_v4();
     assert!(report(&mut s, &a, unknown, Ownership::Stopped) == Directive::Stop);
-    assert!(s.assignment(RUNNER, FIXED_CHOICE).unwrap().is_none());
+    assert!(assignment(&mut s).is_none());
     assert!(s.show(USER, next).unwrap()["run"].is_null());
     report(&mut s, &a, owner, Ownership::Stopped);
     assert!(s.holds(RUNNER).unwrap().is_empty());
@@ -313,6 +332,7 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
         workflow_state: WorkflowStateId::IMPLEMENT,
         state_entry_version: 1,
         workflow_revision: 1,
+        policy_revision: None,
         guidance: String::new(),
         model: FIXED_CHOICE.model.into(),
         effort: FIXED_CHOICE.effort.into(),
@@ -470,6 +490,8 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
         ),
         (1, 1, "old guidance")
     );
+    assert_eq!(frozen.policy_revision, None);
+    assert_eq!(s.policy(USER).unwrap().revision, 1);
     let current = s.run_workflow(run_id, &key).unwrap();
     assert_eq!(
         (
@@ -491,7 +513,7 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
     assert_eq!(view["strikes"], 0);
     assert_eq!(view["run"]["stop_pending"], true);
     assert_eq!(view["run"]["launch"]["workflow_revision"], 1);
-    assert!(s.assignment(RUNNER, FIXED_CHOICE).unwrap().is_none());
+    assert!(assignment(&mut s).is_none());
     drop(s);
     let mut s = f.open();
     assert_eq!(
@@ -512,5 +534,105 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
     assert_eq!(
         s.show(USER, issue_id).unwrap()["run"]["stop_pending"],
         false
+    );
+}
+
+#[test]
+fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
+    use dispatch::{Applied, Outcome};
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = issue(&mut s);
+    s.stream_opened();
+    let snapshot = s.next_work().unwrap().unwrap();
+    let choices = guest(|| snapshot.evaluate());
+    // Stop between evaluation and the claim transaction and commit a newer source.
+    s.replace_policy(
+        USER,
+        guest(|| {
+            dispatch::ValidatedPolicy::new(ReplacePolicy {
+                base_revision: 1,
+                source: dispatch::DEFAULT_SOURCE.into(),
+            })
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        s.apply(snapshot, choices).unwrap(),
+        Applied::Stale
+    ));
+
+    let snapshot = s.next_work().unwrap().unwrap();
+    let choices = guest(|| snapshot.evaluate());
+    s.stream_closed();
+    assert!(matches!(
+        s.apply(snapshot, choices).unwrap(),
+        Applied::Stale
+    ));
+
+    s.stream_opened();
+    let work = s.next_work().unwrap().unwrap();
+    assert!(matches!(
+        s.apply(work, Outcome::Busy).unwrap(),
+        Applied::Busy
+    ));
+    assert!(s.routing_hold(&id.to_string()).unwrap().is_none());
+
+    let first = s.next_work().unwrap().unwrap();
+    let competing = s.next_work().unwrap().unwrap();
+    let first_choices = guest(|| first.evaluate());
+    let second_choices = guest(|| competing.evaluate());
+    assert!(matches!(
+        s.apply(first, first_choices).unwrap(),
+        Applied::Assigned
+    ));
+    assert!(matches!(
+        s.apply(competing, second_choices).unwrap(),
+        Applied::Stale
+    ));
+    assert_eq!(events(&s, "run_assigned"), 1);
+
+    let other = issue(&mut s);
+    let snapshot = s.next_work().unwrap().unwrap();
+    let choices = guest(|| snapshot.evaluate());
+    // A legitimate workflow write changes this same issue while the guest is idle.
+    s.external_complete(other, "ext_test", Complete { base_version: 1 })
+        .unwrap();
+    assert!(matches!(
+        s.apply(snapshot, choices).unwrap(),
+        Applied::Stale
+    ));
+    assert_eq!(events(&s, "run_assigned"), 1);
+}
+
+#[test]
+fn a_fresh_claim_requires_a_selected_capability() {
+    const WRONG_EFFORT: &str = r#"package route
+choices := [{"model":"local-command","effort":"high"}]"#;
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = issue(&mut s);
+    let policy = |base_revision, source: &str| {
+        guest(|| {
+            dispatch::ValidatedPolicy::new(ReplacePolicy {
+                base_revision,
+                source: source.into(),
+            })
+        })
+        .unwrap()
+    };
+    s.replace_policy(USER, policy(1, WRONG_EFFORT)).unwrap();
+    assert!(assignment(&mut s).is_none());
+    let held = s.show(USER, id).unwrap();
+    assert_eq!(held["status"], "waiting");
+    assert_eq!(held["hold_reason"], "no eligible runner capacity");
+    assert!(held["run"].is_null());
+    s.replace_policy(USER, policy(2, dispatch::DEFAULT_SOURCE))
+        .unwrap();
+    let assigned = claim(&mut s);
+    assert_eq!(
+        (assigned.model.as_str(), assigned.effort.as_str()),
+        (FIXED_CHOICE.model, FIXED_CHOICE.effort)
     );
 }

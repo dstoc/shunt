@@ -82,6 +82,8 @@ In a separate run, create a single proposed blocker and confirm the parent's han
 
 ### Programmable routing
 
+The tracer suite installs a source through the loopback API, reads distinct routing holds through the CLI, and executes a frozen assignment after a policy replacement and a restart. A Store test stops after evaluation and changes the policy revision, connection state, workflow entry, or claim before committing. The selector and evaluator tests cover equal and unavailable choices, restricted source, malformed output, and execution budgets. The remaining rehearsal includes multiple users and instances.
+
 Prepare ready, waiting and assigned issues. Pause the assigned executor before launch. Replace the policy and release the executor. Compare the delivered model and effort with the original assignment. Verify that ready issues affected by the change use the new policy and that another instance is unaffected. Compare activity cursors around a heartbeat, reevaluation and committed assignment. Only the assignment emits an instance event.
 
 Test empty or invalid output, an unavailable model, and two equally acceptable pairs. Expect a routing error, a wait that ends when capacity returns, and selection from the supplied set, respectively.

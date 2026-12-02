@@ -133,4 +133,45 @@ On server restart, an admitted owner gets one persisted five-minute window to re
 
 Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
 
-Shunt upgrades version-one and version-two tracer databases when it opens them. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+Shunt upgrades tracer database versions 1 through 3 when it opens them. Schema version 4 adds the current routing policy and preserves existing launches. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+
+## Instance routing policy
+
+The tracer starts at policy revision 1. Its source selects `local-command` with `fixed` effort. Use the direct user key to read the current revision and source or replace the source. The runner, external actor, and run credentials have no policy-management permissions.
+
+With the server running, this Bash example installs a policy that can send a task named `deep review` to an unavailable model. Other tasks remain eligible for the local command.
+
+```bash
+policy() {
+    curl --silent --show-error --fail-with-body \
+        --header @<(printf 'Authorization: Bearer %s\n' "$user_key") "$@" "$url/v1/policy"
+}
+policy > "$work/current-policy.json"
+cat > "$work/route.rego" <<'REGO'
+package route
+
+choices contains {"model": "reviewer", "effort": "high"} if {
+    input.issue.task == "deep review"
+}
+
+choices contains {"model": "local-command", "effort": "fixed"} if {
+    input.issue.task != "deep review"
+}
+REGO
+jq -n --slurpfile current "$work/current-policy.json" --rawfile source "$work/route.rego" \
+    '{base_revision: $current[0].revision, source: $source}' |
+    policy --request PUT --header 'Content-Type: application/json' --data-binary @-
+```
+
+A successful replacement returns the new revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Invalid syntax, restricted constructs, and compile-budget failures return HTTP 422 and preserve the installed source. HTTP 503 indicates temporary evaluator contention. After an interrupted response, read the installed revision and source before retrying. The [language reference](../policy/README.md) lists the supported Rego subset and limits.
+
+Dispatch evaluates the oldest ready issue whose inputs have changed. The input object has two fields.
+
+| Field | Value |
+| --- | --- |
+| `issue` | `id`, `number`, `task`, `version`, `workflow_state`, `state_entry_version`, and `workflow_revision` from this issue |
+| `runners` | An empty array while the runner is offline. A connected runner contributes one object with `id`, `capabilities` (model and effort pairs), `total_slots`, and `free_slots`. A reservation, backoff, or outstanding stop sets free slots to zero. |
+
+Inspect the issue with `shunt issue show`. An empty, malformed, or failed evaluation produces `routing_error`. A valid set of choices with no eligible capacity produces `waiting`. The hold reason describes the observed condition. Issues can also be waiting for their first evaluation. Ready issues are reconsidered on policy, issue or runner changes. Evaluation produces no activity. SQLite keeps the current policy source and revision. The server rebuilds routing holds from current inputs after restart.
+
+Each new launch records its policy revision and selected pair at claim. A replacement leaves that run's assignment and launch available for replay. Runs created before programmable routing have no policy revision. This tracer has one instance, one direct user, and one runner with one fixed capability and one slot. Labels, metadata and shared-user consent will need their own input and eligibility checks when implemented.

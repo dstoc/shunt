@@ -7,6 +7,7 @@ description = "Self-hosted work orchestration"
 publish = false
 
 [dependencies]
+shunt-policy = { path = "policy" }
 anyhow = "1"
 tempfile = "3"
 async-stream = "0.3"
@@ -27,3 +28,13 @@ uuid = { version = "1", features = ["v4", "serde"] }
 members = ["policy"]
 exclude = ["policy/guest"]
 resolver = "3"
+
+# The debug CLI hosts the same fixed Wasm interpreter as the release server.
+# Optimize its compiler to keep per-process first-use latency practical.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+debug = false
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+debug = false

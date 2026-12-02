@@ -9,7 +9,8 @@ const BY_TASK: &str = include_str!("../../tests/fixtures/routing/dispatch-by-tas
 #[test]
 fn one_policy_can_yield_empty_unavailable_and_eligible_results() {
     fn evaluate(task: &str) -> anyhow::Result<BTreeSet<Choice>> {
-        let snapshot = serde_json::json!({"issue": {"task": task}});
+        let snapshot = serde_json::json!({"issue": {"task": task, "workflow_state":"implement"},
+            "runners":[{"free_slots":1, "capabilities":[{"model":"local-command","effort":"fixed"}]}]});
         evaluate_v1(BY_TASK, &serde_json::to_vec(&snapshot)?)
     }
 

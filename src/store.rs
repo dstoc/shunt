@@ -1,3 +1,4 @@
+pub(crate) mod dispatch;
 mod transitions;
 
 use std::path::Path;
@@ -5,7 +6,6 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use shunt::protocol::*;
-use shunt::routing::{self, ModelEffort, RunnerCapacity, Selection};
 use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 use uuid::Uuid;
 
@@ -35,6 +35,7 @@ pub struct Store {
     db: Connection,
     clock: Box<dyn Fn() -> i64 + Send>,
     dispatch_changed: bool,
+    streams: usize,
     keys: Keys,
     repository: std::result::Result<Repository, String>,
     guidance: String,
@@ -90,9 +91,28 @@ impl Store {
                     "invalid references after migration"
                 );
             }
-            3 => (),
+            3 | 4 => (),
             _ => anyhow::bail!("unsupported Shunt schema version"),
         }
+        if version <= 3 {
+            tx.execute_batch(
+                "CREATE TABLE routing_policy (
+                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+                revision INTEGER NOT NULL CHECK (revision>0), source TEXT NOT NULL
+            ) STRICT; PRAGMA user_version=4;",
+            )?;
+            tx.execute(
+                "INSERT INTO routing_policy VALUES(1,1,?)",
+                [dispatch::DEFAULT_SOURCE],
+            )?;
+        }
+        // Holds describe this process's live runner view. Rebuild them after restart.
+        tx.execute_batch(
+            "CREATE TEMP TABLE routing_holds (
+            issue TEXT PRIMARY KEY, version INTEGER NOT NULL, revision INTEGER NOT NULL,
+            capacity INTEGER NOT NULL, reason TEXT NOT NULL
+        ) STRICT;",
+        )?;
         let floor: i64 = tx.query_row(
             "SELECT observed FROM recovery_clock WHERE singleton=1",
             [],
@@ -110,6 +130,7 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         Ok(Self {
             dispatch_changed: false,
+            streams: 0,
             clock,
             db,
             keys,
@@ -248,116 +269,6 @@ impl Store {
             .runner(bearer)
             .then_some(())
             .ok_or(Error::Unauthorized)
-    }
-
-    // Called on a compatible runner connection and again on a scheduling wake-up.
-    pub fn assignment(
-        &mut self,
-        bearer: &str,
-        capability: ModelEffort<'_>,
-    ) -> Result<Option<Assignment>> {
-        self.runner(bearer)?;
-        let now = (self.clock)();
-        // Commit any due expiry even if this selector finds no eligible work.
-        // The exclusive store keeps that decision serialized with this claim.
-        self.sweep_at(now)?;
-        let tx = self.db.transaction()?;
-        let held: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE runner=? AND (stop_pending=1 OR retry_after IS NOT NULL))",[RUNNER_ID], |r|r.get(0))?;
-        if held {
-            return Ok(None);
-        }
-        let active = tx
-            .query_row(
-                "SELECT id,execution_id,launch FROM runs WHERE runner=? AND finish IS NULL AND recovery IS NULL",
-                [RUNNER_ID],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let (id, launch) = match active {
-            Some((_, Some(_), _)) => return Ok(None),
-            Some((id, None, launch)) => (parse_id(&id)?, serde_json::from_str(&launch)?),
-            None => {
-                let Ok(repository) = &self.repository else {
-                    return Ok(None);
-                };
-                let issue = tx
-                    .query_row(
-                        "SELECT id,task,state_entry_version FROM issues
-                     WHERE workflow_state=? AND NOT EXISTS (
-                         SELECT 1 FROM runs WHERE runs.issue_id=issues.id
-                         AND COALESCE(recovery,'')!='launch_timeout'
-                     ) ORDER BY number LIMIT 1",
-                        [WorkflowStateId::IMPLEMENT.as_str()],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, i64>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let Some((issue, task, state_entry_version)) = issue else {
-                    return Ok(None);
-                };
-                // This connection advertises one slot. The active-run read above
-                // established that it is free in this claim transaction.
-                let snapshot = RunnerCapacity {
-                    runner_id: RUNNER_ID,
-                    free_slots: 1,
-                    capabilities: &[capability],
-                };
-                let (runner_id, choice) = match routing::select(&[FIXED_CHOICE], &[snapshot]) {
-                    Selection::Candidate { runner_id, choice } => (runner_id, choice),
-                    Selection::Waiting => return Ok(None),
-                    Selection::InvalidPolicy => {
-                        return Err(Error::Invalid("invalid fixed routing policy"));
-                    }
-                };
-                let id = Uuid::new_v4();
-                let launch = Launch {
-                    issue_id: parse_id(&issue)?,
-                    task,
-                    repository: repository.clone(),
-                    workflow_state: WorkflowStateId::IMPLEMENT,
-                    state_entry_version,
-                    workflow_revision: WORKFLOW_REVISION,
-                    guidance: self.guidance.clone(),
-                    model: choice.model.into(),
-                    effort: choice.effort.into(),
-                };
-                tx.execute(
-                    "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES (?,?,?,?,?,?)",
-                    params![
-                        id.to_string(),
-                        issue,
-                        runner_id,
-                        self.keys.fingerprint(),
-                        serde_json::to_string(&launch)?,
-                        now+recovery::GRACE,
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE recovery_clock SET observed=max(observed,?) WHERE singleton=1",
-                    [now],
-                )?;
-                changed(&tx, "run_assigned", runner_id, &issue, &id.to_string())?;
-                (id, launch)
-            }
-        };
-        tx.commit()?;
-        Ok(Some(Assignment {
-            run_id: id,
-            run_key: self.keys.issue(id),
-            model: launch.model,
-            effort: launch.effort,
-        }))
     }
 
     fn with_run<T>(
@@ -539,7 +450,7 @@ impl Store {
             [RUNNER_ID],
             |r| r.get::<_, Option<i64>>(0),
         )?;
-        let hold = if run.as_ref().map_or(!done, |attempt| {
+        let mut hold = if run.as_ref().map_or(!done, |attempt| {
             attempt.stop_pending || (!done && attempt.recovery.as_deref() == Some("launch_timeout"))
         }) {
             held_run
@@ -601,6 +512,18 @@ impl Store {
                 "recovery": run.recovery,
                 "stop_pending": run.stop_pending,
             });
+        }
+        if !done && let Some(reason) = self.routing_hold(&issue)? {
+            status = if reason == "routing_error" {
+                "routing_error"
+            } else {
+                "waiting"
+            };
+            if reason == "routing_error" {
+                hold = Some("policy evaluation failed or returned no valid choices".into());
+            } else if hold.is_none() {
+                hold = Some("no eligible runner capacity".into());
+            }
         }
         Ok(json!({
             "issue_id": id,
@@ -683,46 +606,6 @@ fn event(
         params![kind, actor, run, issue],
     )?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_fresh_claim_requires_a_selected_capability() -> anyhow::Result<()> {
-        let keys = Keys::new(&"ab".repeat(32), "fixture-user", "fixture-runner", None)?;
-        let mut store = Store::open(
-            Path::new(":memory:"),
-            keys,
-            Ok(Repository {
-                path: "repo".into(),
-                revision: "main".into(),
-                commit: "fixture".into(),
-            }),
-            String::new(),
-        )?;
-        let issue = store.create(
-            "fixture-user",
-            CreateIssue {
-                request_id: Uuid::new_v4(),
-                task: "exercise selection".into(),
-            },
-        )?;
-        let unsupported = ModelEffort {
-            effort: "unsupported",
-            ..FIXED_CHOICE
-        };
-        assert!(store.assignment("fixture-runner", unsupported)?.is_none());
-        assert!(store.show("fixture-user", issue.issue_id)?["run"].is_null());
-
-        let assignment = store
-            .assignment("fixture-runner", FIXED_CHOICE)?
-            .expect("matching candidate");
-        assert_eq!(assignment.model, FIXED_CHOICE.model);
-        assert_eq!(assignment.effort, FIXED_CHOICE.effort);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
