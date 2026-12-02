@@ -53,6 +53,8 @@ impl Fixture {
                 .current_dir(&repo)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
+                .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00+0000")
+                .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00+0000")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .args([
@@ -479,4 +481,295 @@ fn successful_fixture_needs_no_usage_and_repeated_runs_get_fresh_workspaces() {
     let paths: Vec<_> = paths.lines().collect();
     assert_eq!(paths.len(), 2);
     assert_ne!(paths[0], paths[1]);
+}
+
+fn fail_activity(db: &Path, kind: &str) {
+    // The final event insert takes place after the other changes in the same transaction.
+    Connection::open(db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER injected_failure AFTER INSERT ON activity WHEN NEW.kind='{kind}' BEGIN
+            SELECT RAISE(ABORT, 'synthetic write failure');
+         END;"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn failed_claim_commits_no_assignment_or_activity() {
+    let fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let created = cli(&url, &["create", "--task", "transactional claim"]);
+    let issue = created["issue_id"].as_str().unwrap();
+    let before = cli(&url, &["show", issue]);
+    drop(server);
+    fail_activity(&fixture.db, "run_assigned");
+
+    let (server, url) = fixture.server("");
+    let response = http()
+        .get(format!(
+            "{url}/v1/assignments?model=local-command&effort=fixed&slots=1"
+        ))
+        .bearer_auth(RUNNER)
+        .send()
+        .unwrap();
+    assert!(response.status().is_success());
+    // The server can send the initial SSE comment and abort the body when SQLite fails.
+    for line in BufReader::new(response).lines().map_while(Result::ok) {
+        assert!(
+            !line.starts_with("data:"),
+            "assignment escaped a failed claim"
+        );
+    }
+    assert_eq!(cli(&url, &["show", issue]), before);
+    drop(server);
+    let db = Connection::open(&fixture.db).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM activity WHERE kind='run_assigned'",
+            [],
+            |r| r.get::<_, i32>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER injected_failure").unwrap();
+    drop(db);
+    let (_server, url) = fixture.server("");
+    let _runner = run_runner(&url, "echo claim-recovered", &[], None);
+    wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
+    assert_eq!(
+        cli(&url, &["show", issue])["run"]["logs"][0]["text"],
+        "claim-recovered\n"
+    );
+}
+
+#[test]
+fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
+    let fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let created = cli(&url, &["create", "--task", "transactional finish"]);
+    let issue = created["issue_id"].as_str().unwrap();
+    let a = assignment(&url);
+    let key = a["run_key"].as_str().unwrap();
+    let id = a["run_id"].as_str().unwrap();
+    let api = http();
+    let route = format!("/v1/runs/{id}");
+    assert_eq!(
+        api.post(format!("{url}{route}/start"))
+            .bearer_auth(key)
+            .json(&json!({"execution_id":Uuid::new_v4()}))
+            .send()
+            .unwrap()
+            .status(),
+        204
+    );
+    let before = cli(&url, &["show", issue]);
+    drop(server);
+    fail_activity(&fixture.db, "run_finished");
+    let (server, url) = fixture.server("");
+    let report = json!({"process":{"status":"exited","code":7,"revision":fixture.revision},
+        "usage":{"input_tokens":11,"output_tokens":0,"scope":"per_attempt"}});
+    let finish = |url: &str, key: &str, body: &Value| {
+        api.post(format!("{url}{route}/finish"))
+            .bearer_auth(key)
+            .json(body)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(finish(&url, key, &report).status(), 500);
+    assert_eq!(cli(&url, &["show", issue]), before);
+    drop(server);
+
+    let db = Connection::open(&fixture.db).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM runs WHERE execution_id IS NOT NULL AND receipt IS NULL AND finish IS NULL",[], |r| r.get::<_, i32>(0)).unwrap(),1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM activity WHERE kind='run_finished'",
+            [],
+            |r| r.get::<_, i32>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER injected_failure").unwrap();
+    drop(db);
+
+    let (_server, url) = fixture.server("");
+    let receipt: Value = finish(&url, key, &report)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(receipt["usage"]["input_tokens"], 11);
+    assert_eq!(receipt["usage"]["output_tokens"], 0);
+    assert!(
+        receipt["usage"]["cache_read_tokens"].is_null()
+            && receipt["usage"]["cache_write_tokens"].is_null()
+    );
+    assert_eq!(receipt["usage"]["scope"], "per_attempt");
+    assert_eq!(receipt, finish(&url, key, &report).json::<Value>().unwrap());
+    let after = cli(&url, &["show", issue]);
+    let mut changed_usage = report.clone();
+    changed_usage["usage"]["input_tokens"] = json!(12);
+    assert_eq!(finish(&url, key, &changed_usage).status(), 403);
+    assert_eq!(finish(&url, USER, &report).status(), 403);
+    assert_eq!(cli(&url, &["show", issue]), after);
+}
+
+#[test]
+fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let created = cli(&url, &["create", "--task", "keep the frozen commit"]);
+    let issue = created["issue_id"].as_str().unwrap();
+    let _unacknowledged = assignment(&url);
+    // Rewrite the only branch to an unrelated root. A normal clone cannot fetch the old pin.
+    for args in [
+        &["checkout", "--orphan", "replacement"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "replacement",
+        ],
+        &["branch", "-M", "main"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&fixture.repo)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let marker = fixture.root.path().join("should-never-exist");
+    let _runner = run_runner(&url, "touch \"$1\"", &[&marker], None);
+    wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
+    let result = &cli(&url, &["show", issue])["run"]["result"];
+    assert_eq!(result["process"]["status"], "launch_failed");
+    let error = result["process"]["error"].as_str().unwrap();
+    assert!(error.contains(&fixture.revision) && error.contains("unavailable"));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let create = |task| {
+        cli(&url, &["create", "--task", task])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first_issue = create("first run");
+    let second_issue = create("second run");
+    let api = http();
+    let start = |route: &str, key: &str| {
+        api.post(format!("{route}/start"))
+            .bearer_auth(key)
+            .json(&json!({"execution_id":Uuid::new_v4()}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    let log_chunk = |route: &str, key: &str, seq, marker| {
+        api.post(format!("{route}/logs"))
+            .bearer_auth(key)
+            .json(&json!({"sequence":seq, "stream":"stdout", "text":marker,"truncated":false}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    let first = assignment(&url);
+    let run = first["run_id"].as_str().unwrap();
+    let key = first["run_key"].as_str().unwrap();
+    let route = format!("{url}/v1/runs/{run}");
+    start(&route, key);
+    for seq in [1, 1, 2] {
+        log_chunk(&route, key, seq, format!("first-{seq}"));
+    }
+    let late_body =
+        json!({"sequence":3, "stream":"stderr", "text":"late write", "truncated":false})
+            .to_string();
+    let mut pending = TcpStream::connect(url.strip_prefix("http://").unwrap()).unwrap();
+    pending.set_read_timeout(Some(WAIT)).unwrap();
+    write!(pending, "POST /v1/runs/{run}/logs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",late_body.len()).unwrap();
+    let mut ack = BufReader::new(pending.try_clone().unwrap());
+    let mut line = String::new();
+    ack.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 100"));
+    line.clear();
+    ack.read_line(&mut line).unwrap();
+    assert_eq!(line, "\r\n");
+    let report =
+        json!({"process":{"status":"exited","code":0,"revision":fixture.revision},"usage":null});
+    api.post(format!("{route}/finish"))
+        .bearer_auth(key)
+        .json(&report)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let before = cli(&url, &["show", &first_issue]);
+    pending.write_all(late_body.as_bytes()).unwrap();
+    line.clear();
+    ack.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 403"));
+
+    let second = assignment(&url);
+    let second_key = second["run_key"].as_str().unwrap();
+    let next = format!("{url}/v1/runs/{}", second["run_id"].as_str().unwrap());
+    start(&next, second_key);
+    for (route, key) in [(&route, second_key), (&next, key)] {
+        assert_eq!(
+            api.get(format!("{route}/launch"))
+                .bearer_auth(key)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(
+        api.get(format!("{next}/launch"))
+            .bearer_auth(second_key)
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    for seq in [1, 1, 2] {
+        log_chunk(&next, second_key, seq, format!("second-{seq}"));
+    }
+    assert_eq!(cli(&url, &["show", &first_issue]), before);
+    let second_view = cli(&url, &["show", &second_issue]);
+    for (view, prefix) in [(&before, "first"), (&second_view, "second")] {
+        let logs = view["run"]["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        for (index, chunk) in logs.iter().enumerate() {
+            let seq = index + 1;
+            assert_eq!(chunk["sequence"], seq);
+            assert_eq!(chunk["text"], format!("{prefix}-{seq}"));
+        }
+    }
 }
