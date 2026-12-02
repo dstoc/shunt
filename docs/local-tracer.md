@@ -1,0 +1,98 @@
+# Run the local tracer
+
+Create an issue, execute a command in a fresh Git checkout, and read its result after a server restart. This tracer runs on loopback with one runner, one slot, and a fixed model and effort. Use a trusted local command. A live executor retries reports across server outages. Recovery after executor death is outside this tracer's scope.
+
+Run the blocks in order in one fresh Bash shell from the Shunt repository root. You need the pinned Rust toolchain, Git, OpenSSL and jq. The fixture uses a temporary directory and an automatically assigned port.
+
+## Build and prepare the fixture
+
+```bash
+set -euo pipefail
+# Give each background job its own process group, including its children.
+set -m
+runner_pid=
+server_pid=
+cleanup() {
+    local pid
+    for pid in "$runner_pid" "$server_pid"; do
+        if [[ -n $pid ]]; then
+            /bin/kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+}
+trap cleanup EXIT
+
+cargo build --locked --target-dir target
+bin="$PWD/target/debug/shunt"
+work=$(mktemp -d)
+echo "Fixture directory: $work"
+git init -q -b main "$work/repo"
+echo shunt-fixture > "$work/repo/fixture.txt"
+git -C "$work/repo" add fixture.txt
+git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
+    -c commit.gpgsign=false commit -qm fixture
+```
+
+Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. Keep the same values across the restart.
+
+```bash
+user_key=$(openssl rand -hex 32)
+runner_key=$(openssl rand -hex 32)
+seed=$(openssl rand -hex 32)
+start_server() {
+    SHUNT_USER_KEY="$user_key" SHUNT_RUNNER_KEY="$runner_key" SHUNT_SERVER_SEED="$seed" \
+        "$bin" serve --listen "$1" --database "$work/shunt.db" \
+        --repository "$work/repo" --revision main > "$work/address" &
+    server_pid=$!
+    for ((i=0; i<100; i++)); do
+        if read -r url < "$work/address" && [[ $url == http://* ]]; then return 0; fi
+        sleep 0.05
+    done
+    return 1
+}
+touch "$work/address"
+start_server 127.0.0.1:0
+```
+
+## Run one issue
+
+The runner starts a separate executor. The command checks the committed file and prints a marker. Each call to the shell function below starts a new CLI process.
+
+```bash
+SHUNT_RUNNER_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec \
+    'test "$(cat fixture.txt)" = shunt-fixture; echo checkout-ok' &
+runner_pid=$!
+issue() { SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue "$@"; }
+id=$(issue create --task 'Verify the fixture checkout' | jq -er .issue_id)
+for ((i=0; i<100; i++)); do
+    issue show "$id" > "$work/result.json"
+    jq -e '.run.phase == "settled"' "$work/result.json" >/dev/null && break
+    sleep 0.1
+done
+jq -e --arg rev "$(git -C "$work/repo" rev-parse HEAD)" '
+    .run.phase == "settled" and .run.result.process.code == 0 and
+    .run.result.process.revision == $rev and .run.logs[0].text == "checkout-ok\n"
+' "$work/result.json"
+```
+
+Expect `true`. The workflow outcome can be `stalled` even with exit code zero because the fixture takes no transition.
+
+## Reopen the result
+
+```bash
+kill "$runner_pid" "$server_pid"
+wait "$runner_pid" "$server_pid" 2>/dev/null || true
+runner_pid=
+server_pid=
+listen=${url#http://}
+: > "$work/address"
+start_server "$listen"
+issue show "$id" > "$work/reopened.json"
+cmp "$work/result.json" "$work/reopened.json"
+kill "$server_pid"
+wait "$server_pid" 2>/dev/null || true
+server_pid=
+```
+
+A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and database for inspection. If the named-ref source is missing at startup, the server still serves settled history. A new issue shows `repository_unavailable` with a hold reason. Restore the source and restart the server to resolve the branch again.

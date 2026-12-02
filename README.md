@@ -2,7 +2,7 @@
 
 Shunt is a self-hosted work orchestrator in Rust. It moves issues through workflows shared by people, external programs, and agent runners.
 
-This repository is at the bootstrap stage. The server, runner, and workflow engine are not implemented yet.
+The local tracer runs an issue through one runner and a command executor, then stores the result in SQLite. [Run the local tracer](docs/local-tracer.md).
 
 - [Proposal and implementation milestones](docs/proposal.md)
 - [Manifesto](manifesto.md)

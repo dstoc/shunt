@@ -1,15 +1,20 @@
 # Verification
 
-## Executable checks at the bootstrap revision
+## Executable checks
 
-At `be1a4507`, run these commands from the repository root with the toolchain in `rust-toolchain.toml`.
+From the repository root, run the full formatting, lint, and test suite with the pinned Rust toolchain:
 
 ```sh
 scripts/all-checks.sh
-cargo run --locked
 ```
 
-The script checks formatting, runs Clippy with warnings as errors, and runs the tests. At this revision there are zero tests. The binary prints `Shunt is not implemented yet.` and exits successfully. The scenarios below are pending acceptance tests. Each states the expected result for the revision that implements its entry points. The [proposal](proposal.md#implementation-and-acceptance) defines the expected behavior.
+To run only the tracer process and checkout tests:
+
+```sh
+cargo test --locked --test tracer --test tracer_checkout
+```
+
+These tests exercise CLI creation and readback, real executor processes, replay, transaction rollback, server restart, and fresh Git checkouts. For a manual round trip, follow the [local tracer guide](local-tracer.md). The later delivery gates remain pending. The [proposal](proposal.md#implementation-and-acceptance) defines their scope.
 
 ## First end-to-end milestone
 
