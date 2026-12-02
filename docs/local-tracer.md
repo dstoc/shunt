@@ -175,3 +175,5 @@ Dispatch evaluates the oldest ready issue whose inputs have changed. The input o
 Inspect the issue with `shunt issue show`. An empty, malformed, or failed evaluation produces `routing_error`. A valid set of choices with no eligible capacity produces `waiting`. The hold reason describes the observed condition. Issues can also be waiting for their first evaluation. Ready issues are reconsidered on policy, issue or runner changes. Evaluation produces no activity. SQLite keeps the current policy source and revision. The server rebuilds routing holds from current inputs after restart.
 
 Each new launch records its policy revision and selected pair at claim. A replacement leaves that run's assignment and launch available for replay. Runs created before programmable routing have no policy revision. This tracer has one instance, one direct user, and one runner with one fixed capability and one slot. Labels, metadata and shared-user consent will need their own input and eligibility checks when implemented.
+
+An external actor can also observe workflow changes and resume from a saved activity sequence. [Follow one issue's activity](issue-activity.md)

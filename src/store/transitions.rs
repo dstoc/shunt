@@ -44,7 +44,7 @@ impl Store {
     }
 }
 
-fn workflow(db: &Connection, issue: &str) -> Result<WorkflowView> {
+pub(super) fn workflow(db: &Connection, issue: &str) -> Result<WorkflowView> {
     let (state, entry_version, version) = db
         .query_row(
             "SELECT workflow_state,state_entry_version,version FROM issues WHERE id=?",

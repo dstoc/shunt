@@ -201,3 +201,21 @@ pub enum Directive {
     AwaitAdmission,
     Stop,
 }
+
+/// Metadata recorded by the instance for one change to the requested issue.
+#[derive(Serialize)]
+pub struct IssueActivity {
+    pub sequence: i64,
+    pub timestamp: i64,
+    pub kind: String,
+    pub membership: crate::activity::Membership,
+    pub issue_id: Uuid,
+    pub actor: String,
+    pub run_id: Option<Uuid>,
+    pub workflow_state: WorkflowStateId,
+    pub issue_version: Option<i64>,
+    pub action: Option<String>,
+    pub from_state: Option<WorkflowStateId>,
+    pub from_entry_version: Option<i64>,
+    pub workflow_revision: Option<i64>,
+}
