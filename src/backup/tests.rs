@@ -230,3 +230,39 @@ fn missing_routing_policy_rejects_create_verify_and_restore() -> Result<()> {
     assert!(!new_bundle.exists() && !f.restored.exists());
     Ok(())
 }
+
+#[test]
+fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() -> Result<()> {
+    let f = Fixture::new()?;
+    let expected = ring::digest::digest(&SHA256, b"original");
+    let insert = |path: &Path, bytes: &[u8]| -> Result<()> {
+        Connection::open(path)?.execute(
+            "INSERT INTO artifact_blobs VALUES(?,?)",
+            rusqlite::params![expected.as_ref(), bytes],
+        )?;
+        Ok(())
+    };
+    f.backup()?;
+    insert(&f.source, b"altered!")?;
+    let failed = f.root.path().join("failed");
+    assert!(
+        backup(&f.source, &failed, &f.reference)
+            .unwrap_err()
+            .to_string()
+            .contains("artifact SHA-256")
+    );
+    assert!(!failed.exists());
+    let image = f.bundle.join(DATABASE);
+    insert(&image, b"altered!")?;
+    let (bytes, sha256) = fingerprint(regular(&image)?)?;
+    let path = f.bundle.join(MANIFEST);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+    manifest.bytes = bytes;
+    manifest.sha256 = sha256;
+    fs::write(path, serde_json::to_vec(&manifest)?)?;
+    for result in [verify(&f.bundle, &f.reference), f.restore()] {
+        assert!(result.unwrap_err().to_string().contains("artifact SHA-256"));
+    }
+    assert!(!f.restored.exists());
+    Ok(())
+}

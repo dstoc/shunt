@@ -1,4 +1,5 @@
 pub(crate) mod activity;
+mod artifacts;
 mod blockers;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
@@ -23,6 +24,8 @@ pub enum Error {
     Unauthorized,
     #[error("issue not found")]
     Missing,
+    #[error("artifact version or name not found for this issue")]
+    MissingArtifact,
     #[error("{0}")]
     Conflict(&'static str),
     #[error("{0}")]
@@ -62,7 +65,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 9, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 10, "unsupported Shunt schema version");
     migrate_through_quarantine(tx, version)?;
     if version <= 7 {
         // All claims made before declarations used the single local capacity group.
@@ -73,6 +76,9 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     if version <= 8 {
         tx.execute_batch(include_str!("activation-schema.sql"))?;
+    }
+    if version <= 9 {
+        tx.execute_batch(include_str!("artifacts-schema.sql"))?;
         anyhow::ensure!(
             tx.prepare("PRAGMA foreign_key_check")?
                 .query([])?

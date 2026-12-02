@@ -79,6 +79,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         "missing routing policy"
     );
     crate::store::definitions::verify(db)?;
+    verify_artifact_blobs(db)?;
     Ok(Report {
         schema,
         live_claims: db.query_row(
@@ -142,7 +143,7 @@ fn readonly(p: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?)
 }
-fn fingerprint(mut input: File) -> Result<(u64, String)> {
+fn fingerprint(mut input: impl Read) -> Result<(u64, String)> {
     let mut digest = Digest::new(&SHA256);
     let mut bytes = 0;
     let mut buffer = [0; 65536];
@@ -155,6 +156,26 @@ fn fingerprint(mut input: File) -> Result<(u64, String)> {
         bytes += n as u64;
     }
     Ok((bytes, hex::encode(digest.finish())))
+}
+
+// Iterate once per distinct digest. SQLite foreign_key_check above verifies every version reference.
+fn verify_artifact_blobs(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare("SELECT rowid,hex(sha256) FROM artifact_blobs")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let expected: String = row.get(1)?;
+        let content = db.blob_open("main", "artifact_blobs", "content", row.get(0)?, true)?;
+        ensure!(
+            content.len() <= crate::artifacts::LIMIT,
+            "artifact exceeds 64 KiB"
+        );
+        let (_, actual) = fingerprint(content)?;
+        ensure!(
+            actual.eq_ignore_ascii_case(&expected),
+            "artifact SHA-256 mismatch"
+        );
+    }
+    Ok(())
 }
 
 fn stage(target: &Path) -> Result<TempDir> {
