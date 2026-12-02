@@ -83,6 +83,8 @@ Expect `true`. The issue stays in `implement`. Its status is `idle` because its 
 
 ## Reopen the result
 
+Use SIGTERM or Ctrl-C to stop the server and wait for its process to exit before copying the database. Shunt stops scheduling assignments and ends both the runner and activity streams. It gives requests already in progress five seconds to finish. If HTTP drain expires, the process reports an error. It waits for any SQLite operation or policy evaluation already running on a blocking thread before exit. A committed claim survives restart. A started run keeps its reservation until the supervising daemon reports verified local stop.
+
 ```bash
 kill "$runner_pid" "$server_pid"
 wait "$runner_pid" "$server_pid" 2>/dev/null || true

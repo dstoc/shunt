@@ -4,6 +4,8 @@ mod activity;
 mod policy;
 #[path = "tracer/proxy.rs"]
 mod proxy;
+#[path = "tracer/shutdown.rs"]
+mod shutdown;
 #[path = "tracer/transitions.rs"]
 mod transitions;
 
@@ -171,6 +173,10 @@ fn run_runner(url: &str, shell: &str, args: &[&Path], usage: Option<&Path>) -> P
 }
 
 fn assignment(url: &str) -> Value {
+    frame(&mut assignments(url))
+}
+
+fn assignments(url: &str) -> BufReader<reqwest::blocking::Response> {
     let response = http()
         .get(format!(
             "{url}/v1/assignments?model=local-command&effort=fixed&slots=1"
@@ -180,12 +186,16 @@ fn assignment(url: &str) -> Value {
         .unwrap()
         .error_for_status()
         .unwrap();
-    for line in BufReader::new(response).lines() {
+    BufReader::new(response)
+}
+
+fn frame(input: &mut impl BufRead) -> Value {
+    for line in input.lines() {
         if let Some(data) = line.unwrap().strip_prefix("data:") {
             return serde_json::from_str(data).unwrap();
         }
     }
-    panic!("missing assignment")
+    panic!("stream ended before expected data")
 }
 
 #[test]

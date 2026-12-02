@@ -52,6 +52,7 @@ pub(super) async fn subscribe(
         )));
     }
 
+    let stopped = app.stopped.clone();
     let stream = async_stream::stream! {
         let opened = if options.snapshot {
             json!({"type":"snapshot","high_water":high_water,"issue":subscription.issue})
@@ -90,7 +91,7 @@ pub(super) async fn subscribe(
             }
         }
     };
-    let mut response = Sse::new(stream)
+    let mut response = Sse::new(stream.take_until(stopped.wait()))
         .keep_alive(KeepAlive::default())
         .into_response();
     response
