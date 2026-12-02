@@ -1,0 +1,144 @@
+//! The JSON contracts shared by the CLI, assignment stream, and executor.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+pub const MODEL: &str = "local-command";
+pub const EFFORT: &str = "fixed";
+pub const STATE: &str = "implement";
+pub const LOG_LIMIT: usize = 64 * 1024;
+pub const USAGE_LIMIT: usize = 16 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateIssue {
+    pub request_id: Uuid,
+    pub task: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Created {
+    pub issue_id: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assignment {
+    pub run_id: Uuid,
+    pub run_key: String,
+    pub model: String,
+    pub effort: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Repository {
+    pub path: PathBuf,
+    pub revision: String,
+    pub commit: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Launch {
+    pub issue_id: Uuid,
+    pub task: String,
+    pub repository: Repository,
+    pub workflow_state: String,
+    pub workflow_revision: u32,
+    pub guidance: String,
+    pub model: String,
+    pub effort: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Start {
+    // Each executor invocation keeps this identity across transport retries.
+    pub execution_id: Uuid,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LogChunk {
+    pub sequence: u32,
+    pub stream: OutputStream,
+    pub text: String,
+    pub truncated: bool,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProcessResult {
+    Exited {
+        code: i32,
+        revision: String,
+    },
+    Interrupted {
+        revision: String,
+    },
+    LaunchFailed {
+        error: String,
+        revision: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    pub process: ProcessResult,
+    pub usage: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Receipt {
+    pub run_id: Uuid,
+    pub process: ProcessResult,
+    pub outcome: String,
+    pub usage: Option<Usage>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub requested_model: String,
+    pub requested_effort: String,
+    pub reported_model: Option<String>,
+    pub reported_effort: Option<String>,
+    pub effort_applied: Option<bool>,
+    pub reporter: String,
+    pub scope: Option<String>,
+    pub raw: Value,
+}
+
+impl Usage {
+    pub fn from_report(raw: Value, launch: &Launch) -> Self {
+        let counter = |field: &str| raw.get(field).and_then(Value::as_u64);
+        let string = |field: &str| raw.get(field).and_then(Value::as_str).map(String::from);
+        Self {
+            input_tokens: counter("input_tokens"),
+            output_tokens: counter("output_tokens"),
+            cache_read_tokens: counter("cache_read_tokens"),
+            cache_write_tokens: counter("cache_write_tokens"),
+            reported_model: string("model"),
+            reported_effort: string("effort"),
+            effort_applied: raw.get("effort_applied").and_then(Value::as_bool),
+            scope: string("scope"),
+            requested_model: launch.model.clone(),
+            requested_effort: launch.effort.clone(),
+            reporter: "executor".into(),
+            raw,
+        }
+    }
+}
