@@ -47,6 +47,10 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     let start = Start {
         execution_id: Uuid::new_v4(),
     };
+    // The runner owns this pipe. No harness inherits it. Announce the nonce
+    // before admission so death during an ambiguous start can be reconciled.
+    writeln!(std::io::stdout().lock(), "{}", start.execution_id)?;
+    std::io::stdout().flush()?;
     until_acknowledged(api.post(&format!("{route}/start"), key, &start))?;
     let launch: Launch = serde_json::from_slice(&until_acknowledged(
         api.get(&format!("{route}/launch"), key),

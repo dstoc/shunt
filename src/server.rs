@@ -72,10 +72,26 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         store: Arc::new(Mutex::new(store)),
         wake: watch::channel(()).0,
     };
+    let timer = app.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            match timer.db(Store::tick).await {
+                Ok(true) => {
+                    timer.wake.send_replace(());
+                }
+                Ok(false) => (),
+                Err(_) => eprintln!("recovery sweep failed; retrying"),
+            }
+        }
+    });
     let routes = Router::new()
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
         .route("/v1/assignments", get(assignments))
+        .route("/v1/runner/holds", get(holds))
+        .route("/v1/runs/{id}/ownership", post(ownership))
         .route("/v1/runs/{id}/start", post(start))
         .route("/v1/runs/{id}/launch", get(launch))
         .route("/v1/runs/{id}/logs", post(log))
@@ -262,4 +278,24 @@ async fn finish(
     let receipt = app.db(move |db| db.finish(id, &key, body)).await?;
     app.wake.send_replace(());
     Ok(Json(receipt))
+}
+
+async fn holds(State(app): State<App>, h: HeaderMap) -> Result<Json<Vec<String>>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.db(move |db| db.holds(&key)).await?))
+}
+
+async fn ownership(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<OwnershipReport>,
+) -> Result<Json<Directive>, ApiError> {
+    let key = bearer(&h)?;
+    let observation = body.observation;
+    let reply = app.db(move |db| db.ownership(id, &key, body)).await?;
+    if !matches!(observation, Ownership::Live) {
+        app.wake.send_replace(());
+    }
+    Ok(Json(reply))
 }

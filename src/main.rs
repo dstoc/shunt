@@ -1,6 +1,7 @@
 mod auth;
 mod client;
 mod executor;
+mod recovery;
 mod server;
 mod store;
 mod supervisor;
