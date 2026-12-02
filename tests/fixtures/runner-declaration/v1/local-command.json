@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "sequence": 1,
+  "total_slots": 1,
+  "groups": [
+    {"id": "local", "slots": 1, "pairs": [{"model": "local-command", "effort": "fixed"}]}
+  ]
+}

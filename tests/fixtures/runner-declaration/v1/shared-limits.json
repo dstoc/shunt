@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "sequence": 1,
+  "total_slots": 6,
+  "groups": [
+    {"id": "a", "slots": 4, "pairs": [
+      {"model": "fixture-a", "effort": "low"}, {"model": "fixture-a", "effort": "high"}
+    ]},
+    {"id": "b", "slots": 4, "pairs": [{"model": "fixture-b", "effort": "low"}]}
+  ]
+}
