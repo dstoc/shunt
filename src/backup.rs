@@ -70,6 +70,14 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         )? == 1,
         "missing recovery clock"
     );
+    ensure!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM routing_policy WHERE singleton=1)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "missing routing policy"
+    );
     Ok(Report {
         schema,
         live_claims: db.query_row(

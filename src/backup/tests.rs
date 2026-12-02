@@ -196,3 +196,37 @@ fn reference_excludes_runtime_tables_and_recovery_work() -> Result<()> {
     assert_eq!((runtime, clock), (0, 0));
     Ok(())
 }
+
+#[test]
+fn missing_routing_policy_rejects_create_verify_and_restore() -> Result<()> {
+    let f = Fixture::new()?;
+    f.backup()?;
+    let image = f.bundle.join(DATABASE);
+    for path in [&f.source, &image] {
+        assert_eq!(
+            Connection::open(path)?.execute("DELETE FROM routing_policy WHERE singleton=1", [])?,
+            1
+        );
+    }
+    let manifest_path = f.bundle.join(MANIFEST);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
+    fs::write(manifest_path, serde_json::to_vec(&manifest)?)?;
+    let new_bundle = f.root.path().join("new-bundle");
+    let results = [
+        backup(&f.source, &new_bundle, &f.reference),
+        verify(&f.bundle, &f.reference),
+        f.restore(),
+    ];
+    assert_eq!(results.each_ref().map(Result::is_ok), [false; 3]);
+    for result in results {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("missing routing policy")
+        );
+    }
+    assert!(!new_bundle.exists() && !f.restored.exists());
+    Ok(())
+}
