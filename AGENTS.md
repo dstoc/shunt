@@ -1,0 +1,17 @@
+# Shunt contributor guidelines
+
+Read [the manifesto](manifesto.md) and [the proposal](docs/proposal.md) before substantial changes. The proposal defines the product boundary and first end-to-end milestone. For retained behavior the proposal leaves unspecified, verify it against the referenced Tines revision; do not copy its interfaces by default.
+
+## Design
+
+- Write Shunt in Rust. Keep workflow and authorization rules independent of transport, and keep harness adapters and execution supervision out of the server.
+- Keep one authoritative implementation of each domain operation. Prefer small, testable changes over speculative abstractions, configuration, and dependencies.
+- Start with the first end-to-end milestone: issue creation, streamed assignment, executor fetch, real execution, and persisted result read back through the CLI. Do not add out-of-scope Tines features.
+- Treat instance isolation, execution consent, run-key scope, version checks, and replay safety as invariants. Never log credentials or use live credentials in tests.
+
+## Engineering and workflow
+
+- Use the `engineering-discipline`, `design-gates`, and `precise-writing` skills when available. Test behavior and failure cases at the appropriate boundary. Keep the default tests deterministic and independent of external services.
+- Pin the toolchain and commit `Cargo.lock`. Run `scripts/all-checks.sh` before opening or updating a PR. Use the real entry points for end-to-end tests as they are implemented.
+- Update affected docs and tests in the same change. Distinguish what is implemented and verified from what the proposal describes. Do not commit build outputs, live data, or secrets.
+- Use a branch and PR rather than pushing directly to `main`. Use Conventional Commits for commit subjects and PR titles.
