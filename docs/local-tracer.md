@@ -7,9 +7,26 @@ Run the blocks in order in one fresh Bash shell from the Shunt repository root. 
 ## Build and prepare the fixture
 
 ```bash
+set -euo pipefail
+# Give each background job its own process group, including its children.
+set -m
+runner_pid=
+server_pid=
+cleanup() {
+    local pid
+    for pid in "$runner_pid" "$server_pid"; do
+        if [[ -n $pid ]]; then
+            /bin/kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+}
+trap cleanup EXIT
+
 cargo build --locked --target-dir target
 bin="$PWD/target/debug/shunt"
 work=$(mktemp -d)
+echo "Fixture directory: $work"
 git init -q -b main "$work/repo"
 echo shunt-fixture > "$work/repo/fixture.txt"
 git -C "$work/repo" add fixture.txt
@@ -66,6 +83,8 @@ Expect `true`. The workflow outcome can be `stalled` even with exit code zero be
 ```bash
 kill "$runner_pid" "$server_pid"
 wait "$runner_pid" "$server_pid" 2>/dev/null || true
+runner_pid=
+server_pid=
 listen=${url#http://}
 : > "$work/address"
 start_server "$listen"
@@ -73,6 +92,7 @@ issue show "$id" > "$work/reopened.json"
 cmp "$work/result.json" "$work/reopened.json"
 kill "$server_pid"
 wait "$server_pid" 2>/dev/null || true
+server_pid=
 ```
 
 A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and database for inspection. If the named-ref source is missing at startup, the server still serves settled history. A new issue shows `repository_unavailable` with a hold reason. Restore the source and restart the server to resolve the branch again.
