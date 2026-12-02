@@ -45,6 +45,8 @@ fn issue(s: &mut Store) -> Uuid {
         CreateIssue {
             request_id: Uuid::new_v4(),
             task: "verify recovery".into(),
+            blocked_by: Default::default(),
+            blocks: Default::default(),
         },
     )
     .unwrap()
@@ -634,5 +636,84 @@ choices := [{"model":"local-command","effort":"high"}]"#;
     assert_eq!(
         (assigned.model.as_str(), assigned.effort.as_str()),
         (FIXED_CHOICE.model, FIXED_CHOICE.effort)
+    );
+}
+
+#[test]
+fn blocker_committed_after_policy_evaluation_rejects_the_stale_claim() {
+    let f = Fixture::new();
+    let mut store = f.open();
+    let dependent = issue(&mut store);
+    let prerequisite = issue(&mut store);
+    store.stream_opened();
+    let work = store.next_work().unwrap().unwrap();
+    let outcome = guest(|| work.evaluate());
+    store
+        .set_blocker(USER, dependent, prerequisite, true)
+        .unwrap();
+    assert!(matches!(
+        store.apply(work, outcome).unwrap(),
+        dispatch::Applied::Stale
+    ));
+    assert!(store.delivery(RUNNER).unwrap().is_none());
+    let assigned = claim(&mut store);
+    let ready = store.show(USER, prerequisite).unwrap();
+    assert_eq!(ready["run"]["id"], assigned.run_id.to_string());
+    assert!(store.show(USER, dependent).unwrap()["run"].is_null());
+}
+
+#[test]
+fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let waiting = issue(&mut s);
+    let dependent = issue(&mut s);
+    let request_id = Uuid::new_v4();
+    let create = || CreateIssue {
+        request_id,
+        task: "prerequisite".into(),
+        blocked_by: Default::default(),
+        blocks: [dependent].into(),
+    };
+    let prerequisite = s.create(USER, create()).unwrap().issue_id;
+    let claim = claim(&mut s);
+    assert_eq!(
+        s.show(USER, waiting).unwrap()["run"]["id"],
+        claim.run_id.to_string()
+    );
+    f.at(300);
+
+    assert_eq!(s.create(USER, create()).unwrap().issue_id, prerequisite);
+    assert_eq!(
+        events(&s, "run_finished"),
+        0,
+        "create replay settled an unrelated deadline"
+    );
+    s.set_blocker(USER, dependent, prerequisite, true).unwrap();
+    assert_eq!(
+        events(&s, "run_finished"),
+        0,
+        "edge replay settled an unrelated deadline"
+    );
+
+    s.db.execute_batch(
+        "CREATE TRIGGER fail_addition BEFORE INSERT ON activity_related
+        BEGIN SELECT RAISE(ABORT,'fixture failure'); END;",
+    )
+    .unwrap();
+    assert!(s.set_blocker(USER, waiting, prerequisite, true).is_err());
+    assert_eq!(
+        events(&s, "run_finished"),
+        0,
+        "failed edit committed recovery"
+    );
+    assert_eq!(s.show(USER, waiting).unwrap()["blockers"], json!([]));
+    s.db.execute_batch("DROP TRIGGER fail_addition").unwrap();
+
+    s.set_blocker(USER, waiting, prerequisite, true).unwrap();
+    assert_eq!(events(&s, "run_finished"), 1);
+    assert_eq!(
+        s.show(USER, waiting).unwrap()["run"]["recovery"],
+        "launch_timeout"
     );
 }

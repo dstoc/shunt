@@ -14,7 +14,7 @@ fn write(url: &str, key: &str, body: Value) -> Response {
         .unwrap()
 }
 
-fn stream(route: &str) -> BufReader<Response> {
+pub(super) fn stream(route: &str) -> BufReader<Response> {
     BufReader::new(read(route, EXTERNAL).error_for_status().unwrap())
 }
 

@@ -1,4 +1,5 @@
 pub(crate) mod activity;
+mod blockers;
 pub(crate) mod dispatch;
 mod transitions;
 
@@ -63,17 +64,8 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
         tx.execute_batch(include_str!("recovery-schema.sql"))?;
     }
     match version {
-        0..=2 => {
-            tx.execute_batch(include_str!("workflow-schema.sql"))?;
-            anyhow::ensure!(
-                tx.prepare("PRAGMA foreign_key_check")?
-                    .query([])?
-                    .next()?
-                    .is_none(),
-                "invalid references after migration"
-            );
-        }
-        3 | 4 => (),
+        0..=2 => tx.execute_batch(include_str!("workflow-schema.sql"))?,
+        3..=5 => (),
         _ => anyhow::bail!("unsupported Shunt schema version"),
     }
     if version <= 3 {
@@ -87,6 +79,16 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
             "INSERT INTO routing_policy VALUES(1,1,?)",
             [dispatch::DEFAULT_SOURCE],
         )?;
+    }
+    if version <= 4 {
+        tx.execute_batch(include_str!("blockers-schema.sql"))?;
+        anyhow::ensure!(
+            tx.prepare("PRAGMA foreign_key_check")?
+                .query([])?
+                .next()?
+                .is_none(),
+            "invalid references after schema migration"
+        );
     }
     Ok(())
 }
@@ -155,41 +157,6 @@ impl Store {
             repository,
             guidance,
         })
-    }
-
-    pub fn create(&mut self, user: &str, request: CreateIssue) -> Result<Created> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
-        if request.task.trim().is_empty() || request.task.len() > 8192 {
-            return Err(Error::Invalid("task must contain 1 to 8192 bytes"));
-        }
-        let tx = self.db.transaction()?;
-        let existing = tx
-            .query_row(
-                "SELECT id, task FROM issues WHERE request_id=?",
-                [request.request_id.to_string()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        if let Some((id, task)) = existing {
-            if task != request.task {
-                return Err(Error::Conflict(
-                    "request ID already used for a different task",
-                ));
-            }
-            return Ok(Created {
-                issue_id: parse_id(&id)?,
-            });
-        }
-        let id = Uuid::new_v4();
-        tx.execute(
-            "INSERT INTO issues(id,request_id,task) VALUES (?,?,?)",
-            params![id.to_string(), request.request_id.to_string(), request.task],
-        )?;
-        event(&tx, "issue_created", "user", &id.to_string(), None)?;
-        tx.commit()?;
-        Ok(Created { issue_id: id })
     }
 
     fn sweep_at(&mut self, now: i64) -> Result<bool> {
@@ -444,6 +411,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
+        let blockers = blockers::direct(&self.db, &issue)?;
         let run = self
             .db
             .query_row(
@@ -454,11 +422,17 @@ impl Store {
             .optional()?;
         let state = WorkflowStateId::from(state);
         let done = state == WorkflowStateId::DONE;
+        let retryable = run.as_ref().is_some_and(|attempt| {
+            matches!(
+                attempt.recovery.as_deref(),
+                Some("launch_timeout" | "blocked_before_start")
+            )
+        });
         let repository_hold = self
             .repository
             .as_ref()
             .err()
-            .filter(|_| run.is_none() && !done)
+            .filter(|_| !done && (run.is_none() || retryable))
             .cloned();
         let held_run = self.db.query_row(
             "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
@@ -469,7 +443,7 @@ impl Store {
             |r| r.get::<_, Option<i64>>(0),
         )?;
         let mut hold = if run.as_ref().map_or(!done, |attempt| {
-            attempt.stop_pending || (!done && attempt.recovery.as_deref() == Some("launch_timeout"))
+            attempt.stop_pending || (!done && retryable)
         }) {
             held_run
                 .map(|id| format!("awaiting verified local stop for run {id}"))
@@ -513,7 +487,16 @@ impl Store {
                 .map(|s| serde_json::from_str::<Receipt>(&s))
                 .transpose()?;
             let (phase, issue_status) = if result.is_some() || run.recovery.is_some() {
-                ("settled", "idle")
+                let status = if !done && run.recovery.as_deref() == Some("blocked_before_start") {
+                    if repository_hold.is_some() {
+                        "repository_unavailable"
+                    } else {
+                        "waiting"
+                    }
+                } else {
+                    "idle"
+                };
+                ("settled", status)
             } else if run.execution.is_some() {
                 ("running", "running")
             } else {
@@ -543,7 +526,14 @@ impl Store {
                 hold = Some("no eligible runner capacity".into());
             }
         }
+        if status != "running" && blockers.iter().any(|b| !b.complete) {
+            status = "blocked";
+            if hold.is_none() {
+                hold = Some("open direct prerequisite".into());
+            }
+        }
         Ok(json!({
+            "blockers": blockers,
             "issue_id": id,
             "number": number,
             "task": task,

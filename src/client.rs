@@ -47,17 +47,18 @@ impl Api {
         })
     }
 
-    pub fn get(&self, path: &str, key: &str) -> RequestBuilder {
+    pub fn request(&self, method: reqwest::Method, path: &str, key: &str) -> RequestBuilder {
         self.client
-            .get(format!("{}{path}", self.endpoint))
+            .request(method, format!("{}{path}", self.endpoint))
             .bearer_auth(key)
     }
 
+    pub fn get(&self, path: &str, key: &str) -> RequestBuilder {
+        self.request(reqwest::Method::GET, path, key)
+    }
+
     pub fn post(&self, path: &str, key: &str, body: &impl Serialize) -> RequestBuilder {
-        self.client
-            .post(format!("{}{path}", self.endpoint))
-            .bearer_auth(key)
-            .json(body)
+        self.request(reqwest::Method::POST, path, key).json(body)
     }
 }
 
