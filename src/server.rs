@@ -17,6 +17,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 use shunt::protocol::*;
+use shunt::routing::ModelEffort;
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -182,11 +183,14 @@ async fn assignments(
     let key = bearer(&h)?;
     let authentication = key.clone();
     app.db(move |db| db.runner(&authentication)).await?;
-    if (cap.model.as_str(), cap.effort.as_str(), cap.slots) != (MODEL, EFFORT, 1) {
+    if (cap.model.as_str(), cap.effort.as_str(), cap.slots)
+        != (FIXED_CHOICE.model, FIXED_CHOICE.effort, 1)
+    {
         return Err(ApiError::Domain(Error::Invalid(
             "unsupported tracer capability or capacity",
         )));
     }
+    let capacity = Arc::new(cap);
     let mut wake = app.wake.subscribe();
     let stream = async_stream::stream! {
         yield Ok(Event::default().comment("connected"));
@@ -194,7 +198,10 @@ async fn assignments(
         loop {
             // Subscribe before reading so a concurrent commit cannot be lost.
             let key = key.clone();
-            match app.db(move |db| db.assignment(&key)).await {
+            let cap = Arc::clone(&capacity);
+            match app.db(move |db| db.assignment(&key, ModelEffort {
+                model: &cap.model, effort: &cap.effort,
+            })).await {
                 Ok(Some(a)) if last != Some(a.run_id) => {
                     last = Some(a.run_id);
                     yield Event::default().json_data(a).map_err(std::io::Error::other);

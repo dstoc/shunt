@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-pub const MODEL: &str = "local-command";
-pub const EFFORT: &str = "fixed";
+pub const FIXED_CHOICE: crate::routing::ModelEffort<'static> = crate::routing::ModelEffort {
+    model: "local-command",
+    effort: "fixed",
+};
 pub const STATE: &str = "implement";
 pub const LOG_LIMIT: usize = 64 * 1024;
 pub const USAGE_LIMIT: usize = 16 * 1024;
