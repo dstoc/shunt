@@ -4,6 +4,8 @@ Create an issue, execute a command in a fresh Git checkout, and read its result 
 
 Run the blocks in order in one fresh Bash shell from the Shunt repository root. Run the daemon on Linux with procfs mounted at `/proc` and kernel support for `pidfd_open`, `pidfd_send_signal`, and `waitid(P_PIDFD)`. Start it under a separate init process and with no inherited children. The daemon refuses to run as PID 1. You also need the pinned Rust toolchain, Git, OpenSSL and jq. The fixture uses a temporary directory and an automatically assigned port.
 
+To install the release binary and operate it outside the checkout, see [Run an installed server](installed-server.md).
+
 ## Build and prepare the fixture
 
 ```bash
