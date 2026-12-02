@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -37,18 +37,13 @@ fn maintenance(action: &str, paths: &[&Path]) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-#[test]
-fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let database = root.path().join("original.sqlite");
-    let bundle = root.path().join("bundle");
-    let destination = root.path().join("restored");
+fn start_server(database: &Path, repository: &Path) -> Result<(Server, String)> {
     let mut server = Server(
         cli()
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-            .arg(&database)
+            .arg(database)
             .arg("--repository")
-            .arg(root.path())
+            .arg(repository)
             .args(["--revision", "HEAD"])
             .env("SHUNT_SERVER_SEED", "ab".repeat(32))
             .env("SHUNT_USER_KEY", "synthetic-test-user")
@@ -68,6 +63,16 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
         ready.starts_with("http://127.0.0.1:"),
         "fixture server did not announce its address"
     );
+    Ok((server, ready.trim().to_owned()))
+}
+
+#[test]
+fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("original.sqlite");
+    let bundle = root.path().join("bundle");
+    let destination = root.path().join("restored");
+    let (server, _) = start_server(&database, root.path())?;
     drop(server);
     let source = Connection::open(&database)?;
     source.execute(
@@ -105,5 +110,61 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
     );
     assert_eq!(before, std::fs::read(&database)?);
     assert!(maintenance("restore", &[&bundle, &destination]).is_err());
+    Ok(())
+}
+
+#[test]
+fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("live.sqlite");
+    let bundle = root.path().join("bundle");
+    let destination = root.path().join("restored");
+    let (mut server, url) = start_server(&database, root.path())?;
+    let task = "preserve issue through offline backup";
+    let output = cli()
+        .args(["--server", &url, "issue", "create", "--task", task])
+        .env("SHUNT_USER_KEY", "synthetic-test-user")
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "issue create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let issue: shunt::protocol::Created = serde_json::from_slice(&output.stdout)?;
+    kill_process(Pid::from_child(&server.0), Signal::TERM)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = server.0.try_wait()? {
+            break status;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "server did not exit after SIGTERM"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let report = maintenance("create", &[&database, &bundle])?;
+    ensure!(status.success(), "server exited with {status}");
+    assert_eq!(report["live_claims"], 0);
+    assert_eq!(report["stop_holds"], 0);
+    assert_eq!(maintenance("verify", &[&bundle])?, report);
+    assert_eq!(maintenance("restore", &[&bundle, &destination])?, report);
+    let restored = Connection::open_with_flags(
+        destination.join("shunt.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let preserved: String = restored.query_row(
+        "SELECT task FROM issues WHERE id=?",
+        [issue.issue_id.to_string()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(preserved, task);
+    let events: u64 = restored.query_row(
+        "SELECT count(*) FROM activity WHERE issue_id=? AND kind='issue_created'",
+        [issue.issue_id.to_string()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(events, 1);
     Ok(())
 }
