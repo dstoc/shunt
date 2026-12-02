@@ -1,0 +1,174 @@
+use super::*;
+use shunt::activity::IssueQuery;
+
+/// Limit work under the store lock even when a page contains only filtered activity.
+const PAGE_ROWS: i64 = 64;
+
+pub struct Subscription {
+    query: IssueQuery,
+    pub high_water: i64,
+    pub issue: Option<WorkflowView>,
+}
+
+pub struct Page {
+    pub through: i64,
+    pub events: Vec<IssueActivity>,
+}
+
+fn high_water(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT coalesce(max(sequence),0) FROM activity", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+impl Store {
+    pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
+        if !self.keys.external(key) {
+            return Err(Error::Unauthorized);
+        }
+        let tx = self.db.transaction()?;
+        let view = transitions::workflow(&tx, &query.issue_id.to_string())?;
+        let high_water = high_water(&tx)?;
+        let issue = query
+            .matches_snapshot(view.issue_id, &view.entry.state)
+            .then_some(view);
+        tx.commit()?;
+        Ok(Subscription {
+            query,
+            high_water,
+            issue,
+        })
+    }
+
+    pub fn activity_page(
+        &self,
+        subscription: &Subscription,
+        after: i64,
+        ceiling: Option<i64>,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<Page> {
+        let query = &subscription.query;
+        let upper = match ceiling {
+            Some(sequence) => sequence,
+            None => high_water(&self.db)?,
+        };
+        if upper == after {
+            return Ok(Page {
+                through: after,
+                events: Vec::new(),
+            });
+        }
+        // Read a bounded primary-key range before applying issue, time or kind filters.
+        // Sequence gaps are valid. A filtered or empty range can still be acknowledged.
+        let through = self
+            .db
+            .query_row(
+                "SELECT sequence FROM activity WHERE sequence>? AND sequence<=?
+             ORDER BY sequence LIMIT 1 OFFSET ?",
+                params![after, upper, PAGE_ROWS - 1],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(upper);
+        let mut stmt = self.db.prepare(
+            "SELECT sequence,timestamp,kind,issue_id,actor,run_id,workflow_state,issue_version,
+                    action,from_state,from_entry_version,workflow_revision
+             FROM activity WHERE sequence>?1 AND sequence<=?2 AND issue_id=?3
+             AND (?4 IS NULL OR timestamp>=?4) AND (?5 IS NULL OR timestamp<?5)
+             ORDER BY sequence",
+        )?;
+        let mut rows = stmt.query(params![
+            after,
+            through,
+            query.issue_id.to_string(),
+            since,
+            until
+        ])?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            let issue_id = parse_id(&row.get::<_, String>(3)?)?;
+            let kind: String = row.get(2)?;
+            let state = WorkflowStateId::from(row.get::<_, String>(6)?);
+            let from_state = row.get::<_, Option<String>>(9)?.map(WorkflowStateId::from);
+            let membership = query
+                .project(issue_id, &kind, from_state.as_ref(), &state)
+                .map_err(|_| Error::InvalidActivity)?;
+            if let Some(membership) = membership {
+                events.push(IssueActivity {
+                    sequence: row.get(0)?,
+                    timestamp: row.get(1)?,
+                    kind,
+                    membership,
+                    issue_id,
+                    actor: row.get(4)?,
+                    run_id: row
+                        .get::<_, Option<String>>(5)?
+                        .as_deref()
+                        .map(parse_id)
+                        .transpose()?,
+                    workflow_state: state,
+                    issue_version: row.get(7)?,
+                    action: row.get(8)?,
+                    from_state,
+                    from_entry_version: row.get(10)?,
+                    workflow_revision: row.get(11)?,
+                });
+            }
+        }
+        Ok(Page { through, events })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shunt::activity::Membership;
+
+    #[test]
+    fn first_scan_sees_a_commit_between_snapshot_and_tail() -> anyhow::Result<()> {
+        let actor = "ext_fixture";
+        let mut store = Store::open(
+            Path::new(":memory:"),
+            Keys::new(&"ab".repeat(32), "user", "runner", Some(actor))?,
+            Err("no repository needed".into()),
+            String::new(),
+        )?;
+        let issue_id = store
+            .create(
+                "user",
+                CreateIssue {
+                    request_id: Uuid::new_v4(),
+                    task: "fixture".into(),
+                },
+            )?
+            .issue_id;
+        let sub = store.open_activity(
+            actor,
+            IssueQuery {
+                issue_id,
+                state: Some(WorkflowStateId::IMPLEMENT),
+                kind: None,
+            },
+        )?;
+        let snapshot = sub.issue.as_ref().unwrap();
+        assert_eq!(snapshot.entry.state, WorkflowStateId::IMPLEMENT);
+        let done = store.external_complete(
+            issue_id,
+            actor,
+            Complete {
+                base_version: snapshot.version,
+            },
+        )?;
+        let page = store.activity_page(&sub, sub.high_water, None, None, None)?;
+        assert_eq!(page.events.len(), 1);
+        let exit = &page.events[0];
+        assert!(exit.sequence > sub.high_water);
+        assert_eq!(exit.sequence, page.through);
+        assert_eq!(exit.membership, Membership::Exited);
+        assert_eq!(exit.issue_version, Some(done.version));
+        Ok(())
+    }
+}

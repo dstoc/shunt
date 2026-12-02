@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 pub(crate) mod dispatch;
 mod transitions;
 
@@ -22,6 +23,8 @@ pub enum Error {
     Conflict(&'static str),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("invalid stored activity")]
+    InvalidActivity,
     #[error("database operation failed")]
     Database(#[from] rusqlite::Error),
     #[error("invalid stored record")]

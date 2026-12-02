@@ -1,0 +1,32 @@
+# Follow one issue's activity
+
+An external actor can subscribe to activity for an issue it can inspect through the workflow API. Supply one issue ID in `GET /v1/issues/{id}/activity`. This restriction belongs to the endpoint. The tracer's external key can still inspect the workflow of any issue in the instance whose ID the caller supplies. Use the same external credential as for `shunt workflow inspect`. [Local tracer setup](local-tracer.md)
+
+With the server running, use the variables from the local tracer guide. Stop curl with Ctrl-C.
+
+```bash
+printf 'Authorization: Bearer %s\n' "$external_key" |
+    curl --no-buffer --fail --header @- \
+    "$url/v1/issues/$id/activity?snapshot=true&state=implement"
+```
+
+Each SSE data frame contains a JSON object with a `type` field.
+
+| Type | Meaning |
+| --- | --- |
+| `snapshot` | Current workflow inspection and the instance log's high-water sequence, read in one transaction. `issue` is null when the issue exists and its state does not match. |
+| `opened` | Opening high-water sequence when the caller omits the snapshot. |
+| `replay` | An earlier matching event, through the opening high water inclusive. Treat replay as history even if a current snapshot arrived first. |
+| `tail` | A matching event committed after the opening high water. |
+| `checkpoint` | All matching events through this sequence have been sent for this page. The checkpoint carries the page's phase. A page can have zero matches. |
+
+## Select and resume
+
+- With no history bounds, start at the opening high water. Add `snapshot=true` to receive the current projection before following changes. Once you have processed that opening frame, save its high water as the initial checkpoint. When you request history, keep your earlier cursor until replay checkpoints arrive.
+- Use `after=N` to replay sequence numbers greater than N, up to the opening high water. Zero starts at the beginning. Supply `since` (inclusive) or `until` (exclusive) to select historical Unix timestamps in seconds. Time bounds alone start the sequence scan at zero. Delivery follows sequence order, including when timestamps tie or move backward.
+- Filter by an exact workflow `state` or event `kind`, or by both. State queries report `entered`, `updated`, and `exited`. A kind filter narrows updates and preserves the state query's entry and exit. A kind-only query returns exactly that kind. Its requested snapshot still shows the current issue.
+- Save `through` **after processing the entire page**. Reconnect with that value in `after` and the same issue and filters. A disconnect before the checkpoint can redeliver events. Deduplicate by instance and event sequence. An issue version can appear on several events. Use the version from a fresh workflow inspection for `complete`.
+- For a time-filtered replay, also save the original opening high water. On reconnect, pass that value as `history_through` with the original time bounds. This keeps their upper sequence boundary fixed while the instance accumulates newer activity. After that boundary, the time filter expires. A new connection labels any catch-up through its own opening high water as replay. If the first page was interrupted, reuse the original `after`, or zero for a timestamp-only request.
+- The tracer retains the full activity log. Negative sequence bounds and empty or reversed time ranges return HTTP 422. A sequence ahead of this instance's log returns HTTP 409. Check the instance and request a fresh snapshot if resynchronization is appropriate. An unknown issue returns HTTP 404 with an authorized credential. Supply the resume position explicitly in the query string.
+
+The stream reports issue-scoped change metadata, including sequence, timestamp, kind, actor record ID, workflow state and issue version when recorded. Transition metadata includes both states and the action. Earlier migrated events can have a null issue version. The global sequence and checkpoints can reveal gaps from other activity. The stream omits unrelated issue IDs, task descriptions, log text, launch material, receipts and bearer credentials.

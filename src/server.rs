@@ -1,3 +1,5 @@
+mod activity;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -100,6 +102,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
+        .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/complete", post(external_complete))
         .route("/v1/runs/{id}/workflow", get(run_workflow))
@@ -218,7 +221,9 @@ impl IntoResponse for ApiError {
                     Error::Missing => StatusCode::NOT_FOUND,
                     Error::Conflict(_) => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
-                    Error::Database(_) | Error::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    Error::Database(_) | Error::Json(_) | Error::InvalidActivity => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
                 };
                 (code, e.to_string())
             }
