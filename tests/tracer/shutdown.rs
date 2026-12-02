@@ -70,6 +70,15 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     // HTTP chunked EOF distinguishes a closed SSE response from a killed process.
     std::io::copy(&mut runner, &mut std::io::sink()).unwrap();
     std::io::copy(&mut activity, &mut std::io::sink()).unwrap();
+    // Both streams observed shutdown. New probes must no longer report ready
+    // while the admitted request below keeps the server alive.
+    if let Ok(response) = http()
+        .get(format!("{url}/readyz"))
+        .timeout(Duration::from_secs(1))
+        .send()
+    {
+        assert_eq!(response.status(), 503);
+    }
     // This request was already admitted. Finish it after both streams have closed.
     pending.get_mut().write_all(body.as_bytes()).unwrap();
     let mut reply = String::new();

@@ -6,6 +6,8 @@ mod blockers;
 mod declarations;
 #[path = "tracer/duplicates.rs"]
 mod duplicates;
+#[path = "tracer/health.rs"]
+mod health;
 #[path = "tracer/policy.rs"]
 mod policy;
 #[path = "tracer/proxy.rs"]

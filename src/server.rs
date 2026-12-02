@@ -1,4 +1,5 @@
 mod activity;
+mod health;
 
 use std::future::IntoFuture;
 use std::io::Write;
@@ -93,6 +94,8 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         delivery: watch::channel(Delivery::Ready).0,
     };
     let routes = Router::new()
+        .route("/healthz", get(health::live))
+        .route("/readyz", get(health::ready))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))

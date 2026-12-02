@@ -125,6 +125,14 @@ An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /
 
 If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its own run key committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
 
+## Check the server
+
+Send an unauthenticated `GET /healthz` on the loopback listener to check that the HTTP process responds. Send `GET /readyz` to check that the server can immediately read its required policy row through the application's SQLite connection. Both probes return an empty body and disable caching.
+
+The listener opens after database startup. A ready response is HTTP 200. A busy store or failed read returns 503. Retry a transient 503 before declaring the service unavailable. During shutdown a readiness check can receive 503 or a closed connection. Use a short client timeout for each probe.
+
+Readiness covers the local API. A server can still accept issues and show history while a repository is unavailable or all runner slots are occupied. Inspect the issue's hold reason for dispatch status. A successful probe certifies a read at that instant. Each write still needs its own successful commit.
+
 ## Recover a local attempt
 
 An assignment must start within five minutes of its committed claim. On expiry the server closes that attempt with `run.recovery` set to `launch_timeout`. It holds the runner for five minutes before assigning a fresh attempt. `previous_attempts` preserves the earlier ID and frozen launch inputs.
