@@ -6,7 +6,7 @@ Shunt is a self-hosted work orchestrator written in Rust. An issue carries the w
 
 Consider an engineer breaking an issue into three prerequisites. The prerequisites can enter the same Implement state with different labels and use different models. Their parent can wait for them. A supervisor can inspect the proposed work before any child consumes runner capacity. Later, a GitHub integration can advance a child when CI passes. The engineer should be able to reconstruct all of this from the CLI after the original run and its workspace are gone.
 
-Tines already has the essential vocabulary for this job: projects, issues, dependencies, workflows, context, and evidence. Shunt retains their behavior within the scope below. The main changes are instance isolation, programmable routing, the runner/executor contract, external actors, and a versioned API that other tools can follow reliably. Where this proposal leaves retained behavior unspecified, follow Tines. Its HTTP routes, CLI syntax, and deployed binaries are independent of that behavioral baseline. [Tines source baseline](https://github.com/tbuckley/tines/tree/264c86dcd2577924be4fa5e50ca231be18f036c4)
+Shunt is a greenfield project. This proposal defines its capabilities and invariants. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. [Lessons from Tines](tines-lessons.md)
 
 ### The Shunt manifesto
 
@@ -63,7 +63,7 @@ Every run operates on an assigned issue. Its temporary key can read the launch m
 
 ## Issues and workflows
 
-Retain projects with defaults and archive/unarchive, project-local issue references, search, labels, descriptions, comment corrections, and declarative workflow import/export. A project can have several workflows. States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. Use the Tines workflow definition as the starting point for the JSON format. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
+Support projects with defaults and archive/unarchive, project-local issue references, search, labels, descriptions, comment corrections, and declarative workflow import/export. A project can have several workflows. States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. Express the workflow definition in JSON. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
 
 ### Workflow state and effective status
 
@@ -73,7 +73,7 @@ A quarantined issue always displays `quarantined`. Outside quarantine, an issue 
 
 ### Dependencies, supervisor review, and handoff
 
-Support blocking and duplicate relations, including cross-project links inside an instance where authorized. Create an issue and its initial links atomically. Follow Tines’s direct-blocker and canonical duplicate semantics. Resolve duplicate chains when computing effective completion, validate new links against cycles and self-dependencies, and expose which prerequisite holds work. An issue’s other fields do not inherit the state or version of every issue reachable from it.
+Support blocking and duplicate relations, including cross-project links inside an instance where authorized. Create an issue and its initial links atomically. Evaluate each direct blocker using the effective completion of its canonical issue. Follow duplicate chains to find that issue. Validate new links against cycles and self-dependencies, and expose which prerequisite holds work. An issue’s other fields do not inherit the state or version of every issue reachable from it.
 
 Every issue created with a run key begins in quarantine across all instances and workflows. Remember the requested destination state, falling back to the workflow’s initial state. A supervisor approves the issue for entry into that state. A proposed child can block a parent as soon as the relation is added. Rejection clears its blocking effect immediately. If it was the last effective blocker, advance the parent’s version and notify subscribers watching the parent. A parent in quarantine continues to show quarantine regardless of its own dependencies.
 
@@ -101,7 +101,7 @@ Each instance has one replaceable policy for choosing acceptable model and effor
 
 Queue evaluation when an issue becomes ready, and again when a policy-visible input changes for an affected ready issue. Replacing the policy queues all ready issues in that instance, including those waiting for a runner. Changes may coalesce while the issue is `ready-awaiting-routing`. An evaluator can tag its work with input and policy revisions, discarding a stale result before assignment. Evaluation and reevaluation generate no activity events.
 
-Entering Assigned commits a specific runner, model, and effort and generates a run event. That assignment is frozen through launch. Retry keeps the prior model and effort when the routing decision is unchanged. Reevaluate relevant changes before assigning a new attempt. Rego is a candidate for the policy language, as in Gantry. The observable contract above is independent of the evaluator chosen. [Gantry](https://github.com/dstoc/gantry) · [Tines routing baseline](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/routing.ts)
+Entering Assigned commits a specific runner, model, and effort and generates a run event. That assignment is frozen through launch. Retry keeps the prior model and effort when the routing decision is unchanged. Reevaluate relevant changes before assigning a new attempt. Rego is a candidate for the policy language, as in Gantry. The observable contract above is independent of the evaluator chosen. [Gantry](https://github.com/dstoc/gantry) · [Tines routing example](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/routing.ts)
 
 ```mermaid
 flowchart TD
@@ -137,15 +137,15 @@ Start every run with a fresh checkout, including retries and rework on the same 
 
 ### Recovery and outcomes
 
-Use Tines’s recovery and retry behavior with streamed delivery. Persist claim ownership before sending. Deduplicate redelivery by run ID, sequence log chunks per run, and settle each attempt once. A retried finish returns its recorded result. The system can fence late mutations and duplicate accounting even when an external tool has already performed a side effect.
+Persist claim ownership before streaming the assignment. Deduplicate redelivery by run ID, sequence log chunks per run, and settle each attempt once. A retried finish returns its recorded result. The system can fence late mutations and duplicate accounting even when an external tool has already performed a side effect.
 
 | Situation | Shunt behavior |
 | --- | --- |
 | Assignment unacknowledged for five minutes | Fail the launch, make the issue eligible for normal retry, and apply runner backoff. A reconnecting runner reconciles before executing stale work. |
 | Delivered or running attempt loses contact | Apply the five-minute offline grace period. Settle an abandoned attempt and revoke its key. A started attempt interrupted by runner loss incurs no issue strike. |
 | Runner restarts | Reconcile owned run IDs automatically. Return settled IDs so the daemon can terminate surviving workers. Track local stop acknowledgement separately from server settlement. |
-| Valid progress or ordinary stall | Apply Tines’s attempt accounting. Progress clears the consecutive-strike count. A stall consumes a strike and can park the issue for attention at the configured limit. Parking and supervisor quarantine have distinct causes. |
-| Explicit cancellation or rate limit | Preserve Tines cancellation and acknowledgement semantics. Respect reported runner backoff before allocating further work. Resuming a parked issue restores ordinary eligibility checks. |
+| Valid progress or ordinary stall | Progress clears the consecutive-strike count. A stall consumes a strike and can park the issue for attention at the configured limit. Parking and supervisor quarantine have distinct causes. |
+| Explicit cancellation or rate limit | Cancel a never-started assignment without an issue strike. For admitted work, record the stop request and match the runner’s acknowledgement to that run and request. A repeated acknowledgement has no additional effect. Respect reported runner backoff before allocating further work. Resuming a parked issue restores ordinary eligibility checks. |
 
 Preserve the reported process result even when the issue has already advanced. A quiet but connected executor can still be running. Use liveness and ownership to distinguish interrupted work from ordinary failure. An operator can inspect assigned runner, model, effort, claim, logs, outcome, and retry state from the CLI. [Tines settlement and offline sweep](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/supervisor/engine.ts#L1436) · [Runner reconciliation](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/runner-protocol.ts#L698)
 
@@ -178,7 +178,7 @@ Clients can start at a sequence or timestamp, request a snapshot, or follow even
 
 ### Guidance and journals
 
-Retain scoped prompt items, skills, repositories, and environment entries. Within an instance, match every supplied dimension of a context entry against the project, workflow state, label, or issue. Preserve Tines ordering and specificity, including stable ties between labels. Matching prompt items concatenate even if their names coincide. For a named skill, repository, or environment variable, the more specific matching entry replaces the whole value. Validate repository destinations and skill paths before execution.
+Support scoped prompt items, skills, repositories, and environment entries. Within an instance, match every supplied dimension of a context entry against the project, workflow state, label, or issue. Apply instance-wide entries first. Order matching combinations by the presence of each dimension, comparing issue, label, state, then project, with an absent dimension first. Within a layer, order by case-insensitive label name, then position, creation time, and ID. Matching prompt items concatenate even if their names coincide. For a named skill, repository, or environment variable, the more specific matching entry replaces the whole value. Validate repository destinations and skill paths before execution.
 
 At assignment, capture the resolved launch inputs, workflow revision, state entry, and policy decision. Fetch those inputs through the run API, so edits made while an executor is starting cannot silently change its instructions. Keep launch instructions bounded and make older discussion, complete skills, and evidence retrievable with the run key. Tell the executor what was omitted. If required instructions alone exceed the supported bound, expose the problem and hold launch. Keep secret values out of ordinary context reads, activity, and diagnostics.
 
@@ -186,7 +186,7 @@ Project/state journals carry working knowledge across runs. Append atomically ev
 
 ### Versioned artifacts
 
-Support named text, links, pull request references, individual files, and folder snapshots. Each submitted version has an immutable identity. File versions reference content hashes and folder versions reference a complete manifest. Preserve Tines evidence requirements on transitions and the ability to reaffirm an existing version for the current state entry. A previous visit to Review must not silently satisfy a new review requirement. Record which versions were accepted. Freshness concerns when evidence was submitted to the workflow; the CI integration is responsible for checking the current commit.
+Support named text, links, pull request references, individual files, and folder snapshots. Each submitted version has an immutable identity. File versions reference content hashes and folder versions reference a complete manifest. Enforce the transition’s evidence requirements and allow a caller to reaffirm an existing version for the current state entry. A previous visit to Review must not silently satisfy a new review requirement. Record which versions were accepted. Freshness concerns when evidence was submitted to the workflow; the CI integration is responsible for checking the current commit.
 
 Bound uploads, reject paths that escape the artifact directory, and validate manifests before publication. Commit the version and issue update only after all referenced content is durable. A failed folder upload leaves the previous version usable. An acceptance record can still resolve its pinned version after the logical artifact is replaced. Export HTML as artifact data. The serving path must not turn uploaded content into a hosted site.
 
@@ -270,7 +270,7 @@ Run one server against a local data volume with an exclusive application lock. U
 
 Provide an offline backup operation that captures the registry, instance databases, and all referenced immutable blobs consistently. Write a manifest of versions and hashes and back up secret material separately. Restore in isolation with scheduling and dispatch paused. Verify references, runner reservations, instance access, cursors, and artifact bytes before re-enabling work. Old live credentials and claims require reconciliation on restore.
 
-Import only the selected projects and their dependency/context closure. Preserve project-local references, workflow definitions and state, labels, links, comments, journals, artifact versions and hashes, schedules, run history, and available raw usage. Record source identifiers and gaps. Imported runs are historical. Re-provision secrets and keys, assign instance ownership, and translate routing and project-scoped tasks into instance policy and external actors. Report unsupported features and unresolved dependencies before activation.
+For operators who choose to migrate existing project data, import only the selected projects and their dependency/context closure. Preserve project-local references, workflow definitions and state, labels, links, comments, journals, artifact versions and hashes, schedules, run history, and available raw usage. Record source identifiers and gaps. Imported runs are historical. Re-provision secrets and keys, assign instance ownership, and translate routing and project-scoped tasks into instance policy and external actors. Report unsupported features and unresolved dependencies before activation.
 
 Trial the import with automation paused. At cutover, stop source scheduling and dispatch, drain or stop live work, freeze source writes, import the final consistent dataset, and compare counts, graph references, state, effective context, evidence hashes, and usage. Validate credentials and reconnect runners before enabling the new instance. Rollback must account for any external work already performed and leave only one active scheduler for a given project.
 
@@ -278,4 +278,4 @@ Trial the import with automation paused. At cutover, stop source scheduling and 
 
 Rego is the leading policy-language candidate. Confirm embeddability, deterministic evaluation over a supplied input, and bounded evaluation cost in Rust. A shallow-clone setting in repository context, blind writes for append operations beyond comments, exact stream framing, and activity retention duration remain open. These choices do not change the first round trip or the rules for approval, consent, versioning, and assignment.
 
-The behavior baseline is the reviewed Tines revision and Rust runner. The split-executor PR supplies an architectural example; Shunt’s smaller assignment and executor-side fetch are its own contract. [Tines](https://github.com/tbuckley/tines/tree/264c86dcd2577924be4fa5e50ca231be18f036c4) · [tines-runner-rs](https://github.com/dstoc/tines-runner-rs/tree/5e94dbc870378c1de3d73659789b1d7130f483f0)
+The reviewed Tines revisions are optional references for engineering lessons. The split-executor PR illustrates process separation. Shunt defines its own assignment and executor-side fetch. [Tines](https://github.com/tbuckley/tines/tree/264c86dcd2577924be4fa5e50ca231be18f036c4) · [tines-runner-rs](https://github.com/dstoc/tines-runner-rs/tree/5e94dbc870378c1de3d73659789b1d7130f483f0)
