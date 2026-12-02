@@ -135,7 +135,21 @@ On server restart, an admitted owner gets one persisted five-minute window to re
 
 Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
 
-Shunt upgrades tracer database versions 1 through 6 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+Shunt upgrades tracer database versions 1 through 7 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Schema version 8 records the capacity group charged to each run. Earlier runs keep their frozen launch and use the original `local` group. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+
+## Declare the runner’s slot
+
+The daemon opens its assignment stream with an authenticated `POST /v1/assignments`. Its declaration uses this JSON shape.
+
+```json
+{"version":1,"sequence":1,"total_slots":1,"groups":[{"id":"local","slots":1,"pairs":[{"model":"local-command","effort":"fixed"}]}]}
+```
+
+The server accepts one runner with at most one total slot. The daemon advertises the pair its local executor supports. The response header `Shunt-Runner-Generation` identifies the connection. A new connection supersedes the old one. Each assignment still contains only the run ID, run key, model, and effort.
+
+Use the runner key and `PUT /v1/runner/declarations/{generation}` to replace the full declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A successful replacement returns 204. After an ambiguous response, send the current full declaration with a higher sequence. A stale generation returns 409. Closing the active stream takes the runner offline. A charged group must retain its ID, even when all its pairs are withdrawn.
+
+Before first start, a missing pair, an offline runner, or a zero ceiling holds the original reservation until the declaration permits it or the assignment deadline expires. A held start returns 503. The stream repeats the original four fields every two seconds while the reservation is eligible and awaiting first start. If the daemon cannot spawn an executor, it can retry on the next offer. Once it spawns a child, the daemon suppresses further offers for that run, including after an ambiguous handoff. An exact retry after admission succeeds through declaration changes. Stop evidence still belongs to the admitted execution.
 
 ## Instance routing policy
 
@@ -172,7 +186,7 @@ Dispatch evaluates the oldest ready issue whose inputs have changed. The input o
 | Field | Value |
 | --- | --- |
 | `issue` | `id`, `number`, `task`, `version`, `workflow_state`, `state_entry_version`, and `workflow_revision` from this issue |
-| `runners` | An empty array while the runner is offline. A connected runner contributes one object with `id`, `capabilities` (model and effort pairs), `total_slots`, and `free_slots`. A reservation, backoff, or outstanding stop sets free slots to zero. |
+| `runners` | An empty array while the runner is offline. A connected runner contributes one object with `id`, `capabilities` (declared pairs), `available_capabilities` (pairs with free total and group capacity), `total_slots`, and `free_slots`. A reservation, backoff, or outstanding stop sets free slots to zero. |
 
 Inspect the issue with `shunt issue show`. An empty, malformed, or failed evaluation produces `routing_error`. A valid set of choices with no eligible capacity produces `waiting`. The hold reason describes the observed condition. Issues can also be waiting for their first evaluation. Ready issues are reconsidered on policy, issue or runner changes. Evaluation produces no activity. SQLite keeps the current policy source and revision. The server rebuilds routing holds from current inputs after restart.
 

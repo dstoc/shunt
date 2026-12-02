@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -15,6 +16,7 @@ use shunt::protocol::*;
 
 use crate::executor::CommandConfig;
 
+#[derive(Clone)]
 pub struct Api {
     client: Client,
     endpoint: String,
@@ -113,28 +115,70 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     crate::supervisor::enable()?;
     let key = crate::secret("SHUNT_RUNNER_KEY")?;
     let api = Api::new(endpoint)?;
-    loop {
+    crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
+    let holds = until_acknowledged(api.get("/v1/runner/holds", &key))?;
+    for id in serde_json::from_slice::<Vec<Uuid>>(&holds)? {
+        eprintln!("runner capacity held for {id}: local stop evidence unavailable");
+    }
+
+    // Keep the declaration connected even when an executor is retrying its
+    // first start across an outage. Only this thread supervises children.
+    let (send, assignments) = sync_channel(1);
+    let stream_api = api.clone();
+    let stream_key = key.clone();
+    let offered = Arc::new(Mutex::new(None));
+    let last = offered.clone();
+    let listener = std::thread::spawn(move || {
+        listen(stream_api, stream_key, |a| {
+            // Repeated frames must not fill the handoff queue while the only
+            // executor waits for this same connection to return.
+            let id = a.run_id;
+            if last.lock().unwrap().replace(id) != Some(id) {
+                send.send(a)
+                    .map_err(|_| anyhow::anyhow!("runner handoff stopped"))?;
+            }
+            Ok(())
+        })
+    });
+    for assignment in assignments {
         crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
-        // A restarted daemon has no child handle for another incarnation's
-        // run. Display the reservation and leave its stop proof outstanding.
-        let holds = until_acknowledged(api.get("/v1/runner/holds", &key))?;
-        for id in serde_json::from_slice::<Vec<Uuid>>(&holds)? {
-            eprintln!("runner capacity held for {id}: local stop evidence unavailable");
+        let child = match spawn_executor(&api, &config) {
+            Ok(child) => child,
+            Err(e) => {
+                // No child exists. Accept the next eligible offer for this same run.
+                offered
+                    .lock()
+                    .unwrap()
+                    .take_if(|id| *id == assignment.run_id);
+                eprintln!("executor spawn failed: {e:#}");
+                continue;
+            }
+        };
+        if let Err(e) = handoff(child, &api, &key, &assignment) {
+            // After spawn, an ambiguous handoff must retain the run ID.
+            eprintln!("executor handoff failed: {e}");
         }
+    }
+    listener
+        .join()
+        .map_err(|_| anyhow::anyhow!("runner stream thread failed"))?
+}
+
+fn listen(api: Api, key: String, mut offer: impl FnMut(Assignment) -> Result<()>) -> Result<()> {
+    loop {
         let response = api
-            .get("/v1/assignments", &key)
-            .query(&[
-                ("model", FIXED_CHOICE.model),
-                ("effort", FIXED_CHOICE.effort),
-                ("slots", "1"),
-            ])
+            .post(
+                "/v1/assignments",
+                &key,
+                &shunt::runner_declaration::Declaration::local_command(),
+            )
             .send();
         match response {
-            Ok(r) if r.status() == StatusCode::OK => {
-                if receive(r, &api, &key, &config).is_err() {
-                    eprintln!("assignment stream interrupted");
-                }
-            }
+            Ok(r) if r.status() == StatusCode::OK => match receive(r, &mut offer) {
+                Ok(StreamEnd::Superseded) => return Ok(()),
+                Ok(StreamEnd::Disconnected) => (),
+                Err(_) => eprintln!("assignment stream interrupted"),
+            },
             Ok(r) if r.status().is_client_error() => {
                 bail!("runner connection rejected (HTTP {})", r.status().as_u16())
             }
@@ -144,7 +188,14 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     }
 }
 
-fn receive(response: Response, api: &Api, runner_key: &str, config: &CommandConfig) -> Result<()> {
+enum StreamEnd {
+    Disconnected,
+    Superseded,
+}
+fn receive(
+    response: Response,
+    offer: &mut impl FnMut(Assignment) -> Result<()>,
+) -> Result<StreamEnd> {
     let mut reader = BufReader::new(response);
     let mut line = String::new();
     let mut pending = None;
@@ -152,13 +203,16 @@ fn receive(response: Response, api: &Api, runner_key: &str, config: &CommandConf
         line.clear();
         let n = Read::by_ref(&mut reader).take(8193).read_line(&mut line)?;
         if n == 0 {
-            return Ok(());
+            return Ok(StreamEnd::Disconnected);
         }
         ensure!(
             n <= 8192 && line.ends_with('\n'),
             "incomplete assignment frame"
         );
         let line = line.trim_end_matches(['\r', '\n']);
+        if line == ": superseded" {
+            return Ok(StreamEnd::Superseded);
+        }
         if let Some(data) = line.strip_prefix("data:") {
             ensure!(pending.is_none(), "unexpected multiline assignment");
             pending = Some(serde_json::from_str::<Assignment>(data.trim_start())?);
@@ -169,17 +223,12 @@ fn receive(response: Response, api: &Api, runner_key: &str, config: &CommandConf
                 assignment.model == FIXED_CHOICE.model && assignment.effort == FIXED_CHOICE.effort,
                 "unsupported assignment"
             );
-            handoff(api, runner_key, &assignment, config)?;
+            offer(assignment)?;
         }
     }
 }
 
-fn handoff(
-    api: &Api,
-    runner_key: &str,
-    assignment: &Assignment,
-    config: &CommandConfig,
-) -> Result<()> {
+fn spawn_executor(api: &Api, config: &CommandConfig) -> Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .env_clear()
@@ -188,13 +237,16 @@ fn handoff(
     if let Some(file) = &config.usage_file {
         command.arg("--usage-file").arg(file);
     }
-    let mut child = command
+    command
         .arg("--")
         .args(&config.command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .context("start executor process")?;
+        .context("start executor process")
+}
+
+fn handoff(mut child: Child, api: &Api, runner_key: &str, assignment: &Assignment) -> Result<()> {
     let mut input = child.stdin.take().context("open executor handoff")?;
     let sent = serde_json::to_writer(&mut input, assignment)
         .and_then(|()| input.flush().map_err(serde_json::Error::io));

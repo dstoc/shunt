@@ -2,6 +2,8 @@
 mod activity;
 #[path = "tracer/blockers.rs"]
 mod blockers;
+#[path = "tracer/declarations.rs"]
+mod declarations;
 #[path = "tracer/duplicates.rs"]
 mod duplicates;
 #[path = "tracer/policy.rs"]
@@ -206,16 +208,23 @@ fn run_runner(url: &str, shell: &str, args: &[&Path], usage: Option<&Path>) -> P
     )
 }
 
-fn assignment(url: &str) -> Value {
-    frame(&mut assignments(url))
+fn assignment(url: &str) -> (BufReader<reqwest::blocking::Response>, Value) {
+    let mut stream = assignments(url);
+    let data = frame(&mut stream);
+    (stream, data)
 }
 
 fn assignments(url: &str) -> BufReader<reqwest::blocking::Response> {
-    sse_stream(
-        &format!("{url}/v1/assignments?model=local-command&effort=fixed&slots=1"),
-        RUNNER,
-        WAIT,
-    )
+    let response = http()
+        .post(format!("{url}/v1/assignments"))
+        .json(&shunt::runner_declaration::Declaration::local_command())
+        .bearer_auth(RUNNER)
+        .timeout(WAIT)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    BufReader::new(response)
 }
 
 fn sse_stream(
@@ -302,9 +311,10 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let view = cli(&url, &["show", issue]);
     let (run_id, key, report) = {
         let t = proxy.traffic.lock().unwrap();
-        assert_eq!(t.assignments.len(), 2);
+        assert_eq!(t.streams, 3);
+        assert!(t.assignments.len() >= 3);
         assert!(
-            t.assignments[0] == t.assignments[1],
+            t.assignments.windows(2).all(|pair| pair[0] == pair[1]),
             "reconnect changed the assignment"
         );
         let a = &t.assignments[0];
@@ -434,7 +444,7 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     let waiting = cli(&url, &["show", issue]);
     assert_eq!(waiting["status"], "waiting");
     assert!(waiting["run"].is_null());
-    let assigned = assignment(&url);
+    let (_stream, assigned) = assignment(&url);
     let id = assigned["run_id"].as_str().unwrap();
     let before_restart = cli(&url, &["show", issue]);
     assert_eq!(before_restart["workflow_state"], "implement");
@@ -443,7 +453,8 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     drop(first);
 
     let (_restarted, url) = fixture.server("new guidance");
-    assert!(assignment(&url) == assigned);
+    let (_replay_stream, replay) = assignment(&url);
+    assert!(replay == assigned);
     assert_eq!(cli(&url, &["show", issue]), before_restart);
     let api = http();
     let key = assigned["run_key"].as_str().unwrap();
@@ -590,9 +601,8 @@ fn failed_claim_commits_no_assignment_or_activity() {
 
     let (server, url) = fixture.server("");
     let response = http()
-        .get(format!(
-            "{url}/v1/assignments?model=local-command&effort=fixed&slots=1"
-        ))
+        .post(format!("{url}/v1/assignments"))
+        .json(&shunt::runner_declaration::Declaration::local_command())
         .bearer_auth(RUNNER)
         .send()
         .unwrap();
@@ -640,7 +650,7 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
     let (server, url) = fixture.server("");
     let created = cli(&url, &["create", "--task", "transactional finish"]);
     let issue = created["issue_id"].as_str().unwrap();
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let key = a["run_key"].as_str().unwrap();
     let id = a["run_id"].as_str().unwrap();
     let api = http();
@@ -713,7 +723,7 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
     let (_server, url) = fixture.server("");
     let created = cli(&url, &["create", "--task", "keep the frozen commit"]);
     let issue = created["issue_id"].as_str().unwrap();
-    let _unacknowledged = assignment(&url);
+    let (_stream, _unacknowledged) = assignment(&url);
     // Rewrite the only branch to an unrelated root. A normal clone cannot fetch the old pin.
     for args in [
         &["checkout", "--orphan", "replacement"][..],
@@ -789,7 +799,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
             .error_for_status()
             .unwrap();
     };
-    let first = assignment(&url);
+    let (_stream, first) = assignment(&url);
     let run = first["run_id"].as_str().unwrap();
     let key = first["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{run}");
@@ -832,7 +842,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     ack.read_line(&mut line).unwrap();
     assert!(line.starts_with("HTTP/1.1 403"));
 
-    let second = assignment(&url);
+    let (_stream, second) = assignment(&url);
     let second_key = second["run_key"].as_str().unwrap();
     let next = format!("{url}/v1/runs/{}", second["run_id"].as_str().unwrap());
     start(&next, second_key);

@@ -18,13 +18,14 @@ use axum::{
     routing::{get, post, put},
 };
 use futures_util::StreamExt;
-use serde::Deserialize;
 use serde_json::Value;
 use shunt::protocol::*;
+use shunt::runner_declaration::Declaration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::store::dispatch::Delivery as Offered;
 use crate::{
     auth::Keys,
     store::{
@@ -109,7 +110,14 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}/workflow/complete", post(external_complete))
         .route("/v1/runs/{id}/workflow", get(run_workflow))
         .route("/v1/runs/{id}/workflow/complete", post(run_complete))
-        .route("/v1/assignments", get(assignments))
+        .route(
+            "/v1/assignments",
+            post(assignments).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/runner/declarations/{generation}",
+            axum::routing::put(replace_declaration).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/v1/runner/holds", get(holds))
         .route("/v1/runs/{id}/ownership", post(ownership))
         .route("/v1/runs/{id}/start", post(start))
@@ -281,6 +289,7 @@ impl IntoResponse for ApiError {
                     Error::Missing => StatusCode::NOT_FOUND,
                     Error::Conflict(_) => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
+                    Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
                     Error::Database(_) | Error::Json(_) | Error::InvalidActivity => {
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
@@ -440,70 +449,93 @@ async fn replace_policy(
     Ok(Json(installed))
 }
 
-// Keep the slot online while at least one authenticated stream is attached.
-struct RunnerStream(App);
+// Only the active generation can take the runner offline when its stream closes.
+struct RunnerStream(App, Uuid);
 impl Drop for RunnerStream {
     fn drop(&mut self) {
         if let Ok(mut db) = self.0.store.lock()
-            && db.stream_closed()
+            && db.stream_closed(self.1)
         {
             self.0.wake.send_replace(());
         }
     }
 }
 
-#[derive(Deserialize)]
-struct Capacity {
-    model: String,
-    effort: String,
-    slots: u32,
+async fn replace_declaration(
+    State(app): State<App>,
+    Path(generation): Path<Uuid>,
+    h: HeaderMap,
+    Json(d): Json<Declaration>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&h)?;
+    let delivery = app.delivery.clone();
+    app.change(move |db| {
+        db.declare(&key, Some(generation), d)?;
+        delivery.send_replace(Delivery::Ready);
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn assignments(
     State(app): State<App>,
-    Query(cap): Query<Capacity>,
     h: HeaderMap,
+    Json(d): Json<Declaration>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&h)?;
-    let authentication = key.clone();
-    app.db(move |db| db.runner(&authentication)).await?;
-    if (cap.model.as_str(), cap.effort.as_str(), cap.slots)
-        != (FIXED_CHOICE.model, FIXED_CHOICE.effort, 1)
-    {
-        return Err(ApiError::Domain(Error::Invalid(
-            "unsupported tracer capability or capacity",
-        )));
-    }
-    if app
-        .store
-        .lock()
-        .map_err(|_| ApiError::Internal)?
-        .stream_opened()
-    {
-        app.wake.send_replace(());
-    }
-    let session = RunnerStream(app.clone());
+    let owner = app.clone();
     let mut delivery = app.delivery.subscribe();
+    let session = app
+        .change(move |db| {
+            let generation = db.declare(&key, None, d)?;
+            owner.delivery.send_replace(Delivery::Ready);
+            Ok(RunnerStream(owner, generation))
+        })
+        .await?;
+    let generation = session.1;
     let stopped = app.stopped.clone();
     let stream = async_stream::stream! {
         let _session = session;
         yield Ok(Event::default().comment("connected"));
         let mut last = None;
+        let mut retry_at = None;
         loop {
             // Subscribe before reading so a concurrent commit cannot be lost.
-            let key = key.clone();
-            match app.db(move |db| db.delivery(&key)).await {
-                Ok(Some(a)) if last != Some(a.run_id) => {
-                    last = Some(a.run_id);
+            match app.db(move |db| db.delivery(generation)).await {
+                Ok(Offered::Superseded) => {
+                    yield Ok(Event::default().comment("superseded"));
+                    break;
+                }
+                Ok(Offered::Pending(sequence,Some(a))) if last != Some((sequence,a.run_id)) => {
+                    last = Some((sequence,a.run_id));
+                    retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
                     yield Event::default().json_data(a).map_err(std::io::Error::other);
                 }
-                Ok(_) => (),
+                Ok(Offered::Pending(_, None)) => {
+                    last = None;
+                    retry_at = None;
+                }
+                Ok(Offered::Pending(_, Some(_))) => (),
                 Err(_) => {
                     yield Err(std::io::Error::other("assignment unavailable"));
                     break;
                 }
             }
-            if delivery.changed().await.is_err() { break; }
+            // Only an eligible, unadmitted offer needs a retry. Re-read the
+            // reservation and declaration before sending its four fields again.
+            let changed = delivery.changed();
+            let result = match retry_at {
+                Some(at) => match tokio::time::timeout_at(at, changed).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        last = None;
+                        continue;
+                    }
+                },
+                None => changed.await,
+            };
+            if result.is_err() { break; }
             let failed = *delivery.borrow_and_update() == Delivery::Failed;
             if failed {
                 yield Err(std::io::Error::other("assignment unavailable"));
@@ -514,6 +546,10 @@ async fn assignments(
     let mut response = Sse::new(stream.take_until(stopped.wait()))
         .keep_alive(KeepAlive::default())
         .into_response();
+    response.headers_mut().insert(
+        "shunt-runner-generation",
+        generation.to_string().parse().unwrap(),
+    );
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());

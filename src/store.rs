@@ -9,6 +9,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use shunt::protocol::*;
+use shunt::runner_declaration::RunnerConnection;
 use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 use uuid::Uuid;
 
@@ -25,6 +26,8 @@ pub enum Error {
     Conflict(&'static str),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("frozen runner capability is currently unavailable")]
+    CapabilityUnavailable,
     #[error("invalid stored activity")]
     InvalidActivity,
     #[error("database operation failed")]
@@ -40,7 +43,7 @@ pub struct Store {
     db: Connection,
     clock: Box<dyn Fn() -> i64 + Send>,
     dispatch_changed: bool,
-    streams: usize,
+    connection: RunnerConnection,
     keys: Keys,
     repository: std::result::Result<Repository, String>,
     guidance: String,
@@ -66,7 +69,7 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     match version {
         0..=2 => tx.execute_batch(include_str!("workflow-schema.sql"))?,
-        3..=7 => (),
+        3..=8 => (),
         _ => anyhow::bail!("unsupported Shunt schema version"),
     }
     if version <= 3 {
@@ -96,6 +99,13 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
                 .is_none(),
             "invalid references after schema migration"
         );
+    }
+    if version <= 7 {
+        // All claims made before declarations used the single local capacity group.
+        tx.execute_batch(
+            "ALTER TABLE runs ADD COLUMN capacity_group TEXT NOT NULL DEFAULT 'local';
+             PRAGMA user_version=8;",
+        )?;
     }
     Ok(())
 }
@@ -137,7 +147,7 @@ impl Store {
         tx.execute_batch(
             "CREATE TEMP TABLE routing_holds (
             issue TEXT PRIMARY KEY, version INTEGER NOT NULL, revision INTEGER NOT NULL,
-            capacity INTEGER NOT NULL, reason TEXT NOT NULL
+            capacity TEXT NOT NULL, reason TEXT NOT NULL
         ) STRICT;",
         )?;
         let floor: i64 = tx.query_row(
@@ -157,7 +167,7 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON")?;
         Ok(Self {
             dispatch_changed: false,
-            streams: 0,
+            connection: RunnerConnection::default(),
             clock,
             db,
             keys,
@@ -289,6 +299,7 @@ impl Store {
     }
 
     pub fn start(&mut self, id: Uuid, key: &str, start: Start) -> Result<()> {
+        let connection = self.connection.clone();
         self.with_run(id, key, |tx, run, now| {
             let deadline = now + recovery::GRACE;
             if run.finish.is_some() {
@@ -301,6 +312,9 @@ impl Store {
                 } else {
                     Err(Error::Conflict("another executor owns this start"))
                 };
+            }
+            if !dispatch::pending_can_start(tx, &connection, &run.id)? {
+                return Err(Error::CapabilityUnavailable);
             }
             tx.execute(
                 "UPDATE runs SET execution_id=?,owner_deadline=?,stop_pending=1 WHERE id=?",

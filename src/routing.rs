@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct ModelEffort<'a> {
     pub model: &'a str,
     pub effort: &'a str,
