@@ -77,7 +77,7 @@ fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion()
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
     let dependent = new_issue(&url, "first eligible");
-    let old = assignment(&url);
+    let (_stream, old) = assignment(&url);
     let prerequisite = cli(
         &url,
         &[
@@ -117,7 +117,7 @@ fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion()
         json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":true}])
     );
     assert_eq!(completed["state_entry_version"], 1);
-    let fresh = assignment(&url);
+    let (_stream, fresh) = assignment(&url);
     assert_ne!(fresh["run_id"], old["run_id"]);
     let _runner = run_runner(&url, "cat >/dev/null; echo fresh", &[], None);
     wait_until(|| {
@@ -136,7 +136,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
     let dependent = new_issue(&url, "first");
-    let assigned = assignment(&url);
+    let (_stream, assigned) = assignment(&url);
     let started = fixture.root.path().join("started");
     let release = fixture.root.path().join("release");
     let script = "cat >/dev/null; touch \"$1\"; for i in $(seq 1 300); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
@@ -265,7 +265,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert_eq!(p_rows[1]["kind"], "blocking_relations_added");
     assert_eq!(p_rows[1]["issue_version"], 2);
     // Complete P with its admitted run key. Only P's stream can see its run identity.
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let path = format!("{url}/v1/runs/{run}");

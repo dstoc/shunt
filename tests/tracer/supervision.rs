@@ -79,7 +79,7 @@ fn verified_stop_releases_capacity_after_interruption() {
     let markers = f.root.path().join("first-execution");
     let issue = cli(&url, &["create", "--task", "interrupt this command"]);
     let first_id = issue["issue_id"].as_str().unwrap();
-    let assigned = assignment(&url);
+    let (_stream, assigned) = assignment(&url);
     let next = cli(&url, &["create", "--task", "take released capacity"]);
     let next_id = next["issue_id"].as_str().unwrap();
     let runner = run_runner(

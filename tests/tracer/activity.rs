@@ -56,7 +56,7 @@ fn scoped_subscriber_resumes_after_restart_and_completes_the_version_it_inspects
     assert_eq!(snapshot["type"], "snapshot");
     assert_eq!(snapshot["issue"]["version"], 1);
     assert_eq!(snapshot["high_water"], 1);
-    let assignment = assignment(&url);
+    let (_stream, assignment) = assignment(&url);
     let assigned = event(&mut sub, "tail", 2, "run_assigned", "updated");
     assert_eq!(assigned["issue_version"], 2);
     assert_eq!(frame(&mut sub), checkpoint("tail", 2));

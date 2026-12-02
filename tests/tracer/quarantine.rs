@@ -50,7 +50,7 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
         let f = Fixture::new();
         let (server, url) = f.server("");
         let parent = new_issue(&url, "parent");
-        let a = assignment(&url);
+        let (_stream, a) = assignment(&url);
         let run = a["run_id"].as_str().unwrap();
         let key = a["run_key"].as_str().unwrap();
         let release = f.root.path().join("release");
@@ -270,7 +270,7 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let parent = new_issue(&url, "creator");
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let exec = Uuid::new_v4();
@@ -365,7 +365,7 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let parent = new_issue(&url, "parent");
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let owner = Uuid::new_v4();
@@ -451,7 +451,7 @@ fn free_runner_skips_quarantined_child_until_owner_approves_implement() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let parent = new_issue(&url, "creator");
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4().to_string();

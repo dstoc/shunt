@@ -265,7 +265,7 @@ fn duplicate_before_start_fences_delivered_key_and_retarget_can_fence_a_dependen
     let f = Fixture::new();
     let (server, url) = f.server("");
     let a = new_issue(&url, "oldest");
-    let old = assignment(&url);
+    let (_stream, old) = assignment(&url);
     let done = new_issue(&url, "done");
     complete(&url, &done);
     let open = new_issue(&url, "open root");
@@ -305,7 +305,7 @@ fn duplicate_before_start_fences_delivered_key_and_retarget_can_fence_a_dependen
         .as_str()
         .unwrap()
         .to_owned();
-    let d_run = assignment(&url);
+    let (_stream, d_run) = assignment(&url);
     assert_eq!(view(&url, &dependent)["run"]["id"], d_run["run_id"]);
     assert_eq!(set(&url, Method::DELETE, &open, &dependent, USER), 204);
     let cursor = last_sequence(&url, &dependent);
@@ -327,7 +327,7 @@ fn duplicate_before_start_fences_delivered_key_and_retarget_can_fence_a_dependen
     assert_eq!(view(&url, &dependent), held);
     duplicate_cli(&url, &["move", &a, &open, &done]);
     complete(&url, &open);
-    let fresh = assignment(&url);
+    let (_stream, fresh) = assignment(&url);
     assert_eq!(view(&url, &dependent)["run"]["id"], fresh["run_id"]);
     assert_ne!(fresh["run_id"], d_run["run_id"]);
     // Removing A's pointer reopens the direct blocker before D's fresh attempt starts.
@@ -336,7 +336,7 @@ fn duplicate_before_start_fences_delivered_key_and_retarget_can_fence_a_dependen
         view(&url, &dependent)["run"]["recovery"],
         "blocked_before_start"
     );
-    let again = assignment(&url);
+    let (_stream, again) = assignment(&url);
     assert_eq!(view(&url, &a)["run"]["id"], again["run_id"]);
     assert_ne!(again["run_id"], old["run_id"]);
 }
@@ -346,7 +346,7 @@ fn admitted_alias_keeps_its_report_and_exact_stop_barrier_through_retarget_and_r
     let f = Fixture::new();
     let (server, url) = f.server("");
     let a = new_issue(&url, "admitted");
-    let assigned = assignment(&url);
+    let (_stream, assigned) = assignment(&url);
     let started = f.root.path().join("started");
     let release = f.root.path().join("release");
     let script = "cat >/dev/null; touch \"$1\"; for i in $(seq 1 300); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
@@ -415,7 +415,7 @@ fn retarget_and_unblock_orders_preserve_or_cancel_the_original_claim() {
             .as_str()
             .unwrap()
             .to_owned();
-        let run = assignment(&url);
+        let (_stream, run) = assignment(&url);
         let open = new_issue(&url, "replacement root");
         let observed = view(&url, &open)["version"].as_i64().unwrap();
         let transition = || {
@@ -433,13 +433,13 @@ fn retarget_and_unblock_orders_preserve_or_cancel_the_original_claim() {
             assert_eq!(view(&url, &d)["run"]["recovery"], "blocked_before_start");
             assert_eq!(transition(), 409);
             complete(&url, &open);
-            let next = assignment(&url);
+            let (_stream, next) = assignment(&url);
             assert_ne!(next["run_id"], run["run_id"]);
             assert_eq!(view(&url, &d)["run"]["id"], next["run_id"]);
         } else {
             assert!(transition().is_success());
             retarget();
-            assert_eq!(assignment(&url), run);
+            assert_eq!(assignment(&url).1, run);
             assert!(view(&url, &d)["run"]["recovery"].is_null());
         }
         let view = view(&url, &d);
@@ -456,7 +456,14 @@ fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_run_indepen
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let dependent = new_issue(&url, "reserved dependent");
-    let initial = assignment(&url);
+    let (stream, initial) = assignment(&url);
+    // Inspect the create transaction before the released slot claims the canonical issue.
+    let generation = declarations::generation(stream.get_ref());
+    let paused = declarations::declaration(2, "local", &[]);
+    assert_eq!(
+        declarations::replace(&url, RUNNER, generation, &paused),
+        204
+    );
     let root = new_issue(&url, "canonical issue");
     let prerequisite = new_issue(&url, "alias prerequisite");
     let cursor = last_sequence(&url, &prerequisite);
@@ -496,7 +503,7 @@ fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_run_indepen
         "blocked_before_start"
     );
     assert_eq!(cli(&url, &args)["issue_id"], alias);
-    let next = assignment(&url);
+    let (_stream, next) = assignment(&url);
     assert_eq!(view(&url, &root)["run"]["id"], next["run_id"]);
     assert!(view(&url, &alias)["run"].is_null());
 }
@@ -583,7 +590,7 @@ fn version_five_create_receipt_and_activity_remain_replayable_after_upgrade() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     assert!(
         db.prepare("PRAGMA foreign_key_check")

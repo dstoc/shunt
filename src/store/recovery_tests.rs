@@ -63,14 +63,22 @@ fn guest<T>(operation: impl FnOnce() -> T) -> T {
 
 // Drive the production scheduler boundaries with the fixture's clock.
 fn assignment(s: &mut Store) -> Option<Assignment> {
-    if s.streams == 0 {
-        s.stream_opened();
+    if s.connection.revision().is_none() {
+        s.declare(
+            RUNNER,
+            None,
+            shunt::runner_declaration::Declaration::local_command(),
+        )
+        .unwrap();
     }
     while let Some(work) = s.next_work().unwrap() {
         let result = guest(|| work.evaluate());
         s.apply(work, result).unwrap();
     }
-    s.delivery(RUNNER).unwrap()
+    match s.delivery(s.connection.revision().unwrap().0).unwrap() {
+        dispatch::Delivery::Pending(_, assignment) => assignment,
+        dispatch::Delivery::Superseded => panic!("current generation superseded"),
+    }
 }
 fn claim(s: &mut Store) -> Assignment {
     assignment(s).unwrap()
@@ -546,7 +554,12 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
     let f = Fixture::new();
     let mut s = f.open();
     let id = issue(&mut s);
-    s.stream_opened();
+    s.declare(
+        RUNNER,
+        None,
+        shunt::runner_declaration::Declaration::local_command(),
+    )
+    .unwrap();
     let snapshot = s.next_work().unwrap().unwrap();
     let choices = guest(|| snapshot.evaluate());
     // Stop between evaluation and the claim transaction and commit a newer source.
@@ -568,13 +581,18 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
 
     let snapshot = s.next_work().unwrap().unwrap();
     let choices = guest(|| snapshot.evaluate());
-    s.stream_closed();
+    s.stream_closed(s.connection.revision().unwrap().0);
     assert!(matches!(
         s.apply(snapshot, choices).unwrap(),
         Applied::Stale
     ));
 
-    s.stream_opened();
+    s.declare(
+        RUNNER,
+        None,
+        shunt::runner_declaration::Declaration::local_command(),
+    )
+    .unwrap();
     let work = s.next_work().unwrap().unwrap();
     assert!(matches!(
         s.apply(work, Outcome::Busy).unwrap(),
@@ -646,7 +664,13 @@ fn blocker_committed_after_policy_evaluation_rejects_the_stale_claim() {
     let mut store = f.open();
     let dependent = issue(&mut store);
     let prerequisite = issue(&mut store);
-    store.stream_opened();
+    let generation = store
+        .declare(
+            RUNNER,
+            None,
+            shunt::runner_declaration::Declaration::local_command(),
+        )
+        .unwrap();
     let work = store.next_work().unwrap().unwrap();
     let outcome = guest(|| work.evaluate());
     store
@@ -656,7 +680,10 @@ fn blocker_committed_after_policy_evaluation_rejects_the_stale_claim() {
         store.apply(work, outcome).unwrap(),
         dispatch::Applied::Stale
     ));
-    assert!(store.delivery(RUNNER).unwrap().is_none());
+    assert!(matches!(
+        store.delivery(generation).unwrap(),
+        dispatch::Delivery::Pending(_, None)
+    ));
     let assigned = claim(&mut store);
     let ready = store.show(USER, prerequisite).unwrap();
     assert_eq!(ready["run"]["id"], assigned.run_id.to_string());
@@ -673,7 +700,13 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     store
         .external_complete(root, "ext_test", Complete { base_version: 1 })
         .unwrap();
-    store.stream_opened();
+    let generation = store
+        .declare(
+            RUNNER,
+            None,
+            shunt::runner_declaration::Declaration::local_command(),
+        )
+        .unwrap();
     let work = store.next_work().unwrap().unwrap();
     let choices = guest(|| work.evaluate());
     store
@@ -693,7 +726,10 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
         store.apply(work, choices).unwrap(),
         dispatch::Applied::Stale
     ));
-    assert!(store.delivery(RUNNER).unwrap().is_none());
+    assert!(matches!(
+        store.delivery(generation).unwrap(),
+        dispatch::Delivery::Pending(_, None)
+    ));
     let run = claim(&mut store);
     assert_eq!(
         store.show(USER, first).unwrap()["run"]["id"],
@@ -1014,4 +1050,101 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
         s.show(USER, waiting).unwrap()["run"]["recovery"],
         "launch_timeout"
     );
+}
+
+#[test]
+fn withdrawn_claim_expires_at_original_deadline_and_replacement_fences_evaluation() {
+    use dispatch::{Applied, Outcome};
+    use shunt::runner_declaration::Declaration;
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = issue(&mut s);
+    let g = s
+        .declare(RUNNER, None, Declaration::local_command())
+        .unwrap();
+    let work = s.next_work().unwrap().unwrap();
+    let value = serde_json::to_value(Declaration::local_command()).unwrap();
+    let mut replacement = value.clone();
+    replacement["sequence"] = json!(2);
+    s.declare(
+        RUNNER,
+        Some(g),
+        serde_json::from_value(replacement.clone()).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        s.apply(work, Outcome::Invalid).unwrap(),
+        Applied::Stale
+    ));
+    let a = claim(&mut s);
+    replacement["sequence"] = json!(3);
+    replacement["groups"][0]["pairs"] = json!([]);
+    s.declare(
+        RUNNER,
+        Some(g),
+        serde_json::from_value(replacement).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        s.delivery(g).unwrap(),
+        dispatch::Delivery::Pending(_, None)
+    ));
+    f.at(299);
+    assert!(matches!(
+        s.start(
+            a.run_id,
+            &a.run_key,
+            Start {
+                execution_id: Uuid::new_v4()
+            }
+        ),
+        Err(Error::CapabilityUnavailable)
+    ));
+    f.at(300);
+    assert!(matches!(
+        s.start(
+            a.run_id,
+            &a.run_key,
+            Start {
+                execution_id: Uuid::new_v4()
+            }
+        ),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        s.show(USER, id).unwrap()["run"]["recovery"],
+        "launch_timeout"
+    );
+    s.declare(RUNNER, None, Declaration::local_command())
+        .unwrap();
+    assert!(assignment(&mut s).is_none());
+    f.at(600);
+    assert_ne!(claim(&mut s).run_id, a.run_id);
+}
+
+#[test]
+fn v7_pending_run_keeps_its_local_group_key_and_launch_after_migration() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let issue_id = issue(&mut s);
+    let old = claim(&mut s);
+    let before = s.show(USER, issue_id).unwrap();
+    drop(s);
+    let db = Connection::open(f.dir.path().join("db")).unwrap();
+    db.execute_batch("ALTER TABLE runs DROP COLUMN capacity_group; PRAGMA user_version=7;")
+        .unwrap();
+    drop(db);
+    let mut s = f.open();
+    let replay = assignment(&mut s).unwrap();
+    assert!(replay.run_id == old.run_id && replay.run_key == old.run_key);
+    assert_eq!(s.show(USER, issue_id).unwrap(), before);
+    let group: String =
+        s.db.query_row(
+            "SELECT capacity_group FROM runs WHERE id=?",
+            [old.run_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(group, "local");
+    start(&mut s, &old);
 }

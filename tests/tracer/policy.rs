@@ -48,7 +48,7 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
     // No runner has connected. An invalid result is observable independently of demand.
     wait_until(|| cli(&url, &["show", &error])["status"] == "routing_error");
     wait_until(|| cli(&url, &["show", &waiting])["hold_reason"] == "no eligible runner capacity");
-    let frozen = assignment(&url);
+    let (_stream, frozen) = assignment(&url);
     assert_eq!(get(frozen["run_key"].as_str().unwrap()).status(), 403);
     assert_eq!(
         put(frozen["run_key"].as_str().unwrap(), 2, BY_TASK).status(),
@@ -80,7 +80,8 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
             .unwrap(),
         replacement
     );
-    assert!(assignment(&url) == frozen);
+    let (_replay_stream, replay) = assignment(&url);
+    assert!(replay == frozen);
     let runner = run_runner(&url, "cat >/dev/null; echo policy-frozen", &[], None);
     wait_until(|| cli(&url, &["show", &eligible])["run"]["phase"] == "settled");
     let view = cli(&url, &["show", &eligible]);

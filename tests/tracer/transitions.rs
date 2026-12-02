@@ -50,7 +50,7 @@ fn terminal_transition_fences_a_delivered_executor_and_releases_the_slot() {
     let f = Fixture::new();
     let (server, url) = f.server("");
     let issue = create(&url);
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let next = create(&url);
     let view = external_cli(&url, &["inspect", &issue]);
     assert_eq!(
@@ -85,7 +85,7 @@ fn terminal_transition_fences_a_delivered_executor_and_releases_the_slot() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 403"));
     assert!(!marker.exists());
-    let another = assignment(&url);
+    let (_stream, another) = assignment(&url);
     assert_eq!(cli(&url, &["show", &next])["run"]["id"], another["run_id"]);
     let view = cli(&url, &["show", &issue]);
     assert_eq!(
@@ -140,7 +140,7 @@ fn admitted_commands_keep_their_process_result_and_only_the_authoring_run_makes_
         let f = Fixture::new();
         let (server, url) = f.server("");
         let issue = create(&url);
-        let a = assignment(&url);
+        let (_stream, a) = assignment(&url);
         let key = a["run_key"].as_str().unwrap();
         let run = a["run_id"].as_str().unwrap();
         let external_path = format!("{url}/v1/issues/{issue}/workflow");
@@ -240,7 +240,7 @@ fn failed_cancellation_event_restores_the_claim_and_original_state_entry() {
     let f = Fixture::new();
     let (server, url) = f.server("");
     let issue = create(&url);
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let original = cli(&url, &["show", &issue]);
     drop(server);
     fail_activity(&f.db, "run_cancelled_before_start");
@@ -248,7 +248,8 @@ fn failed_cancellation_event_restores_the_claim_and_original_state_entry() {
     let path = format!("{url}/v1/issues/{issue}/workflow");
     assert_eq!(complete(&path, EXTERNAL, 2).status(), 500);
     assert_eq!(cli(&url, &["show", &issue]), original);
-    assert!(a == assignment(&url), "original claim was not redelivered");
+    let (_replay_stream, replay) = assignment(&url);
+    assert!(a == replay, "original claim was not redelivered");
     drop(server);
     let db = Connection::open(&f.db).unwrap();
     assert_eq!(
@@ -264,6 +265,8 @@ fn failed_cancellation_event_restores_the_claim_and_original_state_entry() {
     db.execute_batch("DROP TRIGGER injected_failure").unwrap();
     drop(db);
     let (_server, url) = f.server("");
+    let (_stream, restored) = assignment(&url);
+    assert!(restored == a);
     let run = a["run_id"].as_str().unwrap();
     assert_eq!(
         post(
@@ -281,7 +284,7 @@ fn workflow_routes_enforce_credential_domains_and_derive_the_actor_on_commit() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let issue = create(&url);
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let issue_path = format!("{url}/v1/issues/{issue}");
@@ -316,12 +319,20 @@ fn workflow_routes_enforce_credential_domains_and_derive_the_actor_on_commit() {
         .status(),
         403
     );
-    for path in [
-        "/v1/assignments?model=local-command&effort=fixed&slots=1",
-        "/v1/runner/holds",
-    ] {
-        assert_eq!(get(&format!("{url}{path}"), EXTERNAL).status(), 403);
-    }
+    assert_eq!(
+        get(&format!("{url}/v1/runner/holds"), EXTERNAL).status(),
+        403
+    );
+    assert_eq!(
+        http()
+            .post(format!("{url}/v1/assignments"))
+            .bearer_auth(EXTERNAL)
+            .json(&shunt::runner_declaration::Declaration::local_command())
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
     assert_eq!(
         post(&format!("{attempt}/start"), EXTERNAL, start).status(),
         403
@@ -353,7 +364,7 @@ fn simultaneous_run_and_external_writes_commit_one_entry_at_the_observed_version
     let f = Fixture::new();
     let (server, url) = f.server("");
     let issue = create(&url);
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let run_path = format!("{url}/v1/runs/{run}");
@@ -413,7 +424,7 @@ fn issue_completed_before_assignment_stays_idle_and_is_skipped_by_dispatch() {
     let done = create(&url);
     external_cli(&url, &["complete", &done, "--base-version", "1"]);
     let waiting = create(&url);
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     assert_eq!(cli(&url, &["show", &waiting])["run"]["id"], a["run_id"]);
     let view = cli(&url, &["show", &done]);
     assert_eq!(view["status"], "idle");
@@ -429,7 +440,7 @@ fn failed_run_transition_cannot_earn_progress_at_finish() {
     let f = Fixture::new();
     let (server, url) = f.server("");
     let issue = create(&url);
-    let a = assignment(&url);
+    let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let route = format!("/v1/runs/{run}");

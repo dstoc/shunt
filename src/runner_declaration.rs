@@ -2,11 +2,12 @@
 //! frozen reservations and serializes admission. This module owns no reservations.
 
 use crate::routing::ModelEffort;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {
     version: u16,
@@ -15,7 +16,7 @@ pub struct Declaration {
     groups: Vec<Group>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Group {
     id: String,
@@ -23,7 +24,7 @@ struct Group {
     pairs: Vec<Pair>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pair {
     model: String,
@@ -65,6 +66,30 @@ pub enum Rejected {
 }
 
 impl Declaration {
+    pub fn local_command() -> Self {
+        let choice = crate::protocol::FIXED_CHOICE;
+        Self {
+            version: 1,
+            sequence: 1,
+            total_slots: 1,
+            groups: vec![Group {
+                id: "local".into(),
+                slots: 1,
+                pairs: vec![Pair {
+                    model: choice.model.into(),
+                    effort: choice.effort.into(),
+                }],
+            }],
+        }
+    }
+    pub fn total_slots(&self) -> u16 {
+        self.total_slots
+    }
+    pub fn capabilities(&self) -> impl Iterator<Item = ModelEffort<'_>> {
+        self.groups
+            .iter()
+            .flat_map(|g| g.pairs.iter().map(Pair::as_pair))
+    }
     fn group_for(&self, pair: ModelEffort<'_>) -> Option<&Group> {
         self.groups
             .iter()
@@ -121,9 +146,9 @@ impl Declaration {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RunnerConnection {
-    current: Option<(Uuid, Declaration)>,
+    current: Option<(Uuid, Arc<Declaration>)>,
 }
 
 impl RunnerConnection {
@@ -135,7 +160,7 @@ impl RunnerConnection {
     ) -> Result<Uuid, Rejected> {
         declaration.validate(charges)?;
         let generation = Uuid::new_v4();
-        self.current = Some((generation, declaration));
+        self.current = Some((generation, Arc::new(declaration)));
         Ok(generation)
     }
 
@@ -153,12 +178,16 @@ impl RunnerConnection {
             return Err(Rejected::InvalidSequence);
         }
         declaration.validate(charges)?;
-        *old = declaration;
+        *old = Arc::new(declaration);
         Ok(())
     }
 
     /// Capture with policy-visible inputs and compare again before claim.
     /// Capacity charges can also change while this revision stays the same.
+    pub fn declaration(&self) -> Option<&Declaration> {
+        self.current.as_ref().map(|(_, d)| d.as_ref())
+    }
+
     pub fn revision(&self) -> Option<(Uuid, u64)> {
         self.current
             .as_ref()

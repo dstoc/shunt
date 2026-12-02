@@ -1,6 +1,7 @@
 //! One instance policy and one authenticated, single-slot runner.
 use super::*;
 use shunt::routing::{self, ModelEffort, RunnerCapacity, Selection};
+use shunt::runner_declaration::{Charge, Declaration, Rejected, ReservationState};
 use shunt_policy::Choice;
 use std::collections::BTreeSet;
 
@@ -17,31 +18,105 @@ pub struct Work {
     capacity: Capacity,
 }
 
-// A connected stream advertises the fixed tracer pair. A second stream for the
-// same runner never adds a slot. Recovery and unverified stops reserve the slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Capacity {
-    Offline = -1,
-    Reserved = 0,
-    Free = 1,
+#[derive(Debug, PartialEq, Eq)]
+struct Capacity {
+    connection: RunnerConnection,
+    reserved: bool,
 }
 
 impl Capacity {
-    fn read(db: &Connection, streams: usize) -> Result<Self> {
-        if streams == 0 {
-            return Ok(Self::Offline);
-        }
+    fn read(db: &Connection, connection: &RunnerConnection) -> Result<Self> {
         let reserved = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
               ((finish IS NULL AND recovery IS NULL) OR stop_pending=1 OR retry_after IS NOT NULL))",
-            [RUNNER_ID], |r| r.get::<_, bool>(0),
+            [RUNNER_ID], |r| r.get(0),
         )?;
-        Ok(if reserved { Self::Reserved } else { Self::Free })
+        Ok(Self {
+            connection: connection.clone(),
+            reserved,
+        })
     }
 
-    fn slots(self) -> usize {
-        usize::from(self == Self::Free)
+    fn slots(&self) -> usize {
+        self.connection
+            .declaration()
+            .filter(|_| !self.reserved)
+            .map_or(0, |d| usize::from(d.total_slots()))
     }
+
+    fn available_pairs(&self) -> Vec<ModelEffort<'_>> {
+        if self.slots() == 0 {
+            return Vec::new();
+        }
+        self.connection
+            .declaration()
+            .into_iter()
+            .flat_map(Declaration::capabilities)
+            .filter(|pair| self.connection.claim_group(*pair, &[]).is_some())
+            .collect()
+    }
+
+    fn stamp(&self) -> String {
+        match self.connection.revision() {
+            Some((generation, sequence)) => format!("{generation}/{sequence}/{}", self.slots()),
+            None => "offline".into(),
+        }
+    }
+}
+
+// The one-slot index permits at most one pending, admitted, or unverified run.
+struct Reservation {
+    id: String,
+    group: String,
+    model: String,
+    effort: String,
+    state: ReservationState,
+}
+
+impl Reservation {
+    fn read(db: &Connection) -> Result<Option<Self>> {
+        Ok(db.query_row(
+            "SELECT id, capacity_group, json_extract(launch,'$.model'), json_extract(launch,'$.effort'),
+                    execution_id IS NOT NULL FROM runs
+             WHERE runner=? AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)",
+            [RUNNER_ID],
+            |row| {
+                let admitted: bool = row.get(4)?;
+                Ok(Self {
+                    id: row.get(0)?,
+                    group: row.get(1)?,
+                    model: row.get(2)?,
+                    effort: row.get(3)?,
+                    state: if admitted { ReservationState::Admitted } else { ReservationState::Pending },
+                })
+            },
+        ).optional()?)
+    }
+
+    fn charge(&self) -> Charge<'_> {
+        Charge {
+            group: &self.group,
+            pair: ModelEffort {
+                model: &self.model,
+                effort: &self.effort,
+            },
+            state: self.state,
+        }
+    }
+}
+
+pub(super) fn pending_can_start(
+    db: &Connection,
+    connection: &RunnerConnection,
+    id: &str,
+) -> Result<bool> {
+    Ok(Reservation::read(db)?
+        .is_some_and(|r| r.id == id && connection.can_start_pending(r.charge(), &[r.charge()])))
+}
+
+pub enum Delivery {
+    Superseded,
+    Pending(u64, Option<Assignment>),
 }
 
 pub enum Outcome {
@@ -52,16 +127,21 @@ pub enum Outcome {
 
 impl Work {
     pub fn evaluate(&self) -> Outcome {
-        let runners = if self.capacity == Capacity::Offline {
-            vec![]
-        } else {
-            vec![json!({
-                "id": RUNNER_ID,
-                "total_slots": 1,
-                "free_slots": self.capacity.slots(),
-                "capabilities": [{"model": FIXED_CHOICE.model, "effort": FIXED_CHOICE.effort}],
-            })]
-        };
+        let runners: Vec<_> = self
+            .capacity
+            .connection
+            .declaration()
+            .into_iter()
+            .map(|d| {
+                json!({
+                    "id": RUNNER_ID,
+                    "total_slots": d.total_slots(),
+                    "free_slots": self.capacity.slots(),
+                    "capabilities": d.capabilities().collect::<Vec<_>>(),
+                    "available_capabilities": self.capacity.available_pairs(),
+                })
+            })
+            .collect();
         let snapshot = json!({
             "issue": {
                 "id": self.issue,
@@ -104,10 +184,10 @@ fn policy(db: &Connection) -> Result<Policy> {
 
 // Re-read the oldest ready issue without a current disposition at commit. A
 // capacity change can make an earlier issue eligible while the guest runs.
-fn next(db: &Connection, streams: usize) -> Result<Option<Work>> {
+fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> {
     let policy = policy(db)?;
     let revision = policy.revision;
-    let capacity = Capacity::read(db, streams)?;
+    let capacity = Capacity::read(db, connection)?;
     Ok(db
         .query_row(
             "SELECT number,id,task,version,state_entry_version FROM issues i
@@ -120,7 +200,7 @@ fn next(db: &Connection, streams: usize) -> Result<Option<Work>> {
             params![
                 WorkflowStateId::IMPLEMENT.as_str(),
                 revision,
-                capacity as i64
+                capacity.stamp()
             ],
             |r| {
                 Ok(Work {
@@ -182,23 +262,38 @@ impl Store {
         })
     }
 
-    pub fn stream_opened(&mut self) -> bool {
-        self.streams += 1;
-        self.streams == 1
+    pub fn declare(&mut self, key: &str, generation: Option<Uuid>, d: Declaration) -> Result<Uuid> {
+        self.runner(key)?;
+        if d.total_slots() > 1 {
+            return Err(Error::Invalid("this runner supports one slot"));
+        }
+        let reservation = Reservation::read(&self.db)?;
+        let charge = reservation.as_ref().map(Reservation::charge);
+        match generation {
+            Some(g) => self.connection.replace(g, d, charge.as_slice()).map(|()| g),
+            None => self.connection.open(d, charge.as_slice()),
+        }
+        .map_err(|e| match e {
+            Rejected::StaleGeneration | Rejected::InvalidSequence => {
+                Error::Conflict("stale runner declaration")
+            }
+            Rejected::ChargedGroupChanged => {
+                Error::Conflict("capacity group still has a reservation")
+            }
+            _ => Error::Invalid("invalid runner declaration"),
+        })
     }
 
-    pub fn stream_closed(&mut self) -> bool {
-        self.streams -= 1;
-        self.streams == 0
+    pub fn stream_closed(&mut self, generation: Uuid) -> bool {
+        self.connection.close(generation)
     }
-
     pub fn next_work(&mut self) -> Result<Option<Work>> {
         if self.repository.is_err() {
             return Ok(None);
         }
         self.sweep_at((self.clock)())?;
         let tx = self.db.transaction()?;
-        next(&tx, self.streams)
+        next(&tx, &self.connection)
     }
 
     pub fn apply(&mut self, work: Work, result: Outcome) -> Result<Applied> {
@@ -208,13 +303,14 @@ impl Store {
         let now = (self.clock)();
         self.sweep_at(now)?;
         let tx = self.db.transaction()?;
-        if next(&tx, self.streams)?.as_ref() != Some(&work) {
+        if next(&tx, &self.connection)?.as_ref() != Some(&work) {
             return Ok(Applied::Stale);
         }
+        let eligible = work.capacity.available_pairs();
         let runner = RunnerCapacity {
             runner_id: RUNNER_ID,
             free_slots: work.capacity.slots(),
-            capabilities: &[FIXED_CHOICE],
+            capabilities: &eligible,
         };
         let pairs: Vec<_> = match &result {
             Outcome::Choices(choices) => choices
@@ -235,6 +331,10 @@ impl Store {
                     return Ok(Applied::Stale);
                 };
                 let id = Uuid::new_v4().to_string();
+                let group = self
+                    .connection
+                    .claim_group(choice, &[])
+                    .ok_or(Error::Conflict("runner capability changed"))?;
                 let launch = Launch {
                     issue_id: parse_id(&work.issue)?,
                     task: work.task,
@@ -248,15 +348,15 @@ impl Store {
                     effort: choice.effort.into(),
                 };
                 tx.execute(
-                    "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline)
-                            VALUES (?,?,?,?,?,?)",
+                    "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,capacity_group)
+                            VALUES (?,?,?,?,?,?,?)",
                     params![
                         id,
                         work.issue,
                         runner_id,
                         self.keys.fingerprint(),
                         serde_json::to_string(&launch)?,
-                        now + recovery::GRACE
+                        now + recovery::GRACE, group
                     ],
                 )?;
                 tx.execute(
@@ -272,7 +372,7 @@ impl Store {
         tx.execute("INSERT INTO routing_holds VALUES(?,?,?,?,?)
                     ON CONFLICT(issue) DO UPDATE SET version=excluded.version, revision=excluded.revision,
                     capacity=excluded.capacity, reason=excluded.reason",
-                   params![work.issue,work.version,work.policy.revision,work.capacity as i64,reason])?;
+                   params![work.issue,work.version,work.policy.revision,work.capacity.stamp(),reason])?;
         tx.commit()?;
         Ok(Applied::Held)
     }
@@ -285,34 +385,33 @@ impl Store {
               JOIN issues i ON i.id=h.issue AND i.version=h.version
               JOIN routing_policy p ON p.revision=h.revision
               WHERE h.issue=? AND h.capacity=?",
-                params![issue, Capacity::read(&self.db, self.streams)? as i64],
+                params![issue, Capacity::read(&self.db, &self.connection)?.stamp()],
                 |r| r.get(0),
             )
             .optional()?)
     }
 
-    pub fn delivery(&mut self, runner: &str) -> Result<Option<Assignment>> {
-        self.runner(runner)?;
+    pub fn delivery(&mut self, generation: Uuid) -> Result<Delivery> {
+        let Some((_, sequence)) = self.connection.revision().filter(|(g, _)| *g == generation)
+        else {
+            return Ok(Delivery::Superseded);
+        };
         self.sweep_at((self.clock)())?;
-        let row = self
-            .db
-            .query_row(
-                "SELECT id,launch FROM runs WHERE runner=? AND execution_id IS NULL
-                              AND finish IS NULL AND recovery IS NULL",
-                [RUNNER_ID],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        row.map(|(id, launch)| {
-            let run_id = parse_id(&id)?;
-            let launch: Launch = serde_json::from_str(&launch)?;
-            Ok(Assignment {
+        let reservation = Reservation::read(&self.db)?;
+        let Some(r) =
+            reservation.filter(|r| self.connection.can_start_pending(r.charge(), &[r.charge()]))
+        else {
+            return Ok(Delivery::Pending(sequence, None));
+        };
+        let run_id = parse_id(&r.id)?;
+        Ok(Delivery::Pending(
+            sequence,
+            Some(Assignment {
                 run_id,
                 run_key: self.keys.issue(run_id),
-                model: launch.model,
-                effort: launch.effort,
-            })
-        })
-        .transpose()
+                model: r.model,
+                effort: r.effort,
+            }),
+        ))
     }
 }
