@@ -44,6 +44,53 @@ pub struct Store {
     guidance: String,
 }
 
+/// Build the current durable schema without initializing server or execution state.
+pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=OFF")?;
+    let tx = db.transaction()?;
+    migrate_schema(&tx)?;
+    tx.commit()?;
+    Ok(db)
+}
+
+fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == 0 {
+        tx.execute_batch(include_str!("schema.sql"))?;
+    }
+    if version <= 1 {
+        tx.execute_batch(include_str!("recovery-schema.sql"))?;
+    }
+    match version {
+        0..=2 => {
+            tx.execute_batch(include_str!("workflow-schema.sql"))?;
+            anyhow::ensure!(
+                tx.prepare("PRAGMA foreign_key_check")?
+                    .query([])?
+                    .next()?
+                    .is_none(),
+                "invalid references after migration"
+            );
+        }
+        3 | 4 => (),
+        _ => anyhow::bail!("unsupported Shunt schema version"),
+    }
+    if version <= 3 {
+        tx.execute_batch(
+            "CREATE TABLE routing_policy (
+                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+                revision INTEGER NOT NULL CHECK (revision>0), source TEXT NOT NULL
+            ) STRICT; PRAGMA user_version=4;",
+        )?;
+        tx.execute(
+            "INSERT INTO routing_policy VALUES(1,1,?)",
+            [dispatch::DEFAULT_SOURCE],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(
         path: &Path,
@@ -76,39 +123,7 @@ impl Store {
             "PRAGMA foreign_keys=OFF; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
         )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
-        let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version == 0 {
-            tx.execute_batch(include_str!("schema.sql"))?;
-        }
-        if version <= 1 {
-            tx.execute_batch(include_str!("recovery-schema.sql"))?;
-        }
-        match version {
-            0..=2 => {
-                tx.execute_batch(include_str!("workflow-schema.sql"))?;
-                anyhow::ensure!(
-                    tx.prepare("PRAGMA foreign_key_check")?
-                        .query([])?
-                        .next()?
-                        .is_none(),
-                    "invalid references after migration"
-                );
-            }
-            3 | 4 => (),
-            _ => anyhow::bail!("unsupported Shunt schema version"),
-        }
-        if version <= 3 {
-            tx.execute_batch(
-                "CREATE TABLE routing_policy (
-                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-                revision INTEGER NOT NULL CHECK (revision>0), source TEXT NOT NULL
-            ) STRICT; PRAGMA user_version=4;",
-            )?;
-            tx.execute(
-                "INSERT INTO routing_policy VALUES(1,1,?)",
-                [dispatch::DEFAULT_SOURCE],
-            )?;
-        }
+        migrate_schema(&tx)?;
         // Holds describe this process's live runner view. Rebuild them after restart.
         tx.execute_batch(
             "CREATE TEMP TABLE routing_holds (
