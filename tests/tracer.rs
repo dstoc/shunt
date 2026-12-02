@@ -10,6 +10,8 @@ mod declarations;
 mod duplicates;
 #[path = "tracer/execution_identity.rs"]
 mod execution_identity;
+#[path = "tracer/guidance.rs"]
+mod guidance;
 #[path = "tracer/health.rs"]
 mod health;
 #[path = "tracer/policy.rs"]

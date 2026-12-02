@@ -349,6 +349,8 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
         state_entry_version: 1,
         workflow_revision: 1,
         policy_revision: None,
+        prompt_versions: None,
+        journal_revision: None,
         guidance: String::new(),
         model: FIXED_CHOICE.model.into(),
         effort: FIXED_CHOICE.effort.into(),
@@ -1188,7 +1190,27 @@ fn v7_pending_run_keeps_its_local_group_key_and_launch_after_migration() {
         )
         .unwrap();
     assert_eq!(group, "local");
-    start(&mut s, &replay);
+    let execution_id = start(&mut s, &replay);
+    assert_eq!(
+        serde_json::to_value(s.launch(run_id, &replay.run_key).unwrap()).unwrap(),
+        expected
+    );
+    assert!(matches!(
+        s.frozen_journal(run_id, &replay.run_key, execution_id, 0),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        s.append_journal(
+            run_id,
+            &replay.run_key,
+            JournalAppend {
+                execution_id,
+                request_id: Uuid::new_v4(),
+                body: "late capability".into(),
+            }
+        ),
+        Err(Error::Unauthorized)
+    ));
 }
 
 #[test]

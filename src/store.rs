@@ -3,6 +3,7 @@ mod artifacts;
 mod blockers;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
+mod guidance;
 mod proposals;
 mod transitions;
 
@@ -76,7 +77,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 10, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 11, "unsupported Shunt schema version");
     migrate_through_quarantine(tx, version)?;
     if version <= 7 {
         // All claims made before declarations used the single local capacity group.
@@ -90,6 +91,9 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     if version <= 9 {
         tx.execute_batch(include_str!("artifacts-schema.sql"))?;
+    }
+    if version <= 10 {
+        tx.execute_batch(include_str!("guidance-schema.sql"))?;
         anyhow::ensure!(
             tx.prepare("PRAGMA foreign_key_check")?
                 .query([])?
@@ -678,6 +682,8 @@ impl Store {
             };
             if reason == "routing_error" {
                 hold = Some("policy evaluation failed or returned no valid choices".into());
+            } else if reason == "guidance_too_large" {
+                hold = Some("required guidance exceeds 8192 bytes".into());
             } else if hold.is_none() {
                 hold = Some("no eligible runner capacity".into());
             }
