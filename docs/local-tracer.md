@@ -243,3 +243,5 @@ To hand work off, inspect the current parent version and its effective blockers 
 ```
 
 The stored receipt identifies the blockers at confirmation. An identical retry while the run remains active returns that receipt, including after the child is rejected. An ordinary finish credits the handoff as progress independently of the process exit code. The parent can receive a fresh assignment when its blockers clear, its workflow permits execution, and the runner proves local stop for the exact owner. An unstarted timeout uses the existing backoff and retry. A later admitted stall closes the earlier handoff. Inspect `run.handoff` or the corresponding entry in `previous_attempts` for the recorded version and blockers.
+
+To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$run_id"` with the direct user key. Use the ID from `previous_attempts`. The response contains the issue ID and one run with its launch, ordered log chunks, result, handoff and stop status. The corresponding API is `GET /v1/issues/{issue_id}/runs/{run_id}`. A run belonging to another issue returns HTTP 404.

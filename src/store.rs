@@ -404,6 +404,49 @@ impl Store {
         })
     }
 
+    pub fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
+        if !self.keys.user(user) {
+            return Err(Error::Unauthorized);
+        }
+        let run = self
+            .db
+            .query_row(
+                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending
+             FROM runs WHERE issue_id=? AND id=?",
+                params![issue.to_string(), id.to_string()],
+                Run::from_row,
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        Ok(json!({"issue_id":run.issue, "run":self.run_view(&run)?}))
+    }
+
+    fn run_view(&self, run: &Run) -> Result<Value> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?;
+        let logs = stmt
+            .query_map([&run.id], |r| r.get::<_, String>(0))?
+            .map(|s| Ok(serde_json::from_str::<LogChunk>(&s?)?))
+            .collect::<Result<Vec<_>>>()?;
+        let result = run
+            .receipt
+            .as_deref()
+            .map(serde_json::from_str::<Receipt>)
+            .transpose()?;
+        Ok(json!({
+            "id": run.id,
+            "handoff": proposals::handoff(&self.db,&run.id)?,
+            "runner": RUNNER_ID,
+            "phase": run.phase(),
+            "launch": serde_json::from_str::<Launch>(&run.launch)?,
+            "logs": logs,
+            "result": result,
+            "recovery": run.recovery,
+            "stop_pending": run.stop_pending,
+        }))
+    }
+
     pub fn show(&self, user: &str, id: Uuid) -> Result<Value> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
@@ -492,45 +535,15 @@ impl Store {
                     "launch": serde_json::from_str::<Launch>(&launch)?,
                 }));
             }
-            let mut stmt = self
-                .db
-                .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?;
-            let logs = stmt
-                .query_map([&run.id], |r| r.get::<_, String>(0))?
-                .map(|s| Ok(serde_json::from_str::<LogChunk>(&s?)?))
-                .collect::<Result<Vec<_>>>()?;
-            let result = run
-                .receipt
-                .map(|s| serde_json::from_str::<Receipt>(&s))
-                .transpose()?;
-            let (phase, issue_status) = if result.is_some() || run.recovery.is_some() {
-                let status = if !done && retryable {
-                    if repository_hold.is_some() {
-                        "repository_unavailable"
-                    } else {
-                        "waiting"
-                    }
-                } else {
-                    "idle"
-                };
-                ("settled", status)
-            } else if run.execution.is_some() {
-                ("running", "running")
-            } else {
-                ("assigned", "assigned")
+            status = match run.phase() {
+                "settled" if !done && retryable && repository_hold.is_some() => {
+                    "repository_unavailable"
+                }
+                "settled" if !done && retryable => "waiting",
+                "settled" => "idle",
+                phase => phase,
             };
-            status = issue_status;
-            view = json!({
-                "id": run.id,
-                "handoff": proposals::handoff(&self.db,&run.id)?,
-                "runner": RUNNER_ID,
-                "phase": phase,
-                "launch": serde_json::from_str::<Launch>(&run.launch)?,
-                "logs": logs,
-                "result": result,
-                "recovery": run.recovery,
-                "stop_pending": run.stop_pending,
-            });
+            view = self.run_view(&run)?;
         }
         if !done && let Some(reason) = self.routing_hold(&issue)? {
             status = if reason == "routing_error" {
@@ -602,6 +615,16 @@ struct Run {
 }
 
 impl Run {
+    fn phase(&self) -> &'static str {
+        if self.finish.is_some() || self.recovery.is_some() {
+            "settled"
+        } else if self.execution.is_some() {
+            "running"
+        } else {
+            "assigned"
+        }
+    }
+
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,

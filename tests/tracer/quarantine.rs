@@ -55,7 +55,7 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
         let key = a["run_key"].as_str().unwrap();
         let release = f.root.path().join("release");
         let started = f.root.path().join("started");
-        let script = "cat >/dev/null; touch \"$1\"; for i in $(seq 1 400); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
+        let script = "cat >/dev/null; echo first-handoff-stdout; echo first-handoff-stderr >&2; touch \"$1\"; for i in $(seq 1 400); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
         let mut harness = run_executor(&url, &a, script, &[&started, &release]);
         let execution_id = harness.execution_id();
         let owner = execution_id.as_str();
@@ -172,11 +172,30 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
         drop(server);
         let (_server, url) = f.server("");
         let replay = issue_activity(&url, &parent, cursor);
-        assert_eq!(replay.len(), 2);
-        let (review, finish) = if reject_first {
-            (&replay[0], &replay[1])
+        let kinds: Vec<_> = replay
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        let expected = if reject_first {
+            [
+                "blocker_resolution_changed",
+                "log_appended",
+                "log_appended",
+                "run_finished",
+            ]
         } else {
-            (&replay[1], &replay[0])
+            [
+                "log_appended",
+                "log_appended",
+                "run_finished",
+                "blocker_resolution_changed",
+            ]
+        };
+        assert_eq!(kinds, expected);
+        let (review, finish) = if reject_first {
+            (&replay[0], &replay[3])
+        } else {
+            (&replay[3], &replay[2])
         };
         assert_eq!(review["kind"], "blocker_resolution_changed");
         assert_eq!(review["membership"], "updated");
@@ -202,6 +221,47 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
             settled["run"]["result"]
         );
         assert_eq!(fresh["previous_attempts"][0]["handoff"], confirmed);
+        assert!(!fresh.to_string().contains("first-handoff-stdout"));
+        let current = cli(
+            &url,
+            &["show", &parent, "--run", next["run_id"].as_str().unwrap()],
+        );
+        assert_eq!(current["run"], fresh["run"]);
+        let selected = cli(&url, &["show", &parent, "--run", run]);
+        assert_eq!(selected["issue_id"], parent);
+        let mut expected = settled["run"].clone();
+        expected["stop_pending"] = json!(false);
+        assert_eq!(selected["run"], expected);
+        assert_eq!(
+            selected["run"]["logs"],
+            json!([
+                {"sequence":1,"stream":"stdout","text":"first-handoff-stdout\n","truncated":false},
+                {"sequence":2,"stream":"stderr","text":"first-handoff-stderr\n","truncated":false}
+            ])
+        );
+        let wrong_issue = invoke(
+            &url,
+            "SHUNT_USER_KEY",
+            USER,
+            &["issue", "show", &child, "--run", run],
+        );
+        assert!(!wrong_issue.status.success());
+        assert!(wrong_issue.stdout.is_empty());
+        for (issue, credential, status) in [
+            (&child, USER, 404),
+            (&parent, EXTERNAL, 403),
+            (&parent, RUNNER, 403),
+            (&parent, key, 403),
+            (&parent, next["run_key"].as_str().unwrap(), 403),
+        ] {
+            let response = http()
+                .get(format!("{url}/v1/issues/{issue}/runs/{run}"))
+                .bearer_auth(credential)
+                .send()
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            assert!(!response.text().unwrap().contains("first-handoff-stdout"));
+        }
     }
 }
 

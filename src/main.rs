@@ -138,6 +138,9 @@ enum Issue {
     },
     Show {
         id: Uuid,
+        /// Inspect one attempt, including its ordered log chunks.
+        #[arg(long)]
+        run: Option<Uuid>,
     },
 }
 
@@ -302,7 +305,13 @@ fn main() -> Result<()> {
                     ))?;
                     return Ok(());
                 }
-                Issue::Show { id } => client::request(api.get(&format!("/v1/issues/{id}"), &key))?,
+                Issue::Show { id, run } => {
+                    let path = match run {
+                        Some(run) => format!("/v1/issues/{id}/runs/{run}"),
+                        None => format!("/v1/issues/{id}"),
+                    };
+                    client::request(api.get(&path, &key))?
+                }
             };
             print_json(&bytes)
         }
