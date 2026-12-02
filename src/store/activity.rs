@@ -78,6 +78,13 @@ impl Store {
                     action,from_state,from_entry_version,workflow_revision
              FROM activity WHERE sequence>?1 AND sequence<=?2 AND issue_id=?3
              AND (?4 IS NULL OR timestamp>=?4) AND (?5 IS NULL OR timestamp<?5)
+             UNION ALL
+             SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
+                    CASE WHEN a.run_id=a.actor THEN 'run' ELSE a.actor END,
+                    NULL,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL
+             FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+             WHERE r.sequence>?1 AND r.sequence<=?2 AND r.issue_id=?3
+             AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              ORDER BY sequence",
         )?;
         let mut rows = stmt.query(params![
@@ -142,6 +149,8 @@ mod tests {
                 CreateIssue {
                     request_id: Uuid::new_v4(),
                     task: "fixture".into(),
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
                 },
             )?
             .issue_id;

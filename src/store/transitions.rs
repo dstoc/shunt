@@ -116,6 +116,7 @@ fn complete(
             WORKFLOW_REVISION
         ],
     )?;
+    blockers::completed(tx, tx.last_insert_rowid(), issue)?;
     if let Some(run) = recovery::cancel_before_start(tx, issue)? {
         event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
     }

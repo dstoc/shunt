@@ -1,5 +1,7 @@
 #[path = "tracer/activity.rs"]
 mod activity;
+#[path = "tracer/blockers.rs"]
+mod blockers;
 #[path = "tracer/policy.rs"]
 mod policy;
 #[path = "tracer/proxy.rs"]

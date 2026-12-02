@@ -1,6 +1,6 @@
 //! The JSON contracts shared by the CLI, assignment stream, and executor.
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use crate::workflow::{Action, StateEntry, WorkflowStateId};
 
@@ -33,6 +33,10 @@ pub struct ReplacePolicy {
 pub struct CreateIssue {
     pub request_id: Uuid,
     pub task: String,
+    #[serde(default)]
+    pub blocked_by: BTreeSet<Uuid>,
+    #[serde(default)]
+    pub blocks: BTreeSet<Uuid>,
 }
 
 #[derive(Serialize, Deserialize)]

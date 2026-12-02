@@ -69,13 +69,30 @@ enum Issue {
     Create {
         #[arg(long)]
         task: String,
+        /// Existing prerequisite, repeatable.
+        #[arg(long)]
+        blocked_by: Vec<Uuid>,
+        /// Existing issue that depends on this new issue, repeatable.
+        #[arg(long)]
+        blocks: Vec<Uuid>,
         /// Reuse this ID when retrying the same create across CLI invocations.
         #[arg(long, default_value_t = Uuid::new_v4())]
         request_id: Uuid,
     },
+    /// Edit a direct prerequisite with the direct user key.
+    Blocker {
+        #[command(subcommand)]
+        command: Blocker,
+    },
     Show {
         id: Uuid,
     },
+}
+
+#[derive(Subcommand)]
+enum Blocker {
+    Add { dependent: Uuid, prerequisite: Uuid },
+    Remove { dependent: Uuid, prerequisite: Uuid },
 }
 
 fn secret(name: &str) -> Result<String> {
@@ -119,9 +136,37 @@ fn main() -> Result<()> {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_USER_KEY")?;
             let bytes = match command {
-                Issue::Create { task, request_id } => {
-                    let body = CreateIssue { task, request_id };
+                Issue::Create {
+                    task,
+                    request_id,
+                    blocked_by,
+                    blocks,
+                } => {
+                    let body = CreateIssue {
+                        task,
+                        request_id,
+                        blocked_by: blocked_by.into_iter().collect(),
+                        blocks: blocks.into_iter().collect(),
+                    };
                     client::request(api.post("/v1/issues", &key, &body))?
+                }
+                Issue::Blocker { command } => {
+                    let (method, dependent, prerequisite) = match command {
+                        Blocker::Add {
+                            dependent,
+                            prerequisite,
+                        } => (reqwest::Method::PUT, dependent, prerequisite),
+                        Blocker::Remove {
+                            dependent,
+                            prerequisite,
+                        } => (reqwest::Method::DELETE, dependent, prerequisite),
+                    };
+                    client::request(api.request(
+                        method,
+                        &format!("/v1/issues/{dependent}/blockers/{prerequisite}"),
+                        &key,
+                    ))?;
+                    return Ok(());
                 }
                 Issue::Show { id } => client::request(api.get(&format!("/v1/issues/{id}"), &key))?,
             };

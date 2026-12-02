@@ -15,7 +15,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -95,6 +95,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
+        .route(
+            "/v1/issues/{id}/blockers/{prerequisite}",
+            put(set_blocker).delete(set_blocker),
+        )
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/complete", post(external_complete))
@@ -308,6 +312,25 @@ async fn create(
     let key = bearer(&h)?;
     let result = app.change(move |db| db.create(&key, req)).await?;
     Ok(Json(result))
+}
+
+async fn set_blocker(
+    State(app): State<App>,
+    Path((dependent, prerequisite)): Path<(Uuid, Uuid)>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    app.change(move |db| {
+        db.set_blocker(
+            &key,
+            dependent,
+            prerequisite,
+            method == axum::http::Method::PUT,
+        )
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn show(
@@ -537,6 +560,8 @@ async fn run_complete(
     Json(body): Json<Complete>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
-    let view = app.db(move |db| db.run_complete(id, &key, body)).await?;
+    let view = app
+        .change(move |db| db.run_complete(id, &key, body))
+        .await?;
     Ok(Json(view))
 }
