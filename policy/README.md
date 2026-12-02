@@ -1,6 +1,6 @@
 # Routing evaluator v1
 
-The private `shunt-policy` crate accepts Rego source and a JSON snapshot through `evaluate_v1`. It returns a nonempty set of model and effort pairs. The backend has no server entry point or persistence. The caller supplies only data visible to the instance and passes successful results to the dispatcher.
+The private `shunt-policy` crate accepts Rego source and a JSON snapshot through `evaluate_v1`. It returns a nonempty set of model and effort pairs. The server validates a replacement with `validate_v1` before saving its source. Dispatch supplies the current issue and runner snapshot. See the [operator API and input fields](../docs/local-tracer.md#instance-routing-policy).
 
 Use `package route` and define only `choices`. For example,
 
@@ -8,8 +8,8 @@ Use `package route` and define only `choices`. For example,
 package route
 
 choices contains {"model": "reviewer", "effort": "high"} if {
-    input.issue.state == "review"
-    "deep-review" in input.issue.labels
+    input.issue.workflow_state == "implement"
+    input.issue.task == "deep review"
 }
 ```
 

@@ -15,6 +15,19 @@ pub const FIXED_CHOICE: crate::routing::ModelEffort<'static> = crate::routing::M
 pub const LOG_LIMIT: usize = 64 * 1024;
 pub const USAGE_LIMIT: usize = 16 * 1024;
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub revision: i64,
+    pub source: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacePolicy {
+    pub base_revision: i64,
+    pub source: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateIssue {
@@ -66,6 +79,9 @@ pub struct Launch {
     pub workflow_state: WorkflowStateId,
     pub state_entry_version: i64,
     pub workflow_revision: u32,
+    /// Older fixed assignments predate policy revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<i64>,
     pub guidance: String,
     pub model: String,
     pub effort: String,

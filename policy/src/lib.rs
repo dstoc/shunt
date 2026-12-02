@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use wasmtime::{Config, Engine, Instance, Module, Store, StoreLimitsBuilder};
 
 const GUEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shunt_policy_guest.wasm"));
-const SOURCE_MAX: usize = 16 * 1024;
+pub const SOURCE_MAX: usize = 16 * 1024;
 const INPUT_MAX: usize = 64 * 1024;
 const OUTPUT_MAX: usize = 16 * 1024;
 const MEMORY_MAX: usize = 8 * 1024 * 1024;
@@ -59,6 +59,17 @@ impl Runtime {
     }
 }
 
+#[derive(Debug)]
+pub struct Busy;
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("policy evaluator busy")
+    }
+}
+impl std::error::Error for Busy {}
+
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
 struct Slot<'a>(&'a AtomicUsize);
 impl<'a> Slot<'a> {
     fn acquire(active: &'a AtomicUsize) -> Result<Self> {
@@ -66,7 +77,7 @@ impl<'a> Slot<'a> {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_ACTIVE).then_some(n + 1)
             })
-            .map_err(|_| anyhow::anyhow!("policy evaluator busy"))?;
+            .map_err(|_| Busy)?;
         Ok(Self(active))
     }
 }
@@ -87,7 +98,6 @@ fn runtime() -> Result<&'static Runtime> {
 /// Returns the unordered, nonempty policy result. Runner availability belongs
 /// to the dispatcher. Each call drops its isolated store on success or error.
 pub fn evaluate_v1(source: &str, input_json: &[u8]) -> Result<BTreeSet<Choice>> {
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     ensure!(
         source.len() <= SOURCE_MAX && input_json.len() <= INPUT_MAX,
         "policy source or input exceeds limit"
@@ -104,15 +114,28 @@ pub fn evaluate_v1(source: &str, input_json: &[u8]) -> Result<BTreeSet<Choice>> 
     )
 }
 
-fn evaluate(
+/// Checks the complete source in the same bounded guest used by dispatch.
+pub fn validate_v1(source: &str) -> Result<()> {
+    ensure!(source.len() <= SOURCE_MAX, "policy source exceeds limit");
+    let _slot = Slot::acquire(&ACTIVE)?;
+    install(runtime()?, source, COMPILE_FUEL, DEADLINE_TICKS, MEMORY_MAX)?;
+    Ok(())
+}
+
+type Guest = (
+    Store<wasmtime::StoreLimits>,
+    Instance,
+    wasmtime::Memory,
+    usize,
+);
+
+fn install(
     rt: &Runtime,
     source: &str,
-    input: &[u8],
-    compile_fuel: u64,
-    eval_fuel: u64,
+    fuel: u64,
     deadline: u64,
     memory_limit: usize,
-) -> Result<BTreeSet<Choice>> {
+) -> Result<Guest> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(memory_limit)
         .instances(1)
@@ -124,7 +147,7 @@ fn evaluate(
     let mut store = Store::new(&rt.engine, limits);
     store.limiter(|limits| limits);
     store.set_epoch_deadline(deadline);
-    store.set_fuel(compile_fuel)?;
+    store.set_fuel(fuel)?;
     let instance = Instance::new(&mut store, &rt.module, &[])?;
     let memory = instance
         .get_memory(&mut store, "memory")
@@ -143,6 +166,20 @@ fn evaluate(
         "invalid routing policy v1"
     );
 
+    Ok((store, instance, memory, input_ptr))
+}
+
+fn evaluate(
+    rt: &Runtime,
+    source: &str,
+    input: &[u8],
+    compile_fuel: u64,
+    eval_fuel: u64,
+    deadline: u64,
+    memory_limit: usize,
+) -> Result<BTreeSet<Choice>> {
+    let (mut store, instance, memory, input_ptr) =
+        install(rt, source, compile_fuel, deadline, memory_limit)?;
     store.set_fuel(eval_fuel)?;
     memory.write(&mut store, input_ptr, input)?;
     let eval = instance.get_typed_func::<u32, i32>(&mut store, "evaluate_v1")?;

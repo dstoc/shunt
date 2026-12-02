@@ -17,13 +17,15 @@ use axum::{
 use serde::Deserialize;
 use serde_json::Value;
 use shunt::protocol::*;
-use shunt::routing::ModelEffort;
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::{
     auth::Keys,
-    store::{Error, Store},
+    store::{
+        Error, Store,
+        dispatch::{Applied, ValidatedPolicy},
+    },
 };
 
 #[derive(clap::Args)]
@@ -77,7 +79,9 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let app = App {
         store: Arc::new(Mutex::new(store)),
         wake: watch::channel(()).0,
+        delivery: watch::channel(Delivery::Ready).0,
     };
+    tokio::spawn(app.clone().schedule());
     let timer = app.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -93,6 +97,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         }
     });
     let routes = Router::new()
+        .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
@@ -117,13 +122,73 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Ready,
+    Failed,
+}
+
 #[derive(Clone)]
 struct App {
     store: Arc<Mutex<Store>>,
     wake: watch::Sender<()>,
+    delivery: watch::Sender<Delivery>,
 }
 
 impl App {
+    // A single worker coalesces schedule changes. Store guards are released
+    // before running the guest. A new wake during a scan triggers another pass.
+    async fn schedule(self) {
+        let mut wake = self.wake.subscribe();
+        loop {
+            if let Err(error) = self.dispatch_ready().await {
+                if !matches!(error, ApiError::Busy) {
+                    self.delivery.send_replace(Delivery::Failed);
+                    eprintln!("dispatch failed; retrying");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                continue;
+            }
+            if wake.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn dispatch_ready(&self) -> Result<(), ApiError> {
+        while let Some(work) = self.db(Store::next_work).await? {
+            let (work, result) = tokio::task::spawn_blocking(move || {
+                let result = work.evaluate();
+                (work, result)
+            })
+            .await
+            .map_err(|_| ApiError::Internal)?;
+            match self.db(move |db| db.apply(work, result)).await? {
+                Applied::Assigned => {
+                    self.delivery.send_replace(Delivery::Ready);
+                }
+                Applied::Stale | Applied::Held => (),
+                Applied::Busy => return Err(ApiError::Busy),
+            }
+        }
+        Ok(())
+    }
+
+    // A request may disappear after SQLite commits. Wake from the same
+    // blocking job so a lost response cannot strand ready work.
+    async fn change<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let wake = self.wake.clone();
+        self.db(move |db| {
+            let result = op(db)?;
+            wake.send_replace(());
+            Ok(result)
+        })
+        .await
+    }
+
     async fn db<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
@@ -139,6 +204,7 @@ impl App {
 }
 
 enum ApiError {
+    Busy,
     Domain(Error),
     Internal,
 }
@@ -156,6 +222,10 @@ impl IntoResponse for ApiError {
                 };
                 (code, e.to_string())
             }
+            Self::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "policy evaluator busy".into(),
+            ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "database worker unavailable".into(),
@@ -180,8 +250,7 @@ async fn create(
     Json(req): Json<CreateIssue>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
-    let result = app.db(move |db| db.create(&key, req)).await?;
-    app.wake.send_replace(());
+    let result = app.change(move |db| db.create(&key, req)).await?;
     Ok(Json(result))
 }
 
@@ -192,6 +261,56 @@ async fn show(
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.show(&key, id)).await?))
+}
+
+async fn read_policy(State(app): State<App>, h: HeaderMap) -> Result<Json<Policy>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.db(move |db| db.policy(&key)).await?))
+}
+
+async fn replace_policy(
+    State(app): State<App>,
+    h: HeaderMap,
+    Json(req): Json<ReplacePolicy>,
+) -> Result<Json<Policy>, ApiError> {
+    let key = bearer(&h)?;
+    let auth = key.clone();
+    let revision = app.db(move |db| Ok(db.policy(&auth)?.revision)).await?;
+    if req.base_revision != revision {
+        return Err(ApiError::Domain(Error::Conflict("stale policy revision")));
+    }
+    if req.source.len() > shunt_policy::SOURCE_MAX {
+        return Err(ApiError::Domain(Error::Invalid(
+            "routing source exceeds 16 KiB",
+        )));
+    }
+    let req = tokio::task::spawn_blocking(move || {
+        ValidatedPolicy::new(req).map_err(|e| {
+            if e.is::<shunt_policy::Busy>() {
+                ApiError::Busy
+            } else {
+                ApiError::Domain(Error::Invalid(
+                    "invalid routing policy v1 or compilation limit exceeded",
+                ))
+            }
+        })
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
+    let installed = app.change(move |db| db.replace_policy(&key, req)).await?;
+    Ok(Json(installed))
+}
+
+// Keep the slot online while at least one authenticated stream is attached.
+struct RunnerStream(App);
+impl Drop for RunnerStream {
+    fn drop(&mut self) {
+        if let Ok(mut db) = self.0.store.lock()
+            && db.stream_closed()
+        {
+            self.0.wake.send_replace(());
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -216,18 +335,24 @@ async fn assignments(
             "unsupported tracer capability or capacity",
         )));
     }
-    let capacity = Arc::new(cap);
-    let mut wake = app.wake.subscribe();
+    if app
+        .store
+        .lock()
+        .map_err(|_| ApiError::Internal)?
+        .stream_opened()
+    {
+        app.wake.send_replace(());
+    }
+    let session = RunnerStream(app.clone());
+    let mut delivery = app.delivery.subscribe();
     let stream = async_stream::stream! {
+        let _session = session;
         yield Ok(Event::default().comment("connected"));
         let mut last = None;
         loop {
             // Subscribe before reading so a concurrent commit cannot be lost.
             let key = key.clone();
-            let cap = Arc::clone(&capacity);
-            match app.db(move |db| db.assignment(&key, ModelEffort {
-                model: &cap.model, effort: &cap.effort,
-            })).await {
+            match app.db(move |db| db.delivery(&key)).await {
                 Ok(Some(a)) if last != Some(a.run_id) => {
                     last = Some(a.run_id);
                     yield Event::default().json_data(a).map_err(std::io::Error::other);
@@ -238,7 +363,12 @@ async fn assignments(
                     break;
                 }
             }
-            if wake.changed().await.is_err() { break; }
+            if delivery.changed().await.is_err() { break; }
+            let failed = *delivery.borrow_and_update() == Delivery::Failed;
+            if failed {
+                yield Err(std::io::Error::other("assignment unavailable"));
+                break;
+            }
         }
     };
     let mut response = Sse::new(stream)
@@ -285,8 +415,7 @@ async fn finish(
     Json(body): Json<Finish>,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&h)?;
-    let receipt = app.db(move |db| db.finish(id, &key, body)).await?;
-    app.wake.send_replace(());
+    let receipt = app.change(move |db| db.finish(id, &key, body)).await?;
     Ok(Json(receipt))
 }
 
@@ -302,12 +431,13 @@ async fn ownership(
     Json(body): Json<OwnershipReport>,
 ) -> Result<Json<Directive>, ApiError> {
     let key = bearer(&h)?;
-    let observation = body.observation;
-    let reply = app.db(move |db| db.ownership(id, &key, body)).await?;
-    if !matches!(observation, Ownership::Live) {
-        app.wake.send_replace(());
-    }
-    Ok(Json(reply))
+    let live = matches!(body.observation, Ownership::Live);
+    let op = move |db: &mut Store| db.ownership(id, &key, body);
+    Ok(Json(if live {
+        app.db(op).await?
+    } else {
+        app.change(op).await?
+    }))
 }
 
 async fn external_workflow(
@@ -329,9 +459,8 @@ async fn external_complete(
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
-        .db(move |db| db.external_complete(id, &key, body))
+        .change(move |db| db.external_complete(id, &key, body))
         .await?;
-    app.wake.send_replace(());
     Ok(Json(view))
 }
 
