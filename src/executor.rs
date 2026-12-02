@@ -84,10 +84,20 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
             .and_then(|f| read_bounded(f, USAGE_LIMIT).ok())
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
     });
-    let report = Finish { process, usage };
+    let report = ExecutionReport {
+        execution_id: start.execution_id,
+        report: Finish { process, usage },
+    };
     let finish = api.post(&format!("{route}/finish"), key, &report);
     for chunk in logs {
-        until_acknowledged(api.post(&format!("{route}/logs"), key, &chunk))?;
+        until_acknowledged(api.post(
+            &format!("{route}/logs"),
+            key,
+            &ExecutionReport {
+                execution_id: start.execution_id,
+                report: chunk,
+            },
+        ))?;
     }
     until_acknowledged(finish)?;
     Ok(())

@@ -37,6 +37,14 @@ fn get(path: &str, key: &str) -> Response {
     http().get(path).bearer_auth(key).send().unwrap()
 }
 
+fn run_complete(path: &str, key: &str, version: i64, execution: &Value) -> Response {
+    post(
+        &format!("{path}/complete"),
+        key,
+        json!({"execution_id":execution,"report":{"base_version":version}}),
+    )
+}
+
 fn complete(path: &str, key: &str, version: i64) -> Response {
     post(
         &format!("{path}/complete"),
@@ -154,7 +162,8 @@ fn admitted_commands_keep_their_process_result_and_only_the_authoring_run_makes_
             r#"cat >/dev/null; touch "$1"; for i in $(seq 1 300); do
             if test -e "$2"; then exit {code}; fi; sleep 0.05; done; exit 98"#
         );
-        let runner = run_runner(&url, &shell, &[&started, &release], None);
+        let proxy = proxy::Proxy::start(url.clone());
+        let runner = run_runner(&proxy.url, &shell, &[&started, &release], None);
         wait_until(|| started.exists());
         assert_eq!(
             complete(
@@ -173,18 +182,26 @@ fn admitted_commands_keep_their_process_result_and_only_the_authoring_run_makes_
         assert_eq!(current, external_cli(&url, &["inspect", &issue]));
         let version = current["version"].as_i64().unwrap();
         assert_eq!(version, 3);
+        let execution = proxy.traffic.lock().unwrap().writes["start"][0]["execution_id"].clone();
+        let act = |path: &str, who: &str| {
+            if who == key {
+                run_complete(path, who, version, &execution)
+            } else {
+                complete(path, who, version)
+            }
+        };
         let ((winner, win_key), (loser, lose_key)) = if run_wins {
             ((&run_path, key), (&external_path, EXTERNAL))
         } else {
             ((&external_path, EXTERNAL), (&run_path, key))
         };
-        let done: Value = complete(winner, win_key, version)
+        let done: Value = act(winner, win_key)
             .error_for_status()
             .unwrap()
             .json()
             .unwrap();
-        assert_eq!(complete(loser, lose_key, version).status(), 409);
-        assert_eq!(complete(winner, win_key, version).status(), 409);
+        assert_eq!(act(loser, lose_key).status(), 409);
+        assert_eq!(act(winner, win_key).status(), 409);
         assert_eq!(done["state_entry_version"], 4);
         let running = cli(&url, &["show", &issue]);
         assert_eq!(running["status"], "running");
@@ -202,10 +219,17 @@ fn admitted_commands_keep_their_process_result_and_only_the_authoring_run_makes_
         assert_eq!(settled["status"], "idle");
         assert_eq!(get(&run_path, key).status(), 403);
         assert_eq!(
-            complete(&run_path, key, settled["version"].as_i64().unwrap()).status(),
+            run_complete(
+                &run_path,
+                key,
+                settled["version"].as_i64().unwrap(),
+                &execution
+            )
+            .status(),
             403
         );
         drop(runner);
+        drop(proxy);
         drop(server);
         let db = Connection::open(&f.db).unwrap();
         let author = if run_wins { run } else { "external:tracer" };
@@ -226,11 +250,15 @@ fn admitted_commands_keep_their_process_result_and_only_the_authoring_run_makes_
         let (_server, url) = f.server("");
         assert_eq!(cli(&url, &["show", &issue]), settled);
         let report = json!({"process":settled["run"]["result"]["process"], "usage":null});
-        let replay: Value = post(&format!("{url}/v1/runs/{run}/finish"), key, report)
-            .error_for_status()
-            .unwrap()
-            .json()
-            .unwrap();
+        let replay: Value = post(
+            &format!("{url}/v1/runs/{run}/finish"),
+            key,
+            json!({"execution_id":execution,"report":report}),
+        )
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
         assert_eq!(replay, settled["run"]["result"]);
     }
 }
@@ -305,10 +333,16 @@ fn workflow_routes_enforce_credential_domains_and_derive_the_actor_on_commit() {
     }
     for wrong in [USER, RUNNER, EXTERNAL] {
         assert_eq!(get(&run_path, wrong).status(), 403);
-        assert_eq!(complete(&run_path, wrong, version).status(), 403);
+        assert_eq!(
+            run_complete(&run_path, wrong, version, &start["execution_id"]).status(),
+            403
+        );
     }
     let other = format!("{url}/v1/runs/{}/workflow", Uuid::new_v4());
-    assert_eq!(complete(&other, key, version).status(), 403);
+    assert_eq!(
+        run_complete(&other, key, version, &start["execution_id"]).status(),
+        403
+    );
     assert_eq!(get(&issue_path, EXTERNAL).status(), 403);
     assert_eq!(
         post(
@@ -334,7 +368,7 @@ fn workflow_routes_enforce_credential_domains_and_derive_the_actor_on_commit() {
         403
     );
     assert_eq!(
-        post(&format!("{attempt}/start"), EXTERNAL, start).status(),
+        post(&format!("{attempt}/start"), EXTERNAL, start.clone()).status(),
         403
     );
     assert_eq!(get(&format!("{attempt}/launch"), EXTERNAL).status(), 403);
@@ -351,7 +385,7 @@ fn workflow_routes_enforce_credential_domains_and_derive_the_actor_on_commit() {
         post(
             &format!("{run_path}/complete"),
             key,
-            json!({"base_version":version,"issue_id":Uuid::new_v4()})
+            json!({"execution_id":start["execution_id"],"report":{"base_version":version,"issue_id":Uuid::new_v4()}})
         )
         .status(),
         422
@@ -366,13 +400,14 @@ fn simultaneous_run_and_external_writes_commit_one_entry_at_the_observed_version
     let issue = create(&url);
     let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
+    let execution = json!(Uuid::new_v4());
     let key = a["run_key"].as_str().unwrap();
     let run_path = format!("{url}/v1/runs/{run}");
     assert_eq!(
         post(
             &format!("{run_path}/start"),
             key,
-            json!({"execution_id":Uuid::new_v4()})
+            json!({"execution_id":execution})
         )
         .status(),
         204
@@ -381,7 +416,7 @@ fn simultaneous_run_and_external_writes_commit_one_entry_at_the_observed_version
     let outcomes = thread::scope(|scope| {
         let run_write = scope.spawn(|| {
             barrier.wait();
-            complete(&format!("{run_path}/workflow"), key, 3)
+            run_complete(&format!("{run_path}/workflow"), key, 3, &execution)
                 .status()
                 .as_u16()
         });
@@ -442,13 +477,14 @@ fn failed_run_transition_cannot_earn_progress_at_finish() {
     let issue = create(&url);
     let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
+    let execution = json!(Uuid::new_v4());
     let key = a["run_key"].as_str().unwrap();
     let route = format!("/v1/runs/{run}");
     assert_eq!(
         post(
             &format!("{url}{route}/start"),
             key,
-            json!({"execution_id":Uuid::new_v4()})
+            json!({"execution_id":execution})
         )
         .status(),
         204
@@ -457,16 +493,20 @@ fn failed_run_transition_cannot_earn_progress_at_finish() {
     fail_activity(&f.db, "issue_transitioned");
     let (_server, url) = f.server("");
     let path = format!("{url}{route}/workflow");
-    assert_eq!(complete(&path, key, 3).status(), 500);
+    assert_eq!(run_complete(&path, key, 3, &execution).status(), 500);
     let view = external_cli(&url, &["inspect", &issue]);
     assert_eq!(view["version"], 3);
     assert_eq!(view["workflow_state"], "implement");
     let report = json!({"process":{"status":"exited","code":0,"revision":f.revision},"usage":null});
-    let receipt: Value = post(&format!("{url}{route}/finish"), key, report)
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    let receipt: Value = post(
+        &format!("{url}{route}/finish"),
+        key,
+        json!({"execution_id":execution,"report":report}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
     assert_eq!(receipt["outcome"], "stalled");
     assert_eq!(cli(&url, &["show", &issue])["strikes"], 1);
 }

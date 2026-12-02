@@ -1,0 +1,275 @@
+use super::blockers::{new_issue, run_executor};
+use super::*;
+
+#[test]
+fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
+    let fixture = Fixture::new();
+    let (server, url) = fixture.server("original");
+    let issue = new_issue(&url, "one execution");
+    let (stream, assignment) = assignment(&url);
+    assert_eq!(
+        assignment.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["effort", "model", "run_id", "run_key"]
+    );
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    let calls = fixture.root.path().join("calls");
+    let release = fixture.root.path().join("release");
+    let script = r#"
+        cat >/dev/null
+        echo "$3" >> "$1"
+        for i in $(seq 1 600); do
+            if test -f "$2"; then echo owner-result; exit 0; fi
+            test -f "$1" || exit 98
+            sleep 0.05
+        done
+        exit 99
+    "#;
+    let spawn = |label: &str| {
+        run_executor(
+            &url,
+            &assignment,
+            script,
+            &[&calls, &release, Path::new(label)],
+        )
+    };
+    let mut first = spawn("first");
+    let mut second = spawn("second");
+    let first_id = first.execution_id();
+    let second_id = second.execution_id();
+    assert_ne!(first_id, second_id);
+    wait_until(|| fs::read_to_string(&calls).is_ok_and(|s| !s.is_empty()));
+    let marker = fs::read_to_string(&calls).unwrap();
+    let (mut owner, owner_id, mut other, other_id) = match marker.as_str() {
+        "first\n" => (first, first_id, second, second_id),
+        "second\n" => (second, second_id, first, first_id),
+        _ => panic!("expected exactly one admitted command"),
+    };
+    assert!(!other.wait_for_exit().success());
+    let running = cli(&url, &["show", &issue]);
+    assert_eq!(running["run"]["phase"], "running");
+    drop(stream);
+    drop(server);
+
+    let (_server, restarted) = fixture.server_at("restarted", url.strip_prefix("http://").unwrap());
+    assert_eq!(url, restarted);
+    let withdrawn = declarations::declaration(1, "local", &[]);
+    let response = declarations::connect_with_deadline(&url, RUNNER, &withdrawn, WAIT)
+        .error_for_status()
+        .unwrap();
+    let generation = declarations::generation(&response);
+    let mut stream = BufReader::new(response);
+    let api = http();
+    let post = |op: &str, bearer: &str, body: Value| {
+        api.post(format!("{url}/v1/runs/{run}/{op}"))
+            .bearer_auth(bearer)
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    let start = |id: &str| post("start", key, json!({"execution_id":id})).status();
+    let observe = |id: &str, observation: &str| {
+        post(
+            "ownership",
+            RUNNER,
+            json!({"execution_id":id,"observation":observation}),
+        )
+        .error_for_status()
+        .unwrap()
+        .json::<String>()
+        .unwrap()
+    };
+
+    assert_eq!(start(&owner_id), 204);
+    assert_eq!(start(&other_id), 409);
+    let chunk = json!({"sequence":1,"stream":"stdout","text":"competing report","truncated":false});
+    assert_eq!(
+        post("logs", key, json!({"execution_id":other_id,"report":chunk})).status(),
+        403
+    );
+    assert_eq!(observe(&other_id, "stopped"), "stop");
+    assert_eq!(observe(&owner_id, "live"), "continue");
+    assert_eq!(cli(&url, &["show", &issue]), running);
+    let restored = declarations::declaration(2, "local", &[("local-command", "fixed")]);
+    assert_eq!(
+        declarations::replace(&url, RUNNER, generation, &restored),
+        204
+    );
+
+    fs::write(&release, "").unwrap();
+    assert!(owner.wait_for_exit().success());
+    let settled = cli(&url, &["show", &issue]);
+    assert_eq!(settled["run"]["id"], run);
+    assert_eq!(settled["run"]["logs"][0]["text"], "owner-result\n");
+    assert_eq!(settled["run"]["result"]["process"]["code"], 0);
+    assert_eq!(settled["run"]["stop_pending"], true);
+    let report = json!({"process":settled["run"]["result"]["process"], "usage":null});
+    let finish = |id: &str| post("finish", key, json!({"execution_id":id, "report":report}));
+    let receipt = finish(&owner_id)
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(receipt, settled["run"]["result"]);
+    assert_eq!(finish(&other_id).status(), 403);
+    assert_eq!(observe(&other_id, "stopped"), "stop");
+    assert_eq!(cli(&url, &["show", &issue]), settled);
+    let next = new_issue(&url, "next slot");
+    assert!(cli(&url, &["show", &next])["run"].is_null());
+
+    // We waited for the actual child and its foreground command to exit.
+    assert_eq!(observe(&owner_id, "stopped"), "stop");
+    let next_frame = frame(&mut stream);
+    assert_eq!(
+        cli(&url, &["show", &next])["run"]["id"],
+        next_frame["run_id"]
+    );
+    let stopped = cli(&url, &["show", &issue]);
+    assert_eq!(stopped["run"]["stop_pending"], false);
+    assert_eq!(observe(&owner_id, "live"), "stop");
+    assert_eq!(start(&owner_id), 403);
+    assert_eq!(
+        finish(&owner_id)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(cli(&url, &["show", &issue]), stopped);
+    assert_eq!(fs::read_to_string(calls).unwrap(), marker);
+}
+
+#[test]
+fn restart_after_discarded_completion_and_finish_replies() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let issue = new_issue(&url, "discard replies");
+    let (stream, a) = assignment(&url);
+    let run = a["run_id"].as_str().unwrap();
+    let key = a["run_key"].as_str().unwrap();
+    let owner = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let api = http();
+    let post = |url: &str, path: &str, body: Value| {
+        api.post(format!("{url}/v1/runs/{run}/{path}"))
+            .bearer_auth(key)
+            .timeout(WAIT)
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        post(&url, "start", json!({"execution_id":owner})).status(),
+        204
+    );
+    let version = cli(&url, &["show", &issue])["version"].as_i64().unwrap();
+    let complete = |id, v| json!({"execution_id":id,"report":{"base_version":v}});
+    let finish = |id, code| {
+        json!({"execution_id":id,"report":{"process":{
+        "status":"exited","code":code,"revision":"private-receipt-marker"},"usage":null}})
+    };
+    // Drop the committed response before consuming its body.
+    drop(
+        post(&url, "workflow/complete", complete(owner, version))
+            .error_for_status()
+            .unwrap(),
+    );
+    drop(stream);
+    drop(server);
+    let (server, url) = f.server("");
+    let after = cli(&url, &["show", &issue]);
+    assert_eq!(after["workflow_state"], "done");
+    // Workflow completion uses the original issue version and has no replay receipt.
+    assert_eq!(
+        post(&url, "workflow/complete", complete(owner, version)).status(),
+        409
+    );
+    assert_eq!(
+        post(&url, "workflow/complete", complete(owner, version + 1)).status(),
+        409
+    );
+    let denied = post(&url, "workflow/complete", complete(other, version));
+    assert_eq!(denied.status(), 403);
+    assert!(!denied.text().unwrap().contains(&issue));
+    assert_eq!(cli(&url, &["show", &issue]), after);
+    drop(
+        post(&url, "finish", finish(owner, 0))
+            .error_for_status()
+            .unwrap(),
+    );
+    drop(server);
+    let (_server, url) = f.server("");
+    let settled = cli(&url, &["show", &issue]);
+    let receipt = post(&url, "finish", finish(owner, 0))
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(receipt, settled["run"]["result"]);
+    assert_eq!(receipt["outcome"], "progress");
+    for body in [finish(other, 0), finish(owner, 1)] {
+        let denied = post(&url, "finish", body);
+        assert_eq!(denied.status(), 403);
+        let body = denied.text().unwrap();
+        assert!(!body.contains("private-receipt-marker") && !body.contains(run));
+    }
+    assert_eq!(settled["run"]["stop_pending"], true);
+    assert_eq!(cli(&url, &["show", &issue]), settled);
+}
+
+#[test]
+fn interrupted_run_cannot_replay_a_finish_it_never_recorded() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let issue = new_issue(&url, "interrupted");
+    let (stream, a) = assignment(&url);
+    let run = a["run_id"].as_str().unwrap();
+    let key = a["run_key"].as_str().unwrap();
+    let owner = Uuid::new_v4();
+    let api = http();
+    let post = |url: &str, path: &str, bearer: &str, body: Value| {
+        api.post(format!("{url}/v1/runs/{run}/{path}"))
+            .bearer_auth(bearer)
+            .timeout(WAIT)
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        post(&url, "start", key, json!({"execution_id":owner})).status(),
+        204
+    );
+    let observe = |url: &str, id, observation: &str| {
+        post(
+            url,
+            "ownership",
+            RUNNER,
+            json!({"execution_id":id,"observation":observation}),
+        )
+        .error_for_status()
+        .unwrap()
+        .json::<String>()
+        .unwrap()
+    };
+    assert_eq!(observe(&url, owner, "exited"), "stop");
+    drop(stream);
+    drop(server);
+    let (_server, url) = f.server("");
+    let before = cli(&url, &["show", &issue]);
+    assert_eq!(before["run"]["recovery"], "interrupted");
+    assert!(before["run"]["result"].is_null());
+    assert_eq!(before["run"]["logs"], json!([]));
+    assert_eq!(before["run"]["stop_pending"], true);
+    for id in [owner, Uuid::new_v4()] {
+        let body = json!({"execution_id":id,"report":{"process":{"status":"exited","code":0,"revision":"fixture"},"usage":null}});
+        assert_eq!(post(&url, "finish", key, body).status(), 403);
+    }
+    assert_eq!(observe(&url, Uuid::new_v4(), "stopped"), "stop");
+    assert_eq!(cli(&url, &["show", &issue]), before);
+    assert_eq!(observe(&url, owner, "stopped"), "stop");
+    let after = cli(&url, &["show", &issue]);
+    assert_eq!(after["run"]["stop_pending"], false);
+    assert!(after["run"]["result"].is_null());
+    assert_eq!(after["strikes"], before["strikes"]);
+}

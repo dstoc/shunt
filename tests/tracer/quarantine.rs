@@ -508,9 +508,13 @@ fn free_runner_skips_quarantined_child_until_owner_approves_implement() {
         409
     );
     let report = json!({"process":{"status":"exited","code":0,"revision":"fixture"},"usage":null});
-    let receipt = post(&format!("{endpoint}/finish"), key, report)
-        .json::<Value>()
-        .unwrap();
+    let receipt = post(
+        &format!("{endpoint}/finish"),
+        key,
+        json!({"execution_id":execution,"report":report}),
+    )
+    .json::<Value>()
+    .unwrap();
     assert_eq!(receipt["outcome"], "stalled");
     stop(&url, run, &execution);
     let witness = new_issue(&url, "later issue");

@@ -1,14 +1,6 @@
 //! An admitted run proposes work and confirms its own handoff. The direct owner reviews.
 use super::*;
 
-fn owned(run: &Run, execution: Uuid) -> Result<()> {
-    run.running()?;
-    if run.execution.as_deref() != Some(&execution.to_string()) {
-        return Err(Error::Unauthorized);
-    }
-    Ok(())
-}
-
 pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<HandoffBlocker>> {
     Ok(blockers::direct(db, issue)?
         .into_iter()
@@ -58,8 +50,8 @@ pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<Value>> {
 
 impl Store {
     pub fn propose(&mut self, id: Uuid, key: &str, body: ProposeChild) -> Result<Created> {
-        self.with_run(id, key, |tx, run, _| {
-            owned(run, body.execution_id)?;
+        self.with_run(id, key, RunAccess::Report(body.execution_id), |tx, run, _| {
+            run.running()?;
             blockers::validate_task(&body.task)?;
             let requested = body.requested_state.unwrap_or(WorkflowStateId::IMPLEMENT);
             if requested != WorkflowStateId::IMPLEMENT && requested != WorkflowStateId::DONE {
@@ -163,8 +155,9 @@ impl Store {
         key: &str,
         body: ConfirmHandoff,
     ) -> Result<Handoff> {
-        self.with_run(id, key, |tx, run, _| {
-            owned(run, body.execution_id)?;
+        let access = RunAccess::Report(body.execution_id);
+        self.with_run(id, key, access, |tx, run, _| {
+            run.running()?;
             if let Some(receipt) = handoff(tx, &run.id)? {
                 if receipt.base_version == body.base_version {
                     return Ok(receipt);

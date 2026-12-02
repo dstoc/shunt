@@ -193,14 +193,15 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         .status(),
         200
     );
-    let (_a_stream, a) = assignment(&url);
+    let (assignment_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
+    let owner = Uuid::new_v4();
     let run_url = format!("{url}/v1/runs/{run}");
     post(
         &format!("{run_url}/start"),
         key,
-        json!({"execution_id":Uuid::new_v4()}),
+        json!({"execution_id":owner}),
     )
     .error_for_status()
     .unwrap();
@@ -219,18 +220,39 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         post(&format!("{path}/complete"), EXTERNAL, body.clone()).status(),
         409
     );
-    let terminal: Value = post(&format!("{run_url}/workflow/complete"), key, body)
+    let complete_url = format!("{run_url}/workflow/complete");
+    let report = json!({"execution_id":owner,"report":body});
+    let before = cli(&url, &["show", &issue]);
+    assert_eq!(
+        post(
+            &complete_url,
+            key,
+            json!({"execution_id":Uuid::new_v4(),"report":body})
+        )
+        .status(),
+        403
+    );
+    assert_eq!(cli(&url, &["show", &issue]), before);
+    let terminal: Value = post(&complete_url, key, report.clone())
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     assert_eq!(terminal["workflow_state"], "shipped");
     assert_eq!(terminal["available_actions"], json!([]));
+    drop(assignment_stream);
+    drop(server);
+    let (server, restarted) = f.server_at("", url.strip_prefix("http://").unwrap());
+    assert_eq!(restarted, url);
+    assert_eq!(post(&complete_url, key, report).status(), 409);
+    let after_retry = cli(&url, &["show", &issue]);
+    assert_eq!(after_retry["version"], terminal["version"]);
+    assert_eq!(after_retry["workflow_state"], "shipped");
     assert_eq!(cli(&url, &["show", dep])["blockers"][0]["complete"], true);
     let receipt: Value = post(
         &format!("{run_url}/finish"),
         key,
-        json!({"process":{"status":"exited","code":7,"revision":f.revision}}),
+        json!({"execution_id":owner,"report":{"process":{"status":"exited","code":7,"revision":f.revision}}}),
     )
     .error_for_status()
     .unwrap()
@@ -327,7 +349,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     post(
         &format!("{route}/finish"),
         key,
-        json!({"process":{"status":"exited","code":7,"revision":f.revision}}),
+        json!({"execution_id":owner,"report":{"process":{"status":"exited","code":7,"revision":f.revision}}}),
     )
     .error_for_status()
     .unwrap();
@@ -374,10 +396,11 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let (_fresh_stream, fresh) = assignment(&url);
     let key = fresh["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{}", fresh["run_id"].as_str().unwrap());
+    let fresh_owner = Uuid::new_v4();
     post(
         &format!("{route}/start"),
         key,
-        json!({"execution_id":Uuid::new_v4()}),
+        json!({"execution_id":fresh_owner}),
     )
     .error_for_status()
     .unwrap();
@@ -385,7 +408,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let terminal: Value = post(
         &format!("{route}/workflow/complete"),
         key,
-        json!({"base_version":base}),
+        json!({"execution_id":fresh_owner,"report":{"base_version":base}}),
     )
     .error_for_status()
     .unwrap()

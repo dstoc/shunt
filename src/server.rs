@@ -635,20 +635,30 @@ async fn log(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-    Json(body): Json<LogChunk>,
+    Json(body): Json<ExecutionReport<LogChunk>>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&h)?;
-    app.db(move |db| db.log(id, &key, body)).await?;
+    app.db(move |db| db.log(id, &key, body.execution_id, body.report))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn finish(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-    Json(body): Json<Finish>,
+    Json(body): Json<ExecutionReport<Finish>>,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&h)?;
-    let receipt = app.change(move |db| db.finish(id, &key, body)).await?;
+    let wake = app.wake.clone();
+    let receipt = app
+        .db(move |db| {
+            let settlement = db.finish(id, &key, body.execution_id, body.report)?;
+            if settlement.recorded {
+                wake.send_replace(());
+            }
+            Ok(settlement.receipt)
+        })
+        .await?;
     Ok(Json(receipt))
 }
 
@@ -664,13 +674,17 @@ async fn ownership(
     Json(body): Json<OwnershipReport>,
 ) -> Result<Json<Directive>, ApiError> {
     let key = bearer(&h)?;
-    let live = matches!(body.observation, Ownership::Live);
-    let op = move |db: &mut Store| db.ownership(id, &key, body);
-    Ok(Json(if live {
-        app.db(op).await?
-    } else {
-        app.change(op).await?
-    }))
+    let wake = app.wake.clone();
+    let directive = app
+        .db(move |db| {
+            let (directive, changed) = db.ownership(id, &key, body)?;
+            if changed {
+                wake.send_replace(());
+            }
+            Ok(directive)
+        })
+        .await?;
+    Ok(Json(directive))
 }
 
 async fn external_workflow(
@@ -710,11 +724,11 @@ async fn run_complete(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-    Json(body): Json<TakeAction>,
+    Json(body): Json<ExecutionReport<TakeAction>>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
-        .change(move |db| db.run_complete(id, &key, body))
+        .change(move |db| db.run_complete(id, &key, body.execution_id, body.report))
         .await?;
     Ok(Json(view))
 }

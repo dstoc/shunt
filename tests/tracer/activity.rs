@@ -64,18 +64,19 @@ fn scoped_subscriber_resumes_after_restart_and_completes_the_version_it_inspects
     let b = create(&url, "private unrelated task B");
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
     let run_url = format!("{url}/v1/runs/{run}");
     write(
         &format!("{run_url}/start"),
         key,
-        json!({"execution_id":Uuid::new_v4()}),
+        json!({"execution_id":execution}),
     )
     .error_for_status()
     .unwrap();
     write(
         &format!("{run_url}/logs"),
         key,
-        json!({"sequence":1,"stream":"stdout","text":"private log text","truncated":false}),
+        json!({"execution_id":execution,"report":{"sequence":1,"stream":"stdout","text":"private log text","truncated":false}}),
     )
     .error_for_status()
     .unwrap();

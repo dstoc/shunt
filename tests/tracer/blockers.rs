@@ -281,11 +281,12 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
     let path = format!("{url}/v1/runs/{run}");
     http()
         .post(format!("{path}/start"))
         .bearer_auth(key)
-        .json(&json!({"execution_id":Uuid::new_v4()}))
+        .json(&json!({"execution_id":execution}))
         .send()
         .unwrap()
         .error_for_status()
@@ -301,7 +302,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     http()
         .post(format!("{path}/workflow/complete"))
         .bearer_auth(key)
-        .json(&json!({"base_version":v["version"]}))
+        .json(&json!({"execution_id":execution,"report":{"base_version":v["version"]}}))
         .send()
         .unwrap()
         .error_for_status()
