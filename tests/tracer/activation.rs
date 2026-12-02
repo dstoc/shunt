@@ -394,6 +394,40 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     assert_eq!(terminal["workflow_state"], "shipped");
 }
 
+fn refused_start(f: &Fixture, listen: &str, definition: &Path) -> String {
+    let mut failed = Process(
+        command()
+            .env("SHUNT_SERVER_SEED", SEED)
+            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_RUNNER_KEY", RUNNER)
+            .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+            .args([
+                "serve",
+                "--listen",
+                listen,
+                "--revision",
+                "main",
+                "--repository",
+            ])
+            .arg(&f.repo)
+            .arg("--database")
+            .arg(&f.db)
+            .arg("--workflow-definition")
+            .arg(definition)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(!failed.wait_for_exit().success());
+    assert!(
+        std::io::read_to_string(failed.0.stdout.take().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    std::io::read_to_string(failed.0.stderr.take().unwrap()).unwrap()
+}
+
 #[test]
 fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let f = Fixture::new();
@@ -470,39 +504,30 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         DEFINITION.replace("build", "revised"),
     ] {
         fs::write(&definition, invalid).unwrap();
-        let mut failed = Process(
-            command()
-                .env("SHUNT_SERVER_SEED", SEED)
-                .env("SHUNT_USER_KEY", USER)
-                .env("SHUNT_RUNNER_KEY", RUNNER)
-                .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-                .args([
-                    "serve",
-                    "--listen",
-                    "127.0.0.1:0",
-                    "--revision",
-                    "main",
-                    "--repository",
-                ])
-                .arg(&f.repo)
-                .arg("--database")
-                .arg(&f.db)
-                .arg("--workflow-definition")
-                .arg(&definition)
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        assert!(!failed.wait_for_exit().success());
-        assert!(
-            BufReader::new(failed.0.stdout.take().unwrap())
-                .lines()
-                .next()
-                .is_none()
-        );
+        refused_start(&f, "127.0.0.1:0", &definition);
         assert_eq!(deadline(), None, "failed startup changed the active run");
     }
-    let (mut restarted, url) = f.server("");
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = occupied.local_addr().unwrap().to_string();
+    let next_definition = DEFINITION.replace("13", "14").replace("build", "revised");
+    fs::write(&definition, &next_definition).unwrap();
+    let before = fs::read(&f.db).unwrap();
+    assert!(refused_start(&f, &listen, &definition).contains("bind Shunt server"));
+    let installed: i64 = Connection::open(&f.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM workflow_states WHERE revision=14",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((installed, deadline()), (0, None));
+    assert!(
+        fs::read(&f.db).unwrap() == before,
+        "failed bind changed database bytes"
+    );
+    drop(occupied);
+    let (mut restarted, url) = f.server_at("", &listen);
     assert_eq!(cli(&url, &["show", &id])["run"]["launch"], frozen);
     assert_eq!(cli(&url, &["show", &id])["workflow_state"], "build");
     rustix::process::kill_process(
@@ -511,12 +536,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     )
     .unwrap();
     assert!(restarted.wait_for_exit().success());
-    fs::write(
-        &definition,
-        DEFINITION.replace("13", "14").replace("build", "revised"),
-    )
-    .unwrap();
-    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    let (_server, url) = f.server_with_workflow("", &listen, Some(&definition));
     assert_eq!(cli(&url, &["show", &id])["run"]["launch"], frozen);
     let fresh = cli(
         &url,

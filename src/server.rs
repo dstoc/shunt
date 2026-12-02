@@ -109,6 +109,11 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     } else {
         None
     };
+    // Reserve the address before SQLite commits migrations, imports or recovery.
+    let listener = tokio::net::TcpListener::bind(o.listen)
+        .await
+        .context("bind Shunt server")?;
+    let address = listener.local_addr()?;
     let store = Store::open(
         &o.database,
         keys,
@@ -159,10 +164,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/runs/{id}/finish", post(finish))
         .layer(DefaultBodyLimit::max(512 * 1024))
         .with_state(app.clone());
-    let listener = tokio::net::TcpListener::bind(o.listen)
-        .await
-        .context("bind Shunt server")?;
-    println!("http://{}", listener.local_addr()?);
+    println!("http://{address}");
     std::io::stdout().flush()?;
     let server = axum::serve(listener, routes)
         .with_graceful_shutdown(app.stopped.clone().wait())
