@@ -499,7 +499,7 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
     assert_eq!(
         (
             current.workflow_revision,
-            current.entry.entry_version,
+            current.entry.as_ref().unwrap().entry_version,
             current.version
         ),
         (2, 1, 5)
@@ -507,7 +507,7 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
     let done = s
         .run_complete(run_id, &key, Complete { base_version: 5 })
         .unwrap();
-    assert_eq!(done.entry.entry_version, 6);
+    assert_eq!(done.entry.as_ref().unwrap().entry_version, 6);
     assert_eq!(
         s.finish(run_id, &key, finish()).unwrap().outcome,
         "progress"
@@ -731,6 +731,232 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
         s.show(USER, target).unwrap()["run"]["recovery"],
         "launch_timeout"
     );
+}
+
+#[test]
+fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall() {
+    let fixture = Fixture::new();
+    let mut s = fixture.open();
+    let parent = issue(&mut s);
+    let first = claim(&mut s);
+    let execution = start(&mut s, &first);
+    let child = s
+        .propose(
+            first.run_id,
+            &first.run_key,
+            ProposeChild {
+                execution_id: execution,
+                request_id: Uuid::new_v4(),
+                task: "child".into(),
+                requested_state: None,
+                blocks_parent: true,
+            },
+        )
+        .unwrap()
+        .issue_id;
+    let observed = s
+        .run_workflow(first.run_id, &first.run_key)
+        .unwrap()
+        .version;
+    s.confirm_handoff(
+        first.run_id,
+        &first.run_key,
+        ConfirmHandoff {
+            execution_id: execution,
+            base_version: observed,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        s.finish(first.run_id, &first.run_key, finish())
+            .unwrap()
+            .outcome,
+        "progress"
+    );
+    report(&mut s, &first, execution, Ownership::Stopped);
+    // Verified local stop alone cannot resume a still-blocked parent.
+    assert!(assignment(&mut s).is_none());
+    s.review(
+        USER,
+        child,
+        Review {
+            base_version: 1,
+            decision: ReviewDecision::Reject,
+        },
+    )
+    .unwrap();
+    let second = claim(&mut s);
+    assert_ne!(first.run_id, second.run_id);
+    fixture.at(300);
+    assert!(assignment(&mut s).is_none());
+    let view = s.show(USER, parent).unwrap();
+    assert_eq!(view["run"]["recovery"], "launch_timeout");
+    assert_eq!(view["strikes"], 0);
+    drop(s);
+    fixture.at(599);
+    let mut s = fixture.open();
+    assert!(assignment(&mut s).is_none());
+    fixture.at(600);
+    let third = claim(&mut s);
+    assert_ne!(third.run_id, second.run_id);
+    let execution = start(&mut s, &third);
+    assert_eq!(
+        s.finish(third.run_id, &third.run_key, finish())
+            .unwrap()
+            .outcome,
+        "stalled"
+    );
+    report(&mut s, &third, execution, Ownership::Stopped);
+    assert!(assignment(&mut s).is_none());
+    let view = s.show(USER, parent).unwrap();
+    assert_eq!(view["strikes"], 1);
+    assert_eq!(
+        view["previous_attempts"][0]["result"]["outcome"],
+        "progress"
+    );
+    assert_eq!(
+        view["previous_attempts"][0]["handoff"]["base_version"],
+        observed
+    );
+    assert_eq!(view["previous_attempts"][1]["recovery"], "launch_timeout");
+}
+
+#[test]
+fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let parent = issue(&mut s);
+    let a = claim(&mut s);
+    let request = Uuid::new_v4();
+    let body = |execution_id| ProposeChild {
+        execution_id,
+        request_id: request,
+        task: "propose".into(),
+        requested_state: None,
+        blocks_parent: true,
+    };
+    let wrong = Uuid::new_v4();
+    assert!(s.propose(a.run_id, &a.run_key, body(wrong)).is_err());
+    let owner = start(&mut s, &a);
+    assert!(s.propose(a.run_id, &a.run_key, body(wrong)).is_err());
+    for key in [USER, RUNNER, "ext_test"] {
+        assert!(s.propose(a.run_id, key, body(owner)).is_err());
+    }
+    let child = s
+        .propose(a.run_id, &a.run_key, body(owner))
+        .unwrap()
+        .issue_id;
+    let observed = s.run_workflow(a.run_id, &a.run_key).unwrap().version;
+    assert!(
+        s.confirm_handoff(
+            a.run_id,
+            &a.run_key,
+            ConfirmHandoff {
+                execution_id: wrong,
+                base_version: observed
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        s.confirm_handoff(
+            a.run_id,
+            &a.run_key,
+            ConfirmHandoff {
+                execution_id: owner,
+                base_version: observed - 1
+            }
+        )
+        .is_err()
+    );
+    let confirm = || ConfirmHandoff {
+        execution_id: owner,
+        base_version: observed,
+    };
+    s.confirm_handoff(a.run_id, &a.run_key, confirm()).unwrap();
+    f.at(300);
+    assert!(s.propose(a.run_id, &a.run_key, body(owner)).is_err());
+    assert!(s.confirm_handoff(a.run_id, &a.run_key, confirm()).is_err());
+    let stopped = s.show(USER, parent).unwrap();
+    assert_eq!(stopped["run"]["recovery"], "interrupted");
+    assert!(stopped["run"]["result"].is_null());
+    assert_eq!(stopped["run"]["stop_pending"], true);
+    assert_eq!(events(&s, "run_handoff_confirmed"), 1);
+    assert_eq!(events(&s, "issue_proposed"), 1);
+    s.review(
+        USER,
+        child,
+        Review {
+            base_version: 1,
+            decision: ReviewDecision::Reject,
+        },
+    )
+    .unwrap();
+    report(&mut s, &a, owner, Ownership::Stopped);
+    assert!(assignment(&mut s).is_none());
+}
+
+#[test]
+fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_change() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let parent = issue(&mut s);
+    let run = claim(&mut s);
+    let owner = start(&mut s, &run);
+    let request_id = Uuid::new_v4();
+    let body = || ProposeChild {
+        execution_id: owner,
+        request_id,
+        requested_state: None,
+        task: "atomic".into(),
+        blocks_parent: true,
+    };
+    let inject = |s: &Store| {
+        s.db.execute_batch(
+            "CREATE TRIGGER fail_related BEFORE INSERT ON activity_related
+        BEGIN SELECT RAISE(ABORT,'local projection failure'); END;",
+        )
+        .unwrap()
+    };
+    let parent_before = s.show(USER, parent).unwrap();
+    inject(&s);
+    assert!(s.propose(run.run_id, &run.run_key, body()).is_err());
+    assert_eq!(s.show(USER, parent).unwrap(), parent_before);
+    for table in ["proposals", "issue_blockers"] {
+        assert_eq!(
+            s.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        s.db.query_row("SELECT count(*) FROM issues", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(events(&s, "issue_proposed"), 0);
+    s.db.execute_batch("DROP TRIGGER fail_related").unwrap();
+    let child = s
+        .propose(run.run_id, &run.run_key, body())
+        .unwrap()
+        .issue_id;
+    let parent_before = s.show(USER, parent).unwrap();
+    inject(&s);
+    assert!(
+        s.review(
+            USER,
+            child,
+            Review {
+                decision: ReviewDecision::Reject,
+                base_version: 1
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(s.show(USER, child).unwrap()["status"], "quarantined");
+    assert_eq!(s.show(USER, parent).unwrap(), parent_before);
+    assert_eq!(events(&s, "proposal_rejected"), 0);
 }
 
 #[test]

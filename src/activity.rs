@@ -22,11 +22,13 @@ pub enum Membership {
 pub struct MissingTransitionSource;
 
 impl IssueQuery {
-    fn matches_state(&self, state: &WorkflowStateId) -> bool {
-        self.state.as_ref().is_none_or(|wanted| wanted == state)
+    fn matches_state(&self, state: Option<&WorkflowStateId>) -> bool {
+        self.state
+            .as_ref()
+            .is_none_or(|wanted| Some(wanted) == state)
     }
 
-    pub fn matches_snapshot(&self, issue_id: Uuid, state: &WorkflowStateId) -> bool {
+    pub fn matches_snapshot(&self, issue_id: Uuid, state: Option<&WorkflowStateId>) -> bool {
         self.issue_id == issue_id && self.matches_state(state)
     }
 
@@ -37,18 +39,20 @@ impl IssueQuery {
         issue_id: Uuid,
         kind: &str,
         from_state: Option<&WorkflowStateId>,
-        state: &WorkflowStateId,
+        state: Option<&WorkflowStateId>,
     ) -> Result<Option<Membership>, MissingTransitionSource> {
         if issue_id != self.issue_id {
             return Ok(None);
         }
-        let before = match kind {
-            "issue_created" => None,
-            "issue_transitioned" => Some(from_state.ok_or(MissingTransitionSource)?),
-            _ => Some(state),
-        };
-        let was_member = before.is_some_and(|prior| self.matches_state(prior));
         let is_member = self.matches_state(state);
+        let was_member = match kind {
+            "issue_created" | "issue_proposed" => false,
+            "proposal_approved" => self.matches_state(None),
+            "issue_transitioned" => {
+                self.matches_state(Some(from_state.ok_or(MissingTransitionSource)?))
+            }
+            _ => is_member,
+        };
         let membership = match (was_member, is_member) {
             (false, true) => Membership::Entered,
             (true, true) => Membership::Updated,
@@ -85,59 +89,62 @@ mod tests {
     fn state_edges_survive_kind_filter_but_in_state_updates_must_match() {
         let q = query(Some(IMPLEMENT), Some("log_appended"));
         assert_eq!(
-            q.project(ISSUE, "issue_created", None, &IMPLEMENT),
+            q.project(ISSUE, "issue_created", None, Some(&IMPLEMENT)),
             Ok(Some(Entered))
         );
-        assert_eq!(q.project(ISSUE, "run_started", None, &IMPLEMENT), Ok(None));
         assert_eq!(
-            q.project(ISSUE, "log_appended", None, &IMPLEMENT),
+            q.project(ISSUE, "run_started", None, Some(&IMPLEMENT)),
+            Ok(None)
+        );
+        assert_eq!(
+            q.project(ISSUE, "log_appended", None, Some(&IMPLEMENT)),
             Ok(Some(Updated))
         );
         assert_eq!(
-            q.project(ISSUE, "issue_transitioned", Some(&IMPLEMENT), &DONE),
+            q.project(ISSUE, "issue_transitioned", Some(&IMPLEMENT), Some(&DONE)),
             Ok(Some(Exited))
         );
         // Cancellation and transition share an issue version, with distinct activity sequences.
         assert_eq!(
-            q.project(ISSUE, "run_cancelled_before_start", None, &DONE),
+            q.project(ISSUE, "run_cancelled_before_start", None, Some(&DONE)),
             Ok(None)
         );
-        assert!(!q.matches_snapshot(ISSUE, &DONE));
+        assert!(!q.matches_snapshot(ISSUE, Some(&DONE)));
     }
 
     #[test]
     fn query_enters_done_once_and_projects_same_commit_cancellation_as_an_update() {
         let q = query(Some(DONE), None);
         assert_eq!(
-            q.project(ISSUE, "issue_created", None, &IMPLEMENT),
+            q.project(ISSUE, "issue_created", None, Some(&IMPLEMENT)),
             Ok(None)
         );
         assert_eq!(
-            q.project(ISSUE, "issue_transitioned", Some(&IMPLEMENT), &DONE),
+            q.project(ISSUE, "issue_transitioned", Some(&IMPLEMENT), Some(&DONE)),
             Ok(Some(Entered))
         );
         assert_eq!(
-            q.project(ISSUE, "run_cancelled_before_start", None, &DONE),
+            q.project(ISSUE, "run_cancelled_before_start", None, Some(&DONE)),
             Ok(Some(Updated))
         );
-        assert!(q.matches_snapshot(ISSUE, &DONE));
+        assert!(q.matches_snapshot(ISSUE, Some(&DONE)));
     }
 
     #[test]
     fn kind_only_query_snapshots_current_issue_and_filters_each_notification() {
         let q = query(None, Some("run_assigned"));
-        assert!(q.matches_snapshot(ISSUE, &IMPLEMENT));
-        assert!(q.matches_snapshot(ISSUE, &DONE));
+        assert!(q.matches_snapshot(ISSUE, Some(&IMPLEMENT)));
+        assert!(q.matches_snapshot(ISSUE, Some(&DONE)));
         assert_eq!(
-            q.project(ISSUE, "issue_created", None, &IMPLEMENT),
+            q.project(ISSUE, "issue_created", None, Some(&IMPLEMENT)),
             Ok(None)
         );
         assert_eq!(
-            q.project(ISSUE, "run_assigned", None, &IMPLEMENT),
+            q.project(ISSUE, "run_assigned", None, Some(&IMPLEMENT)),
             Ok(Some(Updated))
         );
         assert_eq!(
-            q.project(ISSUE, "issue_transitioned", Some(&IMPLEMENT), &DONE),
+            q.project(ISSUE, "issue_transitioned", Some(&IMPLEMENT), Some(&DONE)),
             Ok(None)
         );
     }
@@ -145,13 +152,13 @@ mod tests {
     #[test]
     fn unrelated_issue_is_excluded_from_snapshot_and_changes() {
         let q = query(Some(IMPLEMENT), None);
-        assert!(!q.matches_snapshot(OTHER, &IMPLEMENT));
+        assert!(!q.matches_snapshot(OTHER, Some(&IMPLEMENT)));
         assert_eq!(
-            q.project(OTHER, "issue_created", None, &IMPLEMENT),
+            q.project(OTHER, "issue_created", None, Some(&IMPLEMENT)),
             Ok(None)
         );
         assert_eq!(
-            q.project(OTHER, "issue_transitioned", Some(&IMPLEMENT), &DONE),
+            q.project(OTHER, "issue_transitioned", Some(&IMPLEMENT), Some(&DONE)),
             Ok(None)
         );
     }
@@ -160,7 +167,7 @@ mod tests {
     fn a_transition_requires_its_recorded_source_state() {
         let q = query(Some(DONE), None);
         assert_eq!(
-            q.project(ISSUE, "issue_transitioned", None, &DONE),
+            q.project(ISSUE, "issue_transitioned", None, Some(&DONE)),
             Err(MissingTransitionSource)
         );
     }

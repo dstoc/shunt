@@ -32,7 +32,9 @@ impl Store {
     pub fn run_workflow(&mut self, id: Uuid, key: &str) -> Result<WorkflowView> {
         self.with_run(id, key, |tx, run, _| {
             run.running()?;
-            workflow(tx, &run.issue)
+            let mut view = workflow(tx, &run.issue)?;
+            view.effective_blockers = proposals::effective_blockers(tx, &run.issue)?;
+            Ok(view)
         })
     }
 
@@ -45,24 +47,40 @@ impl Store {
 }
 
 pub(super) fn workflow(db: &Connection, issue: &str) -> Result<WorkflowView> {
-    let (state, entry_version, version) = db
+    let (state, entry_version, version, status) = db
         .query_row(
-            "SELECT workflow_state,state_entry_version,version FROM issues WHERE id=?",
+            "SELECT i.workflow_state,i.state_entry_version,i.version,
+            CASE WHEN i.workflow_state IS NULL THEN
+                CASE WHEN p.decision='rejected' THEN 'rejected' ELSE 'quarantined' END END
+         FROM issues i LEFT JOIN proposals p ON p.child=i.id WHERE i.id=?",
             [issue],
-            |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                ))
+            },
         )
         .optional()?
         .ok_or(Error::Missing)?;
-    let state = WorkflowStateId::from(state);
+    let state = state.map(WorkflowStateId::from);
     Ok(WorkflowView {
         issue_id: parse_id(issue)?,
         version,
         workflow_revision: WORKFLOW_REVISION,
-        available_actions: state.available_actions(),
-        entry: StateEntry {
-            state,
-            entry_version,
-        },
+        effective_blockers: vec![],
+        status,
+        available_actions: state
+            .as_ref()
+            .map_or(&[][..], WorkflowStateId::available_actions),
+        entry: state
+            .zip(entry_version)
+            .map(|(state, entry_version)| StateEntry {
+                state,
+                entry_version,
+            }),
     })
 }
 
@@ -73,8 +91,11 @@ fn complete(
     body: Complete,
 ) -> Result<WorkflowView> {
     let current = workflow(tx, issue)?;
-    let next = current
+    let entry = current
         .entry
+        .as_ref()
+        .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
+    let next = entry
         .transition(Action::Complete, current.version, body.base_version)
         .map_err(|e| match e {
             TransitionError::StaleVersion => {
@@ -94,8 +115,8 @@ fn complete(
             next.state.as_str(),
             issue,
             body.base_version,
-            current.entry.state.as_str(),
-            current.entry.entry_version
+            entry.state.as_str(),
+            entry.entry_version
         ],
     )?;
     if changed != 1 {
@@ -111,8 +132,8 @@ fn complete(
             author_run,
             next.state.as_str(),
             next.entry_version,
-            current.entry.state.as_str(),
-            current.entry.entry_version,
+            entry.state.as_str(),
+            entry.entry_version,
             WORKFLOW_REVISION
         ],
     )?;

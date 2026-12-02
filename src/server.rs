@@ -100,6 +100,9 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             put(set_blocker).delete(set_blocker),
         )
         .route("/v1/issues/{id}/duplicate", post(change_duplicate))
+        .route("/v1/issues/{id}/review", post(review_proposal))
+        .route("/v1/runs/{id}/proposals", post(propose_child))
+        .route("/v1/runs/{id}/handoff", post(confirm_handoff))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/complete", post(external_complete))
@@ -343,6 +346,40 @@ async fn change_duplicate(
     let key = bearer(&headers)?;
     app.change(move |db| db.change_duplicate(&key, id, edit))
         .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn propose_child(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(req): Json<ProposeChild>,
+) -> Result<Json<Created>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.change(move |db| db.propose(id, &key, req)).await?))
+}
+
+async fn confirm_handoff(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(req): Json<ConfirmHandoff>,
+) -> Result<Json<Handoff>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.change(move |db| db.confirm_handoff(id, &key, req))
+            .await?,
+    ))
+}
+
+async fn review_proposal(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(req): Json<Review>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&h)?;
+    app.change(move |db| db.review(&key, id, req)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -32,7 +32,7 @@ impl Store {
         let view = transitions::workflow(&tx, &query.issue_id.to_string())?;
         let high_water = high_water(&tx)?;
         let issue = query
-            .matches_snapshot(view.issue_id, &view.entry.state)
+            .matches_snapshot(view.issue_id, view.entry.as_ref().map(|e| &e.state))
             .then_some(view);
         tx.commit()?;
         Ok(Subscription {
@@ -74,13 +74,15 @@ impl Store {
             .optional()?
             .unwrap_or(upper);
         let mut stmt = self.db.prepare(
-            "SELECT sequence,timestamp,kind,issue_id,actor,run_id,workflow_state,issue_version,
+            "SELECT sequence,timestamp,kind,issue_id,
+                    CASE WHEN kind='issue_proposed' THEN 'run' ELSE actor END,
+                    CASE WHEN kind='issue_proposed' THEN NULL ELSE run_id END,workflow_state,issue_version,
                     action,from_state,from_entry_version,workflow_revision
              FROM activity WHERE sequence>?1 AND sequence<=?2 AND issue_id=?3
              AND (?4 IS NULL OR timestamp>=?4) AND (?5 IS NULL OR timestamp<?5)
              UNION ALL
              SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
-                    CASE WHEN a.run_id=a.actor THEN 'run' ELSE a.actor END,
+                    CASE WHEN a.run_id=a.actor AND r.run_id IS NOT a.run_id THEN 'run' ELSE a.actor END,
                     r.run_id,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL
              FROM activity_related r JOIN activity a ON a.sequence=r.sequence
              WHERE r.sequence>?1 AND r.sequence<=?2 AND r.issue_id=?3
@@ -98,10 +100,10 @@ impl Store {
         while let Some(row) = rows.next()? {
             let issue_id = parse_id(&row.get::<_, String>(3)?)?;
             let kind: String = row.get(2)?;
-            let state = WorkflowStateId::from(row.get::<_, String>(6)?);
+            let state = row.get::<_, Option<String>>(6)?.map(WorkflowStateId::from);
             let from_state = row.get::<_, Option<String>>(9)?.map(WorkflowStateId::from);
             let membership = query
-                .project(issue_id, &kind, from_state.as_ref(), &state)
+                .project(issue_id, &kind, from_state.as_ref(), state.as_ref())
                 .map_err(|_| Error::InvalidActivity)?;
             if let Some(membership) = membership {
                 events.push(IssueActivity {
@@ -164,7 +166,10 @@ mod tests {
             },
         )?;
         let snapshot = sub.issue.as_ref().unwrap();
-        assert_eq!(snapshot.entry.state, WorkflowStateId::IMPLEMENT);
+        assert_eq!(
+            snapshot.entry.as_ref().unwrap().state,
+            WorkflowStateId::IMPLEMENT
+        );
         let done = store.external_complete(
             issue_id,
             actor,

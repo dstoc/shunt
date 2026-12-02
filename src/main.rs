@@ -11,7 +11,9 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use shunt::protocol::{ChangeDuplicate, Complete, CreateIssue};
+use shunt::protocol::{
+    ChangeDuplicate, Complete, ConfirmHandoff, CreateIssue, ProposeChild, Review, ReviewDecision,
+};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -45,6 +47,11 @@ enum Command {
         #[command(subcommand)]
         command: Workflow,
     },
+    /// Operate on an admitted attempt with its run key.
+    Run {
+        #[command(subcommand)]
+        command: RunCommand,
+    },
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -65,7 +72,44 @@ enum Workflow {
 }
 
 #[derive(Subcommand)]
+enum RunCommand {
+    Inspect {
+        id: Uuid,
+    },
+    Propose {
+        id: Uuid,
+        #[arg(long)]
+        execution_id: Uuid,
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        requested_state: Option<String>,
+        #[arg(long)]
+        blocks_parent: bool,
+        #[arg(long, default_value_t=Uuid::new_v4())]
+        request_id: Uuid,
+    },
+    Handoff {
+        id: Uuid,
+        #[arg(long)]
+        execution_id: Uuid,
+        #[arg(long)]
+        base_version: i64,
+    },
+}
+
+#[derive(Subcommand)]
 enum Issue {
+    Approve {
+        id: Uuid,
+        #[arg(long)]
+        base_version: i64,
+    },
+    Reject {
+        id: Uuid,
+        #[arg(long)]
+        base_version: i64,
+    },
     Create {
         #[arg(long)]
         task: String,
@@ -147,10 +191,64 @@ fn main() -> Result<()> {
             };
             print_json(&bytes)
         }
+        Command::Run { command } => {
+            let api = client::Api::new(&cli.server)?;
+            let key = secret("SHUNT_RUN_KEY")?;
+            let request = match command {
+                RunCommand::Inspect { id } => api.get(&format!("/v1/runs/{id}/workflow"), &key),
+                RunCommand::Propose {
+                    id,
+                    execution_id,
+                    task,
+                    requested_state,
+                    blocks_parent,
+                    request_id,
+                } => api.post(
+                    &format!("/v1/runs/{id}/proposals"),
+                    &key,
+                    &ProposeChild {
+                        task,
+                        execution_id,
+                        request_id,
+                        requested_state: requested_state.map(Into::into),
+                        blocks_parent,
+                    },
+                ),
+                RunCommand::Handoff {
+                    id,
+                    execution_id,
+                    base_version,
+                } => api.post(
+                    &format!("/v1/runs/{id}/handoff"),
+                    &key,
+                    &ConfirmHandoff {
+                        execution_id,
+                        base_version,
+                    },
+                ),
+            };
+            print_json(&client::request(request)?)
+        }
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_USER_KEY")?;
             let bytes = match command {
+                Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {
+                    let decision = if matches!(command, Issue::Approve { .. }) {
+                        ReviewDecision::Approve
+                    } else {
+                        ReviewDecision::Reject
+                    };
+                    client::request(api.post(
+                        &format!("/v1/issues/{id}/review"),
+                        &key,
+                        &Review {
+                            base_version,
+                            decision,
+                        },
+                    ))?;
+                    return Ok(());
+                }
                 Issue::Create {
                     task,
                     request_id,
