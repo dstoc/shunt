@@ -111,6 +111,15 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
 }
 
 impl Store {
+    /// Read one required row through the live application's SQLite connection.
+    pub fn check_readiness(&self) -> rusqlite::Result<()> {
+        self.db.query_row(
+            "SELECT revision FROM routing_policy WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0).map(|_| ()),
+        )
+    }
+
     pub fn open(
         path: &Path,
         keys: Keys,
