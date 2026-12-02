@@ -1,14 +1,14 @@
 use super::*;
 use reqwest::Method;
 
-fn new_issue(url: &str, task: &str) -> String {
+pub(super) fn new_issue(url: &str, task: &str) -> String {
     cli(url, &["create", "--task", task])["issue_id"]
         .as_str()
         .unwrap()
         .into()
 }
 
-fn set(
+pub(super) fn set(
     url: &str,
     method: Method,
     dependent: &str,
@@ -26,7 +26,7 @@ fn set(
         .status()
 }
 
-fn complete(url: &str, issue: &str) {
+pub(super) fn complete(url: &str, issue: &str) {
     let version = cli(url, &["show", issue])["version"]
         .as_i64()
         .unwrap()
@@ -51,7 +51,12 @@ fn complete(url: &str, issue: &str) {
     );
 }
 
-fn run_executor(url: &str, assignment: &Value, script: &str, paths: &[&Path]) -> Process {
+pub(super) fn run_executor(
+    url: &str,
+    assignment: &Value,
+    script: &str,
+    paths: &[&Path],
+) -> Process {
     let mut child = Process(
         command()
             .args([
@@ -109,7 +114,7 @@ fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion()
     let completed = cli(&url, &["show", &dependent]);
     assert_eq!(
         completed["blockers"],
-        json!([{"issue_id":prerequisite,"complete":true}])
+        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":true}])
     );
     assert_eq!(completed["state_entry_version"], 1);
     let fresh = assignment(&url);
@@ -136,17 +141,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     let release = fixture.root.path().join("release");
     let script = "cat >/dev/null; touch \"$1\"; for i in $(seq 1 300); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
     let mut child = run_executor(&url, &assigned, script, &[&started, &release]);
-    let stdout = child.0.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(BufReader::new(stdout).lines().next());
-    });
-    let nonce = rx
-        .recv_timeout(WAIT)
-        .expect("executor ID deadline")
-        .expect("executor closed stdout before announcing its ID")
-        .unwrap();
-    Uuid::parse_str(&nonce).expect("executor announced an invalid ID");
+    let nonce = child.execution_id();
     wait_until(|| started.exists());
     let prerequisite = new_issue(&url, "prerequisite");
     let queued = new_issue(&url, "eligible after stop");
@@ -165,7 +160,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     assert_eq!(active["status"], "running");
     assert_eq!(
         active["blockers"],
-        json!([{"issue_id":prerequisite,"complete":false}])
+        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":false}])
     );
     fs::write(release, "go").unwrap();
     assert!(child.wait_for_exit().success());
@@ -212,7 +207,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     );
 }
 
-fn issue_activity(url: &str, issue: &str, after: i64) -> Vec<Value> {
+pub(super) fn issue_activity(url: &str, issue: &str, after: i64) -> Vec<Value> {
     let mut sub = activity::stream(&format!("{url}/v1/issues/{issue}/activity?after={after}"));
     let open = frame(&mut sub);
     let high = open["high_water"].as_i64().unwrap();
@@ -320,8 +315,8 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert_eq!(view["status"], "blocked");
     assert_eq!(view["state_entry_version"], 1);
     let list = view["blockers"].as_array().unwrap();
-    assert!(list.contains(&json!({"issue_id":p,"complete":true})));
-    assert!(list.contains(&json!({"issue_id":q,"complete":false})));
+    assert!(list.contains(&json!({"issue_id":p,"canonical_issue_id":p,"complete":true})));
+    assert!(list.contains(&json!({"issue_id":q,"canonical_issue_id":q,"complete":false})));
     let cursor = related["sequence"].as_i64().unwrap();
     assert_eq!(set(&url, Method::PUT, &d, &q, USER), 204);
     assert_eq!(set(&url, Method::DELETE, &q, &d, USER), 204);
@@ -359,7 +354,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     let final_view = cli(&url, &["show", &d]);
     assert_eq!(
         final_view["blockers"],
-        json!([{"issue_id":p,"complete":true}])
+        json!([{"issue_id":p,"canonical_issue_id":p,"complete":true}])
     );
     assert_eq!(final_view["version"], 6);
     let mismatch = http()

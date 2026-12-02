@@ -2,6 +2,8 @@
 mod activity;
 #[path = "tracer/blockers.rs"]
 mod blockers;
+#[path = "tracer/duplicates.rs"]
+mod duplicates;
 #[path = "tracer/policy.rs"]
 mod policy;
 #[path = "tracer/proxy.rs"]
@@ -34,6 +36,21 @@ const WAIT: Duration = Duration::from_secs(15);
 
 struct Process(Child);
 impl Process {
+    fn execution_id(&mut self) -> String {
+        let stdout = self.0.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(BufReader::new(stdout).lines().next());
+        });
+        let nonce = rx
+            .recv_timeout(WAIT)
+            .expect("executor ID deadline")
+            .expect("executor closed stdout before announcing its ID")
+            .unwrap();
+        Uuid::parse_str(&nonce).expect("executor announced an invalid ID");
+        nonce
+    }
+
     fn wait_for_exit(&mut self) -> std::process::ExitStatus {
         let deadline = Instant::now() + WAIT;
         loop {

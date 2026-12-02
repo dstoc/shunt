@@ -11,7 +11,7 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use shunt::protocol::{Complete, CreateIssue};
+use shunt::protocol::{ChangeDuplicate, Complete, CreateIssue};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -75,6 +75,9 @@ enum Issue {
         /// Existing issue that depends on this new issue, repeatable.
         #[arg(long)]
         blocks: Vec<Uuid>,
+        /// Direct duplicate target of the new issue.
+        #[arg(long)]
+        duplicate_of: Option<Uuid>,
         /// Reuse this ID when retrying the same create across CLI invocations.
         #[arg(long, default_value_t = Uuid::new_v4())]
         request_id: Uuid,
@@ -83,6 +86,11 @@ enum Issue {
     Blocker {
         #[command(subcommand)]
         command: Blocker,
+    },
+    /// Set, move, or remove a declared duplicate relation with the direct user key.
+    Duplicate {
+        #[command(subcommand)]
+        command: Duplicate,
     },
     Show {
         id: Uuid,
@@ -93,6 +101,13 @@ enum Issue {
 enum Blocker {
     Add { dependent: Uuid, prerequisite: Uuid },
     Remove { dependent: Uuid, prerequisite: Uuid },
+}
+
+#[derive(Subcommand)]
+enum Duplicate {
+    Add { issue: Uuid, target: Uuid },
+    Move { issue: Uuid, from: Uuid, to: Uuid },
+    Remove { issue: Uuid, target: Uuid },
 }
 
 fn secret(name: &str) -> Result<String> {
@@ -141,9 +156,11 @@ fn main() -> Result<()> {
                     request_id,
                     blocked_by,
                     blocks,
+                    duplicate_of,
                 } => {
                     let body = CreateIssue {
                         task,
+                        duplicate_of,
                         request_id,
                         blocked_by: blocked_by.into_iter().collect(),
                         blocks: blocks.into_iter().collect(),
@@ -165,6 +182,25 @@ fn main() -> Result<()> {
                         method,
                         &format!("/v1/issues/{dependent}/blockers/{prerequisite}"),
                         &key,
+                    ))?;
+                    return Ok(());
+                }
+                Issue::Duplicate { command } => {
+                    let (issue, edit) = match command {
+                        Duplicate::Add { issue, target } => {
+                            (issue, ChangeDuplicate::Add { target })
+                        }
+                        Duplicate::Move { issue, from, to } => {
+                            (issue, ChangeDuplicate::Move { from, to })
+                        }
+                        Duplicate::Remove { issue, target } => {
+                            (issue, ChangeDuplicate::Remove { target })
+                        }
+                    };
+                    client::request(api.post(
+                        &format!("/v1/issues/{issue}/duplicate"),
+                        &key,
+                        &edit,
                     ))?;
                     return Ok(());
                 }

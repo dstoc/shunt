@@ -47,6 +47,7 @@ fn issue(s: &mut Store) -> Uuid {
             task: "verify recovery".into(),
             blocked_by: Default::default(),
             blocks: Default::default(),
+            duplicate_of: None,
         },
     )
     .unwrap()
@@ -663,6 +664,76 @@ fn blocker_committed_after_policy_evaluation_rejects_the_stale_claim() {
 }
 
 #[test]
+fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisite() {
+    let f = Fixture::new();
+    let mut store = f.open();
+    let first = issue(&mut store);
+    let dependent = issue(&mut store);
+    let root = issue(&mut store);
+    store
+        .external_complete(root, "ext_test", Complete { base_version: 1 })
+        .unwrap();
+    store.stream_opened();
+    let work = store.next_work().unwrap().unwrap();
+    let choices = guest(|| work.evaluate());
+    store
+        .change_duplicate(USER, first, ChangeDuplicate::Add { target: root })
+        .unwrap();
+    assert!(matches!(
+        store.apply(work, choices).unwrap(),
+        dispatch::Applied::Stale
+    ));
+    store.set_blocker(USER, dependent, first, true).unwrap();
+    let work = store.next_work().unwrap().unwrap();
+    let choices = guest(|| work.evaluate());
+    store
+        .change_duplicate(USER, first, ChangeDuplicate::Remove { target: root })
+        .unwrap();
+    assert!(matches!(
+        store.apply(work, choices).unwrap(),
+        dispatch::Applied::Stale
+    ));
+    assert!(store.delivery(RUNNER).unwrap().is_none());
+    let run = claim(&mut store);
+    assert_eq!(
+        store.show(USER, first).unwrap()["run"]["id"],
+        run.run_id.to_string()
+    );
+    assert_eq!(store.show(USER, dependent).unwrap()["status"], "blocked");
+}
+
+#[test]
+fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let target = issue(&mut s);
+    let dependent = issue(&mut s);
+    let request_id = Uuid::new_v4();
+    let create = || CreateIssue {
+        request_id,
+        task: "alias".into(),
+        duplicate_of: Some(target),
+        blocked_by: Default::default(),
+        blocks: [dependent].into(),
+    };
+    let alias = s.create(USER, create()).unwrap().issue_id;
+    claim(&mut s);
+    f.at(300);
+    assert_eq!(s.create(USER, create()).unwrap().issue_id, alias);
+    assert_eq!(events(&s, "run_finished"), 0);
+    s.change_duplicate(USER, alias, ChangeDuplicate::Add { target })
+        .unwrap();
+    assert_eq!(events(&s, "run_finished"), 0);
+    s.change_duplicate(USER, alias, ChangeDuplicate::Remove { target })
+        .unwrap();
+    assert_eq!(events(&s, "run_finished"), 1);
+    assert_eq!(
+        s.show(USER, target).unwrap()["run"]["recovery"],
+        "launch_timeout"
+    );
+}
+
+#[test]
 fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
     let f = Fixture::new();
     let mut s = f.open();
@@ -672,6 +743,7 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
     let create = || CreateIssue {
         request_id,
         task: "prerequisite".into(),
+        duplicate_of: None,
         blocked_by: Default::default(),
         blocks: [dependent].into(),
     };

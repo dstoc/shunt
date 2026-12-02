@@ -135,7 +135,7 @@ On server restart, an admitted owner gets one persisted five-minute window to re
 
 Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
 
-Shunt upgrades tracer database versions 1 through 4 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Earlier creates have empty initial link sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+Shunt upgrades tracer database versions 1 through 5 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Existing issues start with an empty duplicate target and retain their original create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
 
 ## Instance routing policy
 
@@ -192,4 +192,25 @@ issue blocker remove "$d" "$p"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-`issue show` lists each direct prerequisite and its completion in issue-ID order. A prerequisite clears its hold when its workflow reaches `done`. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
+`issue show` lists each declared prerequisite, its current canonical issue and its effective completion in prerequisite-ID order. A prerequisite clears its hold when the canonical issue reaches `done`. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
+
+## Duplicate issues
+
+Only an issue without a duplicate target can receive a new assignment. If A points to B and B points to C, C is the canonical issue for both aliases. Each alias keeps its own workflow, prerequisites and run history. A prerequisite declared only on A does not hold C.
+
+Use the direct user key. With existing issue IDs in `alias`, `first` and `second`, run these commands in the guide's shell.
+
+```bash
+issue duplicate add "$alias" "$first"
+issue duplicate move "$alias" "$first" "$second"
+issue show "$alias"
+issue duplicate remove "$alias" "$second"
+```
+
+To create an alias, include `--duplicate-of ID` with the task and any initial blocker links. A create retry must use the original declared target. The server commits the issue and all its links together.
+
+A move requires the observed direct target. Repeating a move that has already reached its destination succeeds silently. A different current target returns HTTP 409. Removing a pair that is already absent succeeds silently and preserves any replacement. Each write checks for cycles through both kinds of relation and rejects a blocking edge whose endpoints would resolve to the same canonical issue.
+
+Inspect `duplicate_of` for the declared pointer. Each entry in `blockers` has a declared `issue_id`, a `canonical_issue_id` and a `complete` flag. A real duplicate edit emits one activity sequence. The alias, the old and new direct targets, and any issue whose displayed blocker rows changed advance once each. Their workflow entry versions stay fixed.
+
+If a reserved issue becomes an alias before admission, its attempt records `duplicate_before_start`. If resolving a prerequisite through a different root reopens it, an unstarted dependent records `blocked_before_start`. Neither cancellation adds a strike. An admitted executor keeps its original issue, report and exact local stop requirement through moves and removals. Editing a relation earns no run progress.
