@@ -9,7 +9,7 @@ scripts/all-checks.sh
 cargo run --locked
 ```
 
-The script checks formatting, runs Clippy with warnings as errors, and runs the tests. At this revision there are zero tests. The binary prints `Shunt is not implemented yet.` and exits successfully. The scenarios below are pending. Run each against the revision that implements its entry points. The [proposal](proposal.md#implementation-and-acceptance) defines the expected behavior.
+The script checks formatting, runs Clippy with warnings as errors, and runs the tests. At this revision there are zero tests. The binary prints `Shunt is not implemented yet.` and exits successfully. The scenarios below are pending acceptance tests. Each states the expected result for the revision that implements its entry points. The [proposal](proposal.md#implementation-and-acceptance) defines the expected behavior.
 
 ## First end-to-end milestone
 
@@ -32,12 +32,18 @@ Repeat with a fresh data directory for each failure below. Use synchronization a
 
 | Fault to introduce | Observation required |
 | --- | --- |
-| Interrupt the stream after claim commit and before acknowledgement. Reconnect within the grace period and reconcile. | The delivered run ID matches the committed claim. Count one executor launch, one attempt and one terminal result. |
-| Withhold the response after a log chunk commits. Resend the same chunk and sequence. Do the same for finish. | The marker appears once in sequence. The repeated finish returns the recorded result. The usage report contributes once. A new mutation with the settled key fails. |
+| Interrupt the stream after claim commit and before acknowledgement. Reconnect within the grace period and reconcile. | The delivered run ID matches the committed claim. Count executor starts in the fixture, independently of Shunt's log. Expect one start, one attempt and one terminal result. |
+| Withhold the response after a log chunk commits. Resend the same chunk and sequence, then send the next chunk. Use the same sequence numbers and distinct markers on a second run. | Each run's log contains only its own markers, once and in order. |
+| Drop the finish response after commit. Restart the server and resend the identical finish with the same run ID and run key. | The settled key retrieves the original finish receipt. A fresh CLI read shows the original result and usage. Verify one usage contribution and one terminal event in SQLite. |
+| After accepting a finish, try two retries separately. Change only the usage count in one. Change only the run key in the other. Use the settled key to fetch launch inputs and to append a new log chunk. | Every request fails. None discloses the receipt or launch inputs. The recorded result, usage, event count and log stay unchanged. |
 | Fail the claim transaction before commit. | The runner receives no assignment for that transaction. Storage contains neither a partial claim nor its assignment event. |
 | Use one active run's key to fetch another run's launch inputs. | Access fails and discloses no launch inputs. The matching active key can fetch its own snapshot. |
 | Exit with status 7 after emitting the marker. Supply a separate per-attempt usage fixture with input count 11, output count 0 and omitted cache counters. Repeat with an invalid optional counter. | The failed process result, marker and supplied usage evidence survive settlement and restart. Zero remains zero and missing counts remain unknown. An invalid optional counter does not block settlement. |
 | Start a second attempt on the same fixture revision after the first wrote `prior-attempt`. | The new checkout passes the command again. Record distinct attempt IDs and the actual revision for each. |
+
+**Settlement rollback.** The expected finish path commits settlement, usage, the replay receipt and terminal activity in one guarded transaction. Inject a failure after staging these writes and before commit. Expect no success response. Reopen SQLite before retrying. Verify the claim is live, issue accounting matches its prior value, and no terminal result, usage contribution, receipt or terminal event exists. Remove the fault and retry. Expect one complete settlement.
+
+**Write already in flight.** Pause a new log append after authentication and before its write. Settle the run and release the append. Expect rejection and no new bytes. When issue editing is available, repeat with an issue edit and compare its contents and version with their values immediately after settlement.
 
 For each gate, attach the tested Shunt commit, the exact invocation or test selector, the fixture revision or inputs, and the observed result. Include the failing assertion for an incomplete gate. Redact bearer material from command transcripts, process observations and diagnostics.
 
@@ -51,19 +57,27 @@ Run an actual harness on a small fixture repository change. Save the requested a
 
 Use two users, a shared instance, a separate private instance and two prerequisite issues with different model requirements. Compare initial consent for a nonterminal issue created with a direct-user key and one created with an integration key. Have a run create the prerequisites. Verify quarantine before dispatch, then approve both and supply missing personal consent. Record which user's runner and model execute each prerequisite. Try reading the private instance and the other user's private log as the shared member. Both reads must fail.
 
-In a separate run, create a single proposed blocker and confirm the parent's handoff. Subscribe to parent changes. Reject the child between confirmation and finish. Require a parent notification, an advanced parent version, no remaining effective blocker and progress on settlement. Repeat without confirmation or a run-authored transition and require a stall. Save the parent events and both run outcomes.
+In a separate run, create a single proposed blocker and confirm the parent's handoff. Subscribe to parent changes. Reject the child before the parent finishes. Repeat with the parent finishing first. In both cases require a parent notification on unblocking, an advanced parent version, no remaining effective blocker and progress on settlement. As a control, let another actor transition the parent during a run that has no confirmed handoff or transition of its own. Require a stall. Save the parent events and run outcomes.
 
 ### Programmable routing
 
 Prepare ready, waiting and assigned issues. Pause the assigned executor before launch. Replace the policy and release the executor. Compare the delivered model and effort with the original assignment. Verify that ready issues affected by the change use the new policy and that another instance is unaffected. Compare activity cursors around a heartbeat, reevaluation and committed assignment. Only the assignment emits an instance event.
 
-Test empty or invalid output, an unavailable model, and two equally acceptable pairs. Expect a routing error, a wait that ends when capacity returns, and selection from the supplied set, respectively. Race claims from two instances against a single remaining runner slot. Record both decisions and the durable reservation count. Restart the server while that slot is occupied and verify it cannot allocate the slot again.
+Test empty or invalid output, an unavailable model, and two equally acceptable pairs. Expect a routing error, a wait that ends when capacity returns, and selection from the supplied set, respectively.
+
+- Give two eligible runners spare capacity. Pause two dispatch passes after both select the same issue, then release them. Expect one live claim, one run and one assignment event. Only the chosen runner receives the assignment.
+- Pause a dispatch pass after it selects a runner for a shared issue. Commit the runner owner's opt-out, then resume the pass. Expect no run, assignment event or delivery for that selection.
+- Race claims from two instances against one remaining runner slot. Record both decisions and the durable reservation count. Stop the server after the winning claim commits and before delivery. Restart while that claim is live. Verify the second issue still waits.
 
 ### Integration and recovery
 
 Have a CI actor snapshot its query, disconnect and change the issue's PR reference. Attempt the transition using the inspected version. Require a conflict. Resume from the saved cursor, read the new PR and submit a fresh decision. Save the cursor, version conflict, transition and query exit. Repeat with an expired cursor. Require an error, then a current snapshot and a gap-free tail from its high-water sequence.
 
-Kill the runner before acknowledgement and, separately, after execution starts. Advance a controlled clock to either side of the five-minute deadline. Require backoff after an unacknowledged launch expires. For a started attempt lost beyond grace, require settlement, key revocation and no issue strike. Restart the runner, reconcile the run IDs and verify that any surviving fixture child stops. Record local stop acknowledgement separately from server settlement. Also cancel a live harness with a child process and observe both processes exit. [Pinned runner cancellation test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_cancellation.rs#L361-L431) · [Pinned runner failed-finish retry test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_execution.rs#L368-L370)
+Kill the runner before acknowledgement. Advance a controlled clock to the five-minute deadline. Require launch failure and runner backoff.
+
+In a separate run, keep an acknowledged, quiet worker connected and owned for more than five minutes. Its claim must survive. Terminate the runner after execution starts and leave the fixture worker alive. Sweep just before the offline grace period expires and verify the claim is live. Sweep again at expiry. Require settlement, run-key revocation and no issue strike. With the runner still disconnected, verify the server has received no local stop acknowledgement. Restart the runner and require the server to return the settled ID during reconciliation. Observe the surviving fixture worker stop before accepting the local acknowledgement. Also cancel a live harness with a child process and observe both processes exit. [Pinned runner cancellation test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_cancellation.rs#L361-L431) · [Pinned runner failed-finish retry test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_execution.rs#L368-L370)
+
+Race an ordinary finish against the offline sweep for a started run with no workflow progress. Exercise both commit orders. After restart, expect one terminal result and one matching terminal event. If finish wins, the stall adds one strike and the supplied usage counts once. If the sweep wins, the interruption preserves the prior strike count. The late finish receives no receipt and contributes no usage.
 
 ### Self-development
 
