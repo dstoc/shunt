@@ -1,5 +1,6 @@
-//! Direct blocking edges, create receipts and the issue projections of a graph edit.
+//! Declared relations, create receipts, and issue projections for graph edits.
 use super::*;
+use std::collections::BTreeMap;
 
 const ADDED: &str = "blocking_relations_added";
 const REMOVED: &str = "blocking_relations_removed";
@@ -7,18 +8,20 @@ const REMOVED: &str = "blocking_relations_removed";
 #[derive(serde::Serialize)]
 pub(super) struct Blocker {
     issue_id: String,
+    canonical_issue_id: String,
     pub complete: bool,
 }
 
 pub(super) fn direct(db: &Connection, issue: &str) -> Result<Vec<Blocker>> {
     let mut stmt = db.prepare(
-        "SELECT prerequisite,complete FROM direct_blockers WHERE dependent=? ORDER BY prerequisite",
+        "SELECT prerequisite,canonical,complete FROM direct_blockers WHERE dependent=? ORDER BY prerequisite",
     )?;
     Ok(stmt
         .query_map([issue], |r| {
             Ok(Blocker {
                 issue_id: r.get(0)?,
-                complete: r.get(1)?,
+                canonical_issue_id: r.get(1)?,
+                complete: r.get(2)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -34,16 +37,33 @@ fn require_issue(tx: &Transaction<'_>, issue: &str) -> Result<()> {
 // A cycle introduced by a set edit or a new issue's initial links must contain origin.
 fn validate(tx: &Transaction<'_>, origin: &str) -> Result<()> {
     let cycle: bool = tx.query_row(
-        "WITH RECURSIVE prerequisites(id) AS (
-        SELECT prerequisite FROM issue_blockers WHERE dependent=?1
-        UNION
-        SELECT b.prerequisite FROM issue_blockers b JOIN prerequisites p ON p.id=b.dependent
-    ) SELECT EXISTS(SELECT 1 FROM prerequisites WHERE id=?1)",
+        "WITH RECURSIVE reach(id) AS (
+            SELECT prerequisite FROM issue_blockers WHERE dependent=?1 UNION
+            SELECT duplicate_of FROM issues WHERE id=?1 AND duplicate_of IS NOT NULL UNION
+            SELECT b.prerequisite FROM reach JOIN issue_blockers b ON b.dependent=reach.id UNION
+            SELECT i.duplicate_of FROM reach JOIN issues i ON i.id=reach.id WHERE i.duplicate_of IS NOT NULL
+        ) SELECT EXISTS(SELECT 1 FROM reach WHERE id=?1)",
         [origin],
         |r| r.get(0),
     )?;
     if cycle {
-        return Err(Error::Invalid("blocking relation would create a cycle"));
+        return Err(Error::Invalid("relation would create a cycle"));
+    }
+    // Changing an ancestor can collapse a blocking edge between two other issues.
+    let self_link: bool = tx.query_row(
+        "WITH RECURSIVE family(id) AS (
+            VALUES(?1) UNION ALL SELECT i.id FROM issues i JOIN family ON i.duplicate_of=family.id
+        ), neighbors(id) AS (
+            SELECT b.prerequisite FROM family JOIN issue_blockers b ON b.dependent=family.id
+            UNION ALL SELECT b.dependent FROM family JOIN issue_blockers b ON b.prerequisite=family.id
+        ) SELECT EXISTS(SELECT 1 FROM neighbors n JOIN issue_roots r ON r.id=n.id
+            WHERE r.canonical=(SELECT canonical FROM issue_roots WHERE id=?1))",
+        [origin], |r| r.get(0),
+    )?;
+    if self_link {
+        return Err(Error::Invalid(
+            "a blocker resolves to its own canonical issue",
+        ));
     }
     Ok(())
 }
@@ -59,48 +79,68 @@ fn insert(tx: &Transaction<'_>, dependent: &str, prerequisite: &str) -> Result<u
     )?)
 }
 
-// Only an open prerequisite can invalidate an unstarted reservation. Admission and
-// graph changes use the same writer. An admitted execution retains its stop barrier.
-fn fence_unstarted(tx: &Transaction<'_>, issue: &str) -> Result<()> {
-    let run = tx
-        .query_row(
-            "UPDATE runs SET recovery='blocked_before_start'
-        WHERE issue_id=?1 AND execution_id IS NULL AND finish IS NULL AND recovery IS NULL
-        AND EXISTS(SELECT 1 FROM direct_blockers WHERE dependent=?1 AND NOT complete)
-        RETURNING id",
-            [issue],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?;
-    if let Some(run) = run {
+// Only unadmitted reservations can lose their claim. Existing executions retain ownership.
+fn fence_unstarted(tx: &Transaction<'_>, issue: &str) -> Result<Option<String>> {
+    Ok(tx.query_row(
+        "UPDATE runs SET recovery=CASE WHEN (SELECT duplicate_of FROM issues WHERE id=?1) IS NULL
+            THEN 'blocked_before_start' ELSE 'duplicate_before_start' END
+         WHERE issue_id=?1 AND execution_id IS NULL AND finish IS NULL AND recovery IS NULL
+         AND ((SELECT duplicate_of FROM issues WHERE id=?1) IS NOT NULL
+              OR EXISTS(SELECT 1 FROM direct_blockers WHERE dependent=?1 AND NOT complete))
+         RETURNING id",
+        [issue], |r| r.get(0),
+    ).optional()?)
+}
+
+fn record_blocked_reservation(tx: &Transaction<'_>, issue: &str) -> Result<()> {
+    if let Some(run) = fence_unstarted(tx, issue)? {
         event(tx, "run_blocked_before_start", "user", issue, Some(&run))?;
     }
     Ok(())
 }
 
-fn related(tx: &Transaction<'_>, sequence: i64, issue: &str, kind: &str) -> Result<()> {
+fn related(
+    tx: &Transaction<'_>,
+    sequence: i64,
+    issue: &str,
+    kind: &str,
+    run: Option<&str>,
+) -> Result<()> {
     tx.execute("UPDATE issues SET version=version+1 WHERE id=?", [issue])?;
     tx.execute(
-        "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-        SELECT ?,id,?,workflow_state,version FROM issues WHERE id=?",
-        params![sequence, kind, issue],
+        "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version,run_id)
+        SELECT ?,id,?,workflow_state,version,? FROM issues WHERE id=?",
+        params![sequence, kind, run, issue],
     )?;
     Ok(())
 }
 
+// All declared prerequisites in this subtree resolve through the edited issue.
+fn dependents(tx: &Transaction<'_>, issue: &str) -> Result<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "WITH RECURSIVE family(id) AS (
+            VALUES(?) UNION ALL SELECT i.id FROM issues i JOIN family ON i.duplicate_of=family.id
+        ) SELECT DISTINCT b.dependent FROM family JOIN issue_blockers b ON b.prerequisite=family.id")?;
+    Ok(stmt
+        .query_map([issue], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub(super) fn completed(tx: &Transaction<'_>, sequence: i64, prerequisite: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE issues SET version=version+1 WHERE id IN
-        (SELECT dependent FROM issue_blockers WHERE prerequisite=?)",
-        [prerequisite],
-    )?;
-    tx.execute(
-        "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-        SELECT ?,i.id,'blocker_completed',i.workflow_state,i.version FROM issue_blockers b
-        JOIN issues i ON i.id=b.dependent WHERE b.prerequisite=?",
-        params![sequence, prerequisite],
-    )?;
+    if canonical(tx, prerequisite)? == prerequisite {
+        for id in dependents(tx, prerequisite)? {
+            related(tx, sequence, &id, "blocker_completed", None)?;
+        }
+    }
     Ok(())
+}
+
+fn canonical(tx: &Transaction<'_>, issue: &str) -> Result<String> {
+    Ok(tx.query_row(
+        "SELECT canonical FROM issue_roots WHERE id=?",
+        [issue],
+        |r| r.get(0),
+    )?)
 }
 
 impl Store {
@@ -111,7 +151,11 @@ impl Store {
         if request.task.trim().is_empty() || request.task.len() > 8192 {
             return Err(Error::Invalid("task must contain 1 to 8192 bytes"));
         }
-        let intention = serde_json::to_string(&(&request.blocked_by, &request.blocks))?;
+        // Preserve the encoded identity of creates from the direct-blocker schema.
+        let intention = match request.duplicate_of {
+            Some(target) => serde_json::to_string(&(&request.blocked_by, &request.blocks, target))?,
+            None => serde_json::to_string(&(&request.blocked_by, &request.blocks))?,
+        };
         let tx = self.db.transaction()?;
         let existing = tx
             .query_row(
@@ -139,13 +183,18 @@ impl Store {
         let expired = !request.blocks.is_empty() && recovery::expire(&tx, (self.clock)())?;
         let issue_id = Uuid::new_v4();
         let issue = issue_id.to_string();
+        let duplicate = request.duplicate_of.map(|id| id.to_string());
+        if let Some(target) = &duplicate {
+            require_issue(&tx, target)?;
+        }
         tx.execute(
-            "INSERT INTO issues(id,request_id,task,initial_links) VALUES (?,?,?,?)",
+            "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of) VALUES (?,?,?,?,?)",
             params![
                 issue,
                 request.request_id.to_string(),
                 request.task,
-                intention
+                intention,
+                duplicate
             ],
         )?;
         for prerequisite in &request.blocked_by {
@@ -158,16 +207,26 @@ impl Store {
             require_issue(&tx, &peer)?;
             insert(&tx, &peer, &issue)?;
         }
-        if !request.blocked_by.is_empty() && !request.blocks.is_empty() {
+        if !request.blocked_by.is_empty() || !request.blocks.is_empty() {
             validate(&tx, &issue)?;
         }
         event(&tx, "issue_created", "user", &issue, None)?;
         let sequence = tx.last_insert_rowid();
-        for peer in request.blocked_by.union(&request.blocks) {
-            related(&tx, sequence, &peer.to_string(), ADDED)?;
+        for peer_id in request.blocked_by.union(&request.blocks) {
+            let peer = peer_id.to_string();
+            let run = if duplicate.is_some() && request.blocks.contains(peer_id) {
+                fence_unstarted(&tx, &peer)?
+            } else {
+                None
+            };
+            related(&tx, sequence, &peer, ADDED, run.as_deref())?;
         }
-        for peer in &request.blocks {
-            fence_unstarted(&tx, &peer.to_string())?;
+        if let Some(target) = duplicate {
+            related(&tx, sequence, &target, "duplicate_changed", None)?;
+        } else {
+            for peer in request.blocks {
+                record_blocked_reservation(&tx, &peer.to_string())?;
+            }
         }
         tx.commit()?;
         self.dispatch_changed |= expired;
@@ -210,9 +269,74 @@ impl Store {
             [&dependent],
         )?;
         event(&tx, kind, "user", &dependent, None)?;
-        related(&tx, tx.last_insert_rowid(), &prerequisite, kind)?;
+        related(&tx, tx.last_insert_rowid(), &prerequisite, kind, None)?;
         if add {
-            fence_unstarted(&tx, &dependent)?;
+            record_blocked_reservation(&tx, &dependent)?;
+        }
+        tx.commit()?;
+        self.dispatch_changed |= expired;
+        Ok(())
+    }
+
+    pub fn change_duplicate(&mut self, user: &str, id: Uuid, edit: ChangeDuplicate) -> Result<()> {
+        if !self.keys.user(user) {
+            return Err(Error::Unauthorized);
+        }
+        let (expected, target) = match edit {
+            ChangeDuplicate::Add { target } => (None, Some(target)),
+            ChangeDuplicate::Move { from, to } => (Some(from), Some(to)),
+            ChangeDuplicate::Remove { target } => (Some(target), None),
+        };
+        let tx = self.db.transaction()?;
+        let alias = id.to_string();
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT duplicate_of FROM issues WHERE id=?",
+                [&alias],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        let expected = expected.map(|id| id.to_string());
+        let target = target.map(|id| id.to_string());
+        for peer in expected.iter().chain(target.iter()) {
+            require_issue(&tx, peer)?;
+        }
+        if current == target || (target.is_none() && current != expected) {
+            return Ok(());
+        }
+        if current != expected {
+            return Err(Error::Conflict(
+                "duplicate target changed; inspect the issue",
+            ));
+        }
+        if target.as_ref() == Some(&alias) {
+            return Err(Error::Invalid("an issue cannot duplicate itself"));
+        }
+        let expired = recovery::expire(&tx, (self.clock)())?;
+        let old_root = canonical(&tx, &alias)?;
+        tx.execute(
+            "UPDATE issues SET duplicate_of=?,version=version+1 WHERE id=?",
+            params![target, alias],
+        )?;
+        if target.is_some() {
+            validate(&tx, &alias)?;
+        }
+        let mut changes = BTreeMap::new();
+        if old_root != canonical(&tx, &alias)? {
+            for dependent in dependents(&tx, &alias)? {
+                changes.insert(dependent, "blocker_resolution_changed");
+            }
+        }
+        for peer in current.into_iter().chain(target) {
+            changes.insert(peer, "duplicate_changed");
+        }
+        let run = fence_unstarted(&tx, &alias)?;
+        event(&tx, "duplicate_changed", "user", &alias, run.as_deref())?;
+        let sequence = tx.last_insert_rowid();
+        for (peer, kind) in changes {
+            let run = fence_unstarted(&tx, &peer)?;
+            related(&tx, sequence, &peer, kind, run.as_deref())?;
         }
         tx.commit()?;
         self.dispatch_changed |= expired;

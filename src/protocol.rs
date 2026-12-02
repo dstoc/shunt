@@ -37,6 +37,15 @@ pub struct CreateIssue {
     pub blocked_by: BTreeSet<Uuid>,
     #[serde(default)]
     pub blocks: BTreeSet<Uuid>,
+    pub duplicate_of: Option<Uuid>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChangeDuplicate {
+    Add { target: Uuid },
+    Move { from: Uuid, to: Uuid },
+    Remove { target: Uuid },
 }
 
 #[derive(Serialize, Deserialize)]

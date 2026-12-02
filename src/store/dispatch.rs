@@ -111,10 +111,10 @@ fn next(db: &Connection, streams: usize) -> Result<Option<Work>> {
     Ok(db
         .query_row(
             "SELECT number,id,task,version,state_entry_version FROM issues i
-         WHERE workflow_state=?
+         WHERE workflow_state=? AND i.duplicate_of IS NULL
          AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete)
          AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.issue_id=i.id
-                        AND COALESCE(r.recovery,'') NOT IN ('launch_timeout','blocked_before_start'))
+                        AND COALESCE(r.recovery,'') NOT IN ('launch_timeout','blocked_before_start','duplicate_before_start'))
          AND NOT EXISTS(SELECT 1 FROM routing_holds h WHERE h.issue=i.id AND h.version=i.version
                         AND h.revision=? AND h.capacity=?)
          ORDER BY number LIMIT 1",

@@ -81,7 +81,7 @@ impl Store {
              UNION ALL
              SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
                     CASE WHEN a.run_id=a.actor THEN 'run' ELSE a.actor END,
-                    NULL,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL
+                    r.run_id,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL
              FROM activity_related r JOIN activity a ON a.sequence=r.sequence
              WHERE r.sequence>?1 AND r.sequence<=?2 AND r.issue_id=?3
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
@@ -151,6 +151,7 @@ mod tests {
                     task: "fixture".into(),
                     blocked_by: Default::default(),
                     blocks: Default::default(),
+                    duplicate_of: None,
                 },
             )?
             .issue_id;

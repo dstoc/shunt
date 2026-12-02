@@ -99,6 +99,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/issues/{id}/blockers/{prerequisite}",
             put(set_blocker).delete(set_blocker),
         )
+        .route("/v1/issues/{id}/duplicate", post(change_duplicate))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/complete", post(external_complete))
@@ -330,6 +331,18 @@ async fn set_blocker(
         )
     })
     .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn change_duplicate(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(edit): Json<ChangeDuplicate>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    app.change(move |db| db.change_duplicate(&key, id, edit))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

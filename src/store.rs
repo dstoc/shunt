@@ -65,7 +65,7 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     match version {
         0..=2 => tx.execute_batch(include_str!("workflow-schema.sql"))?,
-        3..=5 => (),
+        3..=6 => (),
         _ => anyhow::bail!("unsupported Shunt schema version"),
     }
     if version <= 3 {
@@ -82,6 +82,9 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     if version <= 4 {
         tx.execute_batch(include_str!("blockers-schema.sql"))?;
+    }
+    if version <= 5 {
+        tx.execute_batch(include_str!("duplicates-schema.sql"))?;
         anyhow::ensure!(
             tx.prepare("PRAGMA foreign_key_check")?
                 .query([])?
@@ -402,12 +405,12 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = id.to_string();
-        let (number, task, version, strikes, state, entry): (u64, String, u64, u32, String, i64) = self
+        let (number, task, version, strikes, state, entry, duplicate): (u64, String, u64, u32, String, i64, Option<String>) = self
             .db
             .query_row(
-                "SELECT number,task,version,strikes,workflow_state,state_entry_version FROM issues WHERE id=?",
+                "SELECT number,task,version,strikes,workflow_state,state_entry_version,duplicate_of FROM issues WHERE id=?",
                 [&issue],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?
             .ok_or(Error::Missing)?;
@@ -425,7 +428,7 @@ impl Store {
         let retryable = run.as_ref().is_some_and(|attempt| {
             matches!(
                 attempt.recovery.as_deref(),
-                Some("launch_timeout" | "blocked_before_start")
+                Some("launch_timeout" | "blocked_before_start" | "duplicate_before_start")
             )
         });
         let repository_hold = self
@@ -487,7 +490,11 @@ impl Store {
                 .map(|s| serde_json::from_str::<Receipt>(&s))
                 .transpose()?;
             let (phase, issue_status) = if result.is_some() || run.recovery.is_some() {
-                let status = if !done && run.recovery.as_deref() == Some("blocked_before_start") {
+                let status = if !done
+                    && matches!(
+                        run.recovery.as_deref(),
+                        Some("blocked_before_start" | "duplicate_before_start")
+                    ) {
                     if repository_hold.is_some() {
                         "repository_unavailable"
                     } else {
@@ -532,7 +539,14 @@ impl Store {
                 hold = Some("open direct prerequisite".into());
             }
         }
+        if status != "running"
+            && let Some(target) = &duplicate
+        {
+            status = "duplicate";
+            hold = Some(format!("duplicate of {target}"));
+        }
         Ok(json!({
+            "duplicate_of": duplicate,
             "blockers": blockers,
             "issue_id": id,
             "number": number,
