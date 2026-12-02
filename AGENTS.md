@@ -1,6 +1,6 @@
 # Shunt contributor guidelines
 
-Read [the manifesto](manifesto.md) and [the proposal](docs/proposal.md) before substantial changes. The proposal defines the product boundary and first end-to-end milestone. For retained behavior the proposal leaves unspecified, verify it against the referenced Tines revision; do not copy its interfaces by default.
+Read [the manifesto](manifesto.md) and [the proposal](docs/proposal.md) before substantial changes. The proposal defines the product boundary and first end-to-end milestone. Shunt is a greenfield project. Use the pinned Tines sources as optional engineering references. Resolve unspecified behavior from Shunt’s goals and invariants. During development, improve early contracts, schemas, and CLI behavior even when the change breaks compatibility. Update callers, tests, and documentation in the same change and remove superseded paths.
 
 ## Design
 
