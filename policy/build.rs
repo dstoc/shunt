@@ -16,7 +16,15 @@ fn main() {
         guest.display(),
         home.display()
     );
-    let status = Command::new(env::var_os("CARGO").unwrap())
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap());
+    // Clippy runs separately on guest source. Always embed a rustc-built
+    // release artifact, including when the parent command is cargo clippy.
+    if env::var_os("CLIPPY_ARGS").is_some() {
+        cargo
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CLIPPY_ARGS");
+    }
+    let status = cargo
         .current_dir(&guest)
         .env("CARGO_ENCODED_RUSTFLAGS", flags)
         .args([
