@@ -14,6 +14,7 @@ use serde_json::Value;
 
 #[derive(Default)]
 pub struct Traffic {
+    pub streams: usize,
     pub assignments: Vec<Value>,
     pub writes: HashMap<String, Vec<Value>>,
     pub launches: usize,
@@ -135,6 +136,7 @@ fn forward(
             "upstream refused the stream"
         );
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: connected\n\n")?;
+        traffic.lock().unwrap().streams += 1;
         let _ = ready.send(());
         for line in BufReader::new(response).lines() {
             let line = line?;

@@ -311,7 +311,8 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let view = cli(&url, &["show", issue]);
     let (run_id, key, report) = {
         let t = proxy.traffic.lock().unwrap();
-        assert_eq!(t.assignments.len(), 3);
+        assert_eq!(t.streams, 3);
+        assert!(t.assignments.len() >= 3);
         assert!(
             t.assignments.windows(2).all(|pair| pair[0] == pair[1]),
             "reconnect changed the assignment"

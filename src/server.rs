@@ -499,6 +499,7 @@ async fn assignments(
         let _session = session;
         yield Ok(Event::default().comment("connected"));
         let mut last = None;
+        let mut retry_at = None;
         loop {
             // Subscribe before reading so a concurrent commit cannot be lost.
             match app.db(move |db| db.delivery(generation)).await {
@@ -508,15 +509,33 @@ async fn assignments(
                 }
                 Ok(Offered::Pending(sequence,Some(a))) if last != Some((sequence,a.run_id)) => {
                     last = Some((sequence,a.run_id));
+                    retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
                     yield Event::default().json_data(a).map_err(std::io::Error::other);
                 }
-                Ok(_) => (),
+                Ok(Offered::Pending(_, None)) => {
+                    last = None;
+                    retry_at = None;
+                }
+                Ok(Offered::Pending(_, Some(_))) => (),
                 Err(_) => {
                     yield Err(std::io::Error::other("assignment unavailable"));
                     break;
                 }
             }
-            if delivery.changed().await.is_err() { break; }
+            // Only an eligible, unadmitted offer needs a retry. Re-read the
+            // reservation and declaration before sending its four fields again.
+            let changed = delivery.changed();
+            let result = match retry_at {
+                Some(at) => match tokio::time::timeout_at(at, changed).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        last = None;
+                        continue;
+                    }
+                },
+                None => changed.await,
+            };
+            if result.is_err() { break; }
             let failed = *delivery.borrow_and_update() == Delivery::Failed;
             if failed {
                 yield Err(std::io::Error::other("assignment unavailable"));

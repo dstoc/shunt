@@ -149,7 +149,7 @@ The server accepts one runner with at most one total slot. The daemon advertises
 
 Use the runner key and `PUT /v1/runner/declarations/{generation}` to replace the full declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A successful replacement returns 204. After an ambiguous response, send the current full declaration with a higher sequence. A stale generation returns 409. Closing the active stream takes the runner offline. A charged group must retain its ID, even when all its pairs are withdrawn.
 
-Before first start, a missing pair, an offline runner, or a zero ceiling holds the original reservation until the declaration permits it or the assignment deadline expires. A held start returns 503. A restored pair can receive the original four fields again. An exact retry after admission succeeds through declaration changes. Stop evidence still belongs to the admitted execution.
+Before first start, a missing pair, an offline runner, or a zero ceiling holds the original reservation until the declaration permits it or the assignment deadline expires. A held start returns 503. The stream repeats the original four fields every two seconds while the reservation is eligible and awaiting first start. If the daemon cannot spawn an executor, it can retry on the next offer. Once it spawns a child, the daemon suppresses further offers for that run, including after an ambiguous handoff. An exact retry after admission succeeds through declaration changes. Stop evidence still belongs to the admitted execution.
 
 ## Instance routing policy
 

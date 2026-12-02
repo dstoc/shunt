@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -142,11 +142,20 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     });
     for assignment in assignments {
         crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
-        if let Err(e) = handoff(&api, &key, &assignment, &config) {
-            offered
-                .lock()
-                .unwrap()
-                .take_if(|id| *id == assignment.run_id);
+        let child = match spawn_executor(&api, &config) {
+            Ok(child) => child,
+            Err(e) => {
+                // No child exists. Accept the next eligible offer for this same run.
+                offered
+                    .lock()
+                    .unwrap()
+                    .take_if(|id| *id == assignment.run_id);
+                eprintln!("executor spawn failed: {e:#}");
+                continue;
+            }
+        };
+        if let Err(e) = handoff(child, &api, &key, &assignment) {
+            // After spawn, an ambiguous handoff must retain the run ID.
             eprintln!("executor handoff failed: {e}");
         }
     }
@@ -219,12 +228,7 @@ fn receive(
     }
 }
 
-fn handoff(
-    api: &Api,
-    runner_key: &str,
-    assignment: &Assignment,
-    config: &CommandConfig,
-) -> Result<()> {
+fn spawn_executor(api: &Api, config: &CommandConfig) -> Result<Child> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .env_clear()
@@ -233,13 +237,16 @@ fn handoff(
     if let Some(file) = &config.usage_file {
         command.arg("--usage-file").arg(file);
     }
-    let mut child = command
+    command
         .arg("--")
         .args(&config.command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .context("start executor process")?;
+        .context("start executor process")
+}
+
+fn handoff(mut child: Child, api: &Api, runner_key: &str, assignment: &Assignment) -> Result<()> {
     let mut input = child.stdin.take().context("open executor handoff")?;
     let sent = serde_json::to_writer(&mut input, assignment)
         .and_then(|()| input.flush().map_err(serde_json::Error::io));

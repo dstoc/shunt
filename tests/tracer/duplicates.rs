@@ -605,6 +605,18 @@ fn version_five_create_receipt_and_activity_remain_replayable_after_upgrade() {
 
 #[test]
 fn sse_deadline_expires_while_keepalives_arrive_without_data() {
+    assert_stream_deadline(|url, deadline| sse_stream(url, RUNNER, deadline));
+    assert_stream_deadline(|url, deadline| {
+        let d = declarations::declaration(1, "local", &[("local-command", "fixed")]);
+        BufReader::new(declarations::connect_with_deadline(
+            url, RUNNER, &d, deadline,
+        ))
+    });
+}
+
+fn assert_stream_deadline(
+    open: impl FnOnce(&str, Duration) -> BufReader<reqwest::blocking::Response>,
+) {
     use std::io::{ErrorKind, Write};
     use std::net::TcpListener;
 
@@ -630,7 +642,7 @@ fn sse_deadline_expires_while_keepalives_arrive_without_data() {
             }
         });
         let start = Instant::now();
-        let stream = sse_stream(&url, RUNNER, Duration::from_millis(500));
+        let stream = open(&url, Duration::from_millis(500));
         let mut comments = 0;
         let error = stream
             .lines()
