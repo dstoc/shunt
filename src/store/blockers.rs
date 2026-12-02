@@ -184,21 +184,23 @@ impl Store {
             None => serde_json::to_string(&(&request.blocked_by, &request.blocks))?,
         };
         let tx = self.db.transaction()?;
+        let revision = request.workflow_revision.unwrap_or(WORKFLOW_REVISION);
         let existing = tx
             .query_row(
-                "SELECT id,task,initial_links FROM issues WHERE request_id=?",
+                "SELECT id,task,initial_links,workflow_revision FROM issues WHERE request_id=?",
                 [request.request_id.to_string()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, u32>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((id, task, links)) = existing {
-            if task != request.task || intention != links {
+        if let Some((id, task, links, original_revision)) = existing {
+            if revision != original_revision || task != request.task || intention != links {
                 return Err(Error::Conflict(
                     "request ID already used for a different create",
                 ));
@@ -214,14 +216,29 @@ impl Store {
         if let Some(target) = &duplicate {
             require_issue(&tx, target)?;
         }
+        let initial: String = tx
+            .query_row(
+                "SELECT id FROM workflow_states WHERE revision=? AND kind=?",
+                params![
+                    revision,
+                    if revision == WORKFLOW_REVISION {
+                        "work"
+                    } else {
+                        "external_wait"
+                    }
+                ],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Invalid("unknown workflow revision"))?;
         tx.execute(
-            "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of) VALUES (?,?,?,?,?)",
+            "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of,workflow_revision,workflow_state) VALUES (?,?,?,?,?,?,?)",
             params![
                 issue,
                 request.request_id.to_string(),
                 request.task,
                 intention,
-                duplicate
+                duplicate, revision, initial
             ],
         )?;
         for prerequisite in &request.blocked_by {

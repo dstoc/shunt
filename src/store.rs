@@ -1,5 +1,6 @@
 pub(crate) mod activity;
 mod blockers;
+pub(crate) mod definitions;
 pub(crate) mod dispatch;
 mod proposals;
 mod transitions;
@@ -10,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use shunt::protocol::*;
 use shunt::runner_declaration::RunnerConnection;
-use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
+use shunt::workflow::{Definition, WORKFLOW_REVISION, WorkflowStateId};
 use uuid::Uuid;
 
 use crate::{auth::Keys, recovery};
@@ -61,16 +62,37 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    anyhow::ensure!(version <= 9, "unsupported Shunt schema version");
+    migrate_through_quarantine(tx, version)?;
+    if version <= 7 {
+        // All claims made before declarations used the single local capacity group.
+        tx.execute_batch(
+            "ALTER TABLE runs ADD COLUMN capacity_group TEXT NOT NULL DEFAULT 'local';
+             PRAGMA user_version=8;",
+        )?;
+    }
+    if version <= 8 {
+        tx.execute_batch(include_str!("activation-schema.sql"))?;
+        anyhow::ensure!(
+            tx.prepare("PRAGMA foreign_key_check")?
+                .query([])?
+                .next()?
+                .is_none(),
+            "invalid references after schema migration"
+        );
+    }
+    Ok(())
+}
+
+fn migrate_through_quarantine(tx: &Transaction, version: u32) -> anyhow::Result<()> {
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
     }
     if version <= 1 {
         tx.execute_batch(include_str!("recovery-schema.sql"))?;
     }
-    match version {
-        0..=2 => tx.execute_batch(include_str!("workflow-schema.sql"))?,
-        3..=8 => (),
-        _ => anyhow::bail!("unsupported Shunt schema version"),
+    if version <= 2 {
+        tx.execute_batch(include_str!("workflow-schema.sql"))?;
     }
     if version <= 3 {
         tx.execute_batch(
@@ -92,20 +114,6 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     if version <= 6 {
         tx.execute_batch(include_str!("quarantine-schema.sql"))?;
-        anyhow::ensure!(
-            tx.prepare("PRAGMA foreign_key_check")?
-                .query([])?
-                .next()?
-                .is_none(),
-            "invalid references after schema migration"
-        );
-    }
-    if version <= 7 {
-        // All claims made before declarations used the single local capacity group.
-        tx.execute_batch(
-            "ALTER TABLE runs ADD COLUMN capacity_group TEXT NOT NULL DEFAULT 'local';
-             PRAGMA user_version=8;",
-        )?;
     }
     Ok(())
 }
@@ -125,6 +133,7 @@ impl Store {
         keys: Keys,
         repository: std::result::Result<Repository, String>,
         guidance: String,
+        definition: Option<&Definition>,
     ) -> anyhow::Result<Self> {
         let origin = Instant::now();
         let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -133,6 +142,7 @@ impl Store {
             keys,
             repository,
             guidance,
+            definition,
             Box::new(move || epoch + origin.elapsed().as_secs() as i64),
         )
     }
@@ -142,6 +152,7 @@ impl Store {
         keys: Keys,
         repository: std::result::Result<Repository, String>,
         guidance: String,
+        definition: Option<&Definition>,
         clock: Box<dyn Fn() -> i64 + Send>,
     ) -> anyhow::Result<Self> {
         let mut db = Connection::open(path)?;
@@ -152,6 +163,10 @@ impl Store {
         )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
         migrate_schema(&tx)?;
+        definitions::verify(&tx)?;
+        if let Some(definition) = definition {
+            definitions::install(&tx, definition)?;
+        }
         // Holds describe this process's live runner view. Rebuild them after restart.
         tx.execute_batch(
             "CREATE TEMP TABLE routing_holds (
@@ -498,12 +513,28 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = id.to_string();
-        let (number, task, version, strikes, state, entry, duplicate): (u64, String, u64, u32, Option<String>, Option<i64>, Option<String>) = self
+        let (number, task, version, strikes, state, entry, duplicate, revision, kind) = self
             .db
             .query_row(
-                "SELECT number,task,version,strikes,workflow_state,state_entry_version,duplicate_of FROM issues WHERE id=?",
+                "SELECT i.number,i.task,i.version,i.strikes,i.workflow_state,i.state_entry_version,
+                        i.duplicate_of,i.workflow_revision,s.kind
+                 FROM issues i LEFT JOIN workflow_states s
+                   ON (s.revision,s.id)=(i.workflow_revision,i.workflow_state)
+                 WHERE i.id=?",
                 [&issue],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                        r.get::<_, u32>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, u32>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or(Error::Missing)?;
@@ -516,7 +547,8 @@ impl Store {
                 Run::from_row,
             )
             .optional()?;
-        let done = state.as_deref() == Some(WorkflowStateId::DONE.as_str());
+        let done = kind.as_deref() == Some("terminal");
+        let work = kind.as_deref() == Some("work");
         let proposal = proposals::proposal(&self.db, &issue)?;
         let retryable = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM resumable_issues WHERE id=?)",
@@ -527,7 +559,7 @@ impl Store {
             .repository
             .as_ref()
             .err()
-            .filter(|_| !done && (run.is_none() || retryable))
+            .filter(|_| work && (run.is_none() || retryable))
             .cloned();
         let held_run = self.db.query_row(
             "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
@@ -537,9 +569,10 @@ impl Store {
             [RUNNER_ID],
             |r| r.get::<_, Option<i64>>(0),
         )?;
-        let mut hold = if run.as_ref().map_or(!done, |attempt| {
-            attempt.stop_pending || (!done && retryable)
-        }) {
+        let mut hold = if run
+            .as_ref()
+            .map_or(work, |attempt| attempt.stop_pending || (!done && retryable))
+        {
             held_run
                 .map(|id| format!("awaiting verified local stop for run {id}"))
                 .or_else(|| retry_after.map(|end| format!("runner backoff until {end}")))
@@ -550,6 +583,8 @@ impl Store {
         let mut previous = Vec::new();
         let mut status = if done {
             "idle"
+        } else if !work {
+            "external_wait"
         } else if repository_hold.is_some() {
             "repository_unavailable"
         } else {
@@ -591,7 +626,7 @@ impl Store {
             };
             view = self.run_view(&run)?;
         }
-        if !done && let Some(reason) = self.routing_hold(&issue)? {
+        if work && let Some(reason) = self.routing_hold(&issue)? {
             status = if reason == "routing_error" {
                 "routing_error"
             } else {
@@ -641,7 +676,7 @@ impl Store {
             "previous_attempts": previous,
             "workflow_state": state,
             "state_entry_version": entry,
-            "workflow_revision": WORKFLOW_REVISION,
+            "workflow_revision": revision,
             "status": status,
             "hold_reason": hold,
             "run": view,

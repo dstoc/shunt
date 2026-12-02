@@ -1,3 +1,5 @@
+#[path = "tracer/activation.rs"]
+mod activation;
 #[path = "tracer/activity.rs"]
 mod activity;
 #[path = "tracer/blockers.rs"]
@@ -135,13 +137,26 @@ impl Fixture {
     }
 
     fn server_at(&self, guidance: &str, listen: &str) -> (Process, String) {
+        self.server_with_workflow(guidance, listen, None)
+    }
+
+    fn server_with_workflow(
+        &self,
+        guidance: &str,
+        listen: &str,
+        definition: Option<&Path>,
+    ) -> (Process, String) {
+        let mut cmd = command();
+        cmd.arg("serve");
+        if let Some(path) = definition {
+            cmd.arg("--workflow-definition").arg(path);
+        }
         let mut child = Process(
-            command()
-                .env("SHUNT_USER_KEY", USER)
+            cmd.env("SHUNT_USER_KEY", USER)
                 .env("SHUNT_RUNNER_KEY", RUNNER)
                 .env("SHUNT_SERVER_SEED", SEED)
                 .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-                .args(["serve", "--listen", listen, "--database"])
+                .args(["--listen", listen, "--database"])
                 .arg(&self.db)
                 .arg("--repository")
                 .arg(&self.repo)

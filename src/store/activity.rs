@@ -29,7 +29,11 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let tx = self.db.transaction()?;
-        let view = transitions::workflow(&tx, &query.issue_id.to_string())?;
+        let view = transitions::workflow(
+            &tx,
+            &query.issue_id.to_string(),
+            shunt::workflow::Actor::External,
+        )?;
         let high_water = high_water(&tx)?;
         let issue = query
             .matches_snapshot(view.issue_id, view.entry.as_ref().map(|e| &e.state))
@@ -144,11 +148,13 @@ mod tests {
             Keys::new(&"ab".repeat(32), "user", "runner", Some(actor))?,
             Err("no repository needed".into()),
             String::new(),
+            None,
         )?;
         let issue_id = store
             .create(
                 "user",
                 CreateIssue {
+                    workflow_revision: None,
                     request_id: Uuid::new_v4(),
                     task: "fixture".into(),
                     blocked_by: Default::default(),
@@ -170,10 +176,11 @@ mod tests {
             snapshot.entry.as_ref().unwrap().state,
             WorkflowStateId::IMPLEMENT
         );
-        let done = store.external_complete(
+        let done = store.external_action(
             issue_id,
             actor,
-            Complete {
+            shunt::workflow::Action::Complete,
+            TakeAction {
                 base_version: snapshot.version,
             },
         )?;

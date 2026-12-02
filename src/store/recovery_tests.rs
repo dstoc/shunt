@@ -33,6 +33,7 @@ impl Fixture {
                 commit: "test".into(),
             }),
             String::new(),
+            None,
             Box::new(move || clock.load(Ordering::SeqCst)),
         )
         .unwrap()
@@ -43,6 +44,7 @@ fn issue(s: &mut Store) -> Uuid {
     s.create(
         USER,
         CreateIssue {
+            workflow_revision: None,
             request_id: Uuid::new_v4(),
             task: "verify recovery".into(),
             blocked_by: Default::default(),
@@ -159,7 +161,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
         s.run_complete(
             a.run_id,
             &a.run_key,
-            Complete {
+            TakeAction {
                 base_version: version
             }
         ),
@@ -513,7 +515,7 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
         (2, 1, 5)
     );
     let done = s
-        .run_complete(run_id, &key, Complete { base_version: 5 })
+        .run_complete(run_id, &key, TakeAction { base_version: 5 })
         .unwrap();
     assert_eq!(done.entry.as_ref().unwrap().entry_version, 6);
     assert_eq!(
@@ -618,8 +620,13 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
     let snapshot = s.next_work().unwrap().unwrap();
     let choices = guest(|| snapshot.evaluate());
     // A legitimate workflow write changes this same issue while the guest is idle.
-    s.external_complete(other, "ext_test", Complete { base_version: 1 })
-        .unwrap();
+    s.external_action(
+        other,
+        "ext_test",
+        shunt::workflow::Action::Complete,
+        TakeAction { base_version: 1 },
+    )
+    .unwrap();
     assert!(matches!(
         s.apply(snapshot, choices).unwrap(),
         Applied::Stale
@@ -698,7 +705,12 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     let dependent = issue(&mut store);
     let root = issue(&mut store);
     store
-        .external_complete(root, "ext_test", Complete { base_version: 1 })
+        .external_action(
+            root,
+            "ext_test",
+            shunt::workflow::Action::Complete,
+            TakeAction { base_version: 1 },
+        )
         .unwrap();
     let generation = store
         .declare(
@@ -746,6 +758,7 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     let dependent = issue(&mut s);
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
+        workflow_revision: None,
         request_id,
         task: "alias".into(),
         duplicate_of: Some(target),
@@ -1003,6 +1016,7 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
     let dependent = issue(&mut s);
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
+        workflow_revision: None,
         request_id,
         task: "prerequisite".into(),
         duplicate_of: None,
@@ -1125,26 +1139,92 @@ fn withdrawn_claim_expires_at_original_deadline_and_replacement_fences_evaluatio
 #[test]
 fn v7_pending_run_keeps_its_local_group_key_and_launch_after_migration() {
     let f = Fixture::new();
-    let mut s = f.open();
-    let issue_id = issue(&mut s);
-    let old = claim(&mut s);
-    let before = s.show(USER, issue_id).unwrap();
-    drop(s);
-    let db = Connection::open(f.dir.path().join("db")).unwrap();
-    db.execute_batch("ALTER TABLE runs DROP COLUMN capacity_group; PRAGMA user_version=7;")
-        .unwrap();
+    let keys = Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap();
+    let issue_id = Uuid::new_v4();
+    let run_id = Uuid::new_v4();
+    let expected = json!({"issue_id":issue_id,"task":"original","repository":{
+        "path":"/fixture","revision":"main","commit":"frozen"},"workflow_state":"implement",
+        "state_entry_version":1,"workflow_revision":2,"policy_revision":1,"guidance":"old guidance",
+        "model":"local-command","effort":"fixed"});
+    let mut db = Connection::open(f.dir.path().join("db")).unwrap();
+    let tx = db.transaction().unwrap();
+    migrate_through_quarantine(&tx, 0).unwrap();
+    tx.execute(
+        "INSERT INTO issues(id,request_id,task,version) VALUES(?,?,'original',2)",
+        params![issue_id.to_string(), Uuid::new_v4().to_string()],
+    )
+    .unwrap();
+    tx.execute("INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES(?,?,?,?,?,1300)",
+        params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),expected.to_string()]).unwrap();
+    tx.commit().unwrap();
     drop(db);
     let mut s = f.open();
     let replay = assignment(&mut s).unwrap();
-    assert!(replay.run_id == old.run_id && replay.run_key == old.run_key);
-    assert_eq!(s.show(USER, issue_id).unwrap(), before);
+    assert!(replay.run_id == run_id && replay.run_key == keys.issue(run_id));
+    assert_eq!(s.show(USER, issue_id).unwrap()["run"]["launch"], expected);
     let group: String =
         s.db.query_row(
             "SELECT capacity_group FROM runs WHERE id=?",
-            [old.run_id.to_string()],
+            [run_id.to_string()],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(group, "local");
-    start(&mut s, &old);
+    start(&mut s, &replay);
+}
+
+#[test]
+fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
+    use shunt::workflow::{Action, Definition};
+    fn install(store: &mut Store, definition: &Definition) -> anyhow::Result<()> {
+        let tx = store.db.transaction()?;
+        definitions::install(&tx, definition)?;
+        tx.commit()?;
+        Ok(())
+    }
+    let f = Fixture::new();
+    let mut store = f.open();
+    let mut definition:Definition=serde_json::from_str(r#"{"revision":12,"initial_external_wait":"intake","activate":{"actor":"external:tracer","to_work":"work"},"complete":{"to_terminal":"retired"}}"#).unwrap();
+    install(&mut store, &definition).unwrap();
+    install(&mut store, &definition).unwrap();
+    definition.complete.to_terminal = "changed".into();
+    assert!(install(&mut store, &definition).is_err());
+    definition.revision = 13;
+    definition.complete.to_terminal = "work".into();
+    assert!(install(&mut store, &definition).is_err());
+    let request = Uuid::new_v4();
+    let create = |revision| CreateIssue {
+        workflow_revision: revision,
+        request_id: request,
+        task: "held".into(),
+        blocks: Default::default(),
+        blocked_by: Default::default(),
+        duplicate_of: None,
+    };
+    assert!(matches!(
+        store.create(USER, create(Some(13))),
+        Err(Error::Invalid(_))
+    ));
+    let id = store.create(USER, create(Some(12))).unwrap().issue_id;
+    assert!(matches!(
+        store.create(USER, create(None)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(store.create(USER, create(Some(12))).unwrap().issue_id, id);
+    store.db.execute_batch("CREATE TEMP TRIGGER fail_event BEFORE INSERT ON activity WHEN NEW.action='activate' BEGIN SELECT RAISE(ABORT,'fixture failure');END;").unwrap();
+    assert!(matches!(
+        store.external_action(
+            id,
+            "ext_test",
+            Action::Activate,
+            TakeAction { base_version: 1 }
+        ),
+        Err(Error::Database(_))
+    ));
+    let view = store.show(USER, id).unwrap();
+    assert_eq!(view["state_entry_version"], 1);
+    assert_eq!(view["version"], 1);
+    assert_eq!(view["workflow_state"], "intake");
+    assert_eq!(events(&store, "issue_transitioned"), 0);
+    assert!(store.next_work().unwrap().is_none());
 }

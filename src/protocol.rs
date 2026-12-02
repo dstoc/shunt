@@ -31,6 +31,7 @@ pub struct ReplacePolicy {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateIssue {
+    pub workflow_revision: Option<u32>,
     pub request_id: Uuid,
     pub task: String,
     #[serde(default)]
@@ -115,7 +116,7 @@ pub struct Repository {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Complete {
+pub struct TakeAction {
     pub base_version: i64,
 }
 

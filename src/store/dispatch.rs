@@ -14,6 +14,8 @@ pub struct Work {
     task: String,
     version: i64,
     entry: i64,
+    state: WorkflowStateId,
+    workflow_revision: u32,
     policy: Policy,
     capacity: Capacity,
 }
@@ -148,9 +150,9 @@ impl Work {
                 "number": self.number,
                 "task": self.task,
                 "version": self.version,
-                "workflow_state": WorkflowStateId::IMPLEMENT,
+                "workflow_state": self.state,
                 "state_entry_version": self.entry,
-                "workflow_revision": WORKFLOW_REVISION,
+                "workflow_revision": self.workflow_revision,
             },
             "runners": runners,
         });
@@ -190,15 +192,15 @@ fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> 
     let capacity = Capacity::read(db, connection)?;
     Ok(db
         .query_row(
-            "SELECT number,id,task,version,state_entry_version FROM issues i
-         WHERE workflow_state=? AND i.duplicate_of IS NULL
+            "SELECT i.number,i.id,i.task,i.version,i.state_entry_version,i.workflow_state,i.workflow_revision
+         FROM issues i JOIN workflow_states s ON (s.revision,s.id)=(i.workflow_revision,i.workflow_state)
+         WHERE s.kind='work' AND i.duplicate_of IS NULL
          AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn)
          AND EXISTS(SELECT 1 FROM resumable_issues ready WHERE ready.id=i.id)
          AND NOT EXISTS(SELECT 1 FROM routing_holds h WHERE h.issue=i.id AND h.version=i.version
                         AND h.revision=? AND h.capacity=?)
          ORDER BY number LIMIT 1",
             params![
-                WorkflowStateId::IMPLEMENT.as_str(),
                 revision,
                 capacity.stamp()
             ],
@@ -209,6 +211,8 @@ fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> 
                     task: r.get(2)?,
                     version: r.get(3)?,
                     entry: r.get(4)?,
+                    state: WorkflowStateId::from(r.get::<_,String>(5)?),
+                    workflow_revision: r.get(6)?,
                     policy,
                     capacity,
                 })
@@ -339,9 +343,9 @@ impl Store {
                     issue_id: parse_id(&work.issue)?,
                     task: work.task,
                     repository: repository.clone(),
-                    workflow_state: WorkflowStateId::IMPLEMENT,
+                    workflow_state: work.state,
                     state_entry_version: work.entry,
-                    workflow_revision: WORKFLOW_REVISION,
+                    workflow_revision: work.workflow_revision,
                     policy_revision: Some(work.policy.revision),
                     guidance: self.guidance.clone(),
                     model: choice.model.into(),
