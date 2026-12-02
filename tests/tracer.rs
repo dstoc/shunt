@@ -1,5 +1,7 @@
 #[path = "tracer/proxy.rs"]
 mod proxy;
+#[path = "tracer/transitions.rs"]
+mod transitions;
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -18,6 +20,7 @@ use uuid::Uuid;
 const BIN: &str = env!("CARGO_BIN_EXE_shunt");
 const USER: &str = "synthetic-direct-user-key";
 const RUNNER: &str = "synthetic-tracer-runner-key";
+const EXTERNAL: &str = "ext_synthetic-workflow-actor";
 const SEED: &str = "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -93,6 +96,7 @@ impl Fixture {
                 .env("SHUNT_USER_KEY", USER)
                 .env("SHUNT_RUNNER_KEY", RUNNER)
                 .env("SHUNT_SERVER_SEED", SEED)
+                .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
                 .args(["serve", "--listen", listen, "--database"])
                 .arg(&self.db)
                 .arg("--repository")
@@ -147,7 +151,8 @@ fn http() -> Client {
 fn run_runner(url: &str, shell: &str, args: &[&Path], usage: Option<&Path>) -> Process {
     let mut cmd = command();
     // Deliberately give the daemon both credentials to test the child environment allowlist.
-    cmd.env("SHUNT_USER_KEY", USER)
+    cmd.env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+        .env("SHUNT_USER_KEY", USER)
         .env("SHUNT_RUNNER_KEY", RUNNER)
         .args(["--server", url, "runner"]);
     if let Some(f) = usage {
@@ -193,9 +198,9 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         &proxy.url,
         r#"
         test "$(cat fixture)" = "committed fixture"
-        test -z "${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}${SHUNT_RUN_KEY-}"
+        test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}${SHUNT_RUN_KEY-}"
         if test -r "/proc/$PPID/environ"; then
-            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|SERVER_SEED|RUN_KEY)=' || exit 90
+            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|RUN_KEY)=' || exit 90
             ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE '[0-9a-f]{64}' || exit 91
         fi
         input=$(cat)

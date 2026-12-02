@@ -1,6 +1,6 @@
 # Run the local tracer
 
-Create an issue, execute a command in a fresh Git checkout, and read its result after a server restart. This tracer runs on loopback with one runner, one slot, and a fixed model and effort. Use a trusted local command. A live executor retries reports across server outages. A surviving runner stops and reaps the children it adopted after its executor exits. It checks ownership through Linux process file descriptors (pidfds) and verifies that it has no children left before it launches another executor. This proof applies to that daemon's own execution tree. The server keeps the runner slot reserved until it accepts the supervising daemon’s matching stop acknowledgement.
+Create an issue, execute a command in a fresh Git checkout, and read its result after a server restart. This tracer runs on loopback with one runner, one slot, and a fixed model and effort. Use a trusted local command. A live executor retries reports across server outages. A surviving runner stops and reaps the children it adopted after its executor exits. It checks ownership through Linux process file descriptors (pidfds) and verifies that it has no children left before it launches another executor. This proof applies to that daemon's own execution tree. After start admission, the server keeps the runner slot reserved until it accepts the supervising daemon’s matching stop acknowledgement.
 
 Run the blocks in order in one fresh Bash shell from the Shunt repository root. Run the daemon on Linux with procfs mounted at `/proc` and kernel support for `pidfd_open`, `pidfd_send_signal`, and `waitid(P_PIDFD)`. Start it under a separate init process and with no inherited children. The daemon refuses to run as PID 1. You also need the pinned Rust toolchain, Git, OpenSSL and jq. The fixture uses a temporary directory and an automatically assigned port.
 
@@ -34,14 +34,16 @@ git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
     -c commit.gpgsign=false commit -qm fixture
 ```
 
-Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. Keep the same values across the restart.
+Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The optional external actor key permits workflow inspection and the named transition in this tracer instance. Keep the same values across the restart.
 
 ```bash
 user_key=$(openssl rand -hex 32)
 runner_key=$(openssl rand -hex 32)
 seed=$(openssl rand -hex 32)
+external_key=ext_$(openssl rand -hex 32)
 start_server() {
     SHUNT_USER_KEY="$user_key" SHUNT_RUNNER_KEY="$runner_key" SHUNT_SERVER_SEED="$seed" \
+        SHUNT_EXTERNAL_KEY="$external_key" \
         "$bin" serve --listen "$1" --database "$work/shunt.db" \
         --repository "$work/repo" --revision main > "$work/address" &
     server_pid=$!
@@ -98,6 +100,29 @@ server_pid=
 
 A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and database for inspection. If the named-ref source is missing at startup, the server still serves settled history. A new issue shows `repository_unavailable` with a hold reason. Restore the source and restart the server to resolve the branch again.
 
+## Complete an issue
+
+Start the server again with the same database and external key. The actor can inspect an issue's workflow and take `complete` from `implement` to `done`. Use the version from the inspection that informed the decision.
+
+```bash
+: > "$work/address"
+start_server 127.0.0.1:0
+workflow() { SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
+version=$(workflow inspect "$id" | jq -er .version)
+workflow complete "$id" --base-version "$version" |
+    jq -e '.workflow_state == "done" and .state_entry_version == .version and .available_actions == []'
+issue show "$id" | jq -e '.status == "idle" and .run.result.outcome == "stalled"'
+kill "$server_pid"
+wait "$server_pid" 2>/dev/null || true
+server_pid=
+```
+
+The completed issue keeps its earlier attempt and receipt. A repeated write with the old version returns HTTP 409. Read the workflow again and decide whether the action still applies. The state entry version identifies the visit to the state. Issue updates such as starting a run can advance the issue version during the same visit.
+
+An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /v1/runs/{id}/workflow/complete` with its run key and a JSON body such as `{"base_version":3}`. Use the issue version from the current workflow read. The launch snapshot keeps the workflow revision and state entry from assignment. The external CLI uses the corresponding `/v1/issues/{id}/workflow` routes. These routes expose the issue ID, current workflow revision, state, entry version, issue version and available actions. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
+
+If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its own run key committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
+
 ## Recover a local attempt
 
 An assignment must start within five minutes of its committed claim. On expiry the server closes that attempt with `run.recovery` set to `launch_timeout`. It holds the runner for five minutes before assigning a fresh attempt. `previous_attempts` preserves the earlier ID and frozen launch inputs.
@@ -106,6 +131,6 @@ After admission, the daemon checks its supervised executor and renews ownership 
 
 On server restart, an admitted owner gets one persisted five-minute window to renew or deliver a retained report. Another restart keeps the same deadline until the matching live owner renews. A settled run stays closed. The one-shot tracer leaves an interrupted issue idle so an ambiguous command does not run again.
 
-Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission or assignment expiry resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
+Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
 
-Shunt upgrades the tracer's version-one SQLite database when it opens it. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+Shunt upgrades version-one and version-two tracer databases when it opens them. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
