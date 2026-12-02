@@ -164,7 +164,7 @@ impl Store {
                     issue_id: parse_id(&issue)?,
                     task,
                     repository: repository.clone(),
-                    workflow_state: STATE.into(),
+                    workflow_state: STATE,
                     workflow_revision: 1,
                     guidance: self.guidance.clone(),
                     model: choice.model.into(),
@@ -336,11 +336,11 @@ impl Store {
             )
             .optional()?;
         let hold = self.repository.as_ref().err().filter(|_| run.is_none());
-        let mut status = String::from(if hold.is_some() {
+        let mut status = if hold.is_some() {
             "repository_unavailable"
         } else {
             "waiting"
-        });
+        };
         let mut view = Value::Null;
         if let Some(run) = run {
             let mut stmt = self
@@ -354,18 +354,14 @@ impl Store {
                 .receipt
                 .map(|s| serde_json::from_str::<Receipt>(&s))
                 .transpose()?;
-            let phase = if result.is_some() {
-                "settled"
+            let (phase, issue_status) = if result.is_some() {
+                ("settled", "idle")
             } else if run.execution.is_some() {
-                "running"
+                ("running", "running")
             } else {
-                "assigned"
+                ("assigned", "assigned")
             };
-            status = result
-                .as_ref()
-                .map(|r| r.outcome.as_str())
-                .unwrap_or(phase)
-                .to_owned();
+            status = issue_status;
             view = json!({
                 "id": run.id,
                 "runner": RUNNER_ID,
@@ -438,7 +434,7 @@ fn event(
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO activity(kind,actor,issue_id,run_id,workflow_state) VALUES (?,?,?,?,?)",
-        params![kind, actor, issue, run, STATE],
+        params![kind, actor, issue, run, STATE.as_str()],
     )?;
     Ok(())
 }
