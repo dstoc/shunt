@@ -14,6 +14,26 @@ use serde_json::Value;
 
 struct Server(Child);
 
+impl Server {
+    fn stop(mut self) -> Result<()> {
+        use rustix::process::{Pid, Signal, kill_process};
+        kill_process(Pid::from_child(&self.0), Signal::TERM)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = self.0.try_wait()? {
+                break status;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "server did not exit after SIGTERM"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        ensure!(status.success(), "server exited with {status}");
+        Ok(())
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -115,12 +135,11 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
 
 #[test]
 fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
-    use rustix::process::{Pid, Signal, kill_process};
     let root = tempfile::tempdir()?;
     let database = root.path().join("live.sqlite");
     let bundle = root.path().join("bundle");
     let destination = root.path().join("restored");
-    let (mut server, url) = start_server(&database, root.path())?;
+    let (server, url) = start_server(&database, root.path())?;
     let task = "preserve issue through offline backup";
     let output = cli()
         .args(["--server", &url, "issue", "create", "--task", task])
@@ -132,20 +151,8 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let issue: shunt::protocol::Created = serde_json::from_slice(&output.stdout)?;
-    kill_process(Pid::from_child(&server.0), Signal::TERM)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        if let Some(status) = server.0.try_wait()? {
-            break status;
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "server did not exit after SIGTERM"
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
+    server.stop()?;
     let report = maintenance("create", &[&database, &bundle])?;
-    ensure!(status.success(), "server exited with {status}");
     assert_eq!(report["live_claims"], 0);
     assert_eq!(report["stop_holds"], 0);
     assert_eq!(maintenance("verify", &[&bundle])?, report);
@@ -168,3 +175,6 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
     assert_eq!(events, 1);
     Ok(())
 }
+
+#[path = "tracer/artifacts.rs"]
+mod artifacts;

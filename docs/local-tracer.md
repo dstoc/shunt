@@ -145,7 +145,9 @@ On server restart, an admitted owner gets one persisted five-minute window to re
 
 Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
 
-Shunt upgrades tracer database versions 1 through 8 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Schema version 8 records the capacity group charged to each run. Earlier runs keep their frozen launch and use the original `local` group. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. Schema version 9 pins existing issues to built-in workflow revision 2 and stores imported workflow revisions. Each new assignment freezes the workflow revision pinned to its issue. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+Shunt upgrades tracer database versions 1 through 9 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Schema version 8 records the capacity group charged to each run. Earlier runs keep their frozen launch and use the original `local` group. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. Schema version 9 pins existing issues to built-in workflow revision 2 and stores imported workflow revisions. Each new assignment freezes the workflow revision pinned to its issue. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+
+Schema version 10 adds immutable file versions and their content hashes. To upgrade a schema-9 backup, verify and restore it with the schema-9 binary, then start the new server on the restored copy. Its offline backup commands verify each stored file against its SHA-256 digest.
 
 ## Declare the runner’s slot
 
@@ -310,3 +312,18 @@ The stored receipt identifies the blockers at confirmation. An identical retry w
 To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$run_id"` with the direct user key. Use the ID from `previous_attempts`. The response contains the issue ID and one run with its launch, ordered log chunks, result, handoff and stop status. The corresponding API is `GET /v1/issues/{issue_id}/runs/{run_id}`. A run belonging to another issue returns HTTP 404.
 
 Use `issue usage "$issue_id" --run "$run_id"` with the direct user key to inspect usage for one attempt. The API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns the issue ID, run ID, phase, and usage from the accepted receipt. Usage is null until a finish records evidence. Unknown counters are null. A reported zero remains zero. Read the reported scope before interpreting cumulative counts. The raw report is JSON and is limited to 16 KiB at ingestion.
+
+## Store one file as issue evidence
+
+A direct user can publish a named file of up to 64 KiB. Use the issue version from `issue show` and a fresh request UUID. Keep that UUID if you retry after a lost response. An exact retry returns the original receipt even after a later upload. A changed upload with the same request ID or a new upload against a stale issue version returns HTTP 409.
+
+```bash
+"$bin" --server "$url" artifact upload "$id" test-output ./result.txt \
+    --base-version "$issue_version" --request-id "$request_id"
+"$bin" --server "$url" artifact current "$id" test-output
+"$bin" --server "$url" artifact download "$id" "$version_id" ./saved-result.txt
+```
+
+Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue ID and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
+
+Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.

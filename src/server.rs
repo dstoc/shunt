@@ -1,4 +1,5 @@
 mod activity;
+mod artifacts;
 mod health;
 
 use shunt::workflow::{Action, Definition};
@@ -135,6 +136,16 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}", get(show))
         .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
+        .route(
+            "/v1/issues/{id}/artifacts",
+            get(artifacts::current)
+                .post(artifacts::upload)
+                .layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
+        )
+        .route(
+            "/v1/issues/{id}/artifacts/{version}",
+            get(artifacts::download),
+        )
         .route(
             "/v1/issues/{id}/blockers/{prerequisite}",
             put(set_blocker).delete(set_blocker),
@@ -321,7 +332,7 @@ impl IntoResponse for ApiError {
             Self::Domain(e) => {
                 let code = match e {
                     Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                    Error::Missing => StatusCode::NOT_FOUND,
+                    Error::Missing | Error::MissingArtifact => StatusCode::NOT_FOUND,
                     Error::Conflict(_) => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
