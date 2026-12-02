@@ -8,6 +8,8 @@ mod duplicates;
 mod policy;
 #[path = "tracer/proxy.rs"]
 mod proxy;
+#[path = "tracer/quarantine.rs"]
+mod quarantine;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
 #[path = "tracer/transitions.rs"]

@@ -55,6 +55,50 @@ pub struct Created {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ProposeChild {
+    pub execution_id: Uuid,
+    pub request_id: Uuid,
+    pub task: String,
+    pub requested_state: Option<WorkflowStateId>,
+    #[serde(default)]
+    pub blocks_parent: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    Approve,
+    Reject,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub base_version: i64,
+    pub decision: ReviewDecision,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmHandoff {
+    pub execution_id: Uuid,
+    pub base_version: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HandoffBlocker {
+    pub issue_id: String,
+    pub canonical_issue_id: String,
+}
+
+#[derive(Serialize)]
+pub struct Handoff {
+    pub base_version: i64,
+    pub blockers: Vec<HandoffBlocker>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub run_id: Uuid,
     pub run_key: String,
@@ -81,8 +125,12 @@ pub struct WorkflowView {
     pub version: i64,
     pub workflow_revision: u32,
     #[serde(flatten)]
-    pub entry: StateEntry,
+    pub entry: Option<StateEntry>,
     pub available_actions: &'static [Action],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effective_blockers: Vec<HandoffBlocker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct Launch {
@@ -225,7 +273,7 @@ pub struct IssueActivity {
     pub issue_id: Uuid,
     pub actor: String,
     pub run_id: Option<Uuid>,
-    pub workflow_state: WorkflowStateId,
+    pub workflow_state: Option<WorkflowStateId>,
     pub issue_version: Option<i64>,
     pub action: Option<String>,
     pub from_state: Option<WorkflowStateId>,

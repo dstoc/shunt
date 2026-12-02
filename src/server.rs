@@ -95,11 +95,15 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
+        .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(
             "/v1/issues/{id}/blockers/{prerequisite}",
             put(set_blocker).delete(set_blocker),
         )
         .route("/v1/issues/{id}/duplicate", post(change_duplicate))
+        .route("/v1/issues/{id}/review", post(review_proposal))
+        .route("/v1/runs/{id}/proposals", post(propose_child))
+        .route("/v1/runs/{id}/handoff", post(confirm_handoff))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/complete", post(external_complete))
@@ -346,6 +350,40 @@ async fn change_duplicate(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn propose_child(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(req): Json<ProposeChild>,
+) -> Result<Json<Created>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.change(move |db| db.propose(id, &key, req)).await?))
+}
+
+async fn confirm_handoff(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(req): Json<ConfirmHandoff>,
+) -> Result<Json<Handoff>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.change(move |db| db.confirm_handoff(id, &key, req))
+            .await?,
+    ))
+}
+
+async fn review_proposal(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(req): Json<Review>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&h)?;
+    app.change(move |db| db.review(&key, id, req)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn show(
     State(app): State<App>,
     Path(id): Path<Uuid>,
@@ -353,6 +391,15 @@ async fn show(
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.show(&key, id)).await?))
+}
+
+async fn show_run(
+    State(app): State<App>,
+    Path((issue, run)): Path<(Uuid, Uuid)>,
+    h: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.db(move |db| db.show_run(&key, issue, run)).await?))
 }
 
 async fn read_policy(State(app): State<App>, h: HeaderMap) -> Result<Json<Policy>, ApiError> {

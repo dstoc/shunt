@@ -135,7 +135,7 @@ On server restart, an admitted owner gets one persisted five-minute window to re
 
 Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
 
-Shunt upgrades tracer database versions 1 through 5 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Existing issues start with an empty duplicate target and retain their original create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
+Shunt upgrades tracer database versions 1 through 6 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. New assignments use workflow revision 2. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. A migrated admitted attempt requires local stop evidence.
 
 ## Instance routing policy
 
@@ -214,3 +214,34 @@ A move requires the observed direct target. Repeating a move that has already re
 Inspect `duplicate_of` for the declared pointer. Each entry in `blockers` has a declared `issue_id`, a `canonical_issue_id` and a `complete` flag. A real duplicate edit emits one activity sequence. The alias, the old and new direct targets, and any issue whose displayed blocker rows changed advance once each. Their workflow entry versions stay fixed.
 
 If a reserved issue becomes an alias before admission, its attempt records `duplicate_before_start`. If resolving a prerequisite through a different root reopens it, an unstarted dependent records `blocked_before_start`. Neither cancellation adds a strike. An admitted executor keeps its original issue, report and exact local stop requirement through moves and removals. Editing a relation earns no run progress.
+
+## Propose work, review it and confirm a handoff
+
+The trusted executor-side client uses `SHUNT_RUN_KEY`. It needs the assigned run ID and the execution ID that the server accepted at start. Keep this credential out of the command harness. In the guide's shell, with `run_id`, `execution_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
+
+```bash
+"$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" \
+    --request-id "$request_id" --task 'Review this proposed prerequisite' --blocks-parent
+"$bin" --server "$url" run inspect "$run_id"
+```
+
+Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. The optional `--requested-state` accepts `implement` or `done`. The default is `implement`. A retry with the same request ID and inputs returns the original child while this execution owns the active run.
+
+Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. Even a proposal requesting `done` can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
+
+```bash
+issue "$decision" "$child" --base-version "$child_version"
+```
+
+Approval enters the requested state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field continues to describe the canonical workflow. Review records the local direct owner as `user`. The tracer operates in one never-shared instance. Review does not change execution consent.
+
+To hand work off, inspect the current parent version and its effective blockers through `run inspect`. Confirm before finish.
+
+```bash
+"$bin" --server "$url" run handoff "$run_id" --execution-id "$execution_id" \
+    --base-version "$parent_version"
+```
+
+The stored receipt identifies the blockers at confirmation. An identical retry while the run remains active returns that receipt, including after the child is rejected. An ordinary finish credits the handoff as progress independently of the process exit code. The parent can receive a fresh assignment when its blockers clear, its workflow permits execution, and the runner proves local stop for the exact owner. An unstarted timeout uses the existing backoff and retry. A later admitted stall closes the earlier handoff. Inspect `run.handoff` or the corresponding entry in `previous_attempts` for the recorded version and blockers.
+
+To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$run_id"` with the direct user key. Use the ID from `previous_attempts`. The response contains the issue ID and one run with its launch, ordered log chunks, result, handoff and stop status. The corresponding API is `GET /v1/issues/{issue_id}/runs/{run_id}`. A run belonging to another issue returns HTTP 404.

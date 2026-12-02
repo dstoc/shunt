@@ -1,6 +1,7 @@
 pub(crate) mod activity;
 mod blockers;
 pub(crate) mod dispatch;
+mod proposals;
 mod transitions;
 
 use std::path::Path;
@@ -65,7 +66,7 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     match version {
         0..=2 => tx.execute_batch(include_str!("workflow-schema.sql"))?,
-        3..=6 => (),
+        3..=7 => (),
         _ => anyhow::bail!("unsupported Shunt schema version"),
     }
     if version <= 3 {
@@ -85,6 +86,9 @@ fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     if version <= 5 {
         tx.execute_batch(include_str!("duplicates-schema.sql"))?;
+    }
+    if version <= 6 {
+        tx.execute_batch(include_str!("quarantine-schema.sql"))?;
         anyhow::ensure!(
             tx.prepare("PRAGMA foreign_key_check")?
                 .query([])?
@@ -368,7 +372,7 @@ impl Store {
             let launch = serde_json::from_str(&run.launch)?;
             let progressed: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM activity WHERE kind='issue_transitioned'
-                    AND issue_id=? AND run_id=?)",
+                    AND issue_id=?1 AND run_id=?2) OR EXISTS(SELECT 1 FROM run_handoffs WHERE run_id=?2)",
                 params![run.issue, run.id],
                 |row| row.get(0),
             )?;
@@ -400,12 +404,55 @@ impl Store {
         })
     }
 
+    pub fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
+        if !self.keys.user(user) {
+            return Err(Error::Unauthorized);
+        }
+        let run = self
+            .db
+            .query_row(
+                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending
+             FROM runs WHERE issue_id=? AND id=?",
+                params![issue.to_string(), id.to_string()],
+                Run::from_row,
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        Ok(json!({"issue_id":run.issue, "run":self.run_view(&run)?}))
+    }
+
+    fn run_view(&self, run: &Run) -> Result<Value> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?;
+        let logs = stmt
+            .query_map([&run.id], |r| r.get::<_, String>(0))?
+            .map(|s| Ok(serde_json::from_str::<LogChunk>(&s?)?))
+            .collect::<Result<Vec<_>>>()?;
+        let result = run
+            .receipt
+            .as_deref()
+            .map(serde_json::from_str::<Receipt>)
+            .transpose()?;
+        Ok(json!({
+            "id": run.id,
+            "handoff": proposals::handoff(&self.db,&run.id)?,
+            "runner": RUNNER_ID,
+            "phase": run.phase(),
+            "launch": serde_json::from_str::<Launch>(&run.launch)?,
+            "logs": logs,
+            "result": result,
+            "recovery": run.recovery,
+            "stop_pending": run.stop_pending,
+        }))
+    }
+
     pub fn show(&self, user: &str, id: Uuid) -> Result<Value> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
         let issue = id.to_string();
-        let (number, task, version, strikes, state, entry, duplicate): (u64, String, u64, u32, String, i64, Option<String>) = self
+        let (number, task, version, strikes, state, entry, duplicate): (u64, String, u64, u32, Option<String>, Option<i64>, Option<String>) = self
             .db
             .query_row(
                 "SELECT number,task,version,strikes,workflow_state,state_entry_version,duplicate_of FROM issues WHERE id=?",
@@ -423,14 +470,13 @@ impl Store {
                 Run::from_row,
             )
             .optional()?;
-        let state = WorkflowStateId::from(state);
-        let done = state == WorkflowStateId::DONE;
-        let retryable = run.as_ref().is_some_and(|attempt| {
-            matches!(
-                attempt.recovery.as_deref(),
-                Some("launch_timeout" | "blocked_before_start" | "duplicate_before_start")
-            )
-        });
+        let done = state.as_deref() == Some(WorkflowStateId::DONE.as_str());
+        let proposal = proposals::proposal(&self.db, &issue)?;
+        let retryable = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM resumable_issues WHERE id=?)",
+            [&issue],
+            |r| r.get::<_, bool>(0),
+        )?;
         let repository_hold = self
             .repository
             .as_ref()
@@ -466,60 +512,38 @@ impl Store {
         let mut view = Value::Null;
         if let Some(run) = run {
             let mut past = self.db.prepare(
-                "SELECT id, recovery, launch FROM runs WHERE issue_id=? AND id!=? ORDER BY rowid",
+                "SELECT id, recovery, launch, receipt FROM runs WHERE issue_id=? AND id!=? ORDER BY rowid",
             )?;
             for row in past.query_map(params![issue, run.id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })? {
-                let (id, outcome, launch) = row?;
-                previous.push(json!({"id":id,"recovery":outcome,"launch":serde_json::from_str::<Launch>(&launch)?}));
+                let (id, recovery, launch, receipt) = row?;
+                let result = receipt
+                    .as_deref()
+                    .map(serde_json::from_str::<Receipt>)
+                    .transpose()?;
+                previous.push(json!({
+                    "id": id,
+                    "recovery": recovery,
+                    "result": result,
+                    "handoff": proposals::handoff(&self.db, &id)?,
+                    "launch": serde_json::from_str::<Launch>(&launch)?,
+                }));
             }
-            let mut stmt = self
-                .db
-                .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?;
-            let logs = stmt
-                .query_map([&run.id], |r| r.get::<_, String>(0))?
-                .map(|s| Ok(serde_json::from_str::<LogChunk>(&s?)?))
-                .collect::<Result<Vec<_>>>()?;
-            let result = run
-                .receipt
-                .map(|s| serde_json::from_str::<Receipt>(&s))
-                .transpose()?;
-            let (phase, issue_status) = if result.is_some() || run.recovery.is_some() {
-                let status = if !done
-                    && matches!(
-                        run.recovery.as_deref(),
-                        Some("blocked_before_start" | "duplicate_before_start")
-                    ) {
-                    if repository_hold.is_some() {
-                        "repository_unavailable"
-                    } else {
-                        "waiting"
-                    }
-                } else {
-                    "idle"
-                };
-                ("settled", status)
-            } else if run.execution.is_some() {
-                ("running", "running")
-            } else {
-                ("assigned", "assigned")
+            status = match run.phase() {
+                "settled" if !done && retryable && repository_hold.is_some() => {
+                    "repository_unavailable"
+                }
+                "settled" if !done && retryable => "waiting",
+                "settled" => "idle",
+                phase => phase,
             };
-            status = issue_status;
-            view = json!({
-                "id": run.id,
-                "runner": RUNNER_ID,
-                "phase": phase,
-                "launch": serde_json::from_str::<Launch>(&run.launch)?,
-                "logs": logs,
-                "result": result,
-                "recovery": run.recovery,
-                "stop_pending": run.stop_pending,
-            });
+            view = self.run_view(&run)?;
         }
         if !done && let Some(reason) = self.routing_hold(&issue)? {
             status = if reason == "routing_error" {
@@ -533,7 +557,7 @@ impl Store {
                 hold = Some("no eligible runner capacity".into());
             }
         }
-        if status != "running" && blockers.iter().any(|b| !b.complete) {
+        if status != "running" && blockers.iter().any(blockers::Blocker::holds) {
             status = "blocked";
             if hold.is_none() {
                 hold = Some("open direct prerequisite".into());
@@ -545,7 +569,22 @@ impl Store {
             status = "duplicate";
             hold = Some(format!("duplicate of {target}"));
         }
+        if state.is_none() {
+            let rejected = proposal
+                .as_ref()
+                .is_some_and(|p| p["decision"] == "rejected");
+            status = if rejected { "rejected" } else { "quarantined" };
+            hold = Some(
+                if rejected {
+                    "proposal rejected"
+                } else {
+                    "pending supervisor review"
+                }
+                .into(),
+            );
+        }
         Ok(json!({
+            "proposal":proposal,
             "duplicate_of": duplicate,
             "blockers": blockers,
             "issue_id": id,
@@ -576,6 +615,16 @@ struct Run {
 }
 
 impl Run {
+    fn phase(&self) -> &'static str {
+        if self.finish.is_some() || self.recovery.is_some() {
+            "settled"
+        } else if self.execution.is_some() {
+            "running"
+        } else {
+            "assigned"
+        }
+    }
+
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,

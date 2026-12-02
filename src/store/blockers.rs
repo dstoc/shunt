@@ -5,16 +5,24 @@ use std::collections::BTreeMap;
 const ADDED: &str = "blocking_relations_added";
 const REMOVED: &str = "blocking_relations_removed";
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, PartialEq, Eq)]
 pub(super) struct Blocker {
-    issue_id: String,
-    canonical_issue_id: String,
-    pub complete: bool,
+    pub issue_id: String,
+    pub canonical_issue_id: String,
+    complete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    withdrawn: bool,
+}
+
+impl Blocker {
+    pub fn holds(&self) -> bool {
+        !self.complete && !self.withdrawn
+    }
 }
 
 pub(super) fn direct(db: &Connection, issue: &str) -> Result<Vec<Blocker>> {
     let mut stmt = db.prepare(
-        "SELECT prerequisite,canonical,complete FROM direct_blockers WHERE dependent=? ORDER BY prerequisite",
+        "SELECT prerequisite,canonical,complete,withdrawn FROM direct_blockers WHERE dependent=? ORDER BY prerequisite",
     )?;
     Ok(stmt
         .query_map([issue], |r| {
@@ -22,9 +30,17 @@ pub(super) fn direct(db: &Connection, issue: &str) -> Result<Vec<Blocker>> {
                 issue_id: r.get(0)?,
                 canonical_issue_id: r.get(1)?,
                 complete: r.get(2)?,
+                withdrawn: r.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn validate_task(task: &str) -> Result<()> {
+    if task.trim().is_empty() || task.len() > 8192 {
+        return Err(Error::Invalid("task must contain 1 to 8192 bytes"));
+    }
+    Ok(())
 }
 
 fn require_issue(tx: &Transaction<'_>, issue: &str) -> Result<()> {
@@ -86,7 +102,7 @@ fn fence_unstarted(tx: &Transaction<'_>, issue: &str) -> Result<Option<String>> 
             THEN 'blocked_before_start' ELSE 'duplicate_before_start' END
          WHERE issue_id=?1 AND execution_id IS NULL AND finish IS NULL AND recovery IS NULL
          AND ((SELECT duplicate_of FROM issues WHERE id=?1) IS NOT NULL
-              OR EXISTS(SELECT 1 FROM direct_blockers WHERE dependent=?1 AND NOT complete))
+              OR EXISTS(SELECT 1 FROM direct_blockers WHERE dependent=?1 AND NOT complete AND NOT withdrawn))
          RETURNING id",
         [issue], |r| r.get(0),
     ).optional()?)
@@ -99,7 +115,7 @@ fn record_blocked_reservation(tx: &Transaction<'_>, issue: &str) -> Result<()> {
     Ok(())
 }
 
-fn related(
+pub(super) fn related(
     tx: &Transaction<'_>,
     sequence: i64,
     issue: &str,
@@ -135,6 +151,19 @@ pub(super) fn completed(tx: &Transaction<'_>, sequence: i64, prerequisite: &str)
     Ok(())
 }
 
+pub(super) fn affected_rows(
+    tx: &Transaction<'_>,
+    issue: &str,
+) -> Result<BTreeMap<String, Vec<Blocker>>> {
+    dependents(tx, issue)?
+        .into_iter()
+        .map(|id| {
+            let rows = direct(tx, &id)?;
+            Ok((id, rows))
+        })
+        .collect()
+}
+
 fn canonical(tx: &Transaction<'_>, issue: &str) -> Result<String> {
     Ok(tx.query_row(
         "SELECT canonical FROM issue_roots WHERE id=?",
@@ -148,9 +177,7 @@ impl Store {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
-        if request.task.trim().is_empty() || request.task.len() > 8192 {
-            return Err(Error::Invalid("task must contain 1 to 8192 bytes"));
-        }
+        validate_task(&request.task)?;
         // Preserve the encoded identity of creates from the direct-blocker schema.
         let intention = match request.duplicate_of {
             Some(target) => serde_json::to_string(&(&request.blocked_by, &request.blocks, target))?,
@@ -314,7 +341,7 @@ impl Store {
             return Err(Error::Invalid("an issue cannot duplicate itself"));
         }
         let expired = recovery::expire(&tx, (self.clock)())?;
-        let old_root = canonical(&tx, &alias)?;
+        let before = affected_rows(&tx, &alias)?;
         tx.execute(
             "UPDATE issues SET duplicate_of=?,version=version+1 WHERE id=?",
             params![target, alias],
@@ -323,8 +350,8 @@ impl Store {
             validate(&tx, &alias)?;
         }
         let mut changes = BTreeMap::new();
-        if old_root != canonical(&tx, &alias)? {
-            for dependent in dependents(&tx, &alias)? {
+        for (dependent, rows) in before {
+            if direct(&tx, &dependent)? != rows {
                 changes.insert(dependent, "blocker_resolution_changed");
             }
         }
