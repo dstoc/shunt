@@ -108,9 +108,11 @@ fn send(request: RequestBuilder, limit: Option<usize>) -> Result<Vec<u8>> {
 
 pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     config.validate()?;
+    crate::supervisor::enable()?;
     let key = crate::secret("SHUNT_RUNNER_KEY")?;
     let api = Api::new(endpoint)?;
     loop {
+        crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
         let response = api
             .get("/v1/assignments", &key)
             .query(&[
@@ -184,6 +186,7 @@ fn handoff(endpoint: &str, assignment: &Assignment, config: &CommandConfig) -> R
         .and_then(|()| input.flush().map_err(serde_json::Error::io));
     drop(input);
     let status = child.wait()?;
+    crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
     sent?;
     ensure!(status.success(), "executor did not acknowledge completion");
     Ok(())

@@ -3,6 +3,7 @@ mod client;
 mod executor;
 mod server;
 mod store;
+mod supervisor;
 
 use std::ffi::OsString;
 
