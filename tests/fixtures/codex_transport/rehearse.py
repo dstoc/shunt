@@ -1,8 +1,11 @@
 """Run the test peer through Shunt's real server, runner, executor, and inspection CLI."""
 import contextlib
+import ctypes
 import json
+import os
 from pathlib import Path
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,17 +25,41 @@ def run(args, **kwargs):
 
 @contextlib.contextmanager
 def child(args, credentials, **kwargs):
-    proc = subprocess.Popen([BIN, *args], env={**ENV, **credentials}, **kwargs)
+    proc = subprocess.Popen([BIN, *args], env={**ENV, **credentials}, start_new_session=True, **kwargs)
     try:
         yield proc
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise
+        # The unreaped leader owns this private group. Shunt and the fixed
+        # peer inherit it for every descendant in this rehearsal.
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+
+
+@contextlib.contextmanager
+def owned_children():
+    # The executor can outlive its runner. Adopt each orphan in this
+    # single-threaded harness so waitpid can prove the tree is gone.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # Linux PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "enable fixture child subreaper")
+    try:
+        yield
+    finally:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break  # All direct and adopted children have been reaped.
+            if pid:
+                continue
+            time.sleep(.01)
+        else:
+            raise TimeoutError("failed to reap the fixture's process tree")
+
+
+class InjectedFailure(AssertionError):
+    pass
 
 
 def cli(url, *args):
@@ -48,7 +75,9 @@ def attempt(case, code, root, revision, url):
     with child(args, RUNNER) as runner:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            assert runner.poll() is None
+            assert os.waitid(os.P_PID, runner.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+            if case == "early-assertion" and report.with_suffix(".ready").exists():
+                raise InjectedFailure("synthetic peer reached the live turn")
             attempt = cli(url, "show", issue)["run"]
             if attempt and attempt["phase"] == "settled" and not attempt["stop_pending"]:
                 break
@@ -87,7 +116,7 @@ def attempt(case, code, root, revision, url):
     print(f"{case}: {receipt['process']['code']}, {receipt['outcome']}, stop confirmed", flush=True)
 
 
-def main(root):
+def main(root, early_failure=False):
     repo = root / "repo"
     run(["git", "init", "-b", "main", repo])
     sentinel = repo / "sentinel.txt"
@@ -102,9 +131,18 @@ def main(root):
     with child(args, {**USER, **RUNNER, "SHUNT_SERVER_SEED": "ab" * 32}, stdout=subprocess.PIPE) as server:
         with selectors.DefaultSelector() as ready:
             ready.register(server.stdout, selectors.EVENT_READ)
-            assert ready.select(15), "server readiness timeout"
-        url = server.stdout.readline().decode().strip()
+            deadline = time.monotonic() + 15
+            address = bytearray()
+            while not address.endswith(b"\n"):
+                assert ready.select(max(0, deadline - time.monotonic())), "server readiness timeout"
+                chunk = os.read(server.stdout.fileno(), 128)
+                assert chunk and len(address) + len(chunk) <= 128, "invalid server address"
+                address.extend(chunk)
+        url = address.decode().strip()
         assert url.startswith("http://127.0.0.1:")
+        if early_failure:
+            attempt("early-assertion", 70, root, revision, url)
+            raise AssertionError("missed the live peer")
         for case, code in [("completed", 0), ("failed", 1), ("interrupted", 130), ("unsupported", 2),
                            ("drop", 70), ("stale", 0), ("stale-only", 70), ("request", 70),
                            ("wrong-id", 70), ("oversize", 70), ("hang", 70), ("rpc-error", 70),
@@ -115,4 +153,17 @@ def main(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
+        try:
+            with owned_children():
+                main(Path(directory), early_failure=True)
+        except InjectedFailure:
+            try:
+                os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                print("early assertion: fixture process tree reaped", flush=True)
+            else:
+                raise AssertionError("fixture child survived or was left unreaped")
+        else:
+            raise AssertionError("early failure injection did not run")
+    with tempfile.TemporaryDirectory() as directory, owned_children():
         main(Path(directory))

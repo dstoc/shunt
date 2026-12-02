@@ -55,6 +55,11 @@ def main(case):
     thread = {"threadId": "fixture-thread"}
     reply(4, {"turn": turn("inProgress")})
     notify("turn/started", {**thread, "turn": turn("inProgress")})
+    if case == "early-assertion":
+        import time
+        Path(sys.argv[2]).touch(exist_ok=False)
+        time.sleep(30)
+        return
     if case == "interrupted":
         expect("turn/interrupt", 5, {**thread, "turnId": "fixture-turn"})
         # A terminal notification may race the interrupt acknowledgement.

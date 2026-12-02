@@ -36,6 +36,9 @@ async fn drive(case: &str, report: &Path) -> Result<u8> {
     );
     let mut peer = tokio::process::Command::new("/usr/bin/python3");
     peer.env_clear().arg("-I").arg(fixture("peer.py")).arg(case);
+    if case == "early-assertion" {
+        peer.arg(report.with_extension("ready"));
+    }
     let (send, interrupt) = oneshot::channel();
     if case == "interrupted" {
         let _ = send.send(());

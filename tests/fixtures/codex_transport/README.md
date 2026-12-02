@@ -57,3 +57,10 @@ No real Codex executable or model provider runs in this rehearsal. The fixture
 peer spawns no children. Timeout cleanup proves termination of that direct
 peer; a live app-server and its descendants require separate stop verification
 under the supported sandbox and approval configuration.
+
+A separate Linux regression raises an assertion after the peer enters a live
+turn. The single-threaded harness becomes a child subreaper before starting
+Shunt. It starts the runner and server in private process groups, kills those
+groups on scope exit, and reaps adopted descendants. Cleanup has a
+five-second budget for adopted children. The regression requires the kernel
+to report that the harness has no remaining children.
