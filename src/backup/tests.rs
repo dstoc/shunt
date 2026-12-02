@@ -1,17 +1,6 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
-fn schema(db: &Connection) -> Result<()> {
-    for sql in [
-        include_str!("../schema.sql"),
-        include_str!("../recovery-schema.sql"),
-        include_str!("../workflow-schema.sql"),
-    ] {
-        db.execute_batch(sql)?;
-    }
-    Ok(())
-}
-
 struct Fixture {
     root: TempDir,
     reference: Connection,
@@ -26,10 +15,15 @@ impl Fixture {
         let source = root.path().join("source.db");
         let bundle = root.path().join("backup");
         let restored = root.path().join("restore");
-        let reference = Connection::open_in_memory()?;
-        schema(&reference)?;
-        let db = Connection::open(&source)?;
-        schema(&db)?;
+        let reference = crate::store::schema_reference()?;
+        let mut db = Connection::open(&source)?;
+        ensure!(
+            matches!(
+                Backup::new(&reference, &mut db)?.step(-1)?,
+                StepResult::Done
+            ),
+            "fixture copy incomplete"
+        );
         db.execute_batch("INSERT INTO issues(id,request_id,task) VALUES('i','q','fixture');
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES('r','i','runner','fingerprint','{}',15);
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending) VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);")?;
@@ -187,5 +181,18 @@ fn sidecar_paths_remain_reserved_for_sqlite() -> Result<()> {
     fs::write(&journal, b"fixture")?;
     assert!(f.backup().is_err());
     assert_eq!(fs::read(&journal)?, b"fixture");
+    Ok(())
+}
+
+#[test]
+fn reference_excludes_runtime_tables_and_recovery_work() -> Result<()> {
+    let db = crate::store::schema_reference()?;
+    let runtime: u64 = db.query_row("SELECT count(*) FROM sqlite_temp_schema", [], |r| r.get(0))?;
+    let clock: i64 = db.query_row(
+        "SELECT observed FROM recovery_clock WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!((runtime, clock), (0, 0));
     Ok(())
 }

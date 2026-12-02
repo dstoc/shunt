@@ -1,5 +1,4 @@
 mod auth;
-#[cfg(test)]
 mod backup;
 mod client;
 mod executor;
@@ -33,6 +32,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve(server::Options),
+    /// Maintain an offline single-database backup.
+    Backup {
+        #[command(subcommand)]
+        command: backup::Command,
+    },
     Runner(executor::CommandConfig),
     /// Receive one assignment on stdin and execute it.
     Executor(executor::CommandConfig),
@@ -85,6 +89,7 @@ fn path() -> OsString {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Backup { command } => command.run(),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

@@ -279,6 +279,35 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
     Ok(report)
 }
 
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Snapshot a stopped database into a new private bundle directory.
+    Create { database: PathBuf, bundle: PathBuf },
+    /// Verify a bundle against this binary's schema.
+    Verify { bundle: PathBuf },
+    /// Restore a verified database into a new directory without starting Shunt.
+    Restore {
+        bundle: PathBuf,
+        destination: PathBuf,
+    },
+}
+
+impl Command {
+    pub fn run(self) -> Result<()> {
+        let reference = crate::store::schema_reference()?;
+        let report = match self {
+            Self::Create { database, bundle } => backup(&database, &bundle, &reference)?,
+            Self::Verify { bundle } => verify(&bundle, &reference)?,
+            Self::Restore {
+                bundle,
+                destination,
+            } => restore(&bundle, &destination, &reference)?,
+        };
+        println!("{}", serde_json::to_string(&report)?);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[path = "backup/tests.rs"]
 mod tests;
