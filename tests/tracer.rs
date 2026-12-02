@@ -368,7 +368,8 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     let key = assigned["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{id}");
     let start = json!({"execution_id": Uuid::new_v4()});
-    for wrong in [USER, RUNNER] {
+    let wrong_encoding = key.to_uppercase();
+    for wrong in [USER, RUNNER, wrong_encoding.as_str()] {
         assert_eq!(
             api.post(format!("{route}/start"))
                 .bearer_auth(wrong)

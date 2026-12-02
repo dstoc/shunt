@@ -1,13 +1,14 @@
 //! Authenticate the fixed tracer identities and derive run-scoped bearer keys.
 
 use anyhow::{Result, ensure};
-use ring::{digest, hmac};
+use ring::hmac;
 use uuid::Uuid;
 
 pub struct Keys {
     seed: hmac::Key,
     user_tag: hmac::Tag,
     runner_tag: hmac::Tag,
+    fingerprint: String,
 }
 
 impl Keys {
@@ -28,10 +29,13 @@ impl Keys {
         let seed = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
         let user_tag = hmac::sign(&seed, user.as_bytes());
         let runner_tag = hmac::sign(&seed, runner.as_bytes());
+        let check = hmac::sign(&seed, b"shunt/seed-check/v1");
+        let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, check.as_ref()));
         Ok(Self {
             seed,
             user_tag,
             runner_tag,
+            fingerprint,
         })
     }
 
@@ -52,13 +56,16 @@ impl Keys {
     }
 
     pub fn valid_run(&self, id: Uuid, bearer: &str) -> bool {
-        hex::decode(bearer)
-            .is_ok_and(|tag| hmac::verify(&self.seed, &Self::input(id), &tag).is_ok())
+        bearer.len() == 64
+            && bearer
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && hex::decode(bearer)
+                .is_ok_and(|tag| hmac::verify(&self.seed, &Self::input(id), &tag).is_ok())
     }
 
     // Detect seed replacement before it can change the key for a live claim.
-    pub fn fingerprint(&self) -> String {
-        let tag = hmac::sign(&self.seed, b"shunt/seed-check/v1");
-        hex::encode(digest::digest(&digest::SHA256, tag.as_ref()).as_ref())
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
     }
 }
