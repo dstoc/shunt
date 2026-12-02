@@ -17,4 +17,8 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Run all checks
+        # Each independent tracer fixture starts a server with its own Wasm compiler.
+        # Keep first-use compilation within the real request deadlines on shared CPUs.
+        env:
+          RUST_TEST_THREADS: "1"
         run: scripts/all-checks.sh
