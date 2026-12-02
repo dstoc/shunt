@@ -404,6 +404,23 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         .json()
         .unwrap();
     assert_eq!(replay, run["result"]);
+    let projection = cli(&url, &["usage", issue, "--run", &run_id]);
+    assert_eq!(
+        projection,
+        json!({"issue_id":issue,"run_id":run_id,"phase":"settled","usage":usage})
+    );
+    let read_usage = |issue: &str, credential: &str| {
+        api.get(format!("{url}/v1/issues/{issue}/runs/{run_id}/usage"))
+            .bearer_auth(credential)
+            .send()
+            .unwrap()
+    };
+    for credential in [&key[..], RUNNER, EXTERNAL] {
+        let denied = read_usage(issue, credential);
+        assert_eq!(denied.status(), 403);
+        assert!(!denied.text().unwrap().contains("cumulative_provider_total"));
+    }
+    assert_eq!(read_usage(&Uuid::new_v4().to_string(), USER).status(), 404);
     let mut changed = report;
     changed["process"]["code"] = json!(0);
     assert_eq!(
@@ -548,6 +565,7 @@ fn successful_fixture_needs_no_usage_and_repeated_runs_get_fresh_workspaces() {
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
     let dirs = fixture.root.path().join("checkouts");
+    let usage_file = fixture.root.path().join("optional-usage.json");
     let _runner = run_runner(
         &url,
         r#"
@@ -558,9 +576,16 @@ fn successful_fixture_needs_no_usage_and_repeated_runs_get_fresh_workspaces() {
         echo success-marker
     "#,
         &[&dirs],
-        None,
+        Some(&usage_file),
     );
-    for _ in 0..2 {
+    for attempt in 0..2 {
+        if attempt == 1 {
+            fs::write(
+                &usage_file,
+                json!({"raw":"x".repeat(shunt::protocol::USAGE_LIMIT)}).to_string(),
+            )
+            .unwrap();
+        }
         let created = cli(&url, &["create", "--task", "verify checkout"]);
         let issue = created["issue_id"].as_str().unwrap();
         wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
@@ -677,6 +702,13 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
             .send()
             .unwrap()
     };
+    let mut oversized = report.clone();
+    oversized["usage"] = json!({"raw":"x".repeat(shunt::protocol::USAGE_LIMIT)});
+    assert_eq!(finish(&url, key, &oversized).status(), 422);
+    assert_eq!(
+        cli(&url, &["usage", issue, "--run", id]),
+        json!({"issue_id":issue,"run_id":id,"phase":"running","usage":null})
+    );
     assert_eq!(finish(&url, key, &report).status(), 500);
     assert_eq!(cli(&url, &["show", issue]), before);
     drop(server);

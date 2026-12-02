@@ -418,6 +418,29 @@ impl Store {
         })
     }
 
+    pub fn run_usage(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
+        if !self.keys.user(user) {
+            return Err(Error::Unauthorized);
+        }
+        let (settled, admitted, usage): (bool, bool, Option<String>) = self
+            .db
+            .query_row(
+                "SELECT finish IS NOT NULL OR recovery IS NOT NULL, execution_id IS NOT NULL,
+                    json_extract(receipt, '$.usage') FROM runs WHERE issue_id=? AND id=?",
+                params![issue.to_string(), id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        let usage = usage
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()?;
+        Ok(
+            json!({"issue_id":issue, "run_id":id, "phase":run_phase(settled, admitted), "usage":usage}),
+        )
+    }
+
     pub fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
@@ -628,15 +651,22 @@ struct Run {
     stop_pending: bool,
 }
 
+fn run_phase(settled: bool, admitted: bool) -> &'static str {
+    if settled {
+        "settled"
+    } else if admitted {
+        "running"
+    } else {
+        "assigned"
+    }
+}
+
 impl Run {
     fn phase(&self) -> &'static str {
-        if self.finish.is_some() || self.recovery.is_some() {
-            "settled"
-        } else if self.execution.is_some() {
-            "running"
-        } else {
-            "assigned"
-        }
+        run_phase(
+            self.finish.is_some() || self.recovery.is_some(),
+            self.execution.is_some(),
+        )
     }
 
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
