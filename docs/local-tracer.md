@@ -473,3 +473,12 @@ Use the direct-user key to send a single JSON body to `POST /v1/issues/{issue_id
 Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version receipt. Use `GET /v1/issues/{issue_id}/folders/{version_id}` to read the exact sorted manifest. Add `/member?path=...` to download one member as an opaque attachment. File and folder names and request IDs have separate namespaces. Both publication operations use the issue's current version.
 
 A failed upload leaves the prior folder version current. Replaying a matching request returns its original version receipt even after replacement. Offline backup verifies the manifest hash and member lengths in addition to the referenced file digests.
+
+Use the direct user key to inspect folder metadata. Both commands accept an issue UUID or its number in the configured project.
+
+```bash
+"$bin" --server "$url" artifact folder current "$id" proof
+"$bin" --server "$url" artifact folder show "$id" "$version_id" --json
+```
+
+`current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.

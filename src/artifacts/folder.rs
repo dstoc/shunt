@@ -1,6 +1,9 @@
 //! Validation and content identity for a bounded folder upload.
 //! Paths identify virtual members. Content is always opaque bytes.
 
+mod cli;
+pub(crate) use cli::Command;
+
 use std::collections::BTreeSet;
 
 use anyhow::{Result, ensure};

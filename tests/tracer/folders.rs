@@ -49,6 +49,91 @@ fn snapshot(db: &Path, id: &str) -> Result<(u64, u64, u64, u64, u64)> {
 }
 
 #[test]
+fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("folder-cli.sqlite");
+    let (server, url) = start_server(&db, root.path())?;
+    let id = issue(&url, "folder metadata")?;
+    let other = issue(&url, "another issue")?;
+    let route = format!("{url}/v1/issues/{id}/folders");
+    let name = "QA/Proof & notes?";
+    let web = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let publish = |base: i64, files| -> Result<Value> {
+        Ok(web
+            .post(&route)
+            .query(&json!({"name":name, "base_version":base, "request_id":Uuid::new_v4()}))
+            .bearer_auth(USER)
+            .json(&json!({"files":files}))
+            .send()?
+            .error_for_status()?
+            .json()?)
+    };
+    let page = file("out/page.html", b"original file bytes");
+    let empty = file("empty", b"");
+    let first = publish(1, vec![page.clone(), empty.clone()])?;
+    let recent = publish(2, vec![file("replacement", b"latest bytes")])?;
+    let file_bytes = b"same-named single file";
+    let file_receipt: Value = web
+        .post(format!("{url}/v1/issues/{id}/artifacts"))
+        .query(&json!({
+            "name":name, "base_version":3, "request_id":Uuid::new_v4(),
+            "sha256":hex::encode(digest(&SHA256, file_bytes))
+        }))
+        .bearer_auth(USER)
+        .body(file_bytes.as_slice())
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let invoke = |key: &str, args: &[&str]| -> Result<std::process::Output> {
+        let output = cli()
+            .env("SHUNT_USER_KEY", key)
+            .args(["--server", &url, "artifact", "folder"])
+            .args(args)
+            .output()?;
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains(USER) && !text.contains(RUNNER));
+            assert!(!text.contains("original file bytes"));
+        }
+        Ok(output)
+    };
+    let current = invoke(USER, &["current", "1", name])?;
+    assert!(current.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&current.stdout)?, recent);
+    let first_id = first["version_id"].as_str().unwrap();
+    let shown = invoke(USER, &["show", &id, first_id, "--json"])?;
+    assert!(shown.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&shown.stdout)?,
+        json!([empty["entry"], page["entry"]])
+    );
+    let plain = invoke(USER, &["show", "1", first_id])?;
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout)?;
+    assert!(text.starts_with("PATH\tBYTES\tSHA-256\nempty\t0\t"));
+    assert!(text.contains("out/page.html\t19\t"));
+    assert!(!text.contains("replacement"));
+    let file_id = file_receipt["version_id"].as_str().unwrap();
+    for (key, args, error) in [
+        (USER, &["current", &id, "missing"][..], "HTTP 404"),
+        (USER, &["show", &id, file_id][..], "HTTP 404"),
+        (USER, &["show", &other, first_id][..], "HTTP 404"),
+        (RUNNER, &["current", &id, name][..], "HTTP 403"),
+        (RUNNER, &["show", &id, first_id][..], "HTTP 403"),
+    ] {
+        let denied = invoke(key, args)?;
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains(error));
+    }
+    server.stop()?;
+    assert_eq!(snapshot(&db, &id)?, (4, 2, 3, 4, 3));
+    Ok(())
+}
+
+#[test]
 fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

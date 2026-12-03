@@ -159,6 +159,11 @@ pub enum Command {
         version: Uuid,
         file: PathBuf,
     },
+    /// Inspect folder snapshot metadata.
+    Folder {
+        #[command(subcommand)]
+        command: folder::Command,
+    },
 }
 
 impl Command {
@@ -170,6 +175,7 @@ impl Command {
             owner_key: &key,
         };
         match self {
+            Self::Folder { command } => command.run(&project),
             Self::List { issue, query, json } => {
                 let issue = project.resolve(issue)?;
                 let bytes = client::request(
