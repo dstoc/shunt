@@ -76,11 +76,6 @@ fn frozen_guidance_and_journal_survive_transition_retries_and_offline_restore() 
     );
     assert_eq!(launch["journal_revision"], 0);
     let before = cli(&url, &["show", &issue]);
-    ok(post(
-        &format!("{url}/v1/issues/{issue}/workflow/complete"),
-        EXTERNAL,
-        &json!({"base_version":before["version"]}),
-    ));
     let version = cli(&url, &["show", &issue])["version"].clone();
 
     let activity_before = issue_activity(&url, &issue, 0);
@@ -179,6 +174,17 @@ fn frozen_guidance_and_journal_survive_transition_retries_and_offline_restore() 
             .status(),
         403
     );
+    ok(post(
+        &format!("{url}/v1/issues/{issue}/workflow/complete"),
+        EXTERNAL,
+        &json!({"base_version":before["version"]}),
+    ));
+    let late_append = request("after state exit");
+    assert_eq!(
+        post(&journal, key, &late_append).send().unwrap().status(),
+        409
+    );
+    assert_eq!(ok(post(&journal, key, &third)), receipt);
     let prompts = ok(get(&format!("{url}/v1/prompts"), USER));
 
     rustix::process::kill_process(
@@ -593,7 +599,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
     let journal = format!("{new_route}/journal");
     let read = format!("{journal}?execution_id={owner}");
     let wrong_read = format!("{journal}?execution_id={contender}");
-    let late = json!({"execution_id":owner,"request_id":Uuid::new_v4(),"body":"after transition"});
+    let late = json!({"execution_id":owner,"request_id":Uuid::new_v4(),"body":"before transition"});
     assert_eq!(get(&read, new_key).send().unwrap().status(), 409);
     assert_eq!(post(&journal, new_key, &late).send().unwrap().status(), 409);
     post(
@@ -637,14 +643,25 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
         "invalid credentials or run authority"
     );
     assert_eq!(get(&read, key).send().unwrap().status(), 403);
+    let receipt = ok(post(&journal, new_key, &late));
+    assert_eq!(receipt["state"], "implement");
     let v = cli(&url, &["show", issue])["version"].clone();
     ok(post(
         &format!("{new_route}/workflow/complete"),
         new_key,
         &json!({"execution_id":owner,"report":{"base_version":v}}),
     ));
-    let receipt = ok(post(&journal, new_key, &late));
-    assert_eq!(receipt["state"], "implement");
+    assert_eq!(
+        post(
+            &journal,
+            new_key,
+            &json!({"execution_id":owner,"request_id":Uuid::new_v4(),"body":"fresh after exit"})
+        )
+        .send()
+        .unwrap()
+        .status(),
+        409
+    );
     let mut wrong_replay = late.clone();
     wrong_replay["execution_id"] = json!(contender);
     let rejected = post(&journal, new_key, &wrong_replay).send().unwrap();
@@ -712,7 +729,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
         "private instructions",
         "rearmed instructions",
         "revision thirteen journal",
-        "after transition",
+        "before transition",
         key,
         new_key,
     ] {

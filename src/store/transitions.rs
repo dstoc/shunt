@@ -36,7 +36,11 @@ impl Store {
     pub fn run_workflow(&mut self, id: Uuid, key: &str) -> Result<WorkflowView> {
         self.with_run(id, key, RunAccess::Read, |tx, run, _| {
             run.running()?;
-            workflow(tx, &run.issue, Actor::Run)
+            let mut view = workflow(tx, &run.issue, Actor::Run)?;
+            if !view.available_actions.is_empty() && run.launch_in_current_entry(tx)?.is_none() {
+                view.available_actions = &[];
+            }
+            Ok(view)
         })
     }
 
@@ -50,6 +54,7 @@ impl Store {
         self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
             run.running()?;
             restore::allow_work(tx)?;
+            run.current_entry(tx)?;
             change_state(tx, &run.issue, Some(&run.id), Action::Complete, body)
         })
     }
@@ -137,6 +142,40 @@ fn change_state(
             }
             TransitionError::VersionExhausted => Error::Conflict("issue version exhausted"),
         })?;
+    let required: Option<(String, String)> = tx
+        .query_row(
+            "SELECT kind,name FROM action_requirements WHERE revision=? AND source=? AND action=?",
+            params![
+                current.workflow_revision,
+                entry.state.as_str(),
+                action.name()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let evidence = match (required, body.evidence_version) {
+        (None, None) => None,
+        (Some((kind, name)), Some(id)) => {
+            let id = id.to_string();
+            let file = kind == "file";
+            let lookup = if file {
+                "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE id=? AND issue=? AND name=?)"
+            } else {
+                "SELECT EXISTS(SELECT 1 FROM artifact_folders WHERE id=? AND issue=? AND name=?)"
+            };
+            if !tx.query_row(lookup, params![id, issue, name], |r| r.get::<_, bool>(0))? {
+                return Err(Error::Conflict(
+                    "artifact version does not satisfy this action",
+                ));
+            }
+            Some((file, id))
+        }
+        _ => {
+            return Err(Error::Conflict(
+                "action evidence does not match its requirement",
+            ));
+        }
+    };
     let actor = author_run.unwrap_or(EXTERNAL_ACTOR);
     let changed = tx.execute(
         "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
@@ -170,8 +209,15 @@ fn change_state(
             current.workflow_revision
         ],
     )?;
+    let sequence = tx.last_insert_rowid();
+    if let Some((file, id)) = evidence {
+        tx.execute(
+            "INSERT INTO transition_evidence(sequence,issue,file_id,folder_id) VALUES(?,?,?,?)",
+            params![sequence, issue, file.then_some(&id), (!file).then_some(&id)],
+        )?;
+    }
     if action.destination_kind() == "terminal" {
-        blockers::completed(tx, tx.last_insert_rowid(), issue)?;
+        blockers::completed(tx, sequence, issue)?;
         if let Some(run) = recovery::cancel_before_start(tx, issue)? {
             event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
         }

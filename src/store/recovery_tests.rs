@@ -164,6 +164,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
             &a.run_key,
             Uuid::new_v4(),
             TakeAction {
+                evidence_version: None,
                 base_version: version
             }
         ),
@@ -478,7 +479,7 @@ fn stop_before_delayed_start_is_acknowledged_only_after_admission_or_expiry() {
 }
 
 #[test]
-fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision() {
+fn admitted_v2_run_retains_recovery_but_cannot_act_on_another_revision() {
     let f = Fixture::new();
     let db = Connection::open(f.dir.path().join("db")).unwrap();
     db.execute_batch(include_str!("../schema.sql")).unwrap();
@@ -506,7 +507,9 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
     drop(db);
     let mut s = f.open();
     let key = keys.issue(run_id);
-    let frozen = s.launch(run_id, &key).unwrap();
+    assert!(matches!(s.launch(run_id, &key), Err(Error::Conflict(_))));
+    let frozen: Launch =
+        serde_json::from_value(s.show(USER, issue_id).unwrap()["run"]["launch"].clone()).unwrap();
     assert_eq!(
         (
             frozen.workflow_revision,
@@ -526,19 +529,26 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
         ),
         (2, 1, 5)
     );
-    let done = s
-        .run_complete(run_id, &key, execution_id, TakeAction { base_version: 5 })
-        .unwrap();
-    assert_eq!(done.entry.as_ref().unwrap().entry_version, 6);
+    assert!(current.available_actions.is_empty());
+    let completion = s.run_complete(
+        run_id,
+        &key,
+        execution_id,
+        TakeAction {
+            evidence_version: None,
+            base_version: 5,
+        },
+    );
+    assert!(matches!(completion, Err(Error::Conflict(_))));
     assert_eq!(
         s.finish(run_id, &key, execution_id, finish())
             .unwrap()
             .receipt
             .outcome,
-        "progress"
+        "stalled"
     );
     let view = s.show(USER, issue_id).unwrap();
-    assert_eq!(view["strikes"], 0);
+    assert_eq!(view["strikes"], 3);
     assert_eq!(view["run"]["stop_pending"], true);
     assert_eq!(view["run"]["launch"]["workflow_revision"], 1);
     assert!(assignment(&mut s).is_none());
@@ -549,7 +559,7 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
             .unwrap()
             .receipt
             .outcome,
-        "progress"
+        "stalled"
     );
     let stop = s
         .ownership(
@@ -642,7 +652,10 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
         other,
         "ext_test",
         shunt::workflow::Action::Complete,
-        TakeAction { base_version: 1 },
+        TakeAction {
+            evidence_version: None,
+            base_version: 1,
+        },
     )
     .unwrap();
     assert!(matches!(
@@ -727,7 +740,10 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
             root,
             "ext_test",
             shunt::workflow::Action::Complete,
-            TakeAction { base_version: 1 },
+            TakeAction {
+                evidence_version: None,
+                base_version: 1,
+            },
         )
         .unwrap();
     let generation = store
@@ -1257,7 +1273,10 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
             id,
             "ext_test",
             Action::Activate,
-            TakeAction { base_version: 1 }
+            TakeAction {
+                evidence_version: None,
+                base_version: 1
+            }
         ),
         Err(Error::Database(_))
     ));

@@ -95,6 +95,9 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     if schema >= 13 {
         crate::store::folders::verify_manifests(db)?;
     }
+    if schema >= 14 {
+        verify_action_evidence(db)?;
+    }
     Ok(Report {
         restore: None,
         schema,
@@ -107,6 +110,25 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
             r.get(0)
         })?,
     })
+}
+
+// Walk transition history only during offline verification.
+fn verify_action_evidence(db: &Connection) -> anyhow::Result<()> {
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM action_requirements q JOIN workflow_states s
+           ON (s.revision,s.id)=(q.revision,q.source) WHERE s.kind<>'external_wait')
+         AND NOT EXISTS(SELECT 1 FROM activity a
+           LEFT JOIN action_requirements q ON (q.revision,q.source,q.action)=(a.workflow_revision,a.from_state,a.action)
+           LEFT JOIN transition_evidence e USING(sequence)
+           LEFT JOIN artifact_versions f ON f.id=e.file_id LEFT JOIN artifact_folders d ON d.id=e.folder_id
+           WHERE (q.revision IS NOT NULL OR e.sequence IS NOT NULL) AND
+             (a.kind<>'issue_transitioned' OR q.revision IS NULL OR e.issue IS NOT a.issue_id
+              OR a.actor IS NOT 'external:tracer' OR a.run_id IS NOT NULL
+              OR q.kind IS NOT (CASE WHEN f.id IS NOT NULL THEN 'file' ELSE 'folder' END)
+              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT q.name))",
+        [], |r| r.get(0))?;
+    ensure!(consistent, "inconsistent action evidence");
+    Ok(())
 }
 
 // Reject symlink components and parent traversal before opening maintenance paths.
@@ -301,7 +323,7 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         "database fingerprint mismatch"
     );
     let previous;
-    let expected = if matches!(m.schema, 11 | 12) {
+    let expected = if matches!(m.schema, 11..=13) {
         previous = crate::store::previous_schema_reference(m.schema)?;
         &previous
     } else {

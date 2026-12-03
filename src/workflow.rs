@@ -74,9 +74,36 @@ pub struct Definition {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Activation {
+    pub evidence: Option<EvidenceRequirement>,
     pub actor: ExternalTracer,
     pub to_work: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceRequirement {
+    pub kind: EvidenceKind,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    File,
+    Folder,
+}
+impl EvidenceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+}
+
+pub fn valid_artifact_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+}
+
 #[derive(Deserialize)]
 pub enum ExternalTracer {
     #[serde(rename = "external:tracer")]
@@ -102,6 +129,12 @@ impl Definition {
             self.revision > WORKFLOW_REVISION,
             "revision must exceed the built-in revision"
         );
+        if let Some(requirement) = &self.activate.evidence {
+            anyhow::ensure!(
+                valid_artifact_name(&requirement.name),
+                "invalid action evidence name"
+            );
+        }
         let mut seen = std::collections::BTreeSet::new();
         for (_, id) in self.states() {
             anyhow::ensure!(
