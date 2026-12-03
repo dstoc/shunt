@@ -81,7 +81,7 @@ fn terminal_transition_fences_a_delivered_executor_and_releases_the_slot() {
 
     let marker = f.root.path().join("command-started");
     let mut child = command()
-        .args(["--server", &url, "executor", "--", "/usr/bin/touch"])
+        .args(["--server", &url, "execute", "--", "/usr/bin/touch"])
         .arg(&marker)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

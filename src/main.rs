@@ -66,7 +66,7 @@ enum Command {
     },
     Runner(executor::CommandConfig),
     /// Receive one assignment on stdin and execute it.
-    Executor(executor::CommandConfig),
+    Execute(executor::CommandConfig),
     /// Inspect or follow workflow state, or take an action with the external actor key.
     Workflow {
         #[command(subcommand)]
@@ -298,7 +298,7 @@ fn main() -> Result<()> {
         }
         Command::Usage { command } => command.run(&cli.server),
         Command::Runner(config) => client::runner(&cli.server, config),
-        Command::Executor(config) => executor::execute(&cli.server, config),
+        Command::Execute(config) => executor::execute(&cli.server, config),
         Command::Workflow { command } => {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_EXTERNAL_KEY")?;

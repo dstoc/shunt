@@ -282,7 +282,7 @@ fn spawn_executor(
         .env_clear()
         .env("PATH", crate::path())
         .env(USAGE_PARENT, capture.path())
-        .args(["--server", &api.endpoint, "executor"]);
+        .args(["--server", &api.endpoint, "execute"]);
     let child = command
         .arg("--")
         .args(&config.command)
