@@ -1,5 +1,9 @@
 use super::*;
-use crate::artifacts::{Checked, Receipt};
+use crate::artifacts::{
+    Checked, FileName, ListNames, NamePage, Receipt, ShowVersions, VersionPage, check_name,
+};
+
+const PAGE_SIZE: usize = 32;
 
 impl Store {
     pub fn publish_artifact(&mut self, key: &str, issue: Uuid, body: Checked) -> Result<Receipt> {
@@ -66,20 +70,105 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        self.latest_artifact(&issue.to_string(), &name)
+    }
+
+    fn latest_artifact(&self, issue: &str, name: &str) -> Result<Receipt> {
         self.db
-            .query_row(
+            .prepare_cached(
                 "SELECT id,base_version+1 FROM artifact_versions WHERE issue=? AND name=?
                  ORDER BY base_version DESC LIMIT 1",
-                params![issue.to_string(), name],
-                |r| {
-                    Ok(Receipt {
-                        version_id: r.get(0)?,
-                        issue_version: r.get(1)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![issue, name], version_receipt)
             .optional()?
             .ok_or(Error::MissingArtifact)
+    }
+
+    pub(crate) fn artifact_names(
+        &self,
+        key: &str,
+        issue: Uuid,
+        query: Result<ListNames>,
+    ) -> Result<NamePage> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let query = query?;
+        if let Some(after) = &query.after {
+            check_name(after)?;
+        }
+        let issue = issue.to_string();
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?)",
+            [&issue],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(Error::Missing);
+        }
+
+        // Seek to each next name on (issue, name, base_version) without
+        // walking the versions of the preceding name.
+        let mut seek = self.db.prepare(
+            "SELECT name FROM artifact_versions WHERE issue=? AND name>? ORDER BY name LIMIT 1",
+        )?;
+        let start = query.after.as_deref().unwrap_or("");
+        let mut items: Vec<FileName> = Vec::with_capacity(PAGE_SIZE);
+        let next_after = loop {
+            let after = items.last().map_or(start, |item| &item.name);
+            let name = seek
+                .query_row(params![issue, after], |row| row.get::<_, String>(0))
+                .optional()?;
+            let Some(name) = name else { break None };
+            if items.len() == PAGE_SIZE {
+                break Some(after.to_owned());
+            }
+            let current = self.latest_artifact(&issue, &name)?;
+            items.push(FileName { name, current });
+        };
+        Ok(NamePage { items, next_after })
+    }
+
+    pub(crate) fn artifact_versions(
+        &self,
+        key: &str,
+        issue: Uuid,
+        query: Result<ShowVersions>,
+    ) -> Result<VersionPage> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let ShowVersions { name, before } = query?;
+        check_name(&name)?;
+        if before.is_some_and(|version| version < 1) {
+            return Err(Error::Invalid("before must be a positive issue version"));
+        }
+        let issue = issue.to_string();
+        let current = self.latest_artifact(&issue, &name)?;
+        let before = before
+            .unwrap_or(current.issue_version)
+            .min(current.issue_version);
+        let mut statement = self.db.prepare(
+            "SELECT id,base_version+1 FROM artifact_versions WHERE issue=? AND name=? AND base_version<?
+             ORDER BY base_version DESC LIMIT ?",
+        )?;
+        let mut history = statement
+            .query_map(
+                params![issue, name, before - 1, PAGE_SIZE + 1],
+                version_receipt,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_before = if history.len() > PAGE_SIZE {
+            history.pop();
+            history.last().map(|version| version.issue_version)
+        } else {
+            None
+        };
+        Ok(VersionPage {
+            name,
+            current,
+            history,
+            next_before,
+        })
     }
 
     pub fn artifact_content(&self, key: &str, issue: Uuid, version: Uuid) -> Result<Vec<u8>> {
@@ -96,4 +185,11 @@ impl Store {
             .optional()?
             .ok_or(Error::MissingArtifact)
     }
+}
+
+fn version_receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
+    Ok(Receipt {
+        version_id: row.get(0)?,
+        issue_version: row.get(1)?,
+    })
 }

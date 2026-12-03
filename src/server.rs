@@ -171,6 +171,11 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/issues/{id}/artifacts/{version}",
             get(artifacts::download),
         )
+        .route("/v1/issues/{id}/artifacts/names", get(artifacts::names))
+        .route(
+            "/v1/issues/{id}/artifacts/versions",
+            get(artifacts::versions),
+        )
         .route(
             "/v1/issues/{id}/folders",
             get(folders::current)
