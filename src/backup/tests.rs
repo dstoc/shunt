@@ -277,7 +277,7 @@ fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() ->
 
 #[test]
 fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_id() -> Result<()> {
-    let old = crate::store::previous_schema_reference()?;
+    let old = crate::store::previous_schema_reference(11)?;
     let f = Fixture::new()?;
     let original = f.root.path().join("previous.sqlite");
     {
@@ -290,7 +290,7 @@ fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_i
     let image = fs::read(f.bundle.join(DATABASE))?;
     assert_eq!(verify(&f.bundle, &f.reference)?.schema, 11);
     let first = f.restore()?;
-    assert_eq!(first.schema, 12);
+    assert_eq!(first.schema, 13);
     let second = restore(&f.bundle, &f.root.path().join("another"), &f.reference)?;
     assert_ne!(
         first.restore.unwrap().restore_id,
@@ -303,17 +303,25 @@ fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_i
 }
 
 #[test]
-fn missing_dispatch_control_never_publishes_a_restored_directory() -> Result<()> {
-    let f = Fixture::new()?;
-    f.backup()?;
-    let image = f.bundle.join(DATABASE);
-    Connection::open(&image)?.execute("DELETE FROM restore_control", [])?;
-    let path = f.bundle.join(MANIFEST);
-    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
-    (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
-    fs::write(path, serde_json::to_vec(&manifest)?)?;
-    assert!(verify(&f.bundle, &f.reference).is_err());
-    assert!(f.restore().is_err());
-    assert!(!f.restored.exists());
+fn missing_automation_control_rejects_create_verify_and_restore() -> Result<()> {
+    for delete in [
+        "DELETE FROM restore_control",
+        "DELETE FROM schedule_control",
+    ] {
+        let f = Fixture::new()?;
+        f.backup()?;
+        let image = f.bundle.join(DATABASE);
+        Connection::open(&image)?.execute(delete, [])?;
+        Connection::open(&f.source)?.execute(delete, [])?;
+        let path = f.bundle.join(MANIFEST);
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+        (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
+        fs::write(path, serde_json::to_vec(&manifest)?)?;
+        let next = f.root.path().join("new-bundle");
+        assert!(backup(&f.source, &next, &f.reference).is_err());
+        assert!(verify(&f.bundle, &f.reference).is_err());
+        assert!(f.restore().is_err());
+        assert!(!next.exists() && !f.restored.exists());
+    }
     Ok(())
 }

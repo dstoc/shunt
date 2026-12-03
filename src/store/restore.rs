@@ -50,6 +50,7 @@ impl Store {
             "UPDATE restore_control SET restore_id=NULL WHERE singleton=1",
             [],
         )?;
+        schedules::anchor(&tx, schedules::utc_minute()?)?;
         tx.commit()?;
         Ok(json!({"restore_id": null}))
     }

@@ -91,6 +91,9 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     if schema >= 12 {
         crate::store::restore::identity(db)?;
     }
+    if schema == 13 {
+        crate::store::schedules::require_control(db)?;
+    }
     verify_artifact_blobs(db)?;
     Ok(Report {
         restore: None,
@@ -298,8 +301,8 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         "database fingerprint mismatch"
     );
     let previous;
-    let expected = if m.schema == 11 {
-        previous = crate::store::previous_schema_reference()?;
+    let expected = if matches!(m.schema, 11 | 12) {
+        previous = crate::store::previous_schema_reference(m.schema)?;
         &previous
     } else {
         reference
@@ -339,6 +342,10 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
             )? == 1,
             "missing restore control"
         );
+        tx.execute(
+            "UPDATE schedule SET next_due=NULL, searched_through=NULL",
+            [],
+        )?;
         tx.commit()?;
     }
     let staged = readonly(&image)?;
