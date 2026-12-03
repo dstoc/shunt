@@ -22,6 +22,8 @@ mod proxy;
 mod quarantine;
 #[path = "tracer/restore.rs"]
 mod restore;
+#[path = "tracer/schedule.rs"]
+mod schedule;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
 #[path = "tracer/transitions.rs"]
@@ -152,7 +154,16 @@ impl Fixture {
         listen: &str,
         definition: Option<&Path>,
     ) -> (Process, String) {
-        let mut cmd = command();
+        self.server_command(guidance, listen, definition, command())
+    }
+
+    fn server_command(
+        &self,
+        guidance: &str,
+        listen: &str,
+        definition: Option<&Path>,
+        mut cmd: Command,
+    ) -> (Process, String) {
         cmd.arg("serve");
         if let Some(path) = definition {
             cmd.arg("--workflow-definition").arg(path);

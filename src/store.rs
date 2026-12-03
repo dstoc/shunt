@@ -6,6 +6,7 @@ pub(crate) mod dispatch;
 mod guidance;
 mod proposals;
 pub(crate) mod restore;
+pub(crate) mod schedules;
 mod transitions;
 
 use std::path::Path;
@@ -28,6 +29,8 @@ pub enum Error {
     Missing,
     #[error("artifact version or name not found for this issue")]
     MissingArtifact,
+    #[error("no receipt for this UTC minute")]
+    MissingReceipt,
     #[error("{0}")]
     Conflict(&'static str),
     #[error("{0}")]
@@ -78,20 +81,27 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 12, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 13, "unsupported Shunt schema version");
     migrate_through_guidance(tx, version)?;
     if version <= 11 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
     }
+    if version <= 12 {
+        tx.execute_batch(include_str!("schedule-schema.sql"))?;
+    }
+    schedules::require_control(tx)?;
     restore::identity(tx)?;
     Ok(())
 }
 
-pub(crate) fn previous_schema_reference() -> anyhow::Result<Connection> {
+pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connection> {
     let mut db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=OFF")?;
     let tx = db.transaction()?;
     migrate_through_guidance(&tx, 0)?;
+    if version == 12 {
+        tx.execute_batch(include_str!("restore-schema.sql"))?;
+    }
     tx.commit()?;
     Ok(db)
 }
@@ -222,6 +232,9 @@ impl Store {
         let offset = (floor - clock()).max(0);
         let clock = Box::new(move || clock() + offset);
         recovery::restart(&tx, clock())?;
+        if restore::identity(&tx)?.is_none() {
+            schedules::anchor(&tx, schedules::utc_minute()?)?;
+        }
         let mismatch: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE finish IS NULL AND recovery IS NULL AND seed_id != ?)", [keys.fingerprint()], |r|r.get(0))?;
         anyhow::ensure!(
             !mismatch,

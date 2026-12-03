@@ -2,6 +2,7 @@ mod activity;
 mod artifacts;
 mod guidance;
 mod health;
+mod schedules;
 
 use shunt::workflow::{Action, Definition};
 use std::future::IntoFuture;
@@ -129,7 +130,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         wake: watch::channel(()).0,
         delivery: watch::channel(Delivery::Ready).0,
     };
-    let routes = Router::new()
+    let routes = schedules::routes()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
         .route("/v1/prompts", get(guidance::prompts))
@@ -201,6 +202,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         _ = interrupt.recv() => (),
         result = &mut server => return Ok(result?),
         _ = app.clone().schedule() => anyhow::bail!("scheduler exited unexpectedly"),
+        _ = schedules::timer(app.clone()) => anyhow::bail!("issue timer exited unexpectedly"),
         _ = app.sweep() => anyhow::bail!("recovery timer exited unexpectedly"),
     }
     drop(shutdown);
@@ -344,7 +346,9 @@ impl IntoResponse for ApiError {
             Self::Domain(e) => {
                 let code = match e {
                     Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                    Error::Missing | Error::MissingArtifact => StatusCode::NOT_FOUND,
+                    Error::Missing | Error::MissingArtifact | Error::MissingReceipt => {
+                        StatusCode::NOT_FOUND
+                    }
                     Error::Conflict(_) => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,

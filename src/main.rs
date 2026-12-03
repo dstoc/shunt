@@ -3,7 +3,9 @@ mod auth;
 mod backup;
 mod client;
 mod executor;
+mod occurrence;
 mod recovery;
+mod schedule;
 mod server;
 mod store;
 mod supervisor;
@@ -44,6 +46,11 @@ enum Command {
     Artifact {
         #[command(subcommand)]
         command: artifacts::Command,
+    },
+    /// Configure, inspect or trigger this instance's issue schedule.
+    Schedule {
+        #[command(subcommand)]
+        command: schedule::Command,
     },
     /// Maintain an offline single-database backup.
     Backup {
@@ -204,6 +211,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Artifact { command } => command.run(&cli.server),
+        Command::Schedule { command } => schedule::execute(&cli.server, command),
         Command::Backup { command } => command.run(),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

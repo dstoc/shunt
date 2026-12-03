@@ -172,6 +172,40 @@ fn canonical(tx: &Transaction<'_>, issue: &str) -> Result<String> {
     )?)
 }
 
+pub(super) fn initial_state(tx: &Transaction, revision: u32) -> Result<String> {
+    tx.query_row(
+        "SELECT id FROM workflow_states WHERE revision=? AND kind=?",
+        params![
+            revision,
+            if revision == WORKFLOW_REVISION {
+                "work"
+            } else {
+                "external_wait"
+            }
+        ],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or(Error::Invalid("unknown workflow revision"))
+}
+
+pub(super) fn insert_entered_issue(
+    tx: &Transaction,
+    request: Uuid,
+    task: &str,
+    revision: u32,
+    links: &str,
+    duplicate: Option<&str>,
+) -> Result<Uuid> {
+    let initial = initial_state(tx, revision)?;
+    let id = Uuid::new_v4();
+    tx.execute(
+        "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of,workflow_revision,workflow_state) VALUES (?,?,?,?,?,?,?)",
+        params![id.to_string(),request.to_string(),task,links,duplicate,revision,initial],
+    )?;
+    Ok(id)
+}
+
 impl Store {
     pub fn create(&mut self, user: &str, request: CreateIssue) -> Result<Created> {
         if !self.keys.user(user) {
@@ -210,37 +244,19 @@ impl Store {
             });
         }
         let expired = !request.blocks.is_empty() && recovery::expire(&tx, (self.clock)())?;
-        let issue_id = Uuid::new_v4();
-        let issue = issue_id.to_string();
         let duplicate = request.duplicate_of.map(|id| id.to_string());
         if let Some(target) = &duplicate {
             require_issue(&tx, target)?;
         }
-        let initial: String = tx
-            .query_row(
-                "SELECT id FROM workflow_states WHERE revision=? AND kind=?",
-                params![
-                    revision,
-                    if revision == WORKFLOW_REVISION {
-                        "work"
-                    } else {
-                        "external_wait"
-                    }
-                ],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(Error::Invalid("unknown workflow revision"))?;
-        tx.execute(
-            "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of,workflow_revision,workflow_state) VALUES (?,?,?,?,?,?,?)",
-            params![
-                issue,
-                request.request_id.to_string(),
-                request.task,
-                intention,
-                duplicate, revision, initial
-            ],
+        let issue_id = insert_entered_issue(
+            &tx,
+            request.request_id,
+            &request.task,
+            revision,
+            &intention,
+            duplicate.as_deref(),
         )?;
+        let issue = issue_id.to_string();
         for prerequisite in &request.blocked_by {
             let peer = prerequisite.to_string();
             require_issue(&tx, &peer)?;
