@@ -104,6 +104,19 @@ server_pid=
 
 A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and database for inspection. If the named-ref source is missing at startup, the server still serves settled history. A new issue shows `repository_unavailable` with a hold reason. Restore the source and restart the server to resolve the branch again.
 
+## Find issues
+
+Use the direct user key to list issues in the server's single project. The list returns issue ID, number, task, version, pinned workflow revision and current workflow state. A proposed issue that has never entered a workflow has a null state. Use the returned issue ID with `issue show` for details.
+
+```sh
+"$bin" --server "$url" issue list --number 1
+"$bin" --server "$url" issue list --search 'review checklist' --state implement --workflow-revision 2 --limit 10
+```
+
+Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. The HTTP equivalent is `GET /v1/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
+
+Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass `next_cursor` as `--cursor` with the same filters to continue, even when `items` is empty. A null cursor ends the scan. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
+
 ## Complete an issue
 
 Start the server again with the same database and external key. The actor can inspect an issue's workflow and take `complete` from `implement` to `done`. Use the version from the inspection that informed the decision.

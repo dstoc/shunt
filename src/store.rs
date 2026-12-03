@@ -5,6 +5,7 @@ pub(crate) mod definitions;
 pub(crate) mod dispatch;
 pub(crate) mod folders;
 mod guidance;
+mod issues;
 mod proposals;
 pub(crate) mod restore;
 mod transitions;

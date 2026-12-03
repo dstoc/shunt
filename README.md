@@ -8,6 +8,7 @@ Shunt currently supports one Linux runner with one slot, model `local-command`, 
 
 ## Operator guide
 
+- [Find issues](docs/local-tracer.md#find-issues) by number, task text or workflow state.
 - [Import an activation workflow](docs/local-tracer.md#import-an-activation-workflow) to hold selected issues until the configured external actor activates them.
 - [Configure Rego routing](docs/local-tracer.md#instance-routing-policy). Read or replace the instance policy and inspect why an issue is waiting.
 - [Follow issue activity](docs/issue-activity.md). Stream changes for one issue and resume from a saved checkpoint after a disconnect.

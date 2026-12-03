@@ -3,6 +3,7 @@ mod auth;
 mod backup;
 mod client;
 mod executor;
+mod issue_list;
 mod recovery;
 mod server;
 mod store;
@@ -126,6 +127,8 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum Issue {
+    /// List or search issues as the direct owner.
+    List(issue_list::IssueList),
     Approve {
         id: Uuid,
         #[arg(long)]
@@ -288,6 +291,7 @@ fn main() -> Result<()> {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_USER_KEY")?;
             let bytes = match command {
+                Issue::List(query) => client::request(api.get("/v1/issues", &key).query(&query))?,
                 Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve
