@@ -6,7 +6,7 @@ Shunt is a self-hosted work orchestrator written in Rust. An issue carries the w
 
 Consider an engineer breaking an issue into three prerequisites. The prerequisites can enter the same Implement state with different labels and use different models. Their parent can wait for them. A supervisor can inspect the proposed work before any child consumes runner capacity. Later, a GitHub integration can advance a child when CI passes. The engineer should be able to reconstruct all of this from the CLI after the original run and its workspace are gone.
 
-Shunt is a greenfield project. This proposal defines first-release acceptance and the broader product requirements. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. [Lessons from Tines](tines-lessons.md)
+Shunt is a greenfield project. This proposal defines first-release acceptance and the broader product requirements. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. Before 1.0.0, initialize the current database schema and require that schema for backup and restore. Keep incompatible databases untouched. [Lessons from Tines](tines-lessons.md)
 
 The current scope includes ordinary issue creation and authorized workflow actions by people and external actors. [Built-in issue schedules](#built-in-issue-schedules) and [bulk transfer and cutover tooling](#bulk-transfer-and-cutover-tooling) are deferred.
 
@@ -50,7 +50,7 @@ The registry answers who owns a resource, who can access an instance, and which 
 | Evidence | Context versions, journals, artifact versions and manifests | Immutable evidence references and ordered versions. |
 | Instance activity | Sequence, timestamp, actor key ID, resource IDs, change kinds, issue state and run attribution | Persist the mutation and its event together. A single mutation can identify several affected issues. |
 
-Keep artifact bytes in instance-owned, content-addressed storage. Stage and verify bytes before committing references. Use foreign keys, uniqueness constraints, short write transactions, and versioned migrations. Claiming work commits the run, its assignment and the instance activity event before delivery. Deployment-wide checks such as runner capacity must account for assignments across instances: serialize reservations for a runner, recheck instance eligibility at claim time, and rebuild outstanding reservations from durable claims on restart. A partial failure must never deliver an assignment whose claim failed to commit.
+Keep artifact bytes in instance-owned, content-addressed storage. Stage and verify bytes before committing references. Use foreign keys, uniqueness constraints, short write transactions, and an explicit schema version. Claiming work commits the run, its assignment and the instance activity event before delivery. Deployment-wide checks such as runner capacity must account for assignments across instances: serialize reservations for a runner, recheck instance eligibility at claim time, and rebuild outstanding reservations from durable claims on restart. A partial failure must never deliver an assignment whose claim failed to commit.
 
 ## Users, keys, and execution consent
 
@@ -295,7 +295,7 @@ Two cases deserve explicit regression tests. First, reject a runner-created chil
 
 ## Deployment, backup, and restore
 
-Run one server against a local data volume with an exclusive application lock. Use foreign keys, durable transactions, versioned schema migrations, bounded uploads and logs, health/readiness reporting, and a separate encryption key for recoverable secrets. Keep bearer values and repository credentials out of ordinary read responses and diagnostics. A database or disk failure must not produce a successful write acknowledgement. Runner deployments control sandboxing and the credentials available to their harnesses.
+Run one server against a local data volume with an exclusive application lock. Use foreign keys, durable transactions, a versioned schema, bounded uploads and logs, health/readiness reporting, and a separate encryption key for recoverable secrets. Keep bearer values and repository credentials out of ordinary read responses and diagnostics. A database or disk failure must not produce a successful write acknowledgement. Runner deployments control sandboxing and the credentials available to their harnesses.
 
 Provide an offline backup operation that captures the instance database and all referenced immutable blobs consistently. As the registry and multiple instance databases are introduced, include them in the consistent backup. Write a manifest of versions and hashes and back up secret material separately.
 
@@ -309,7 +309,7 @@ Built-in cron issue creation, manual schedule triggers, enable and disable contr
 
 The future design uses five-field cron evaluated against UTC instants in an IANA time zone. A nonexistent local time has no occurrence. Both instants in a repeated local time can fire once. On restart, skip missed occurrences and calculate the next future time. Each occurrence creates an ordinary issue in its configured workflow, which can begin in an external wait. Commit the issue and its receipt together, and allow only one receipt per scheduled instant. A manual trigger can replay an accepted request by its ID. For optional non-overlap, wait until the prior issue is terminal, any run has settled, and any outstanding stop hold has cleared.
 
-When scheduling is introduced, keep it paused on restored copies. Resume from a future occurrence without catching up missed ticks. Preserve schedule definitions and occurrence history in backup and migration. Verify duplicate ticks, daylight-saving boundaries, backward clock adjustments, and restore behavior with a controlled clock.
+When scheduling is introduced, keep it paused on restored copies. Resume from a future occurrence without catching up missed ticks. Preserve schedule definitions and occurrence history in backup and restore. Verify duplicate ticks, daylight-saving boundaries, backward clock adjustments, and restore behavior with a controlled clock.
 
 ### Bulk transfer and cutover tooling
 

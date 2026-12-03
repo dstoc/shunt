@@ -53,29 +53,6 @@ const TARGETS: &str = "
         WHERE e.revision=s.revision AND e.source=s.id AND e.external=1
     )";
 
-pub(crate) fn verify_pinned_provenance(db: &Connection) -> anyhow::Result<()> {
-    // In schema 21 an issue has never changed definitions, so its pin is
-    // also the expected provenance for each historical projection of it.
-    let consistent: bool = db.query_row(
-        "SELECT NOT EXISTS(
-             SELECT 1 FROM activity a LEFT JOIN issues i ON i.id=a.issue_id
-             LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
-             WHERE d.revision IS NULL OR a.definition_revision IS NOT d.revision
-                 OR (a.workflow_revision IS NOT NULL AND a.workflow_revision IS NOT d.revision))
-         AND NOT EXISTS(
-             SELECT 1 FROM activity_related a LEFT JOIN issues i ON i.id=a.issue_id
-             LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
-             WHERE d.revision IS NULL OR a.definition_revision IS NOT d.revision)",
-        [],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(
-        consistent,
-        "missing or inconsistent workflow activity provenance"
-    );
-    Ok(())
-}
-
 pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS(

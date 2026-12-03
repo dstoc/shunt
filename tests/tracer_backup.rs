@@ -87,6 +87,26 @@ fn start_server(database: &Path, repository: &Path) -> Result<(Server, String)> 
 }
 
 #[test]
+fn incompatible_database_is_left_untouched() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("incompatible.sqlite");
+    let bundle = root.path().join("bundle");
+    {
+        let db = Connection::open(&database)?;
+        db.execute_batch(
+            "CREATE TABLE fixture(task TEXT);
+             INSERT INTO fixture VALUES ('preserve these bytes');",
+        )?;
+    }
+    let before = std::fs::read(&database)?;
+    assert!(start_server(&database, root.path()).is_err());
+    assert!(maintenance("create", &[&database, &bundle]).is_err());
+    assert!(!bundle.exists());
+    assert_eq!(std::fs::read(&database)?, before);
+    Ok(())
+}
+
+#[test]
 fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("original.sqlite");

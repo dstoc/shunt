@@ -2,6 +2,8 @@
 
 Read [the manifesto](manifesto.md) and [the proposal](docs/proposal.md) before substantial changes. The proposal defines the product boundary and first end-to-end milestone. Shunt is a greenfield project. Use the pinned Tines sources as optional engineering references. Resolve unspecified behavior from Shunt’s goals and invariants. During development, improve early contracts, schemas, and CLI behavior even when the change breaks compatibility. Update callers, tests, and documentation in the same change and remove superseded paths.
 
+Before 1.0.0, do not add database migrations or require older database formats to work.
+
 ## Design
 
 - Write Shunt in Rust. Keep workflow and authorization rules independent of transport, and keep harness adapters and execution supervision out of the server.

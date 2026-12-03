@@ -146,26 +146,6 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_pinned_references(db: &Connection) -> anyhow::Result<()> {
-    let valid: bool = db.query_row(
-        "SELECT NOT EXISTS (
-             SELECT 1 FROM issues i LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
-             WHERE d.revision IS NULL
-         )",
-        [],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(valid, "missing pinned workflow definition");
-    anyhow::ensure!(
-        db.prepare("PRAGMA foreign_key_check")?
-            .query([])?
-            .next()?
-            .is_none(),
-        "invalid reference in pinned workflows"
-    );
-    Ok(())
-}
-
 pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
     let valid: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_heads WHERE id='default')
@@ -197,18 +177,5 @@ pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(valid, "missing workflow head or scoped state");
-    Ok(())
-}
-
-/// An empty database still needs the built-in revision. Partial definitions
-/// would otherwise pass foreign-key checks until their missing state is used.
-pub(crate) fn verify_legacy(db: &Connection) -> anyhow::Result<()> {
-    let valid:bool = db.query_row("SELECT
-        (SELECT count(*) FROM workflow_states WHERE revision=2)=2
-        AND EXISTS(SELECT 1 FROM workflow_states WHERE revision=2 AND id='implement' AND kind='work')
-        AND EXISTS(SELECT 1 FROM workflow_states WHERE revision=2 AND id='done' AND kind='terminal')
-        AND NOT EXISTS(SELECT revision FROM workflow_states WHERE revision>2 GROUP BY revision HAVING count(*)<>3)",
-        [], |r|r.get(0))?;
-    anyhow::ensure!(valid, "incomplete workflow definition");
     Ok(())
 }

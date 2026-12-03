@@ -258,11 +258,8 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         validate_task(&request.task)?;
-        // Preserve the encoded identity of creates from the direct-blocker schema.
-        let intention = match request.duplicate_of {
-            Some(target) => serde_json::to_string(&(&request.blocked_by, &request.blocks, target))?,
-            None => serde_json::to_string(&(&request.blocked_by, &request.blocks))?,
-        };
+        let intention =
+            serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
         let tx = self.db.transaction()?;
         // Resolve the existing revision selector to an identity. Exact create
         // retries compare the identity without rereading the initial state.

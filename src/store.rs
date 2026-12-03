@@ -16,7 +16,7 @@ pub(crate) mod usage_export;
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use shunt::protocol::*;
 use shunt::runner_declaration::RunnerConnection;
@@ -50,11 +50,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const USAGE_SETTLEMENT_SCHEMA: u32 = 18;
-pub(crate) const COMMENT_SCHEMA: u32 = 19;
-pub(crate) const PENDING_CANCELLATION_SCHEMA: u32 = 20;
-pub(crate) const WORKFLOW_EVENT_SCHEMA: u32 = 21;
-pub(crate) const WORKFLOW_HEAD_SCHEMA: u32 = 22;
+pub(crate) const SCHEMA_VERSION: u32 = 22;
 
 enum RunAccess {
     Read,
@@ -77,194 +73,29 @@ pub struct Store {
     guidance: String,
 }
 
-/// Build the current durable schema without initializing server or execution state.
+/// Build an empty reference for offline schema validation.
 pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
     let mut db = Connection::open_in_memory()?;
-    db.execute_batch("PRAGMA foreign_keys=OFF")?;
+    db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction()?;
-    migrate_schema(&tx)?;
+    bootstrap_schema(&tx)?;
     tx.commit()?;
     Ok(db)
 }
 
-pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
-    let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(
-        version <= WORKFLOW_HEAD_SCHEMA,
-        "unsupported Shunt schema version"
-    );
-    migrate_through_guidance(tx, version)?;
-    if version <= 11 {
-        tx.execute_batch(include_str!("restore-schema.sql"))?;
-    }
-    if version <= 12 {
-        tx.execute_batch(include_str!("folder-schema.sql"))?;
-    }
-    if version <= 13 {
-        tx.execute_batch(include_str!("action-evidence-schema.sql"))?;
-    }
-    if version <= 14 {
-        tx.execute_batch(include_str!("configured-edges-schema.sql"))?;
-        anyhow::ensure!(
-            tx.prepare("PRAGMA foreign_key_check")?
-                .query([])?
-                .next()?
-                .is_none(),
-            "invalid reference after workflow edge migration"
-        );
-    }
-    if version <= 15 {
-        tx.execute_batch(include_str!("actor-activity-schema.sql"))?;
-    }
-    if version <= 16 {
-        tx.execute_batch(include_str!("workflow-reentry-schema.sql"))?;
-    }
-    if version <= 17 {
-        tx.execute_batch(include_str!("usage-settlement-schema.sql"))?;
-        anyhow::ensure!(
-            tx.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM runs
-                 WHERE (finish IS NOT NULL OR recovery IS NOT NULL) AND settlement_sequence IS NULL)",
-                [],
-                |row| row.get::<_, bool>(0)
-            )?,
-            "settled run is missing an unambiguous terminal activity event"
-        );
-        tx.pragma_update(None, "user_version", USAGE_SETTLEMENT_SCHEMA)?;
-    }
-    if version <= USAGE_SETTLEMENT_SCHEMA {
-        tx.execute_batch(include_str!("issue-comments-schema.sql"))?;
-        tx.pragma_update(None, "user_version", COMMENT_SCHEMA)?;
-    }
-    if version <= COMMENT_SCHEMA {
-        tx.execute_batch(include_str!("pending-cancellation-schema.sql"))?;
-        tx.pragma_update(None, "user_version", PENDING_CANCELLATION_SCHEMA)?;
-    }
-    if version <= PENDING_CANCELLATION_SCHEMA {
-        tx.execute_batch(include_str!("workflow-event-schema.sql"))?;
-        tx.pragma_update(None, "user_version", WORKFLOW_EVENT_SCHEMA)?;
-    }
-    if version <= WORKFLOW_EVENT_SCHEMA {
-        actor_activity::verify_pinned_provenance(tx)?;
-        definitions::verify_pinned_references(tx)?;
-        tx.execute_batch(include_str!("workflow-head-schema.sql"))?;
-        anyhow::ensure!(
-            tx.prepare("PRAGMA foreign_key_check")?
-                .query([])?
-                .next()?
-                .is_none(),
-            "invalid reference after workflow identity migration"
-        );
-        definitions::verify_heads(tx)?;
-        actor_activity::verify_provenance(tx)?;
-        tx.pragma_update(None, "user_version", WORKFLOW_HEAD_SCHEMA)?;
-    }
-    restore::identity(tx)?;
+fn bootstrap_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    tx.execute_batch(include_str!("schema.sql"))?;
+    tx.execute(
+        "INSERT INTO routing_policy VALUES (1,1,?)",
+        [dispatch::DEFAULT_SOURCE],
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
 
-pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connection> {
-    let mut db = Connection::open_in_memory()?;
-    db.execute_batch("PRAGMA foreign_keys=OFF")?;
-    let tx = db.transaction()?;
-    migrate_through_guidance(&tx, 0)?;
-    if version >= 12 {
-        tx.execute_batch(include_str!("restore-schema.sql"))?;
-    }
-    if version >= 13 {
-        tx.execute_batch(include_str!("folder-schema.sql"))?;
-    }
-    if version >= 14 {
-        tx.execute_batch(include_str!("action-evidence-schema.sql"))?;
-    }
-    if version >= 15 {
-        tx.execute_batch(include_str!("configured-edges-schema.sql"))?;
-    }
-    if version >= 16 {
-        tx.execute_batch(include_str!("actor-activity-schema.sql"))?;
-    }
-    if version >= 17 {
-        tx.execute_batch(include_str!("workflow-reentry-schema.sql"))?;
-    }
-    if version >= USAGE_SETTLEMENT_SCHEMA {
-        tx.execute_batch(include_str!("usage-settlement-schema.sql"))?;
-        tx.pragma_update(None, "user_version", USAGE_SETTLEMENT_SCHEMA)?;
-    }
-    if version >= COMMENT_SCHEMA {
-        tx.execute_batch(include_str!("issue-comments-schema.sql"))?;
-        tx.pragma_update(None, "user_version", COMMENT_SCHEMA)?;
-    }
-    if version >= PENDING_CANCELLATION_SCHEMA {
-        tx.execute_batch(include_str!("pending-cancellation-schema.sql"))?;
-        tx.pragma_update(None, "user_version", PENDING_CANCELLATION_SCHEMA)?;
-    }
-    if version >= WORKFLOW_EVENT_SCHEMA {
-        tx.execute_batch(include_str!("workflow-event-schema.sql"))?;
-        tx.pragma_update(None, "user_version", WORKFLOW_EVENT_SCHEMA)?;
-    }
-    tx.commit()?;
-    Ok(db)
-}
-
-fn migrate_through_guidance(tx: &Transaction, version: u32) -> anyhow::Result<()> {
-    migrate_through_quarantine(tx, version)?;
-    if version <= 7 {
-        // All claims made before declarations used the single local capacity group.
-        tx.execute_batch(
-            "ALTER TABLE runs ADD COLUMN capacity_group TEXT NOT NULL DEFAULT 'local';
-             PRAGMA user_version=8;",
-        )?;
-    }
-    if version <= 8 {
-        tx.execute_batch(include_str!("activation-schema.sql"))?;
-    }
-    if version <= 9 {
-        tx.execute_batch(include_str!("artifacts-schema.sql"))?;
-    }
-    if version <= 10 {
-        tx.execute_batch(include_str!("guidance-schema.sql"))?;
-        anyhow::ensure!(
-            tx.prepare("PRAGMA foreign_key_check")?
-                .query([])?
-                .next()?
-                .is_none(),
-            "invalid references after schema migration"
-        );
-    }
-    Ok(())
-}
-
-fn migrate_through_quarantine(tx: &Transaction, version: u32) -> anyhow::Result<()> {
-    if version == 0 {
-        tx.execute_batch(include_str!("schema.sql"))?;
-    }
-    if version <= 1 {
-        tx.execute_batch(include_str!("recovery-schema.sql"))?;
-    }
-    if version <= 2 {
-        tx.execute_batch(include_str!("workflow-schema.sql"))?;
-    }
-    if version <= 3 {
-        tx.execute_batch(
-            "CREATE TABLE routing_policy (
-                singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-                revision INTEGER NOT NULL CHECK (revision>0), source TEXT NOT NULL
-            ) STRICT; PRAGMA user_version=4;",
-        )?;
-        tx.execute(
-            "INSERT INTO routing_policy VALUES(1,1,?)",
-            [dispatch::DEFAULT_SOURCE],
-        )?;
-    }
-    if version <= 4 {
-        tx.execute_batch(include_str!("blockers-schema.sql"))?;
-    }
-    if version <= 5 {
-        tx.execute_batch(include_str!("duplicates-schema.sql"))?;
-    }
-    if version <= 6 {
-        tx.execute_batch(include_str!("quarantine-schema.sql"))?;
-    }
+fn require_current_schema(db: &Connection) -> anyhow::Result<()> {
+    let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    anyhow::ensure!(version == SCHEMA_VERSION, "unrecognized Shunt schema");
     Ok(())
 }
 
@@ -305,14 +136,24 @@ impl Store {
         definition: Option<&Definition>,
         clock: Box<dyn Fn() -> i64 + Send>,
     ) -> anyhow::Result<Self> {
-        let mut db = Connection::open(path)?;
-        // SQLite's table-rebuild procedure disables foreign keys on this
-        // exclusive connection, verifies every reference, then enables them.
+        let fresh = path == Path::new(":memory:") || !path.try_exists()?;
+        let mut db = if fresh {
+            Connection::open(path)?
+        } else {
+            // Check existing files before opening a connection that can write.
+            let readonly = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            require_current_schema(&readonly)?;
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+        };
         db.execute_batch(
-            "PRAGMA foreign_keys=OFF; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
+            "PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
         )?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
-        migrate_schema(&tx)?;
+        if fresh {
+            bootstrap_schema(&tx)?;
+        } else {
+            require_current_schema(&tx)?;
+        }
         definitions::verify(&tx)?;
         definitions::verify_heads(&tx)?;
         if let Some(definition) = definition {
@@ -339,7 +180,6 @@ impl Store {
             "drain active runs before replacing the server seed"
         );
         tx.commit()?;
-        db.execute_batch("PRAGMA foreign_keys=ON")?;
         Ok(Self {
             dispatch_changed: false,
             connection: RunnerConnection::default(),
