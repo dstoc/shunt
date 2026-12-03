@@ -120,6 +120,46 @@ pub struct TakeAction {
     pub base_version: i64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptReview {
+    pub base_version: i64,
+    pub submission: Option<SubmittedEvidence>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmittedEvidence {
+    pub version_id: Uuid,
+    pub submission_version: i64,
+}
+
+#[derive(Serialize)]
+pub struct ReviewEvidence {
+    pub kind: String,
+    pub name: String,
+    pub selected: Option<SubmittedEvidence>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReaffirmEvidence {
+    pub base_version: i64,
+    pub state_entry_version: i64,
+    pub version_id: Uuid,
+    pub request_id: Uuid,
+}
+
+#[derive(Serialize)]
+pub struct EvidenceAcceptance {
+    pub kind: String,
+    pub workflow_revision: u32,
+    pub state_entry_version: i64,
+    pub submission: SubmittedEvidence,
+    pub accepted_version: i64,
+    pub actor: String,
+}
+
 #[derive(Serialize)]
 pub struct WorkflowView {
     pub issue_id: Uuid,
@@ -127,7 +167,9 @@ pub struct WorkflowView {
     pub workflow_revision: u32,
     #[serde(flatten)]
     pub entry: Option<StateEntry>,
-    pub available_actions: &'static [Action],
+    pub available_actions: Vec<Action>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_evidence: Option<ReviewEvidence>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effective_blockers: Vec<HandoffBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -78,6 +78,14 @@ impl Store {
             "UPDATE issues SET version=? WHERE id=?",
             params![issue_version, issue],
         )?;
+        review_evidence::on_upload(
+            &tx,
+            &issue,
+            "folder",
+            &publish.name,
+            &version_id,
+            issue_version,
+        )?;
         event(&tx, "artifact_published", "user", &issue, None)?;
         tx.commit()?;
         Ok(Receipt {
@@ -126,6 +134,10 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        self.member_content(issue, id, path)
+    }
+
+    pub(super) fn member_content(&self, issue: Uuid, id: Uuid, path: String) -> Result<Vec<u8>> {
         self.db
             .query_row(
                 "SELECT b.content FROM artifact_folders f
@@ -140,7 +152,7 @@ impl Store {
     }
 }
 
-fn entries(db: &Connection, folder: &str) -> rusqlite::Result<Vec<Entry>> {
+pub(super) fn entries(db: &Connection, folder: &str) -> rusqlite::Result<Vec<Entry>> {
     db.prepare(
         "SELECT path,bytes,lower(hex(sha256)) FROM artifact_folder_members
          WHERE folder=? ORDER BY path LIMIT ?",

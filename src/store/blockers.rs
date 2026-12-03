@@ -151,6 +151,25 @@ pub(super) fn completed(tx: &Transaction<'_>, sequence: i64, prerequisite: &str)
     Ok(())
 }
 
+pub(super) fn reopened(
+    tx: &Transaction<'_>,
+    sequence: i64,
+    before: BTreeMap<String, Vec<Blocker>>,
+) -> Result<()> {
+    for (dependent, previous) in before {
+        let current = direct(tx, &dependent)?;
+        if current
+            .iter()
+            .zip(previous)
+            .any(|(after, before)| after.holds() && !before.holds())
+        {
+            let run = fence_unstarted(tx, &dependent)?;
+            related(tx, sequence, &dependent, "blocker_reopened", run.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn affected_rows(
     tx: &Transaction<'_>,
     issue: &str,

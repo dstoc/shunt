@@ -159,10 +159,11 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
     assert!(s.launch(a.run_id, &a.run_key).is_err());
     let version = s.show(USER, id).unwrap()["version"].as_i64().unwrap();
     assert!(matches!(
-        s.run_complete(
+        s.run_action(
             a.run_id,
             &a.run_key,
             Uuid::new_v4(),
+            shunt::workflow::Action::Complete,
             TakeAction {
                 base_version: version
             }
@@ -527,7 +528,13 @@ fn admitted_v2_run_transitions_current_entry_and_preserves_its_frozen_revision()
         (2, 1, 5)
     );
     let done = s
-        .run_complete(run_id, &key, execution_id, TakeAction { base_version: 5 })
+        .run_action(
+            run_id,
+            &key,
+            execution_id,
+            shunt::workflow::Action::Complete,
+            TakeAction { base_version: 5 },
+        )
         .unwrap();
     assert_eq!(done.entry.as_ref().unwrap().entry_version, 6);
     assert_eq!(

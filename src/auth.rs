@@ -9,6 +9,7 @@ pub struct Keys {
     user_tag: hmac::Tag,
     runner_tag: hmac::Tag,
     external_tag: Option<hmac::Tag>,
+    reviewer_tag: Option<hmac::Tag>,
     fingerprint: String,
 }
 
@@ -46,8 +47,29 @@ impl Keys {
             user_tag,
             runner_tag,
             external_tag,
+            reviewer_tag: None,
             fingerprint,
         })
+    }
+
+    pub fn with_reviewer(mut self, reviewer: Option<&str>) -> Result<Self> {
+        if let Some(key) = reviewer {
+            ensure!(
+                key.strip_prefix("review_").is_some_and(|s| !s.is_empty())
+                    && !self.user(key)
+                    && !self.runner(key)
+                    && !self.external(key),
+                "configure an independent reviewer key with the review_ prefix"
+            );
+            self.reviewer_tag = Some(hmac::sign(&self.seed, key.as_bytes()));
+        }
+        Ok(self)
+    }
+
+    pub fn reviewer(&self, key: &str) -> bool {
+        self.reviewer_tag
+            .as_ref()
+            .is_some_and(|tag| hmac::verify(&self.seed, key.as_bytes(), tag.as_ref()).is_ok())
     }
 
     pub fn user(&self, key: &str) -> bool {

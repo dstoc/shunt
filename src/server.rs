@@ -77,12 +77,18 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         Err(std::env::VarError::NotPresent) => None,
         Err(_) => anyhow::bail!("SHUNT_EXTERNAL_KEY must be valid UTF-8"),
     };
+    let reviewer = match std::env::var("SHUNT_REVIEWER_KEY") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => anyhow::bail!("SHUNT_REVIEWER_KEY must be valid UTF-8"),
+    };
     let keys = Keys::new(
         &crate::secret("SHUNT_SERVER_SEED")?,
         &crate::secret("SHUNT_USER_KEY")?,
         &crate::secret("SHUNT_RUNNER_KEY")?,
         external.as_deref(),
-    )?;
+    )?
+    .with_reviewer(reviewer.as_deref())?;
     // An unavailable configured ref holds new work. Existing assignments and
     // history use the snapshots already stored in SQLite.
     let repository = Repository::local(o.repository, o.revision).map_err(|e| e.to_string());
@@ -108,6 +114,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         );
         let definition: Definition = serde_json::from_slice(&bytes)?;
         definition.validate()?;
+        ensure!(
+            definition.review.is_none() || reviewer.is_some(),
+            "configure SHUNT_REVIEWER_KEY for the review actor"
+        );
         Some(definition)
     } else {
         None
@@ -180,9 +190,19 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/runs/{id}/handoff", post(confirm_handoff))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
+        .route("/v1/issues/{id}/review-evidence", post(reaffirm_evidence))
+        .route(
+            "/v1/issues/{id}/review-evidence/submissions/{submission_version}/{version_id}",
+            get(artifacts::review_download),
+        )
+        .route(
+            "/v1/issues/{id}/review-evidence/acceptances/{entry}",
+            get(evidence_acceptance),
+        )
+        .route("/v1/issues/{id}/workflow/accept", post(review_accept))
         .route("/v1/issues/{id}/workflow/{action}", post(external_action))
         .route("/v1/runs/{id}/workflow", get(run_workflow))
-        .route("/v1/runs/{id}/workflow/complete", post(run_complete))
+        .route("/v1/runs/{id}/workflow/{action}", post(run_action))
         .route(
             "/v1/assignments",
             post(assignments).layer(DefaultBodyLimit::max(4096)),
@@ -733,6 +753,44 @@ async fn ownership(
     Ok(Json(directive))
 }
 
+async fn review_accept(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<AcceptReview>,
+) -> Result<Json<WorkflowView>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.change(move |db| db.review_accept(id, &key, body))
+            .await?,
+    ))
+}
+
+async fn reaffirm_evidence(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(body): Json<ReaffirmEvidence>,
+) -> Result<Json<SubmittedEvidence>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.change(move |db| db.reaffirm_evidence(&key, id, body))
+            .await?,
+    ))
+}
+
+async fn evidence_acceptance(
+    State(app): State<App>,
+    Path((id, entry)): Path<(Uuid, i64)>,
+    h: HeaderMap,
+) -> Result<Json<EvidenceAcceptance>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.db(move |db| db.evidence_acceptance(&key, id, entry))
+            .await?,
+    ))
+}
+
 async fn external_workflow(
     State(app): State<App>,
     Path(id): Path<Uuid>,
@@ -766,15 +824,15 @@ async fn run_workflow(
     Ok(Json(app.db(move |db| db.run_workflow(id, &key)).await?))
 }
 
-async fn run_complete(
+async fn run_action(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path((id, action)): Path<(Uuid, Action)>,
     h: HeaderMap,
     Json(body): Json<ExecutionReport<TakeAction>>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
-        .change(move |db| db.run_complete(id, &key, body.execution_id, body.report))
+        .change(move |db| db.run_action(id, &key, body.execution_id, action, body.report))
         .await?;
     Ok(Json(view))
 }
