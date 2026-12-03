@@ -3,7 +3,8 @@ use super::blockers::{issue_activity, new_issue};
 use super::quarantine::post;
 use super::restore::restore_copy;
 use super::*;
-use std::io::Write;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 
 fn comments(url: &str, id: &str) -> String {
@@ -12,6 +13,136 @@ fn comments(url: &str, id: &str) -> String {
 
 fn checked(request_id: Uuid, base: i64, text: &str) -> Value {
     json!({"request_id":request_id,"base_version":base,"body":text})
+}
+
+fn comment_command(url: &str, id: &str) -> Command {
+    let mut cmd = command();
+    cmd.env("SHUNT_USER_KEY", USER)
+        .args(["--server", url, "issue", "comment", id]);
+    cmd
+}
+
+#[test]
+fn comment_stdin_and_literal_arguments_round_trip_exactly() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let id = new_issue(&url, "comment input");
+    let number = cli(&url, &["show", &id])["number"].to_string();
+    let request = Uuid::new_v4().to_string();
+    let body = format!("{}\n\n", "é".repeat(2047));
+    let path = f.root.path().join("note.txt");
+    std::fs::write(&path, &body).unwrap();
+    let output = comment_command(&url, &number)
+        .args([
+            "--base-version",
+            "1",
+            "--request-id",
+            &request,
+            "--body",
+            "-",
+        ])
+        .stdin(File::open(path).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["issue_version"], 2);
+    assert_eq!(
+        cli(
+            &url,
+            &[
+                "comment",
+                &id,
+                "--base-version",
+                "1",
+                "--request-id",
+                &request,
+                "--body",
+                &body,
+            ]
+        ),
+        first
+    );
+
+    let mut pipe = Process(
+        comment_command(&url, &id)
+            .args(["--blind", "--body", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    pipe.0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"piped note\n")
+        .unwrap();
+    assert!(pipe.wait_for_exit().success());
+
+    let at_literal = comment_command(&url, &id)
+        .current_dir(f.root.path())
+        .args(["--blind", "--body", "@note.txt"])
+        .output()
+        .unwrap();
+    assert!(at_literal.status.success(), "{:?}", at_literal);
+    cli(&url, &["comment", &id, "--body=--blind", "--blind"]);
+    assert_eq!(
+        post(&comments(&url, &id), USER, checked(Uuid::new_v4(), 5, "-")).status(),
+        200
+    );
+    let page = cli(&url, &["comments", &id]);
+    let bodies: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, [&body, "piped note\n", "@note.txt", "--blind", "-"]);
+}
+
+#[test]
+fn stdin_comment_rejects_invalid_input_without_mutating_issue() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let id = new_issue(&url, "rejected comment input");
+    let before = issue_activity(&url, &id, 0);
+    let oversized = format!("{}x", "é".repeat(2048));
+    for (body, error) in [
+        (b"".as_slice(), "expected nonblank comment text"),
+        (b" \n\t", "expected nonblank comment text"),
+        (b"text\0", "without NUL"),
+        (b"\xff", "must be valid UTF-8"),
+        (oversized.as_bytes(), "exceeds 4096 bytes"),
+    ] {
+        let mut child = Process(
+            comment_command(&url, &id)
+                .args(["--blind", "--body", "-"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdin = child.0.stdin.take();
+        stdin.as_mut().unwrap().write_all(body).unwrap();
+        // Oversized input must fail even if the writer has not closed the pipe.
+        if body != oversized.as_bytes() {
+            drop(stdin.take());
+        }
+        assert!(!child.wait_for_exit().success());
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(stderr.contains(error), "{stderr}");
+    }
+    assert_eq!(cli(&url, &["show", &id])["version"], 1);
+    assert_eq!(cli(&url, &["comments", &id])["items"], json!([]));
+    assert_eq!(issue_activity(&url, &id, 0), before);
 }
 
 #[test]

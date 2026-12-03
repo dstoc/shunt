@@ -1,7 +1,5 @@
 use super::*;
-use crate::issue_comments::{
-    AppendComment, Comment, CommentPage, CommentReceipt, ListComments, MAX_COMMENT_BYTES,
-};
+use crate::issue_comments::{AppendComment, Comment, CommentPage, CommentReceipt, ListComments};
 
 const PAGE_ROWS: usize = 32;
 
@@ -42,14 +40,7 @@ impl Store {
                 "provide a positive base version or explicit blind mode",
             ));
         }
-        if request.body.len() > MAX_COMMENT_BYTES
-            || request.body.contains('\0')
-            || request.body.trim().is_empty()
-        {
-            return Err(Error::Invalid(
-                "expected nonblank comment text of at most 4096 bytes without NUL",
-            ));
-        }
+        request.validate_body().map_err(Error::Invalid)?;
         let version = issue_version(&tx, &issue)?;
         if request.base_version.is_some_and(|base| base != version) {
             return Err(Error::Conflict("stale issue version"));

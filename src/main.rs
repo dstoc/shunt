@@ -406,6 +406,7 @@ fn main() -> Result<()> {
             let bytes = match command {
                 Issue::List(query) => client::request(api.get("/v1/issues", &key).query(&query))?,
                 Issue::Comment { id, comment } => {
+                    let comment = comment.resolve_cli_body()?;
                     let id = project.resolve(id)?;
                     client::request(api.post(&format!("/v1/issues/{id}/comments"), &key, &comment))
                         .with_context(|| {
