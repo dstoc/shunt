@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use crate::client::{Api, until_acknowledged};
 
+pub(crate) const USAGE_PARENT: &str = "SHUNT_EXECUTOR_USAGE_PARENT";
+
 #[derive(clap::Args)]
 pub struct CommandConfig {
     /// Trusted local command and arguments. The harness receives the launch JSON on stdin.
@@ -106,9 +108,13 @@ fn run_command(
     checkout: &Checkout,
     launch: &Launch,
 ) -> Result<(ProcessResult, Vec<LogChunk>, Option<Value>)> {
-    // The executor owns the location. Every command gets an empty capture
-    // directory, including consecutive attempts on the same runner.
-    let capture_dir = tempfile::tempdir().context("create usage capture directory")?;
+    // The daemon can remove its private parent directory after verified
+    // stop, including when this executor cannot run its own cleanup.
+    let capture_dir = match std::env::var_os(USAGE_PARENT) {
+        Some(parent) => tempfile::tempdir_in(parent),
+        None => tempfile::tempdir(),
+    }
+    .context("create usage capture directory")?;
     let usage_path = capture_dir.path().join("usage.json");
     let input = serde_json::to_vec(launch)?;
     let (stdin_reader, stdin) = io::pipe()?;
