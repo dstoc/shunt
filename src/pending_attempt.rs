@@ -1,9 +1,11 @@
 use uuid::Uuid;
 
+use crate::issue_reference::IssueReference;
+
 #[derive(clap::Args)]
 pub(crate) struct PendingAttempt {
-    /// Issue ID.
-    pub id: Uuid,
+    /// Issue number in the configured project or issue UUID.
+    pub id: IssueReference,
     /// Exact attempt ID returned by issue show.
     #[arg(long)]
     pub run: Uuid,

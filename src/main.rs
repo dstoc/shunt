@@ -6,6 +6,7 @@ mod executor;
 mod issue_comments;
 mod issue_edit;
 mod issue_list;
+mod issue_reference;
 mod pending_attempt;
 mod recovery;
 mod restore;
@@ -18,6 +19,7 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
     ChangeDuplicate, ConfirmHandoff, CreateIssue, ProposeChild, Review, ReviewDecision, TakeAction,
 };
@@ -152,19 +154,19 @@ enum Issue {
     List(issue_list::IssueList),
     /// Append a comment as the direct owner.
     Comment {
-        id: Uuid,
+        id: IssueReference,
         #[command(flatten)]
         comment: issue_comments::AppendComment,
     },
     /// Read one page of comments as the direct owner.
     Comments {
-        id: Uuid,
+        id: IssueReference,
         #[command(flatten)]
         page: issue_comments::ListComments,
     },
     /// Replace the task at an observed version as the direct owner.
     Edit {
-        id: Uuid,
+        id: IssueReference,
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
@@ -173,12 +175,12 @@ enum Issue {
     /// Resume an assignment canceled by the direct owner.
     Resume(pending_attempt::PendingAttempt),
     Approve {
-        id: Uuid,
+        id: IssueReference,
         #[arg(long)]
         base_version: i64,
     },
     Reject {
-        id: Uuid,
+        id: IssueReference,
         #[arg(long)]
         base_version: i64,
     },
@@ -190,13 +192,13 @@ enum Issue {
         workflow_revision: Option<u32>,
         /// Existing prerequisite, repeatable.
         #[arg(long)]
-        blocked_by: Vec<Uuid>,
+        blocked_by: Vec<IssueReference>,
         /// Existing issue that depends on this new issue, repeatable.
         #[arg(long)]
-        blocks: Vec<Uuid>,
+        blocks: Vec<IssueReference>,
         /// Direct duplicate target of the new issue.
         #[arg(long)]
-        duplicate_of: Option<Uuid>,
+        duplicate_of: Option<IssueReference>,
         /// Reuse this ID when retrying the same create across CLI invocations.
         #[arg(long, default_value_t = Uuid::new_v4())]
         request_id: Uuid,
@@ -213,15 +215,14 @@ enum Issue {
     },
     /// Inspect recorded usage for one exact issue attempt.
     Usage {
-        id: Uuid,
+        id: IssueReference,
         #[arg(long)]
         run: Uuid,
     },
     /// Show an issue or read one of its attempts.
     Show {
-        /// Opaque issue UUID. For issue number N, run `shunt issue list --number N` against the same server.
-        #[arg(value_name = "ISSUE_ID", value_parser = parse_issue_id)]
-        id: Uuid,
+        /// Issue number in the configured project or issue UUID.
+        id: IssueReference,
         /// Inspect one attempt, including its ordered log chunks.
         #[arg(long)]
         run: Option<Uuid>,
@@ -236,8 +237,8 @@ enum Blocker {
 
 #[derive(clap::Args)]
 struct BlockerArgs {
-    dependent: Uuid,
-    prerequisite: Uuid,
+    dependent: IssueReference,
+    prerequisite: IssueReference,
     /// Use the key for this admitted run.
     #[arg(long, requires = "execution_id")]
     run_id: Option<Uuid>,
@@ -248,9 +249,19 @@ struct BlockerArgs {
 
 #[derive(Subcommand)]
 enum Duplicate {
-    Add { issue: Uuid, target: Uuid },
-    Move { issue: Uuid, from: Uuid, to: Uuid },
-    Remove { issue: Uuid, target: Uuid },
+    Add {
+        issue: IssueReference,
+        target: IssueReference,
+    },
+    Move {
+        issue: IssueReference,
+        from: IssueReference,
+        to: IssueReference,
+    },
+    Remove {
+        issue: IssueReference,
+        target: IssueReference,
+    },
 }
 
 fn secret(name: &str) -> Result<String> {
@@ -259,12 +270,6 @@ fn secret(name: &str) -> Result<String> {
 
 fn path() -> OsString {
     std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())
-}
-
-fn parse_issue_id(value: &str) -> Result<Uuid, &'static str> {
-    Uuid::parse_str(value).map_err(|_| {
-        "expected an issue UUID. For issue number N, run `shunt issue list --number N` against the same server."
-    })
 }
 
 fn main() -> Result<()> {
@@ -394,19 +399,28 @@ fn main() -> Result<()> {
                 } if args.run_id.is_some() => "SHUNT_RUN_KEY",
                 _ => "SHUNT_USER_KEY",
             })?;
+            let project = ConfiguredProject {
+                api: &api,
+                owner_key: &key,
+            };
             let bytes = match command {
                 Issue::List(query) => client::request(api.get("/v1/issues", &key).query(&query))?,
                 Issue::Comment { id, comment } => {
+                    let id = project.resolve(id)?;
                     client::request(api.post(&format!("/v1/issues/{id}/comments"), &key, &comment))
                         .with_context(|| {
                             format!("comment failed. Inspect with `shunt issue show {id}`")
                         })?
                 }
-                Issue::Comments { id, page } => client::request(
-                    api.get(&format!("/v1/issues/{id}/comments"), &key)
-                        .query(&page),
-                )?,
+                Issue::Comments { id, page } => {
+                    let id = project.resolve(id)?;
+                    client::request(
+                        api.get(&format!("/v1/issues/{id}/comments"), &key)
+                            .query(&page),
+                    )?
+                }
                 Issue::Edit { id, edit } => {
+                    let id = project.resolve(id)?;
                     client::request(
                         api.request(reqwest::Method::PATCH, &format!("/v1/issues/{id}"), &key)
                             .json(&edit),
@@ -422,7 +436,7 @@ fn main() -> Result<()> {
                     } else {
                         pending_attempt::PendingAction::Resume
                     };
-                    let id = args.id;
+                    let id = project.resolve(args.id)?;
                     let run = args.run;
                     let operation = action.name();
                     client::request(api.post(
@@ -446,6 +460,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {
+                    let id = project.resolve(id)?;
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve
                     } else {
@@ -472,10 +487,18 @@ fn main() -> Result<()> {
                     let body = CreateIssue {
                         task,
                         workflow_revision,
-                        duplicate_of,
+                        duplicate_of: duplicate_of
+                            .map(|issue| project.resolve_relation("--duplicate-of", issue))
+                            .transpose()?,
                         request_id,
-                        blocked_by: blocked_by.into_iter().collect(),
-                        blocks: blocks.into_iter().collect(),
+                        blocked_by: blocked_by
+                            .into_iter()
+                            .map(|issue| project.resolve_relation("--blocked-by", issue))
+                            .collect::<Result<_>>()?,
+                        blocks: blocks
+                            .into_iter()
+                            .map(|issue| project.resolve_relation("--blocks", issue))
+                            .collect::<Result<_>>()?,
                     };
                     client::request(api.post("/v1/issues", &key, &body))?
                 }
@@ -484,12 +507,20 @@ fn main() -> Result<()> {
                         Blocker::Add(args) => (reqwest::Method::PUT, args),
                         Blocker::Remove(args) => (reqwest::Method::DELETE, args),
                     };
+                    let (dependent, prerequisite) = if args.run_id.is_some() {
+                        (
+                            args.dependent.run_scoped_id()?,
+                            args.prerequisite.run_scoped_id()?,
+                        )
+                    } else {
+                        (
+                            project.resolve_relation("dependent", args.dependent)?,
+                            project.resolve_relation("prerequisite", args.prerequisite)?,
+                        )
+                    };
                     let request = api.request(
                         method,
-                        &format!(
-                            "/v1/issues/{}/blockers/{}",
-                            args.dependent, args.prerequisite
-                        ),
+                        &format!("/v1/issues/{dependent}/blockers/{prerequisite}"),
                         &key,
                     );
                     let request =
@@ -503,15 +534,25 @@ fn main() -> Result<()> {
                 }
                 Issue::Duplicate { command } => {
                     let (issue, edit) = match command {
-                        Duplicate::Add { issue, target } => {
-                            (issue, ChangeDuplicate::Add { target })
-                        }
-                        Duplicate::Move { issue, from, to } => {
-                            (issue, ChangeDuplicate::Move { from, to })
-                        }
-                        Duplicate::Remove { issue, target } => {
-                            (issue, ChangeDuplicate::Remove { target })
-                        }
+                        Duplicate::Add { issue, target } => (
+                            project.resolve_relation("alias", issue)?,
+                            ChangeDuplicate::Add {
+                                target: project.resolve_relation("target", target)?,
+                            },
+                        ),
+                        Duplicate::Move { issue, from, to } => (
+                            project.resolve_relation("alias", issue)?,
+                            ChangeDuplicate::Move {
+                                from: project.resolve_relation("from", from)?,
+                                to: project.resolve_relation("to", to)?,
+                            },
+                        ),
+                        Duplicate::Remove { issue, target } => (
+                            project.resolve_relation("alias", issue)?,
+                            ChangeDuplicate::Remove {
+                                target: project.resolve_relation("target", target)?,
+                            },
+                        ),
                     };
                     client::request(api.post(
                         &format!("/v1/issues/{issue}/duplicate"),
@@ -521,9 +562,11 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Usage { id, run } => {
+                    let id = project.resolve(id)?;
                     client::request(api.get(&format!("/v1/issues/{id}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
+                    let id = project.resolve(id)?;
                     let path = match run {
                         Some(run) => format!("/v1/issues/{id}/runs/{run}"),
                         None => format!("/v1/issues/{id}"),
