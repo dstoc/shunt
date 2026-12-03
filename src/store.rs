@@ -699,6 +699,7 @@ impl Store {
             .optional()?
             .ok_or(Error::Missing)?;
         let blockers = blockers::direct(&self.db, &issue)?;
+        let (blocks, blocks_truncated) = blockers::direct_dependents(&self.db, &issue)?;
         let run = self
             .db
             .query_row(
@@ -845,6 +846,8 @@ impl Store {
             "proposal":proposal,
             "duplicate_of": duplicate,
             "blockers": blockers,
+            "blocks": blocks,
+            "blocks_truncated": blocks_truncated,
             "issue_id": id,
             "number": number,
             "task": task,

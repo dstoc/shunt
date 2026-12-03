@@ -338,6 +338,7 @@ Use the direct user key to create and edit blocking relations. Pass the blocker 
 
 ```bash
 issue block "$p" "$d"
+issue show "$p"
 issue show "$d"
 issue unblock "$p" "$d"
 ```
@@ -346,7 +347,9 @@ At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for ex
 
 An admitted execution can add or remove a relation if either declared endpoint is its assigned issue or an issue created by that exact run. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and both `--run-id` and `--execution-id`. For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. Supply `run_id` and `execution_id` in the query and the run key in the authorization header. The server checks authority even for repeated additions or absent removals. The execution must still be in its assigned workflow entry, and the instance must be free of a restore hold.
 
-`issue show` lists each declared prerequisite, its current canonical issue and its effective completion in prerequisite-ID order. A prerequisite clears its hold when the canonical issue reaches its terminal state. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
+Owner issue detail lists each declared prerequisite in `blockers`, with its current canonical issue and effective completion, in prerequisite-ID order. The `blocks` field lists UUIDs of issues that directly name this issue as a prerequisite. These are declared links, so a link to a duplicate alias appears on that alias. The list contains at most 32 UUIDs in ascending order. If more direct dependents exist, `blocks_truncated` is true.
+
+A prerequisite clears its hold when the canonical issue reaches its terminal state. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
 
 ## Duplicate issues
 
