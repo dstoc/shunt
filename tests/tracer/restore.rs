@@ -149,7 +149,7 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         post(
             &format!("{route}/workflow/complete"),
             key,
-            json!({"execution_id":execution,"report":{"base_version":workflow["version"]}}),
+            json!({"execution_id":execution,"report":{"workflow_revision":workflow["workflow_revision"],"base_version":workflow["version"]}}),
         )
     };
     assert_eq!(complete(&other).status(), 403);

@@ -164,7 +164,8 @@ fn restart_after_discarded_completion_and_finish_replies() {
         204
     );
     let version = cli(&url, &["show", &issue])["version"].as_i64().unwrap();
-    let complete = |id, v| json!({"execution_id":id,"report":{"base_version":v}});
+    let complete =
+        |id, v| json!({"execution_id":id,"report":{"base_version":v,"workflow_revision":2}});
     let finish = |id, code| {
         json!({"execution_id":id,"report":{"process":{
         "status":"exited","code":code,"revision":"private-receipt-marker"},"usage":null}})
@@ -180,7 +181,7 @@ fn restart_after_discarded_completion_and_finish_replies() {
     let (server, url) = f.server("");
     let after = cli(&url, &["show", &issue]);
     assert_eq!(after["workflow_state"], "done");
-    // Workflow completion uses the original issue version and has no replay receipt.
+    // Workflow completion uses the original observations and has no replay receipt.
     assert_eq!(
         post(&url, "workflow/complete", complete(owner, version)).status(),
         409

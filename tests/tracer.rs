@@ -611,7 +611,7 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
         ("logs", chunk.clone()),
         (
             "workflow/complete",
-            json!({"base_version":before["version"]}),
+            json!({"base_version":before["version"],"workflow_revision":before["workflow_revision"]}),
         ),
         (
             "finish",

@@ -115,6 +115,11 @@ fn change_state(
         Actor::External
     };
     let current = workflow(tx, issue, role)?;
+    if current.workflow_revision != body.workflow_revision {
+        return Err(Error::Conflict(
+            "stale workflow_revision. GET the workflow again",
+        ));
+    }
     let entry = current
         .entry
         .as_ref()
@@ -191,7 +196,7 @@ fn change_state(
             body.base_version,
             entry.state.as_str(),
             entry.entry_version,
-            current.workflow_revision
+            body.workflow_revision
         ],
     )?;
     if changed != 1 {

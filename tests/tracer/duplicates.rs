@@ -422,7 +422,7 @@ fn retarget_and_unblock_orders_preserve_or_cancel_the_original_claim() {
             http()
                 .post(format!("{url}/v1/issues/{open}/workflow/complete"))
                 .bearer_auth(EXTERNAL)
-                .json(&json!({"base_version":observed}))
+                .json(&json!({"workflow_revision":2,"base_version":observed}))
                 .send()
                 .unwrap()
                 .status()

@@ -167,6 +167,7 @@ fn installed_command_acceptance() {
         );
         thread::sleep(Duration::from_millis(10));
     }
+    let observed = read_json(call(&url, "SHUNT_RUN_KEY", key, &["run", "inspect", run]));
     read_json(call(
         &url,
         "SHUNT_RUN_KEY",
@@ -179,7 +180,9 @@ fn installed_command_acceptance() {
             "--execution-id",
             &execution,
             "--base-version",
-            &version(&url, id),
+            &observed["version"].to_string(),
+            "--workflow-revision",
+            &observed["workflow_revision"].to_string(),
         ],
     ));
     let entered = queue_event(&events);
@@ -235,6 +238,7 @@ fn installed_command_acceptance() {
     let current = queue_frame(&current);
     assert_eq!(current["issues"][0]["issue_id"], id);
     let base = current["issues"][0]["version"].to_string();
+    let revision = current["issues"][0]["workflow_revision"].to_string();
     drop(snapshot);
     read_json(call(
         &url,
@@ -247,6 +251,8 @@ fn installed_command_acceptance() {
             "accept",
             "--base-version",
             &base,
+            "--workflow-revision",
+            &revision,
             "--evidence-version",
             proof,
         ],
