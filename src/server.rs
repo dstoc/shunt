@@ -147,7 +147,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", get(issues::list).post(create))
-        .route("/v1/issues/{id}", get(show))
+        .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(

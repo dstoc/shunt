@@ -16,6 +16,8 @@ mod execution_identity;
 mod guidance;
 #[path = "tracer/health.rs"]
 mod health;
+#[path = "tracer/issue_edit.rs"]
+mod issue_edit;
 #[path = "tracer/policy.rs"]
 mod policy;
 #[path = "tracer/proxy.rs"]

@@ -3,6 +3,7 @@ mod auth;
 mod backup;
 mod client;
 mod executor;
+mod issue_edit;
 mod issue_list;
 mod recovery;
 mod server;
@@ -140,6 +141,12 @@ enum RunCommand {
 enum Issue {
     /// List or search issues as the direct owner.
     List(issue_list::IssueList),
+    /// Replace the task at an observed version as the direct owner.
+    Edit {
+        id: Uuid,
+        #[command(flatten)]
+        edit: issue_edit::EditIssue,
+    },
     Approve {
         id: Uuid,
         #[arg(long)]
@@ -350,6 +357,16 @@ fn main() -> Result<()> {
             })?;
             let bytes = match command {
                 Issue::List(query) => client::request(api.get("/v1/issues", &key).query(&query))?,
+                Issue::Edit { id, edit } => {
+                    client::request(
+                        api.request(reqwest::Method::PATCH, &format!("/v1/issues/{id}"), &key)
+                            .json(&edit),
+                    )
+                    .with_context(|| {
+                        format!("edit failed. Inspect with `shunt issue show {id}`")
+                    })?;
+                    return Ok(());
+                }
                 Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve

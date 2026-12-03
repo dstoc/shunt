@@ -1,4 +1,5 @@
 use super::*;
+use crate::issue_edit::EditIssue;
 use crate::issue_list::{IssueList, IssuePage, IssueSummary};
 
 const PAGE_LIMIT: usize = 32;
@@ -12,6 +13,43 @@ const ISSUE_LIST_SQL: &str = "SELECT number,id,task,version,workflow_revision,wo
      ORDER BY number LIMIT ?6";
 
 impl Store {
+    pub(crate) fn edit_issue(
+        &mut self,
+        key: &str,
+        id: Uuid,
+        edit: Result<EditIssue>,
+    ) -> Result<()> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let edit = edit?;
+        blockers::validate_task(&edit.task)?;
+        if edit.base_version < 1 {
+            return Err(Error::Invalid("expected a positive issue version"));
+        }
+        let tx = self.db.transaction()?;
+        let issue = id.to_string();
+        let version: i64 = tx
+            .query_row("SELECT version FROM issues WHERE id=?", [&issue], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or(Error::Missing)?;
+        if version != edit.base_version {
+            return Err(Error::Conflict("stale issue version"));
+        }
+        let next = version
+            .checked_add(1)
+            .ok_or(Error::Conflict("issue version exhausted"))?;
+        tx.execute(
+            "UPDATE issues SET task=?,version=? WHERE id=?",
+            params![edit.task, next, issue],
+        )?;
+        event(&tx, "issue_edited", "user", &issue, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn list_issues(&self, key: &str, query: Result<IssueList>) -> Result<IssuePage> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
