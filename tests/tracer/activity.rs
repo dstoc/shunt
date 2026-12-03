@@ -521,22 +521,22 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     assert_eq!(entry["event"]["membership"], "entered");
     assert_eq!(queue_frame(&frames), checkpoint("tail", 6));
 
-    // The first issue is outside the query. Its related endpoint still appears.
-    let relation = |a: &str, b: &str| {
+    // The blocked issue is outside the query. Its prerequisite still appears.
+    let relation = |blocker: &str, blocked: &str| {
         let output = command()
             .env("SHUNT_USER_KEY", USER)
-            .args(["--server", &url, "issue", "blocker", "add", a, b])
+            .args(["--server", &url, "issue", "block", blocker, blocked])
             .output()
             .unwrap();
         assert!(output.status.success());
     };
-    relation(&hidden, &first);
+    relation(&first, &hidden);
     let projected = queue_frame(&frames);
     assert_eq!(projected["event"]["issue_id"], first);
     assert!(!projected.to_string().contains(&hidden));
     assert_eq!(queue_frame(&frames), checkpoint("tail", 7));
 
-    relation(&first, &second);
+    relation(&second, &first);
     let pair = [queue_frame(&frames), queue_frame(&frames)];
     assert_eq!(pair[0]["event"]["sequence"], 8);
     assert_eq!(pair[1]["event"]["sequence"], 8);

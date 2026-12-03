@@ -203,11 +203,10 @@ enum Issue {
         #[arg(long, default_value_t = Uuid::new_v4())]
         request_id: Uuid,
     },
-    /// Edit a direct prerequisite with the direct user key.
-    Blocker {
-        #[command(subcommand)]
-        command: Blocker,
-    },
+    /// Make the first issue block the second.
+    Block(BlockerArgs),
+    /// Remove the first issue as a blocker of the second.
+    Unblock(BlockerArgs),
     /// Set, move, or remove a declared duplicate relation with the direct user key.
     Duplicate {
         #[command(subcommand)]
@@ -229,17 +228,13 @@ enum Issue {
     },
 }
 
-#[derive(Subcommand)]
-enum Blocker {
-    Add(BlockerArgs),
-    Remove(BlockerArgs),
-}
-
 #[derive(clap::Args)]
 struct BlockerArgs {
-    dependent: IssueReference,
-    prerequisite: IssueReference,
-    /// Use the key for this admitted run.
+    /// Prerequisite issue number or UUID.
+    blocker: IssueReference,
+    /// Dependent issue number or UUID.
+    blocked: IssueReference,
+    /// Use the key for this admitted run. Both issue arguments must be UUIDs.
     #[arg(long, requires = "execution_id")]
     run_id: Option<Uuid>,
     /// The ID presented at start admission.
@@ -394,9 +389,9 @@ fn main() -> Result<()> {
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
             let key = secret(match &command {
-                Issue::Blocker {
-                    command: Blocker::Add(args) | Blocker::Remove(args),
-                } if args.run_id.is_some() => "SHUNT_RUN_KEY",
+                Issue::Block(args) | Issue::Unblock(args) if args.run_id.is_some() => {
+                    "SHUNT_RUN_KEY"
+                }
                 _ => "SHUNT_USER_KEY",
             })?;
             let project = ConfiguredProject {
@@ -503,20 +498,18 @@ fn main() -> Result<()> {
                     };
                     client::request(api.post("/v1/issues", &key, &body))?
                 }
-                Issue::Blocker { command } => {
-                    let (method, args) = match command {
-                        Blocker::Add(args) => (reqwest::Method::PUT, args),
-                        Blocker::Remove(args) => (reqwest::Method::DELETE, args),
+                Issue::Block(ref args) | Issue::Unblock(ref args) => {
+                    let method = if matches!(command, Issue::Block(_)) {
+                        reqwest::Method::PUT
+                    } else {
+                        reqwest::Method::DELETE
                     };
-                    let (dependent, prerequisite) = if args.run_id.is_some() {
-                        (
-                            args.dependent.run_scoped_id()?,
-                            args.prerequisite.run_scoped_id()?,
-                        )
+                    let (prerequisite, dependent) = if args.run_id.is_some() {
+                        (args.blocker.run_scoped_id()?, args.blocked.run_scoped_id()?)
                     } else {
                         (
-                            project.resolve_relation("dependent", args.dependent)?,
-                            project.resolve_relation("prerequisite", args.prerequisite)?,
+                            project.resolve_relation("blocker", args.blocker)?,
+                            project.resolve_relation("blocked", args.blocked)?,
                         )
                     };
                     let request = api.request(
