@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.2.0](https://github.com/dstoc/shunt/compare/v0.1.1...v0.2.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **db:** initialize the current schema with stable workflows ([#78](https://github.com/dstoc/shunt/issues/78))
+* **cli:** show issue lists as text by default ([#80](https://github.com/dstoc/shunt/issues/80))
+* **cli:** use directional block and unblock commands ([#74](https://github.com/dstoc/shunt/issues/74))
+* **cli:** rename executor subcommand to execute ([#70](https://github.com/dstoc/shunt/issues/70))
+
+### Features
+
+* **cli:** accept project issue numbers in owner commands ([#68](https://github.com/dstoc/shunt/issues/68)) ([83a508c](https://github.com/dstoc/shunt/commit/83a508c0c1cdb61d46d868df437ce6bc7b7b5683))
+* **cli:** discover file artifact versions ([#75](https://github.com/dstoc/shunt/issues/75)) ([8a7ff40](https://github.com/dstoc/shunt/commit/8a7ff40c8423795f648c351803194380826cbe92))
+* **cli:** download named file artifacts ([#77](https://github.com/dstoc/shunt/issues/77)) ([8c98aeb](https://github.com/dstoc/shunt/commit/8c98aebb87c19e8de911e50685c09230d72b61fb))
+* **cli:** inspect effective client settings ([#73](https://github.com/dstoc/shunt/issues/73)) ([88cbd7b](https://github.com/dstoc/shunt/commit/88cbd7b6257b86137970e761c61edd24b433a784))
+* **cli:** inspect folder snapshots ([#79](https://github.com/dstoc/shunt/issues/79)) ([bd0ac14](https://github.com/dstoc/shunt/commit/bd0ac142696bc89ecee0ba9d69b848d444e00fe9))
+* **cli:** read comment bodies from stdin ([#71](https://github.com/dstoc/shunt/issues/71)) ([dca168c](https://github.com/dstoc/shunt/commit/dca168cc0888bbb497a3543a8fd849caece58e0a))
+* **cli:** show issue lists as text by default ([#80](https://github.com/dstoc/shunt/issues/80)) ([c88060b](https://github.com/dstoc/shunt/commit/c88060bc574fcf2e540c493f885ef18dc2641e4c))
+* **issues:** show direct dependents in owner detail ([#76](https://github.com/dstoc/shunt/issues/76)) ([011fa5c](https://github.com/dstoc/shunt/commit/011fa5cae2583fc3923549ef5f6743ec04b9906d))
+
+
+### Bug Fixes
+
+* **activity:** preserve workflow provenance for actor replay ([#72](https://github.com/dstoc/shunt/issues/72)) ([f508250](https://github.com/dstoc/shunt/commit/f508250b15524093c0d21d0d18e9122149473cc2))
+* **cli:** rename executor subcommand to execute ([#70](https://github.com/dstoc/shunt/issues/70)) ([89574aa](https://github.com/dstoc/shunt/commit/89574aac379c40606e63718fee8738c60c444e4a))
+* **cli:** use directional block and unblock commands ([#74](https://github.com/dstoc/shunt/issues/74)) ([fabd5d9](https://github.com/dstoc/shunt/commit/fabd5d9393dc82f69b9e9818e4ad481d58667778))
+
+
+### Code Refactoring
+
+* **db:** initialize the current schema with stable workflows ([#78](https://github.com/dstoc/shunt/issues/78)) ([435a49e](https://github.com/dstoc/shunt/commit/435a49e38962722e374dabc31c00a8706ce330c6))
+
 ## [0.1.1](https://github.com/dstoc/shunt/compare/v0.1.0...v0.1.1) (2026-12-03)
 
 
