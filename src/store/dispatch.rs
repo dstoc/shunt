@@ -16,6 +16,7 @@ pub struct Work {
     entry: i64,
     state: WorkflowStateId,
     workflow_revision: u32,
+    workflow_id: String,
     policy: Policy,
     capacity: Capacity,
 }
@@ -195,13 +196,13 @@ fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> 
     let capacity = Capacity::read(db, connection)?;
     Ok(db
         .query_row(
-            "SELECT i.number,i.id,i.task,i.version,i.state_entry_version,i.workflow_state,i.workflow_revision
-         FROM issues i JOIN workflow_states s ON (s.revision,s.id)=(i.workflow_revision,i.workflow_state)
+            "SELECT i.number,i.id,i.task,i.version,i.state_entry_version,i.workflow_state,s.revision,i.workflow_id
+         FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
          WHERE s.kind='work' AND i.duplicate_of IS NULL
          AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn)
          AND EXISTS(SELECT 1 FROM resumable_issues ready WHERE ready.id=i.id)
          AND NOT EXISTS(SELECT 1 FROM routing_holds h WHERE h.issue=i.id AND h.version=i.version
-                        AND h.revision=? AND h.capacity=?)
+                        AND h.revision=? AND h.capacity=? AND h.workflow_revision=s.revision)
          ORDER BY number LIMIT 1",
             params![
                 revision,
@@ -216,6 +217,7 @@ fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> 
                     entry: r.get(4)?,
                     state: WorkflowStateId::from(r.get::<_,String>(5)?),
                     workflow_revision: r.get(6)?,
+                    workflow_id: r.get(7)?,
                     policy,
                     capacity,
                 })
@@ -234,10 +236,11 @@ impl ValidatedPolicy {
 }
 
 fn hold(tx: Transaction<'_>, work: &Work, reason: &str) -> Result<Applied> {
-    tx.execute("INSERT INTO routing_holds VALUES(?,?,?,?,?)
+    tx.execute("INSERT INTO routing_holds VALUES(?,?,?,?,?,?)
                     ON CONFLICT(issue) DO UPDATE SET version=excluded.version, revision=excluded.revision,
+                    workflow_revision=excluded.workflow_revision,
                     capacity=excluded.capacity, reason=excluded.reason",
-                   params![work.issue,work.version,work.policy.revision,work.capacity.stamp(),reason])?;
+                   params![work.issue,work.version,work.policy.revision,work.workflow_revision,work.capacity.stamp(),reason])?;
     tx.commit()?;
     Ok(Applied::Held)
 }
@@ -353,18 +356,14 @@ impl Store {
                     .ok_or(Error::Conflict("runner capability changed"))?;
                 let state = &work.state;
                 let Some((guidance, prompt_versions)) =
-                    guidance::resolve(&tx, &self.guidance, work.workflow_revision, state)?
+                    guidance::resolve(&tx, &self.guidance, &work.workflow_id, state)?
                 else {
                     return hold(tx, &work, "guidance_too_large");
                 };
                 let launch = Launch {
                     guidance,
                     prompt_versions: Some(prompt_versions),
-                    journal_revision: Some(guidance::journal_head(
-                        &tx,
-                        work.workflow_revision,
-                        state,
-                    )?),
+                    journal_revision: Some(guidance::journal_head(&tx, &work.workflow_id, state)?),
                     issue_id: parse_id(&work.issue)?,
                     task: work.task,
                     repository: repository.clone(),
@@ -406,6 +405,7 @@ impl Store {
             .query_row(
                 "SELECT h.reason FROM routing_holds h
               JOIN issues i ON i.id=h.issue AND i.version=h.version
+              JOIN workflow_heads w ON w.id=i.workflow_id AND w.revision=h.workflow_revision
               JOIN routing_policy p ON p.revision=h.revision
               WHERE h.issue=? AND h.capacity=?",
                 params![issue, Capacity::read(&self.db, &self.connection)?.stamp()],

@@ -1458,3 +1458,120 @@ fn restore_hold_invalidates_policy_work_before_the_claim_commits() {
     assert!(assignment(&mut s).is_none());
     assert_eq!(events(&s, "run_assigned"), 0);
 }
+
+fn advance_starter_head(store: &mut Store) {
+    let tx = store.db.transaction().unwrap();
+    // Exercise read paths without exposing a workflow-edit operation.
+    tx.execute_batch(
+        "INSERT INTO workflow_states SELECT 13,id,kind FROM workflow_states WHERE revision=2;
+         INSERT INTO workflow_definitions VALUES(13,'implement','default');
+         INSERT INTO workflow_edges SELECT 13,source,action,destination,run,external,evidence_kind,evidence_name
+             FROM workflow_edges WHERE revision=2;
+         UPDATE workflow_heads SET revision=13 WHERE id='default';",
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn workflow_head_change_invalidates_held_and_in_flight_routing() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = issue(&mut s).to_string();
+    s.declare(
+        RUNNER,
+        None,
+        shunt::runner_declaration::Declaration::local_command(),
+    )
+    .unwrap();
+    let old = s.next_work().unwrap().unwrap();
+    let evaluated = s.next_work().unwrap().unwrap();
+    assert!(matches!(
+        s.apply(evaluated, dispatch::Outcome::Invalid).unwrap(),
+        dispatch::Applied::Held
+    ));
+    assert_eq!(
+        s.routing_hold(&id).unwrap().as_deref(),
+        Some("routing_error")
+    );
+    assert!(s.next_work().unwrap().is_none());
+    advance_starter_head(&mut s);
+    assert!(s.routing_hold(&id).unwrap().is_none());
+    assert!(matches!(
+        s.apply(old, dispatch::Outcome::Invalid).unwrap(),
+        dispatch::Applied::Stale
+    ));
+    assert!(s.next_work().unwrap().is_some());
+}
+
+#[test]
+fn workflow_head_keeps_guidance_scope_and_frozen_run_entry() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let first = issue(&mut s);
+    let second = issue(&mut s);
+    let item = Uuid::new_v4();
+    s.edit_prompt(
+        USER,
+        item,
+        EditPrompt {
+            workflow_revision: Some(2),
+            base_revision: 0,
+            state: Some(WorkflowStateId::IMPLEMENT),
+            name: "fixture guidance".into(),
+            body: Some("retained instructions".into()),
+        },
+    )
+    .unwrap();
+    let a = claim(&mut s);
+    let execution_id = start(&mut s, &a);
+    let original = serde_json::to_value(s.launch(a.run_id, &a.run_key).unwrap()).unwrap();
+    assert_eq!(original["issue_id"], first.to_string());
+    assert_eq!(original["workflow_revision"], 2);
+    assert_eq!(original["journal_revision"], 0);
+    advance_starter_head(&mut s);
+    assert_eq!(s.show(USER, first).unwrap()["workflow_revision"], 13);
+    assert_eq!(
+        serde_json::to_value(s.launch(a.run_id, &a.run_key).unwrap()).unwrap(),
+        original
+    );
+    let receipt = s
+        .append_journal(
+            a.run_id,
+            &a.run_key,
+            JournalAppend {
+                execution_id,
+                request_id: Uuid::new_v4(),
+                body: "learned on the original entry".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt["workflow_revision"], 2);
+    assert_eq!(receipt["revision"], 1);
+    let frozen = s
+        .frozen_journal(a.run_id, &a.run_key, execution_id, 0)
+        .unwrap();
+    assert_eq!(frozen["through"], 0);
+    assert_eq!(frozen["entries"], json!([]));
+    let current = s
+        .owner_journal(USER, 13, WorkflowStateId::IMPLEMENT, 0)
+        .unwrap();
+    assert_eq!(
+        current["entries"][0]["body"],
+        "learned on the original entry"
+    );
+    s.finish(a.run_id, &a.run_key, execution_id, finish())
+        .unwrap();
+    report(&mut s, &a, Uuid::new_v4(), Ownership::Stopped);
+    assert!(assignment(&mut s).is_none());
+    report(&mut s, &a, execution_id, Ownership::Stopped);
+    let b = claim(&mut s);
+    start(&mut s, &b);
+    let next = s.launch(b.run_id, &b.run_key).unwrap();
+    assert_eq!(next.issue_id, second);
+    assert_eq!(next.workflow_revision, 13);
+    assert_eq!(next.guidance, "retained instructions");
+    assert_eq!(next.prompt_versions.unwrap()[0].item, item);
+    assert_eq!(next.journal_revision, Some(1));
+    assert_eq!(s.show(USER, first).unwrap()["run"]["launch"], original);
+}

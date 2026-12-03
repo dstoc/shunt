@@ -102,11 +102,14 @@ fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Resu
     ] {
         let f = Fixture::new()?;
         Connection::open(&f.source)?.execute_batch(
-            "INSERT INTO workflow_states VALUES(13,'implement','work');
-             INSERT INTO workflow_definitions VALUES(13,'implement');
-             INSERT INTO issues(id,task,workflow_revision) VALUES('related','fixture',13);
+            "BEGIN;
+             INSERT INTO workflow_states VALUES(13,'implement','work');
+             INSERT INTO workflow_heads VALUES('workflow-13',13);
+             INSERT INTO workflow_definitions VALUES(13,'implement','workflow-13');
+             INSERT INTO issues(id,task,workflow_id) VALUES('related','fixture','workflow-13');
              INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-             SELECT sequence,'related','blocker_completed','implement',1 FROM activity;",
+             SELECT sequence,'related','blocker_completed','implement',1 FROM activity;
+             COMMIT;",
         )?;
         f.backup()?;
         let image = f.bundle.join(DATABASE);
@@ -331,9 +334,9 @@ fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() ->
 
 #[test]
 fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_id() -> Result<()> {
-    for version in [11, 16, 17, 18, 19, 20] {
+    for version in [11, 16, 17, 18, 19, 20, 21] {
         let old = crate::store::previous_schema_reference(version)?;
-        if version == crate::store::PENDING_CANCELLATION_SCHEMA {
+        if version >= crate::store::PENDING_CANCELLATION_SCHEMA {
             old.execute_batch(
                 "INSERT INTO workflow_states VALUES(13,'triage','external_wait');
                  INSERT INTO workflow_definitions VALUES(13,'triage');
@@ -363,8 +366,8 @@ fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_i
         let image = fs::read(f.bundle.join(DATABASE))?;
         assert_eq!(verify(&f.bundle, &f.reference)?.schema, version);
         let first = f.restore()?;
-        assert_eq!(first.schema, crate::store::WORKFLOW_EVENT_SCHEMA);
-        if version == crate::store::PENDING_CANCELLATION_SCHEMA {
+        assert_eq!(first.schema, crate::store::WORKFLOW_HEAD_SCHEMA);
+        if version >= crate::store::PENDING_CANCELLATION_SCHEMA {
             let restored = readonly(&f.restored.join(DATABASE))?;
             let revisions: (u32, u32) = restored.query_row(
                 "SELECT a.definition_revision,r.definition_revision

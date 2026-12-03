@@ -52,7 +52,7 @@ A proposed child has no workflow state until approval. Its stream records `issue
 
 ## Follow the external actor's queue
 
-Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. Queue membership depends on each issue's pinned workflow. A state belongs to the queue when its kind is `external_wait` and an outgoing action names `external:tracer`. An evidence requirement still applies when the actor takes that action.
+Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. The snapshot uses each issue's current workflow definition. Replay uses the definition recorded for each primary or related activity row. A state belongs to the queue when its kind is `external_wait` and an outgoing action names `external:tracer`. An evidence requirement still applies when the actor takes that action.
 
 The snapshot contains an `issues` array and the opening `high_water`. It holds at most 128 issues. If it exceeds that limit, Shunt returns HTTP 409. Use `--state` if you need a subset small enough for a snapshot. The same state name can belong to different actors in different workflow revisions.
 

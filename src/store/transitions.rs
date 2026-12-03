@@ -64,9 +64,10 @@ impl Store {
 pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<WorkflowView> {
     let (state, entry_version, version, revision, status) = db
         .query_row(
-            "SELECT i.workflow_state,i.state_entry_version,i.version,i.workflow_revision,
+            "SELECT i.workflow_state,i.state_entry_version,i.version,h.revision,
               CASE WHEN i.workflow_state IS NULL THEN CASE WHEN p.decision='rejected' THEN 'rejected' ELSE 'quarantined' END END
-             FROM issues i LEFT JOIN proposals p ON p.child=i.id WHERE i.id=?",
+             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+             LEFT JOIN proposals p ON p.child=i.id WHERE i.id=?",
             [issue],
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?,
                 r.get(2)?,r.get(3)?,r.get(4)?)),
@@ -181,7 +182,8 @@ fn change_state(
     let actor = author_run.unwrap_or(EXTERNAL_ACTOR);
     let changed = tx.execute(
         "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
-         WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6 AND workflow_revision=?7",
+         WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6
+         AND EXISTS(SELECT 1 FROM workflow_heads h WHERE h.id=issues.workflow_id AND h.revision=?7)",
         params![
             next.entry_version,
             next.state.as_str(),

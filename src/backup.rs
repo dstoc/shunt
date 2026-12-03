@@ -115,8 +115,11 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     if schema >= crate::store::PENDING_CANCELLATION_SCHEMA {
         record_activity::verify_pending_cancellations(db)?;
     }
-    if schema >= crate::store::WORKFLOW_EVENT_SCHEMA {
+    if schema >= crate::store::WORKFLOW_HEAD_SCHEMA {
+        crate::store::definitions::verify_heads(db)?;
         crate::store::actor_activity::verify_provenance(db)?;
+    } else if schema == crate::store::WORKFLOW_EVENT_SCHEMA {
+        crate::store::actor_activity::verify_pinned_provenance(db)?;
     }
     Ok(Report {
         restore: None,
@@ -362,7 +365,7 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         "database fingerprint mismatch"
     );
     let previous;
-    let expected = if matches!(m.schema, 11..=crate::store::PENDING_CANCELLATION_SCHEMA) {
+    let expected = if matches!(m.schema, 11..=crate::store::WORKFLOW_EVENT_SCHEMA) {
         previous = crate::store::previous_schema_reference(m.schema)?;
         &previous
     } else {

@@ -54,6 +54,7 @@ pub(crate) const USAGE_SETTLEMENT_SCHEMA: u32 = 18;
 pub(crate) const COMMENT_SCHEMA: u32 = 19;
 pub(crate) const PENDING_CANCELLATION_SCHEMA: u32 = 20;
 pub(crate) const WORKFLOW_EVENT_SCHEMA: u32 = 21;
+pub(crate) const WORKFLOW_HEAD_SCHEMA: u32 = 22;
 
 enum RunAccess {
     Read,
@@ -89,7 +90,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     anyhow::ensure!(
-        version <= WORKFLOW_EVENT_SCHEMA,
+        version <= WORKFLOW_HEAD_SCHEMA,
         "unsupported Shunt schema version"
     );
     migrate_through_guidance(tx, version)?;
@@ -141,8 +142,22 @@ pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     if version <= PENDING_CANCELLATION_SCHEMA {
         tx.execute_batch(include_str!("workflow-event-schema.sql"))?;
-        actor_activity::verify_provenance(tx)?;
         tx.pragma_update(None, "user_version", WORKFLOW_EVENT_SCHEMA)?;
+    }
+    if version <= WORKFLOW_EVENT_SCHEMA {
+        actor_activity::verify_pinned_provenance(tx)?;
+        definitions::verify_pinned_references(tx)?;
+        tx.execute_batch(include_str!("workflow-head-schema.sql"))?;
+        anyhow::ensure!(
+            tx.prepare("PRAGMA foreign_key_check")?
+                .query([])?
+                .next()?
+                .is_none(),
+            "invalid reference after workflow identity migration"
+        );
+        definitions::verify_heads(tx)?;
+        actor_activity::verify_provenance(tx)?;
+        tx.pragma_update(None, "user_version", WORKFLOW_HEAD_SCHEMA)?;
     }
     restore::identity(tx)?;
     Ok(())
@@ -182,6 +197,10 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
     if version >= PENDING_CANCELLATION_SCHEMA {
         tx.execute_batch(include_str!("pending-cancellation-schema.sql"))?;
         tx.pragma_update(None, "user_version", PENDING_CANCELLATION_SCHEMA)?;
+    }
+    if version >= WORKFLOW_EVENT_SCHEMA {
+        tx.execute_batch(include_str!("workflow-event-schema.sql"))?;
+        tx.pragma_update(None, "user_version", WORKFLOW_EVENT_SCHEMA)?;
     }
     tx.commit()?;
     Ok(db)
@@ -295,6 +314,7 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
         migrate_schema(&tx)?;
         definitions::verify(&tx)?;
+        definitions::verify_heads(&tx)?;
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;
         }
@@ -302,7 +322,7 @@ impl Store {
         tx.execute_batch(
             "CREATE TEMP TABLE routing_holds (
             issue TEXT PRIMARY KEY, version INTEGER NOT NULL, revision INTEGER NOT NULL,
-            capacity TEXT NOT NULL, reason TEXT NOT NULL
+            workflow_revision INTEGER NOT NULL, capacity TEXT NOT NULL, reason TEXT NOT NULL
         ) STRICT;",
         )?;
         let floor: i64 = tx.query_row(
@@ -677,9 +697,9 @@ impl Store {
             .db
             .query_row(
                 "SELECT i.number,i.task,i.version,i.strikes,i.workflow_state,i.state_entry_version,
-                        i.duplicate_of,i.workflow_revision,s.kind
-                 FROM issues i LEFT JOIN workflow_states s
-                   ON (s.revision,s.id)=(i.workflow_revision,i.workflow_state)
+                        i.duplicate_of,h.revision,s.kind
+                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                 LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=?",
                 [&issue],
                 |r| {
@@ -913,7 +933,8 @@ impl Run {
     fn launch_in_current_entry(&self, db: &Connection) -> Result<Option<Launch>> {
         let launch: Launch = serde_json::from_str(&self.launch)?;
         let current: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issues WHERE id=? AND id=? AND workflow_revision=?
+            "SELECT EXISTS(SELECT 1 FROM issues i JOIN workflow_definitions d ON d.workflow_id=i.workflow_id
+                WHERE i.id=? AND i.id=? AND d.revision=?
                 AND workflow_state=? AND state_entry_version=?)",
             params![
                 self.issue,

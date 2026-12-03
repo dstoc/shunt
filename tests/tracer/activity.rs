@@ -479,21 +479,28 @@ fn actor_queue_replay_uses_the_definition_recorded_for_each_issue_event() {
         .to_owned();
     stop_activity_server(server);
 
-    // Simulate a later change to current definition selection without changing
-    // the old event rows. Each projection must keep its own historical scope.
-    let db = Connection::open(&f.db).unwrap();
-    db.execute(
-        "UPDATE issues SET workflow_revision=CASE id WHEN ?1 THEN 14 ELSE 13 END
-         WHERE id IN (?1,?2)",
-        rusqlite::params![visible, hidden],
+    // Advance the heads directly in the fixture. The historical targets differ
+    // from both current targets even though the issue identities never change.
+    Connection::open(&f.db).unwrap().execute_batch(
+        "BEGIN;
+         INSERT INTO workflow_states SELECT revision+2,id,kind FROM workflow_states WHERE revision IN(13,14);
+         INSERT INTO workflow_definitions VALUES(15,'triage','workflow-13'),(16,'triage','workflow-14');
+         INSERT INTO workflow_edges SELECT 16,source,action,destination,run,external,evidence_kind,evidence_name
+             FROM workflow_edges WHERE revision=13;
+         UPDATE workflow_heads SET revision=revision+2 WHERE revision IN(13,14);
+         COMMIT;",
     )
     .unwrap();
-    drop(db);
-    let (_server, url) = f.server("");
-    let (_client, frames) = actor_queue(&url, &["--snapshot", "--after", "0"]);
+    // Re-read the original file to check that startup import cannot reset a head.
+    let (server, url) = install(
+        13,
+        json!([{"id":"accept","from":"triage","to":"done","actors":["external:tracer"]}]),
+    );
+    let (client, frames) = actor_queue(&url, &["--snapshot", "--after", "0"]);
     let snapshot = queue_frame(&frames);
     assert_eq!(snapshot["issues"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["issues"][0]["issue_id"], hidden);
+    assert_eq!(snapshot["issues"][0]["workflow_revision"], 16);
     for (sequence, membership, kind) in [
         (1, "entered", "issue_created"),
         (2, "updated", "blocking_relations_added"),
@@ -508,10 +515,30 @@ fn actor_queue_replay_uses_the_definition_recorded_for_each_issue_event() {
         assert_eq!(event["workflow_revision"], 13);
     }
     assert_eq!(queue_frame(&frames), checkpoint("replay", 2));
+    write(
+        &format!("{url}/v1/issues/{hidden}/workflow/accept"),
+        EXTERNAL,
+        json!({"base_version":snapshot["issues"][0]["version"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    let exit = queue_frame(&frames);
+    assert_eq!(exit["event"]["issue_id"], hidden);
+    assert_eq!(exit["event"]["membership"], "exited");
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 3));
+    drop(client);
+    stop_activity_server(server);
+    let output = command()
+        .args(["backup", "create"])
+        .arg(&f.db)
+        .arg(f.root.path().join("heads-backup"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
-fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
+fn actor_queue_projects_current_targets_and_resumes_without_exit_payloads() {
     let f = Fixture::new();
     let def = f.root.path().join("workflow.json");
     let target = json!({"revision":13,"initial":"queue",
@@ -844,8 +871,8 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     // active service. All of these issues are in the actor’s external-wait state.
     db.execute_batch(
         "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<130)
-         INSERT INTO issues(id,task,workflow_revision,workflow_state)
-         SELECT printf('00000000-0000-4000-8000-%012d',n), 'fanout fixture',13,'queue' FROM ids;",
+         INSERT INTO issues(id,task,workflow_id,workflow_state)
+         SELECT printf('00000000-0000-4000-8000-%012d',n), 'fanout fixture','workflow-13','queue' FROM ids;",
     )
     .unwrap();
     db.execute(

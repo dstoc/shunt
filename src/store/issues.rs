@@ -5,11 +5,11 @@ use crate::issue_list::{IssueList, IssuePage, IssueSummary};
 const PAGE_LIMIT: usize = 32;
 const SCAN_LIMIT: usize = 128;
 
-const ISSUE_LIST_SQL: &str = "SELECT number,id,task,version,workflow_revision,workflow_state,
+const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflow_state,
             (?3 IS NULL OR instr(lower(task),lower(?3))>0)
             AND (?4 IS NULL OR workflow_state IS ?4)
-            AND (?5 IS NULL OR workflow_revision=?5)
-     FROM issues WHERE number BETWEEN ?1 AND ?2
+            AND (?5 IS NULL OR h.revision=?5)
+     FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE number BETWEEN ?1 AND ?2
      ORDER BY number LIMIT ?6";
 
 impl Store {

@@ -1,4 +1,4 @@
-//! Install and verify pinned, immutable workflow definitions.
+//! Install workflow identities and verify their immutable definitions.
 use super::*;
 use shunt::workflow::{Actor, Edge, EvidenceKind, EvidenceRequirement, StateKind};
 
@@ -26,6 +26,11 @@ pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Resu
         );
         return Ok(());
     }
+    let workflow_id = format!("workflow-{}", definition.revision);
+    tx.execute(
+        "INSERT INTO workflow_heads(id,revision) VALUES(?,?)",
+        params![workflow_id, definition.revision],
+    )?;
     for (id, kind) in &definition.states {
         tx.execute(
             "INSERT INTO workflow_states VALUES(?,?,?)",
@@ -33,8 +38,8 @@ pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Resu
         )?;
     }
     tx.execute(
-        "INSERT INTO workflow_definitions VALUES(?,?)",
-        params![definition.revision, definition.initial],
+        "INSERT INTO workflow_definitions(revision,initial,workflow_id) VALUES(?,?,?)",
+        params![definition.revision, definition.initial, workflow_id],
     )?;
     for edge in &definition.actions {
         let (kind, name) = edge.evidence.as_ref().map_or((None, None), |e| {
@@ -124,7 +129,9 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<Definition>> {
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     let revisions = db
-        .prepare("SELECT DISTINCT revision FROM workflow_states")?
+        .prepare(
+            "SELECT revision FROM workflow_states UNION SELECT revision FROM workflow_definitions",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<u32>>>()?;
     anyhow::ensure!(
@@ -136,6 +143,60 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("missing workflow definition"))?
             .validate()?;
     }
+    Ok(())
+}
+
+pub(crate) fn verify_pinned_references(db: &Connection) -> anyhow::Result<()> {
+    let valid: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM issues i LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
+             WHERE d.revision IS NULL
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(valid, "missing pinned workflow definition");
+    anyhow::ensure!(
+        db.prepare("PRAGMA foreign_key_check")?
+            .query([])?
+            .next()?
+            .is_none(),
+        "invalid reference in pinned workflows"
+    );
+    Ok(())
+}
+
+pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
+    let valid: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflow_heads WHERE id='default')
+         AND NOT EXISTS(
+             SELECT 1 FROM workflow_heads h
+             LEFT JOIN workflow_definitions d ON (d.workflow_id,d.revision)=(h.id,h.revision)
+             WHERE d.revision IS NULL
+         )
+         AND NOT EXISTS(
+             SELECT 1 FROM issues i
+             LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+             WHERE i.workflow_state IS NOT NULL AND s.id IS NULL
+         ) AND NOT EXISTS(
+             SELECT 1 FROM proposals p JOIN issues i ON i.id=p.child
+             LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,p.requested_state)
+             WHERE p.decision IS NULL AND s.id IS NULL
+         ) AND NOT EXISTS(
+             SELECT 1 FROM prompt_versions p WHERE p.workflow_id IS NOT NULL AND NOT EXISTS(
+                 SELECT 1 FROM workflow_definitions d JOIN workflow_states s ON s.revision=d.revision
+                 WHERE d.workflow_id=p.workflow_id AND s.id=p.state
+             )
+         ) AND NOT EXISTS(
+             SELECT 1 FROM journal_entries j WHERE NOT EXISTS(
+                 SELECT 1 FROM workflow_definitions d JOIN workflow_states s ON s.revision=d.revision
+                 WHERE d.workflow_id=j.workflow_id AND s.id=j.state
+             )
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(valid, "missing workflow head or scoped state");
     Ok(())
 }
 
