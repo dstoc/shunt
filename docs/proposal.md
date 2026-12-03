@@ -8,13 +8,15 @@ Consider an engineer breaking an issue into three prerequisites. The prerequisit
 
 Shunt is a greenfield project. This proposal defines its capabilities and invariants. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. [Lessons from Tines](tines-lessons.md)
 
+The current scope includes ordinary issue creation and authorized workflow actions by people and external actors. [Built-in issue schedules](#built-in-issue-schedules) and [bulk transfer and cutover tooling](#bulk-transfer-and-cutover-tooling) are deferred.
+
 ### The Shunt manifesto
 
 See the [Shunt manifesto](../manifesto.md) for the project principles.
 
 ## Architecture and storage
 
-Build the server, CLI, runner daemon, and executor in Rust. The server owns scheduling, authorization, claims, and durable state. The CLI is an API client. A runner keeps an outbound connection to the server and supervises executors locally or across an execution boundary. Each executor prepares a workspace and starts a harness. A user can move execution into a container or onto a different host without changing workflow definitions. The executor may be a subcommand of the runner binary.
+Build the server, CLI, runner daemon, and executor in Rust. The server owns dispatch, authorization, claims, and durable state. The CLI is an API client. A runner keeps an outbound connection to the server and supervises executors locally or across an execution boundary. Each executor prepares a workspace and starts a harness. A user can move execution into a container or onto a different host without changing workflow definitions. The executor may be a subcommand of the runner binary.
 
 ```mermaid
 flowchart TD
@@ -41,7 +43,7 @@ The registry answers who owns a resource, who can access an instance, and which 
 | Instance definitions | Projects, workflow revisions, states, named transitions, context and routing policy revisions | Stable state IDs survive display-name changes. One current routing program per instance. Instance-wide context is the least specific scope. |
 | Instance work | Issues, labels, metadata, per-issue user consent, links, comments, review decisions | Unique issue number within project. Store current workflow state, issue version, and identity of the run that created a proposed issue. Validate link endpoints within the instance. |
 | Execution | Runs, live claim, assignment, launch inputs, blocker handoff, sequenced logs, result and usage | One run is one attempt. At most one live execution claim per issue. Preserve the chosen runner, model, and effort for that attempt. |
-| Evidence and scheduling | Context versions, journals, artifact versions and manifests, schedules and occurrence receipts | Immutable evidence references, ordered versions, one occurrence receipt per scheduled instant. |
+| Evidence | Context versions, journals, artifact versions and manifests | Immutable evidence references and ordered versions. |
 | Instance activity | Sequence, timestamp, actor key ID, resource IDs, change kinds, issue state and run attribution | Persist the mutation and its event together. A single mutation can identify several affected issues. |
 
 Keep artifact bytes in instance-owned, content-addressed storage. Stage and verify bytes before committing references. Use foreign keys, uniqueness constraints, short write transactions, and versioned migrations. Claiming work commits the run, its assignment and the instance activity event before delivery. Deployment-wide checks such as runner capacity must account for assignments across instances: serialize reservations for a runner, recheck instance eligibility at claim time, and rebuild outstanding reservations from durable claims on restart. A partial failure must never deliver an assignment whose claim failed to commit.
@@ -63,7 +65,9 @@ Every run operates on an assigned issue. Its temporary key can read the launch m
 
 ## Issues and workflows
 
-Support projects with defaults and archive/unarchive, project-local issue references, search, labels, descriptions, comment corrections, and declarative workflow import/export. A project can have several workflows. States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
+Support projects with defaults and archive/unarchive, project-local issue references, search, labels, descriptions, and comment corrections. Authorized callers use ordinary APIs to create, inspect, and update project and context records.
+
+A project can have several workflows. Authorized callers can create and inspect workflows, publish and read immutable declarative definitions, and update a workflow by publishing a new revision. Keep the local startup path for installing a definition with `shunt serve --workflow-definition PATH`. States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
 
 ### Workflow state and effective status
 
@@ -196,20 +200,18 @@ Store supplied usage from the first run-record implementation. Capture input, ou
 
 Count an accepted terminal report once. Failed runs may report usage, canceled runs may have none, and an invalid optional counter must not prevent settlement. Represent unknown values explicitly. A command-only executor need not invent token counts. Support per-run inspection and project/time-window export. Keeping measurements and normalization provenance allows a later valuation against a specified rate set without rewriting history. Pricing tools are independent of bringing Shunt into service.
 
-## Scheduling and operator interfaces
-
-Support time-zone-aware five-field cron issue creation, manual triggering, enable/disable, and pausing automation. Preserve optional non-overlap for recurring work such as project assessment. An occurrence creates an ordinary issue in its declared workflow, which can start by waiting for the external triage actor. Commit issue creation and the occurrence receipt together. Two timer ticks must not create two issues for one occurrence. On restart, skip missed occurrences and calculate the next future time. Evaluate schedules against UTC instants in their declared IANA timezone. A nonexistent local time has no occurrence, and the two UTC instants in a repeated local hour can each fire once. A non-overlap check also accounts for an earlier occurrence whose run is still settling.
+## Operator interfaces
 
 The CLI should be sufficient to operate a self-hosted deployment. Use machine-readable results with stable IDs for automation and concise human-readable output for interactive use. The command groups below specify capabilities; flag spelling and transport framing can be settled during implementation.
 
 | CLI area | Operations an operator or integration needs |
 | --- | --- |
 | Instances and identities | Select instance, grant access, create and revoke named keys, configure actor capabilities, register runners, inspect own activity. |
-| Projects and workflows | Create, archive, inspect, import/export definitions and revisions, manage context and schedules, inspect an issue’s valid next transitions. |
+| Projects and workflows | Create, inspect, update, and archive projects, publish and read workflow definitions and revisions, create, inspect, and update context records, and inspect an issue’s valid next transitions. |
 | Issues | Create, search and filter, edit at an observed version, comment, link, opt runners in/out, inspect blockers, approve/reject quarantine, and transition. |
 | Evidence | Append or inspect journals, upload/download artifact versions and folders, reaffirm evidence, inspect launch guidance and secret metadata according to authority. |
 | Dispatch and runs | Inspect why an issue is held, distinguish unavailable capacity from a routing error, replace instance policy, inspect active claims, cancel, resume eligible work, inspect results and usage. |
-| Sync and maintenance | Snapshot or follow a filtered stream, resume by cursor, export usage, pause automation, validate an import, back up and restore. |
+| Sync and maintenance | Snapshot or follow a filtered stream, resume by cursor, extract usage and run history, back up and restore, and inspect or release the restore dispatch hold. |
 
 Report holds in terms an operator can act on: pending approval, an open dependency, a wait for an actor, absent consent, invalid policy output, no matching capacity, an existing claim, or retry parking. Protect secrets and other users’ private runner details while explaining why the caller’s work is waiting.
 
@@ -224,8 +226,8 @@ This register defines the product boundary. Keep it current when adopting a Tine
 | Run authority | Project-scoped and workspace-wide administrative runs | All run keys are issue-scoped. External actors can perform authorized project work. |
 | Legacy execution and routing | Tines assignment polling contract, runner types fixed to a harness, ordered runner targets, fixed-precedence routing rules | Stream a four-field assignment, evaluate an instance policy, dispatch an equally acceptable model/effort pair. Ranked options are outside the initial contract. |
 | User and organization product | Organizations, invitation workflows, general member roles, interactive browser accounts/sessions, OAuth/SSO, collaborative issue transfer | Direct-user and named integration keys, instance access grants, issue-level runner consent, and limited key capabilities. |
-| Publication and distribution | Workflow marketplace, publishing, moderation, hosted libraries, hosted package installation | Local workflow and context import/export. |
-| Automation frameworks | General trigger/action engine, context-inheritance graphs, generic bulk orchestration, separate epic/subtask hierarchy | Declarative workflows, direct context matching, issue relations, cron, instance routing policy, and external actors. |
+| Publication and distribution | Workflow marketplace, marketplace publication and moderation, hosted libraries, hosted package installation | Publish and read workflow definitions and manage context records through Shunt’s API. |
+| Automation frameworks | General trigger/action engine, context-inheritance graphs, generic bulk orchestration, separate epic/subtask hierarchy | Declarative workflows, direct context matching, issue relations, instance routing policy, and external actors. |
 | Interfaces and integrations | Bundled web UI, server-side GitHub integration, mandatory compatibility with the existing CLI, MCP adapter, runner wire API, or harness-specific prompt format | Native Shunt CLI/API. Bespoke clients and CI watchers can live outside the server. |
 | Hosting and infrastructure | Public HTML artifact hosting, Cloudflare-specific infrastructure, distributed control plane | Self-hosted Rust server, local databases, downloadable evidence. |
 | Commercial features | Billing, subscriptions, invoicing, multi-tenant budget allocation, comprehensive pricing catalogues, advanced cost analytics | Raw usage evidence and export. Runner concurrency, retry limits, and backoff remain operational controls. |
@@ -255,24 +257,40 @@ Start with one instance, project, workflow state, runner, executor, and fixed po
 | Programmable routing | Replace the policy while issues are ready, waiting, and assigned. Only affected ready issues reroute. Verify invalid output, temporarily unavailable models, equally acceptable alternatives, and concurrent reservations against the runner’s total limit. |
 | Integration and recovery | A CI actor subscribes, disconnects, resynchronizes, and advances only the current PR version. Kill and restart a runner before and after acknowledgement. Verify server settlement, run-key revocation, and local cancellation. |
 | Self-development | Execute, verify, and accept a small change to Shunt through Shunt. Deployment of the new server build stays under operator control. |
-| Project workflow rehearsals | Rehearse decomposition, explicit backlog activation, scheduled external assessment, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-dependent routing. Rework starts a fresh execution. |
-| Cutover | Restore a validated backup, migrate the selected projects, reconcile historical work, then run both project workflows without the old control plane. |
+| Project workflow rehearsals | Create project and context records and publish workflow definitions through the ordinary APIs. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-dependent routing. Rework starts a fresh execution. |
+| Backup and restore | Restore a validated Shunt backup with dispatch held. Inspect preserved history and reconcile claims and stop holds. The owner confirms the original deployment is fenced before releasing the hold. Resume both project workflows. |
 
 ### Verification
 
-Test pure decisions independently of transport: dependency resolution, actor targeting, consent, policy freshness, retry classification, and event filter membership. Run database and protocol tests for simultaneous claims, opposing graph edits, first journal append, duplicate schedule ticks, lost acknowledgements, partial uploads, and stale keys. Use the actual Rust binaries for stream, execution, cancellation, and restore tests. Time-controlled tests should cover the offline grace period, backoff, daylight-saving boundaries, and a backward clock adjustment.
+Test pure decisions independently of transport: dependency resolution, actor targeting, consent, policy freshness, retry classification, and event filter membership. Run database and protocol tests for simultaneous claims, opposing graph edits, first journal append, lost acknowledgements, partial uploads, and stale keys. Use the actual Rust binaries for stream, execution, cancellation, and restore tests. Reconnect an eligible runner to a restored server and verify that dispatch stays held across restart. Verify that exact recovery reports can reconcile claims and stop holds before owner activation. Time-controlled tests should cover the offline grace period, backoff, and a backward clock adjustment.
 
 Two cases deserve explicit regression tests. First, reject a runner-created child while its parent’s runner is finishing: the parent subscriber observes unblocking, its own version advances, and a previously confirmed handoff still counts. Second, replace the routing policy after assignment but before executor startup: the executor must receive the frozen launch decision. Ordinary heartbeats and reevaluations must produce no activity, while the committed assignment does.
 
-## Deployment, backup, and migration
+## Deployment, backup, and restore
 
 Run one server against a local data volume with an exclusive application lock. Use foreign keys, durable transactions, versioned schema migrations, bounded uploads and logs, health/readiness reporting, and a separate encryption key for recoverable secrets. Keep bearer values and repository credentials out of ordinary read responses and diagnostics. A database or disk failure must not produce a successful write acknowledgement. Runner deployments control sandboxing and the credentials available to their harnesses.
 
-Provide an offline backup operation that captures the registry, instance databases, and all referenced immutable blobs consistently. Write a manifest of versions and hashes and back up secret material separately. Restore in isolation with scheduling and dispatch paused. Verify references, runner reservations, instance access, cursors, and artifact bytes before re-enabling work. Old live credentials and claims require reconciliation on restore.
+Provide an offline backup operation that captures the registry, instance databases, and all referenced immutable blobs consistently. Write a manifest of versions and hashes and back up secret material separately.
 
-For operators who choose to migrate existing project data, import only the selected projects and their dependency/context closure. Preserve project-local references, workflow definitions and state, labels, links, comments, journals, artifact versions and hashes, schedules, run history, and available raw usage. Record source identifiers and gaps. Imported runs are historical. Re-provision secrets and keys, assign instance ownership, and translate routing and project-scoped tasks into instance policy and external actors. Report unsupported features and unresolved dependencies before activation.
+Restore in isolation with a persistent dispatch hold. Across restarts, the hold blocks new claims, assignment replay, start admission, execution launch, and run-authored workflow completion. Accept exact recovery reports for previously admitted runs under their existing authority and deadlines. Verify references, instance access, cursors, and artifact bytes. Reconcile credentials, claims, and stop holds before the owner confirms the original deployment is fenced and releases the observed restore hold. Release requires all live claims and stop holds to be resolved. See [offline database maintenance](offline-backup.md).
 
-Trial the import with automation paused. At cutover, stop source scheduling and dispatch, drain or stop live work, freeze source writes, import the final consistent dataset, and compare counts, graph references, state, effective context, evidence hashes, and usage. Validate credentials and reconnect runners before enabling the new instance. Rollback must account for any external work already performed and leave only one active scheduler for a given project.
+## Deferred design
+
+### Built-in issue schedules
+
+Built-in cron issue creation, manual schedule triggers, enable and disable controls, and schedule pause and resume are deferred beyond the current scope. Users and authorized integrations can still create ordinary issues and take permitted workflow actions, including explicit activation from an external wait.
+
+The future design uses five-field cron evaluated against UTC instants in an IANA time zone. A nonexistent local time has no occurrence. Both instants in a repeated local time can fire once. On restart, skip missed occurrences and calculate the next future time. Each occurrence creates an ordinary issue in its configured workflow, which can begin in an external wait. Commit the issue and its receipt together, and allow only one receipt per scheduled instant. A manual trigger can replay an accepted request by its ID. For optional non-overlap, wait until the prior issue is terminal, any run has settled, and any outstanding stop hold has cleared.
+
+When scheduling is introduced, keep it paused on restored copies. Resume from a future occurrence without catching up missed ticks. Preserve schedule definitions and occurrence history in backup and migration. Verify duplicate ticks, daylight-saving boundaries, backward clock adjustments, and restore behavior with a controlled clock.
+
+### Bulk transfer and cutover tooling
+
+Defer dedicated bulk import and export for projects, workflow definitions, and context. Also defer dedicated tools for importing data and cutting over from another control plane. Standard authenticated APIs support operations on individual records. Shunt backup and restore and extraction of usage and run history remain in scope.
+
+For future imports, select only the requested projects and their dependency/context closure. Preserve project-local references, workflow definitions and state, labels, links, comments, journals, artifact versions and hashes, run history, and available raw usage. Record source identifiers and gaps. Imported runs are historical. Re-provision secrets and keys, assign instance ownership, and translate routing and project-scoped tasks into instance policy and external actors. Report unsupported features and unresolved dependencies before activation.
+
+Trial the import with dispatch held and automated integrations paused. At cutover, stop source dispatch and any automated triggers, drain or stop live work, freeze source writes, import the final consistent dataset, and compare counts, graph references, state, effective context, evidence hashes, and usage. Validate credentials and reconnect runners before enabling the new instance. Verify both project workflows on Shunt after cutover. Rollback must account for any external work already performed and prevent both deployments from triggering the same recurring work.
 
 ## Open implementation choices
 
