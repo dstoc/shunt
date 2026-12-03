@@ -26,7 +26,11 @@ impl Fixture {
         );
         db.execute_batch("INSERT INTO issues(id,request_id,task) VALUES('i','q','fixture');
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES('r','i','runner','fingerprint','{}',15);
-        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending) VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);")?;
+        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
+        VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);
+        INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
+        VALUES(25,'run_finished','server','i','old','implement');
+        UPDATE runs SET settlement_timestamp=25,settlement_sequence=last_insert_rowid() WHERE id='old';")?;
         Ok(Self {
             root,
             reference,

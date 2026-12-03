@@ -1,5 +1,7 @@
 //! Offline maintenance for the single SQLite store. Callers supply an empty
 //! reference database built with the current Store migrations.
+mod record_activity;
+
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -103,6 +105,15 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         verify_configured_evidence(db)?;
     } else if schema == 14 {
         verify_action_evidence(db)?;
+    }
+    if schema >= crate::store::USAGE_SETTLEMENT_SCHEMA {
+        record_activity::verify_settlements(db)?;
+    }
+    if schema >= crate::store::COMMENT_SCHEMA {
+        record_activity::verify_comments(db)?;
+    }
+    if schema >= crate::store::PENDING_CANCELLATION_SCHEMA {
+        record_activity::verify_pending_cancellations(db)?;
     }
     Ok(Report {
         restore: None,

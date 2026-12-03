@@ -104,7 +104,10 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
         VALUES('previous','i','old-runner','fingerprint','{}',1,'old-owner',2,'interrupted',1);
         INSERT INTO activity(kind,actor,issue_id,run_id,workflow_state)
-        VALUES('run_assigned','runner','i','r','implement');")?;
+        VALUES('run_assigned','runner','i','r','implement');
+        INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
+        VALUES(25,'run_finished','server','i','previous','implement');
+        UPDATE runs SET settlement_timestamp=25,settlement_sequence=last_insert_rowid() WHERE id='previous';")?;
     let schema: u32 = source.pragma_query_value(None, "user_version", |r| r.get(0))?;
     drop(source);
     let before = std::fs::read(&database)?;
@@ -181,6 +184,154 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
         |r| r.get(0),
     )?;
     assert_eq!(events, 1);
+    Ok(())
+}
+
+#[test]
+fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+    Connection::open(&database)?.execute_batch(
+        "INSERT INTO issues(id,task,version) VALUES('i','fixture',2),('other','another issue',2);
+         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery)
+         VALUES('run','i','runner','fingerprint','{}',10,'owner',20,'interrupted');
+         INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version)
+         VALUES(1,15,'run_started','run','i','run',1),
+               (2,20,'run_finished','server','i','run',1),
+               (3,30,'comment_added','user','i',NULL,2);
+         UPDATE runs SET settlement_sequence=2,settlement_timestamp=20 WHERE id='run';
+         INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
+         VALUES('i',2,3,'request',1,'fixture body');",
+    )?;
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[
+            (
+                "UPDATE runs SET settlement_timestamp=21",
+                "inconsistent run settlement activity",
+            ),
+            (
+                "UPDATE runs SET settlement_sequence=NULL,settlement_timestamp=NULL",
+                "inconsistent run settlement activity",
+            ),
+            (
+                "UPDATE runs SET settlement_sequence=1,settlement_timestamp=15",
+                "inconsistent run settlement activity",
+            ),
+            (
+                "UPDATE activity SET kind='issue_edited' WHERE sequence=3",
+                "inconsistent comment activity",
+            ),
+            (
+                "UPDATE activity SET issue_id='other' WHERE sequence=3",
+                "inconsistent comment activity",
+            ),
+            (
+                "UPDATE activity SET issue_version=3 WHERE sequence=3",
+                "inconsistent comment activity",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+    Connection::open(&database)?.execute_batch(
+        r#"INSERT INTO issues(id,task,version) VALUES('resumed','resumed fixture',5),('parked','parked fixture',3);
+         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
+                          settlement_sequence,settlement_timestamp)
+         VALUES('resumed-run','resumed','runner','fingerprint','{"workflow_state":"implement"}',10,'cancelled_before_start',10,20),
+               ('parked-run','parked','runner','fingerprint','{"workflow_state":"implement"}',10,'cancelled_before_start',12,25);
+         INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+         VALUES(10,20,'run_cancelled_before_start','user','resumed','resumed-run',3,'implement'),
+               (11,19,'issue_resumed','user','resumed','resumed-run',5,'implement'),
+               (12,25,'run_cancelled_before_start','user','parked','parked-run',3,'implement');
+         INSERT INTO pending_cancellations(run_id,cancel_base_version,resume_base_version)
+         VALUES('resumed-run',2,4),('parked-run',2,NULL);"#,
+    )?;
+    const ERROR: &str = "inconsistent pending cancellation activity";
+    assert_inconsistent_activity_rejected(root.path(), &database, &[
+        ("DELETE FROM activity WHERE sequence=11", ERROR),
+        ("UPDATE activity SET issue_version=6 WHERE sequence=11", ERROR),
+        ("UPDATE activity SET issue_id='parked' WHERE sequence=11", ERROR),
+        ("UPDATE activity SET workflow_state='done' WHERE sequence=11", ERROR),
+        ("UPDATE activity SET sequence=9 WHERE sequence=11", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+        ("UPDATE activity SET actor='external:tracer' WHERE sequence=10", ERROR),
+        ("UPDATE pending_cancellations SET cancel_base_version=1 WHERE run_id='parked-run'", ERROR),
+        ("UPDATE pending_cancellations SET resume_base_version=3 WHERE run_id='parked-run'", ERROR),
+        ("DELETE FROM pending_cancellations WHERE run_id='parked-run'", ERROR),
+        ("DELETE FROM pending_cancellations WHERE run_id='resumed-run'", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,'parked',run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,issue_id,NULL,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+    ])
+}
+
+fn assert_inconsistent_activity_rejected(
+    root: &Path,
+    database: &Path,
+    cases: &[(&str, &str)],
+) -> Result<()> {
+    let source_before = std::fs::read(database)?;
+    let bundle = root.join("bundle");
+    let report = maintenance("create", &[database, &bundle])?;
+    assert_eq!(maintenance("verify", &[&bundle])?, report);
+    assert!(
+        maintenance("restore", &[&bundle, &root.join("restored")])?["restore"]["restore_id"]
+            .is_string()
+    );
+    let image = bundle.join("shunt.sqlite");
+    let original = std::fs::read(&image)?;
+    let manifest = bundle.join("manifest.json");
+    let mut metadata: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    let destination = root.join("rejected-restore");
+    for &(change, expected) in cases {
+        std::fs::write(&image, &original)?;
+        {
+            let db = Connection::open(&image)?;
+            assert_eq!(db.execute(change, [])?, 1);
+            let integrity: String = db.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
+            assert_eq!(integrity, "ok");
+            assert!(
+                db.prepare("PRAGMA foreign_key_check")?
+                    .query([])?
+                    .next()?
+                    .is_none()
+            );
+        }
+        let changed = std::fs::read(&image)?;
+        metadata["bytes"] = serde_json::json!(changed.len());
+        metadata["sha256"] = serde_json::json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &changed
+        )));
+        std::fs::write(&manifest, serde_json::to_vec(&metadata)?)?;
+        let verify_paths = [bundle.as_path()];
+        let restore_paths = [bundle.as_path(), destination.as_path()];
+        for (action, paths) in [
+            ("verify", &verify_paths[..]),
+            ("restore", &restore_paths[..]),
+        ] {
+            let error = maintenance(action, paths).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "{action} after {change}: {error}"
+            );
+        }
+        assert!(!destination.exists());
+        assert_eq!(std::fs::read(&image)?, changed);
+    }
+    assert_eq!(std::fs::read(database)?, source_before);
     Ok(())
 }
 
