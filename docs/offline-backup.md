@@ -8,6 +8,8 @@ Verification checks the manifest, schema, SQLite integrity, foreign keys and art
 
 For schema 18 and later, verification checks each settled attempt's timestamp and sequence against its terminal activity. For schema 19 and later, verification checks that each comment links to the activity that records its append and resulting issue version.
 
+For schema 20 and later, verification checks that each owner cancel or resume receipt has matching activity for the same run, issue, and resulting issue version.
+
 A restored server accepts connections and exact recovery reports. It withholds new claims, assignment replay, start admission, execution launch and run-authored workflow completion. Recovery deadlines continue to apply. An outstanding process stop hold requires exact stop evidence. Moving the database or restarting the server preserves the dispatch hold. Ordinary in-place upgrades and restarts preserve the existing dispatch posture.
 
 If publication succeeds but syncing the destination parent fails, the command exits with an error and the destination may already be visible. Its durability after a crash is unknown. Verify the source bundle and check the destination database against the restored digest before starting it.

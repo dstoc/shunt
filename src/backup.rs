@@ -112,6 +112,9 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     if schema >= crate::store::COMMENT_SCHEMA {
         record_activity::verify_comments(db)?;
     }
+    if schema >= crate::store::PENDING_CANCELLATION_SCHEMA {
+        record_activity::verify_pending_cancellations(db)?;
+    }
     Ok(Report {
         restore: None,
         schema,

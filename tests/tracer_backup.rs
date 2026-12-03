@@ -205,41 +205,91 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
          INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
          VALUES('i',2,3,'request',1,'fixture body');",
     )?;
-    let source_before = std::fs::read(&database)?;
-    let bundle = root.path().join("bundle");
-    let report = maintenance("create", &[&database, &bundle])?;
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[
+            (
+                "UPDATE runs SET settlement_timestamp=21",
+                "inconsistent run settlement activity",
+            ),
+            (
+                "UPDATE runs SET settlement_sequence=NULL,settlement_timestamp=NULL",
+                "inconsistent run settlement activity",
+            ),
+            (
+                "UPDATE runs SET settlement_sequence=1,settlement_timestamp=15",
+                "inconsistent run settlement activity",
+            ),
+            (
+                "UPDATE activity SET kind='issue_edited' WHERE sequence=3",
+                "inconsistent comment activity",
+            ),
+            (
+                "UPDATE activity SET issue_id='other' WHERE sequence=3",
+                "inconsistent comment activity",
+            ),
+            (
+                "UPDATE activity SET issue_version=3 WHERE sequence=3",
+                "inconsistent comment activity",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+    Connection::open(&database)?.execute_batch(
+        r#"INSERT INTO issues(id,task,version) VALUES('resumed','resumed fixture',5),('parked','parked fixture',3);
+         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
+                          settlement_sequence,settlement_timestamp)
+         VALUES('resumed-run','resumed','runner','fingerprint','{"workflow_state":"implement"}',10,'cancelled_before_start',10,20),
+               ('parked-run','parked','runner','fingerprint','{"workflow_state":"implement"}',10,'cancelled_before_start',12,25);
+         INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+         VALUES(10,20,'run_cancelled_before_start','user','resumed','resumed-run',3,'implement'),
+               (11,19,'issue_resumed','user','resumed','resumed-run',5,'implement'),
+               (12,25,'run_cancelled_before_start','user','parked','parked-run',3,'implement');
+         INSERT INTO pending_cancellations(run_id,cancel_base_version,resume_base_version)
+         VALUES('resumed-run',2,4),('parked-run',2,NULL);"#,
+    )?;
+    const ERROR: &str = "inconsistent pending cancellation activity";
+    assert_inconsistent_activity_rejected(root.path(), &database, &[
+        ("DELETE FROM activity WHERE sequence=11", ERROR),
+        ("UPDATE activity SET issue_version=6 WHERE sequence=11", ERROR),
+        ("UPDATE activity SET issue_id='parked' WHERE sequence=11", ERROR),
+        ("UPDATE activity SET workflow_state='done' WHERE sequence=11", ERROR),
+        ("UPDATE activity SET sequence=9 WHERE sequence=11", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+        ("UPDATE activity SET actor='external:tracer' WHERE sequence=10", ERROR),
+        ("UPDATE pending_cancellations SET cancel_base_version=1 WHERE run_id='parked-run'", ERROR),
+        ("UPDATE pending_cancellations SET resume_base_version=3 WHERE run_id='parked-run'", ERROR),
+    ])
+}
+
+fn assert_inconsistent_activity_rejected(
+    root: &Path,
+    database: &Path,
+    cases: &[(&str, &str)],
+) -> Result<()> {
+    let source_before = std::fs::read(database)?;
+    let bundle = root.join("bundle");
+    let report = maintenance("create", &[database, &bundle])?;
     assert_eq!(maintenance("verify", &[&bundle])?, report);
+    assert!(
+        maintenance("restore", &[&bundle, &root.join("restored")])?["restore"]["restore_id"]
+            .is_string()
+    );
     let image = bundle.join("shunt.sqlite");
     let original = std::fs::read(&image)?;
     let manifest = bundle.join("manifest.json");
     let mut metadata: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-    let destination = root.path().join("rejected-restore");
-    for (change, expected) in [
-        (
-            "UPDATE runs SET settlement_timestamp=21",
-            "inconsistent run settlement activity",
-        ),
-        (
-            "UPDATE runs SET settlement_sequence=NULL,settlement_timestamp=NULL",
-            "inconsistent run settlement activity",
-        ),
-        (
-            "UPDATE runs SET settlement_sequence=1,settlement_timestamp=15",
-            "inconsistent run settlement activity",
-        ),
-        (
-            "UPDATE activity SET kind='issue_edited' WHERE sequence=3",
-            "inconsistent comment activity",
-        ),
-        (
-            "UPDATE activity SET issue_id='other' WHERE sequence=3",
-            "inconsistent comment activity",
-        ),
-        (
-            "UPDATE activity SET issue_version=3 WHERE sequence=3",
-            "inconsistent comment activity",
-        ),
-    ] {
+    let destination = root.join("rejected-restore");
+    for &(change, expected) in cases {
         std::fs::write(&image, &original)?;
         {
             let db = Connection::open(&image)?;
@@ -275,7 +325,7 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
         assert!(!destination.exists());
         assert_eq!(std::fs::read(&image)?, changed);
     }
-    assert_eq!(std::fs::read(&database)?, source_before);
+    assert_eq!(std::fs::read(database)?, source_before);
     Ok(())
 }
 

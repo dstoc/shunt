@@ -52,3 +52,44 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
     ensure!(consistent, "inconsistent comment activity");
     Ok(())
 }
+
+pub(super) fn verify_pending_cancellations(db: &Connection) -> Result<()> {
+    // Count owner events in one pass. The receipts store base versions, while
+    // the events store the resulting versions. Sequence orders the events
+    // even when the wall clock moves backward between cancel and resume.
+    let consistent: bool = db.query_row(
+        "WITH owner_events AS (
+            SELECT a.run_id,a.issue_id,
+                   count(*) FILTER (WHERE a.kind='run_cancelled_before_start') AS cancels,
+                   min(a.sequence) FILTER (WHERE a.kind='run_cancelled_before_start') AS cancel_sequence,
+                   count(*) FILTER (WHERE a.kind='issue_resumed') AS resumes,
+                   min(a.sequence) FILTER (WHERE a.kind='issue_resumed') AS resume_sequence
+            FROM activity a CROSS JOIN pending_cancellations p
+            WHERE p.run_id=a.run_id AND a.actor='user'
+              AND a.kind IN ('run_cancelled_before_start','issue_resumed')
+            GROUP BY a.run_id,a.issue_id
+        )
+        SELECT NOT EXISTS(
+            SELECT 1 FROM pending_cancellations p JOIN runs r ON r.id=p.run_id
+            LEFT JOIN owner_events e ON e.run_id=r.id AND e.issue_id=r.issue_id
+            LEFT JOIN activity cancel ON cancel.sequence=e.cancel_sequence
+            LEFT JOIN activity resume ON resume.sequence=e.resume_sequence
+            WHERE r.recovery IS NOT 'cancelled_before_start'
+               OR e.cancels IS NOT 1
+               OR cancel.sequence IS NOT r.settlement_sequence
+               OR cancel.timestamp IS NOT r.settlement_timestamp
+               OR cancel.issue_version IS NOT p.cancel_base_version+1
+               OR cancel.workflow_state IS NOT json_extract(r.launch,'$.workflow_state')
+               OR e.resumes IS NOT (p.resume_base_version IS NOT NULL)
+               OR (p.resume_base_version IS NOT NULL AND (
+                    resume.sequence<=cancel.sequence
+                    OR resume.issue_version IS NOT p.resume_base_version+1
+                    OR resume.workflow_state IS NOT cancel.workflow_state
+               ))
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent pending cancellation activity");
+    Ok(())
+}
