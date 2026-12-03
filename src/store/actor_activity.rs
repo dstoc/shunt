@@ -44,11 +44,14 @@ const ACTIVITY_SQL: &str = "
     SELECT p.*,i.workflow_revision FROM page p JOIN issues i ON i.id=p.issue_id
     ORDER BY p.sequence,p.related,p.issue_id";
 
-// Timestamp filtering must happen after advancing the raw projection cursor.
-// Keep the predicate at projection time, since filtered rows still consume a slot.
-const TARGET: &str = "SELECT EXISTS(
-    SELECT 1 FROM workflow_edges WHERE revision=? AND source=? AND external=1
-)";
+// Queue membership requires an assigned wait state. External authority on an
+// ordinary Work action alone does not assign that state to the actor.
+const TARGETS: &str = "
+    SELECT s.revision,s.id AS source FROM workflow_states s
+    WHERE s.kind='external_wait' AND EXISTS (
+        SELECT 1 FROM workflow_edges e
+        WHERE e.revision=s.revision AND e.source=s.id AND e.external=1
+    )";
 
 impl Store {
     pub(crate) fn open_actor_activity(
@@ -65,16 +68,14 @@ impl Store {
         let high_water = activity::high_water(&tx)?;
         let mut issues = Vec::new();
         if snapshot {
-            let mut query = tx.prepare(
-                "WITH targets AS (
-                     SELECT DISTINCT revision,source FROM workflow_edges
-                     WHERE external=1 AND (?1 IS NULL OR source=?1)
-                 )
+            let mut query = tx.prepare(&format!(
+                "WITH targets AS ({TARGETS})
                  SELECT i.id,i.workflow_revision,i.workflow_state,i.state_entry_version,i.version
                  FROM targets t CROSS JOIN issues i INDEXED BY actor_activity_issues
                  WHERE (i.workflow_revision,i.workflow_state)=(t.revision,t.source)
-                 LIMIT ?2",
-            )?;
+                   AND (?1 IS NULL OR t.source=?1)
+                 LIMIT ?2"
+            ))?;
             let mut rows = query.query(params![
                 state.as_ref().map(WorkflowStateId::as_str),
                 SNAPSHOT_LIMIT + 1
@@ -113,7 +114,9 @@ impl Store {
         until: Option<i64>,
     ) -> Result<ActorPage> {
         let mut stmt = self.db.prepare(ACTIVITY_SQL)?;
-        let mut target = self.db.prepare(TARGET)?;
+        let mut target = self.db.prepare(&format!(
+            "SELECT EXISTS(SELECT 1 FROM ({TARGETS}) WHERE revision=? AND source=?)"
+        ))?;
         if through == after {
             return Ok(ActorPage {
                 events: Vec::new(),

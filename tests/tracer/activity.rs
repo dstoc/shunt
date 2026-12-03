@@ -450,13 +450,14 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
             .unwrap()
             .to_owned()
     };
+    let starter = create(&url, "starter work with external complete");
     let first = create_in(&url, "13");
     let second = create_in(&url, "13");
     stop_activity_server(server);
 
     let other = json!({"revision":14,"initial":"queue",
         "states":{"queue":"work","review":"external_wait","done":"terminal"},
-        "actions":[{"id":"send","from":"queue","to":"review","actors":["run"]},
+        "actions":[{"id":"send","from":"queue","to":"review","actors":["run","external:tracer"]},
                    {"id":"approve","from":"review","to":"done","actors":["external:tracer"]}]});
     fs::write(&def, other.to_string()).unwrap();
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&def));
@@ -468,6 +469,14 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     fs::write(&def, another.to_string()).unwrap();
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&def));
     let third = create_in(&url, "15");
+    for (id, action) in [(&starter, "complete"), (&hidden, "send")] {
+        let view: Value = read(&format!("{url}/v1/issues/{id}/workflow"), EXTERNAL)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(view["available_actions"], json!([action]));
+    }
     for wrong in [USER, RUNNER, "ext_wrong"] {
         assert_eq!(
             read(&format!("{url}/v1/activity?snapshot=true"), wrong).status(),
@@ -495,7 +504,7 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     let (mut follower, frames) = actor_queue(&url, &["--snapshot"]);
     let opening = queue_frame(&frames);
     assert_eq!(opening["type"], "snapshot");
-    assert_eq!(opening["high_water"], 4);
+    assert_eq!(opening["high_water"], 5);
     let visible = opening["issues"]
         .as_array()
         .unwrap()
@@ -510,7 +519,7 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     let entry = queue_frame(&frames);
     assert_eq!(entry["event"]["issue_id"], fourth);
     assert_eq!(entry["event"]["membership"], "entered");
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 5));
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 6));
 
     // The first issue is outside the query. Its related endpoint still appears.
     let relation = |a: &str, b: &str| {
@@ -525,15 +534,15 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     let projected = queue_frame(&frames);
     assert_eq!(projected["event"]["issue_id"], first);
     assert!(!projected.to_string().contains(&hidden));
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 6));
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 7));
 
     relation(&first, &second);
     let pair = [queue_frame(&frames), queue_frame(&frames)];
-    assert_eq!(pair[0]["event"]["sequence"], 7);
-    assert_eq!(pair[1]["event"]["sequence"], 7);
+    assert_eq!(pair[0]["event"]["sequence"], 8);
+    assert_eq!(pair[1]["event"]["sequence"], 8);
     assert_eq!(pair[0]["event"]["issue_id"], first);
     assert_eq!(pair[1]["event"]["issue_id"], second);
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 7));
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 8));
 
     let transition = |action: &str, base: i64| {
         write(
@@ -548,11 +557,11 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     let update = queue_frame(&frames);
     assert_eq!(update["event"]["membership"], "updated");
     assert_eq!(update["event"]["workflow_state"], "review");
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 8));
-    transition("approve", 4);
-    let exit = json!({"sequence":9,"issue_id":first,"membership":"exited"});
-    assert_eq!(queue_frame(&frames), json!({"type":"tail","event":exit}));
     assert_eq!(queue_frame(&frames), checkpoint("tail", 9));
+    transition("approve", 4);
+    let exit = json!({"sequence":10,"issue_id":first,"membership":"exited"});
+    assert_eq!(queue_frame(&frames), json!({"type":"tail","event":exit}));
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 10));
     let file = f.root.path().join("fixture.txt");
     fs::write(&file, b"ordinary post-exit fixture").unwrap();
     let result = command()
@@ -571,48 +580,107 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
         .output()
         .unwrap();
     assert!(result.status.success());
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 10));
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 11));
 
     stop_activity_server(server);
     assert!(follower.wait_for_exit().success());
     let (_server, url) = f.server("");
-    let (_follower, frames) = actor_queue(&url, &["--snapshot", "--after", "7"]);
+    let (_follower, frames) = actor_queue(&url, &["--snapshot", "--after", "8"]);
     let snapshot = queue_frame(&frames);
-    assert_eq!(snapshot["high_water"], 10);
+    assert_eq!(snapshot["high_water"], 11);
     assert!(!snapshot.to_string().contains(&first));
     assert!(!snapshot.to_string().contains(&hidden));
+    assert!(!snapshot.to_string().contains(&starter));
     assert_eq!(
         queue_frame(&frames),
         json!({"type":"replay","event":update["event"]})
     );
     assert_eq!(queue_frame(&frames), json!({"type":"replay","event":exit}));
-    assert_eq!(queue_frame(&frames), checkpoint("replay", 10));
+    assert_eq!(queue_frame(&frames), checkpoint("replay", 11));
+
+    let (_history_client, history) = actor_queue(&url, &["--after", "0"]);
+    assert_eq!(
+        queue_frame(&history),
+        json!({"type":"opened","high_water":11})
+    );
+    let mut replayed = Vec::new();
+    for _ in 0..9 {
+        let packet = queue_frame(&history);
+        assert_eq!(packet["type"], "replay");
+        let event = &packet["event"];
+        assert_ne!(event["issue_id"], starter);
+        assert_ne!(event["issue_id"], hidden);
+        replayed.push(event["sequence"].as_i64().unwrap());
+    }
+    assert_eq!(replayed, [2, 3, 5, 6, 7, 8, 8, 9, 10]);
+    assert_eq!(queue_frame(&history), checkpoint("replay", 11));
+
+    // Exact-ID authority to leave ordinary work is unaffected. Entering a
+    // targeted wait from such work produces an entry, rather than an update.
+    let take = |id: &str, action: &str, base| {
+        write(
+            &format!("{url}/v1/issues/{id}/workflow/{action}"),
+            EXTERNAL,
+            json!({"base_version":base}),
+        )
+        .error_for_status()
+        .unwrap();
+    };
+    take(&starter, "complete", 1);
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 12));
+    take(&hidden, "send", 2);
+    let entered = queue_frame(&frames);
+    assert_eq!(entered["event"]["issue_id"], hidden);
+    assert_eq!(entered["event"]["membership"], "entered");
+    assert_eq!(entered["event"]["workflow_state"], "review");
+    assert_eq!(queue_frame(&frames), checkpoint("tail", 13));
 }
 
 #[test]
 fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     let f = Fixture::new();
-    let (server, url) = f.server("");
-    let issue = create(&url, "shared activity fixture");
+    let definition = f.root.path().join("target.json");
+    fs::write(
+        &definition,
+        r#"{"revision":13,"initial":"queue",
+        "states":{"queue":"external_wait","work":"work","done":"terminal"},
+        "actions":[{"id":"activate","from":"queue","to":"work","actors":["external:tracer"]},
+                   {"id":"complete","from":"work","to":"done","actors":["run"]}]}"#,
+    )
+    .unwrap();
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    let issue = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "shared activity fixture",
+            "--workflow-revision",
+            "13",
+        ],
+    )["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     stop_activity_server(server);
     let db = Connection::open(&f.db).unwrap();
     // Populate a large single-sequence fanout without injecting state into an
-    // active service. All of these builtin Work states target the external actor.
+    // active service. All of these issues are in the actor’s external-wait state.
     db.execute_batch(
         "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<130)
-         INSERT INTO issues(id,task)
-         SELECT printf('00000000-0000-4000-8000-%012d',n), 'fanout fixture' FROM ids;",
+         INSERT INTO issues(id,task,workflow_revision,workflow_state)
+         SELECT printf('00000000-0000-4000-8000-%012d',n), 'fanout fixture',13,'queue' FROM ids;",
     )
     .unwrap();
     db.execute(
         "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version)
-         VALUES('blocking_relations_added','user',?,'implement',2)",
+         VALUES('blocking_relations_added','user',?,'queue',2)",
         [&issue],
     )
     .unwrap();
     db.execute(
         "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-         SELECT 2,id,'blocking_relations_added','implement',2 FROM issues WHERE id<>?",
+         SELECT 2,id,'blocking_relations_added','queue',2 FROM issues WHERE id<>?",
         [&issue],
     )
     .unwrap();
