@@ -25,4 +25,8 @@ shunt restore status
 shunt restore activate "$restore_id" --original-fenced
 ```
 
-Activation checks for unresolved live claims and stop holds in the same transaction as release. A stale restore ID fails. Scheduling and manual triggers are outside the current tracer.
+Activation checks for unresolved live claims and stop holds in the same transaction as release. If activation reports a stale restore ID, run `restore status` against the same server. Check the current restore ID before retrying.
+
+If activation reports unresolved reservations or outstanding stop proof, reconcile the reservations and obtain any required verified stop from the supervising runner. A replacement runner cannot certify the previous runner's execution tree. Keep dispatch held when stop proof is unavailable. [Local stop recovery](local-tracer.md#recover-a-local-attempt)
+
+Scheduling and manual triggers are outside the current tracer.

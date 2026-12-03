@@ -2,6 +2,30 @@ use super::blockers::{complete, new_issue};
 use super::*;
 
 #[test]
+fn issue_show_explains_how_to_find_the_issue_uuid() {
+    let help = command()
+        .args(["issue", "show", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("Opaque issue UUID"));
+    assert!(help.contains("issue list --number N"));
+
+    for server in [vec![], vec!["--server", "http://127.0.0.1:8123"]] {
+        let invalid = command()
+            .args(server)
+            .args(["issue", "show", "1"])
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(2));
+        let error = String::from_utf8(invalid.stderr).unwrap();
+        assert!(error.contains("expected an issue UUID"));
+        assert!(error.contains("issue list --number N"));
+    }
+}
+
+#[test]
 fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     let f = Fixture::new();
     let workflow = f.root.path().join("workflow.json");

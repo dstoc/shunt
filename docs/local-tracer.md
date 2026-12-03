@@ -106,7 +106,7 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 ## Find issues
 
-Use the direct user key to list issues in the server's single project. The list returns issue ID, number, task, version, pinned workflow revision and current workflow state. A proposed issue that has never entered a workflow has a null state. Use the returned issue ID with `issue show` for details.
+Use the direct user key to list issues in the server's single project. The list returns issue ID, number, task, version, pinned workflow revision and current workflow state. A proposed issue that has never entered a workflow has a null state. If you have an issue number, run `issue list --number N`, then pass the returned `issue_id` UUID to `issue show` against the same server.
 
 ```sh
 "$bin" --server "$url" issue list --number 1

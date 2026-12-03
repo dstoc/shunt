@@ -16,6 +16,7 @@ use serde::Serialize;
 use shunt::protocol::*;
 
 use crate::executor::{CommandConfig, USAGE_PARENT};
+use crate::restore::ActivationConflict;
 
 #[derive(Clone)]
 pub struct Api {
@@ -67,16 +68,46 @@ impl Api {
 
 /// CLI calls have a finite retry budget so the caller can recover interactively.
 pub fn request(request: RequestBuilder) -> Result<Vec<u8>> {
-    send(request, Some(4))
+    send(request, Some(4), rejected)
+}
+
+pub fn request_restore_activation(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, Some(4), |mut response| {
+        if response.status() == StatusCode::CONFLICT
+            && let Some(reason) = ActivationConflict::read(&mut response)
+        {
+            let help = match reason {
+                ActivationConflict::StaleIdentity => {
+                    "The restore ID is no longer current. Run `shunt restore status` against the same server."
+                }
+                ActivationConflict::UnresolvedWork => {
+                    "Restore is still held. Reconcile outstanding reservations and obtain any required verified stop from the supervising runner before retrying."
+                }
+            };
+            return rejected(response).context(help);
+        }
+        rejected(response)
+    })
 }
 
 /// The live executor owns this request until acknowledgement or permanent rejection.
 /// Retrying a cloned, already encoded body keeps an ambiguous write replayable.
 pub fn until_acknowledged(request: RequestBuilder) -> Result<Vec<u8>> {
-    send(request, None)
+    send(request, None, rejected)
 }
 
-fn send(request: RequestBuilder, limit: Option<usize>) -> Result<Vec<u8>> {
+fn rejected(response: Response) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Shunt request rejected (HTTP {})",
+        response.status().as_u16()
+    )
+}
+
+fn send(
+    request: RequestBuilder,
+    limit: Option<usize>,
+    rejection: fn(Response) -> anyhow::Error,
+) -> Result<Vec<u8>> {
     let mut delay = Duration::from_millis(100);
     let request = request.timeout(Duration::from_secs(10));
     for attempt in 1.. {
@@ -96,7 +127,7 @@ fn send(request: RequestBuilder, limit: Option<usize>) -> Result<Vec<u8>> {
                     && status != StatusCode::REQUEST_TIMEOUT
                     && status != StatusCode::TOO_MANY_REQUESTS
                 {
-                    bail!("Shunt request rejected (HTTP {})", status.as_u16());
+                    return Err(rejection(response));
                 }
             }
             Err(error) if error.is_builder() => bail!("invalid Shunt request"),
