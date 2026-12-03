@@ -2,7 +2,18 @@
 
 An external actor can subscribe to activity for an issue it can inspect through the workflow API. Supply one issue ID in `GET /v1/issues/{id}/activity`. This restriction belongs to the endpoint. The tracer's external key can still inspect the workflow of any issue in the instance whose ID the caller supplies. Use the same external credential as for `shunt workflow inspect`. [Local tracer setup](local-tracer.md)
 
-With the server running, use the variables from the local tracer guide. Stop curl with Ctrl-C.
+Use the issue UUID from `shunt issue list` or `shunt issue create`. With the server running, follow one issue using the external actor key. Stop the command with Ctrl-C.
+
+```bash
+SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow watch "$id" \
+    --snapshot --state implement
+```
+
+The CLI prints one JSON object per line as it arrives. Use the saved checkpoint with `--after` when starting a new connection. Use `--state`, `--kind`, `--since`, `--until`, and `--history-through` for the corresponding query options below. Timestamps are Unix seconds.
+
+Quiet stdout is normal when the server has no frames to send. The TCP connection timeout applies while opening the connection. A stalled HTTP response or an open stream can wait indefinitely. Press Ctrl-C to stop the command, then run it again with the same filters and the saved cursor. The command exits when the server closes the stream.
+
+Use curl to read the same stream as SSE.
 
 ```bash
 printf 'Authorization: Bearer %s\n' "$external_key" |
@@ -10,7 +21,7 @@ printf 'Authorization: Bearer %s\n' "$external_key" |
     "$url/v1/issues/$id/activity?snapshot=true&state=implement"
 ```
 
-Each SSE data frame contains a JSON object with a `type` field.
+Each CLI line or SSE data frame contains a JSON object with a `type` field.
 
 | Type | Meaning |
 | --- | --- |

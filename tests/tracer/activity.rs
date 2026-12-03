@@ -247,3 +247,161 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     event(&mut resume, "replay", 69, "issue_transitioned", "updated");
     assert_eq!(frame(&mut resume), checkpoint("replay", 69));
 }
+
+fn watch_command(url: &str, id: &str, key: &str) -> Command {
+    let mut command = command();
+    command
+        .env("SHUNT_EXTERNAL_KEY", key)
+        .args(["--server", url, "workflow", "watch", id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn watch(url: &str, id: &str, options: &[&str]) -> (Process, mpsc::Receiver<Value>) {
+    let mut process = Process(
+        watch_command(url, id, EXTERNAL)
+            .args(options)
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = process.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let Ok(packet) = serde_json::from_str(&line) else {
+                break;
+            };
+            if tx.send(packet).is_err() {
+                break;
+            }
+        }
+    });
+    (process, rx)
+}
+
+#[test]
+fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
+    let f = Fixture::new();
+    let (mut server, url) = f.server("");
+    let issue = create(&url, "watch fixture");
+    let other = create(&url, "unrelated fixture");
+    let next = |frames: &mpsc::Receiver<Value>| {
+        frames
+            .recv_timeout(WAIT)
+            .expect("workflow watch JSON frame")
+    };
+    for wrong in [USER, RUNNER] {
+        let mut denied = Process(watch_command(&url, &issue, wrong).spawn().unwrap());
+        assert!(!denied.wait_for_exit().success());
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        use std::io::Read;
+        denied
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        denied
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("HTTP 403"));
+        assert!(!stderr.contains(wrong));
+    }
+
+    let (mut follower, frames) = watch(&url, &issue, &["--snapshot", "--state", "implement"]);
+    let first = next(&frames);
+    assert_eq!(first["type"], "snapshot");
+    assert_eq!(first["issue"]["issue_id"], issue);
+    assert_eq!(first["high_water"], 2);
+
+    let complete = |url: &str, issue: &str| {
+        let mut cli = command();
+        let result = cli
+            .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+            .args([
+                "--server",
+                url,
+                "workflow",
+                "complete",
+                issue,
+                "--base-version",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+    };
+    complete(&url, &other);
+    let before_restart = next(&frames);
+    assert_eq!(before_restart, checkpoint("tail", 3));
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+    assert!(follower.wait_for_exit().success());
+
+    let (_server, url) = f.server("");
+    complete(&url, &issue);
+    let resume = before_restart["through"].as_i64().unwrap().to_string();
+    let (_client, frames) = watch(
+        &url,
+        &issue,
+        &[
+            "--snapshot",
+            "--state",
+            "implement",
+            "--kind",
+            "run_assigned",
+            "--after",
+            &resume,
+            "--since",
+            "-2",
+            "--until",
+            "0",
+            "--history-through",
+            &resume,
+        ],
+    );
+    assert_eq!(
+        next(&frames),
+        json!({"type":"snapshot","high_water":4,"issue":null})
+    );
+    let replay = next(&frames);
+    assert_eq!(replay["type"], "replay");
+    assert_eq!(replay["event"]["membership"], "exited");
+    assert_eq!(replay["event"]["issue_id"], issue);
+    assert_eq!(replay["event"]["sequence"], 4);
+    assert_eq!(next(&frames), checkpoint("replay", 4));
+    create(&url, "after resuming");
+    assert_eq!(next(&frames), checkpoint("tail", 5));
+
+    let (_client, frames) = watch(
+        &url,
+        &issue,
+        &[
+            "--after",
+            "3",
+            "--since",
+            "-2",
+            "--until",
+            "0",
+            "--history-through",
+            "4",
+        ],
+    );
+    assert_eq!(next(&frames), json!({"type":"opened","high_water":5}));
+    assert_eq!(next(&frames), checkpoint("replay", 4));
+    assert_eq!(next(&frames), checkpoint("replay", 5));
+}
