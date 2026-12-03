@@ -1,3 +1,5 @@
+use super::blockers::issue_activity;
+use super::pending_cancel::{change, owner_cli, quiet};
 use super::usage_export::export;
 use super::*;
 use reqwest::blocking::Response;
@@ -7,6 +9,7 @@ const DEFINITION: &str = r#"{
     "states":{"build":"work","check":"external_wait","done":"terminal"},
     "actions":[
         {"id":"submit","from":"build","to":"check","actors":["run"]},
+        {"id":"send","from":"build","to":"check","actors":["external:tracer"]},
         {"id":"accept","from":"check","to":"done","actors":["external:tracer"]},
         {"id":"rework","from":"check","to":"build","actors":["external:tracer"],
          "evidence":{"kind":"file","name":"proof"}},
@@ -155,6 +158,106 @@ fn shutdown(mut process: Process) {
     )
     .unwrap();
     assert!(process.wait_for_exit().success());
+}
+
+#[test]
+fn old_resume_replay_keeps_new_entry_parked() {
+    let f = Fixture::new();
+    let (process, url) = server(&f);
+    let issue = create(&url, &["--workflow-revision", "13"]);
+    let proof = publish(&url, &issue);
+    let (stream, offer) = assignment(&url);
+    let old_run = offer["run_id"].as_str().unwrap();
+    let old_entry = show(&url, &issue)["state_entry_version"].clone();
+    owner_cli(&url, &issue, old_run, "cancel", version(&url, &issue));
+    let anchor = issue_activity(&url, &issue, 0).pop().unwrap();
+    assert_eq!(anchor["kind"], "run_cancelled_before_start");
+    assert_eq!(anchor["run_id"], old_run);
+    let old_usage = export(&url, "0", "9999999999", None)["items"][0].clone();
+    assert_eq!(old_usage["run_id"], old_run);
+    assert_eq!(old_usage["settled_at"], anchor["timestamp"]);
+    let old_resume_base = version(&url, &issue);
+    drop(stream);
+    shutdown(process);
+
+    // Record the old resume with the runner offline so it cannot claim again
+    // until Work is entered through the configured rework action.
+    let (process, url) = server(&f);
+    owner_cli(&url, &issue, old_run, "resume", old_resume_base);
+    let resumed = show(&url, &issue);
+    assert_eq!(resumed["version"], old_resume_base + 1);
+    assert_eq!(resumed["state_entry_version"], old_entry);
+    let resume_events = issue_activity(&url, &issue, anchor["sequence"].as_i64().unwrap());
+    assert_eq!(resume_events.len(), 1);
+    assert_eq!(resume_events[0]["kind"], "issue_resumed");
+    assert_eq!(resume_events[0]["run_id"], old_run);
+    assert_eq!(resume_events[0]["issue_version"], resumed["version"]);
+    issue_action(
+        &url,
+        &issue,
+        "send",
+        json!({"base_version":version(&url, &issue)}),
+    )
+    .error_for_status()
+    .unwrap();
+    let queue_url = format!("{url}/v1/activity?snapshot=true&state=check");
+    let in_check = frame(&mut activity::stream(&queue_url));
+    assert_eq!(in_check["issues"][0]["issue_id"], issue);
+    let work = take(&url, &issue, "rework", version(&url, &issue), &proof);
+    assert_ne!(work["state_entry_version"], old_entry);
+    let (_stream, offer) = assignment(&url);
+    let new_run = offer["run_id"].as_str().unwrap();
+    assert_ne!(new_run, old_run);
+    owner_cli(&url, &issue, new_run, "cancel", version(&url, &issue));
+    let parked = show(&url, &issue);
+    assert_eq!(parked["status"], "parked");
+    assert_eq!(parked["run"]["id"], new_run);
+    assert_eq!(parked["state_entry_version"], work["state_entry_version"]);
+    let usage = export(&url, "0", "9999999999", None);
+    let items = usage["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.contains(&old_usage));
+    let snapshot = frame(&mut activity::stream(&queue_url));
+    assert_eq!(snapshot["issues"], json!([]));
+
+    assert_eq!(
+        change(&url, &issue, old_run, "resume", USER, old_resume_base).status(),
+        204
+    );
+    quiet(&url);
+    assert_eq!(show(&url, &issue), parked);
+    assert_eq!(export(&url, "0", "9999999999", None), usage);
+
+    let cursor = in_check["high_water"].as_i64().unwrap();
+    let mut replay = activity::stream(&format!("{queue_url}&after={cursor}"));
+    assert_eq!(frame(&mut replay), snapshot);
+    assert_eq!(
+        frame(&mut replay),
+        json!({"type":"replay","event":{
+            "sequence":cursor+1, "issue_id":issue, "membership":"exited"
+        }})
+    );
+    assert_eq!(
+        frame(&mut replay),
+        json!({"type":"checkpoint","phase":"replay","through":snapshot["high_water"]})
+    );
+    drop(replay);
+    shutdown(process);
+    let db = Connection::open(&f.db).unwrap();
+    let stored: (i64, i64) = db
+        .query_row(
+            "SELECT settlement_timestamp,settlement_sequence FROM runs WHERE id=?",
+            [old_run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (
+            anchor["timestamp"].as_i64().unwrap(),
+            anchor["sequence"].as_i64().unwrap()
+        )
+    );
 }
 
 #[test]

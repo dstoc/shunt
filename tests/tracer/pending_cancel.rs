@@ -2,7 +2,7 @@ use super::blockers::{complete, issue_activity, new_issue};
 use super::quarantine::{post, stop};
 use super::*;
 
-fn change(
+pub(super) fn change(
     url: &str,
     issue: &str,
     run: &str,
