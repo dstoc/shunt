@@ -1,0 +1,50 @@
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        id: release
+
+      - uses: actions/checkout@v4
+        if: steps.release.outputs.release_created == 'true'
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag_name }}
+          persist-credentials: false
+
+      - name: Build release archive
+        if: steps.release.outputs.release_created == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          rustup toolchain install
+          cargo build --release --locked --target "$TARGET" --bin shunt
+          tar czf "shunt-$TAG-$TARGET.tar.gz" -C "target/$TARGET/release" shunt
+
+      - name: Upload and publish draft
+        if: steps.release.outputs.release_created == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" "shunt-$TAG-$TARGET.tar.gz"
+          gh release edit "$TAG" --tag "$TAG" --draft=false
