@@ -12,9 +12,9 @@ use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
 
-struct Server(Child);
+struct Process(Child);
 
-impl Server {
+impl Process {
     fn stop(mut self) -> Result<()> {
         use rustix::process::{Pid, Signal, kill_process};
         kill_process(Pid::from_child(&self.0), Signal::TERM)?;
@@ -34,7 +34,7 @@ impl Server {
     }
 }
 
-impl Drop for Server {
+impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -57,8 +57,8 @@ fn maintenance(action: &str, paths: &[&Path]) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn start_server(database: &Path, repository: &Path) -> Result<(Server, String)> {
-    let mut server = Server(
+fn start_server(database: &Path, repository: &Path) -> Result<(Process, String)> {
+    let mut server = Process(
         cli()
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])
             .arg(database)
@@ -103,6 +103,75 @@ fn incompatible_database_is_left_untouched() -> Result<()> {
     assert!(maintenance("create", &[&database, &bundle]).is_err());
     assert!(!bundle.exists());
     assert_eq!(std::fs::read(&database)?, before);
+    Ok(())
+}
+
+#[test]
+fn restart_recovers_an_interrupted_sqlite_transaction() -> Result<()> {
+    const WRITER_DATABASE: &str = "SHUNT_TEST_HOT_JOURNAL_DATABASE";
+    if let Some(database) = std::env::var_os(WRITER_DATABASE) {
+        let database = Path::new(&database);
+        let db = Connection::open(database)?;
+        // A small cache spills changed pages and syncs the rollback journal
+        // before the transaction commits.
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             PRAGMA synchronous=FULL;
+             PRAGMA cache_size=8;
+             PRAGMA cache_spill=ON;
+             BEGIN EXCLUSIVE;
+             UPDATE issues SET task=replace(task,'committed','tentative');",
+        )?;
+        std::fs::write(database.with_extension("spilled"), [])?;
+        std::io::stdin().read_line(&mut String::new())?;
+        return Ok(());
+    }
+
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("shunt.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+    Connection::open(&database)?.execute_batch(
+        "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<96)
+         INSERT INTO issues(id,task)
+         SELECT printf('fixture-%d',n),'committed '||hex(zeroblob(1500)) FROM ids;",
+    )?;
+    let committed = std::fs::read(&database)?;
+    let mut writer = Process(
+        Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "restart_recovers_an_interrupted_sqlite_transaction",
+            ])
+            .env_clear()
+            .env(WRITER_DATABASE, &database)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !database.with_extension("spilled").exists() {
+        ensure!(writer.0.try_wait()?.is_none(), "fixture writer exited");
+        ensure!(Instant::now() < deadline, "fixture writer did not spill");
+        thread::sleep(Duration::from_millis(10));
+    }
+    writer.0.kill()?;
+    assert!(!writer.0.wait()?.success());
+    let journal = database.with_extension("sqlite-journal");
+    let bytes = std::fs::read(&journal)?;
+    assert!(bytes.len() > 512 && bytes[..8] != [0; 8]);
+    assert!(std::fs::read(&database)? != committed);
+
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+    assert!(!journal.exists());
+    let db = Connection::open(&database)?;
+    let rows: (i64, i64) = db.query_row(
+        "SELECT count(*),sum(task='committed '||hex(zeroblob(1500))) FROM issues",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(rows, (96, 96));
     Ok(())
 }
 

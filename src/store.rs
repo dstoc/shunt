@@ -140,9 +140,7 @@ impl Store {
         let mut db = if fresh {
             Connection::open(path)?
         } else {
-            // Check existing files before opening a connection that can write.
-            let readonly = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            require_current_schema(&readonly)?;
+            // SQLite may need to roll back a hot journal before reading the schema.
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
         };
         db.execute_batch(
