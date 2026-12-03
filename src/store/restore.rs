@@ -1,4 +1,5 @@
 use super::*;
+use crate::restore::ActivationConflict;
 
 pub(crate) fn identity(db: &Connection) -> rusqlite::Result<Option<String>> {
     db.query_row(
@@ -38,12 +39,14 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         if identity(&tx)? != Some(id.to_string()) {
-            return Err(Error::Conflict("stale restore identity"));
+            return Err(Error::Conflict(
+                ActivationConflict::StaleIdentity.response_text(),
+            ));
         }
         let unresolved: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE (finish IS NULL AND recovery IS NULL) OR stop_pending=1)", [], |r| r.get(0))?;
         if unresolved {
             return Err(Error::Conflict(
-                "restore has unresolved reservations or stop holds",
+                ActivationConflict::UnresolvedWork.response_text(),
             ));
         }
         tx.execute(

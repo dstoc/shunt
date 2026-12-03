@@ -197,9 +197,37 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         )
         .status()
     };
+    let activate_cli = |key: &str, identity: &str, server_flag: bool| {
+        let mut cli = command();
+        if server_flag {
+            cli.args(["--server", &url]);
+        } else {
+            cli.env("SHUNT_SERVER", &url);
+        }
+        let output = cli
+            .env("SHUNT_USER_KEY", key)
+            .args(["restore", "activate", identity, "--original-fenced"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        for value in [key, issue.as_str(), run, owner.as_str(), identity] {
+            assert!(!error.contains(value));
+        }
+        error
+    };
     stop(&url, run, &other);
     assert_eq!(cli(&url, &["show", &issue])["run"]["stop_pending"], true);
     assert_eq!(activate(), 409);
+    let restore_id = hold["restore_id"].as_str().unwrap();
+    let stale = activate_cli(USER, &Uuid::new_v4().to_string(), true);
+    assert!(stale.contains("HTTP 409") && stale.contains("restore status"));
+    let waiting = activate_cli(USER, restore_id, false);
+    assert!(waiting.contains("HTTP 409") && waiting.contains("verified stop"));
+    let denied = activate_cli(RUNNER, restore_id, true);
+    assert_eq!(denied.trim(), "Error: Shunt request rejected (HTTP 403)");
+
     stop(&url, run, &owner);
     assert_eq!(cli(&url, &["show", &issue])["run"]["stop_pending"], false);
     assert_eq!(activate(), 200);

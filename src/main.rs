@@ -8,6 +8,7 @@ mod issue_edit;
 mod issue_list;
 mod pending_attempt;
 mod recovery;
+mod restore;
 mod server;
 mod store;
 mod supervisor;
@@ -216,7 +217,10 @@ enum Issue {
         #[arg(long)]
         run: Uuid,
     },
+    /// Show an issue or read one of its attempts.
     Show {
+        /// Opaque issue UUID. For issue number N, run `shunt issue list --number N` against the same server.
+        #[arg(value_name = "ISSUE_ID", value_parser = parse_issue_id)]
         id: Uuid,
         /// Inspect one attempt, including its ordered log chunks.
         #[arg(long)]
@@ -257,6 +261,12 @@ fn path() -> OsString {
     std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())
 }
 
+fn parse_issue_id(value: &str) -> Result<Uuid, &'static str> {
+    Uuid::parse_str(value).map_err(|_| {
+        "expected an issue UUID. For issue number N, run `shunt issue list --number N` against the same server."
+    })
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -271,11 +281,15 @@ fn main() -> Result<()> {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_USER_KEY")?;
             let path = "/v1/restore";
-            let req = match command {
-                Restore::Status => api.get(path, &key),
-                Restore::Activate { restore_id, original_fenced } => api.post(path, &key, &serde_json::json!({ "restore_id": restore_id, "original_fenced": original_fenced })),
+            let bytes = match command {
+                Restore::Status => client::request(api.get(path, &key))?,
+                Restore::Activate { restore_id, original_fenced } => {
+                    client::request_restore_activation(api.post(
+                        path, &key, &serde_json::json!({ "restore_id": restore_id, "original_fenced": original_fenced }),
+                    ))?
+                }
             };
-            print_json(&client::request(req)?)
+            print_json(&bytes)
         }
         Command::Usage { command } => command.run(&cli.server),
         Command::Runner(config) => client::runner(&cli.server, config),
