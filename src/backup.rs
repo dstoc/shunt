@@ -348,7 +348,7 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         "database fingerprint mismatch"
     );
     let previous;
-    let expected = if matches!(m.schema, 11..=18) {
+    let expected = if matches!(m.schema, 11..=19) {
         previous = crate::store::previous_schema_reference(m.schema)?;
         &previous
     } else {

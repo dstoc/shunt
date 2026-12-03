@@ -227,8 +227,7 @@ fn change_state(
     if destination_kind != "work"
         && let Some(run) = recovery::cancel_before_start(tx, issue)?
     {
-        event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
-        record_settlement(tx, &run, tx.last_insert_rowid())?;
+        pending_cancel::record_cancellation(tx, actor, issue, &run)?;
     }
     workflow(tx, issue, role)
 }

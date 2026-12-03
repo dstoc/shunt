@@ -8,6 +8,7 @@ pub(crate) mod dispatch;
 pub(crate) mod folders;
 mod guidance;
 mod issues;
+mod pending_cancel;
 mod proposals;
 pub(crate) mod restore;
 mod transitions;
@@ -51,6 +52,7 @@ type Result<T> = std::result::Result<T, Error>;
 const RUNNER_ID: &str = "runner";
 pub(crate) const USAGE_SETTLEMENT_SCHEMA: u32 = 18;
 pub(crate) const COMMENT_SCHEMA: u32 = 19;
+pub(crate) const PENDING_CANCELLATION_SCHEMA: u32 = 20;
 
 enum RunAccess {
     Read,
@@ -86,7 +88,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     anyhow::ensure!(
-        version <= COMMENT_SCHEMA,
+        version <= PENDING_CANCELLATION_SCHEMA,
         "unsupported Shunt schema version"
     );
     migrate_through_guidance(tx, version)?;
@@ -132,6 +134,10 @@ pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
         tx.execute_batch(include_str!("issue-comments-schema.sql"))?;
         tx.pragma_update(None, "user_version", COMMENT_SCHEMA)?;
     }
+    if version <= COMMENT_SCHEMA {
+        tx.execute_batch(include_str!("pending-cancellation-schema.sql"))?;
+        tx.pragma_update(None, "user_version", PENDING_CANCELLATION_SCHEMA)?;
+    }
     restore::identity(tx)?;
     Ok(())
 }
@@ -162,6 +168,10 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
     if version >= USAGE_SETTLEMENT_SCHEMA {
         tx.execute_batch(include_str!("usage-settlement-schema.sql"))?;
         tx.pragma_update(None, "user_version", USAGE_SETTLEMENT_SCHEMA)?;
+    }
+    if version == COMMENT_SCHEMA {
+        tx.execute_batch(include_str!("issue-comments-schema.sql"))?;
+        tx.pragma_update(None, "user_version", COMMENT_SCHEMA)?;
     }
     tx.commit()?;
     Ok(db)
@@ -765,6 +775,10 @@ impl Store {
                 "settled" => "idle",
                 phase => phase,
             };
+            if work && pending_cancel::parked(&self.db, &run)? {
+                status = "parked";
+                hold = Some("assignment canceled by owner; resume to allow routing".into());
+            }
             view = self.run_view(&run)?;
         }
         if work && let Some(reason) = self.routing_hold(&issue)? {

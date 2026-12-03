@@ -20,6 +20,8 @@ mod guidance;
 mod health;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
+#[path = "tracer/pending_cancel.rs"]
+mod pending_cancel;
 #[path = "tracer/policy.rs"]
 mod policy;
 #[path = "tracer/proxy.rs"]
