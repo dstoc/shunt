@@ -44,8 +44,8 @@ The registry answers who owns a resource, who can access an instance, and which 
 | --- | --- | --- |
 | Registry | Users, instances, grants, keys, actor permissions, runners, capabilities | One owner per key, runner, and instance. Record whether an instance has ever been shared. Store key identity separately from bearer material. |
 | Private user log | Sequence, timestamp, change kinds, resource references | One sequence per user. Top-level changes are readable only in that user’s authorized context. Sharing an instance does not expose this log to another member. |
-| Instance definitions | Projects, workflow revisions, states, named transitions, context and routing policy revisions | Stable state IDs survive display-name changes. One current routing program per instance. Instance-wide context is the least specific scope. |
-| Instance work | Issues, labels, metadata, per-issue user consent, links, comments, review decisions | Unique issue number within project. Store current workflow state, issue version, and identity of the run that created a proposed issue. Validate link endpoints within the instance. |
+| Instance definitions | Projects, named workflows, states, named transitions, context and routing policy revisions | Each workflow has one current definition. Stable state IDs survive display-name changes. One current routing program per instance. Instance-wide context is the least specific scope. |
+| Instance work | Issues, labels, metadata, per-issue user consent, links, comments, review decisions | Unique issue number within project. Store the workflow identity, current state ID, issue version, and identity of the run that created a proposed issue. Validate link endpoints within the instance. |
 | Execution | Runs, live claim, assignment, launch inputs, blocker handoff, sequenced logs, result and usage | One run is one attempt. At most one live execution claim per issue. Preserve the chosen runner, model, and effort for that attempt. |
 | Evidence | Context versions, journals, artifact versions and manifests | Immutable evidence references and ordered versions. |
 | Instance activity | Sequence, timestamp, actor key ID, resource IDs, change kinds, issue state and run attribution | Persist the mutation and its event together. A single mutation can identify several affected issues. |
@@ -75,7 +75,11 @@ When adding project-aware storage or operations, resolve the project at the boun
 
 The current single-project adapter uses `issues.number INTEGER PRIMARY KEY` and a two-number issue-list seek cursor. Keep allocation, lookup by number, and cursor handling confined to that adapter. New comments, exports, and links use the stable opaque `issues.id` for identity, as runs, relationships, and activity already do. They can also display the project-local issue number. When adding multiple projects, backfill the default project without changing issue IDs or their history. Allocate numbers and scope cursors per project, so a second project can have its own issue 1.
 
-A project can have several workflows. Authorized callers can create and inspect workflows, publish and read immutable declarative definitions, and update a workflow by publishing a new revision. Keep the local startup path for installing a definition with `shunt serve --workflow-definition PATH`. States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
+A project can have several named workflows. Issues refer to the workflow identity and current state ID. Authorized callers can create and inspect a workflow and update its current definition in place. An edit supplies the observed definition revision. Reject a stale edit or an edit that removes a state occupied by an issue. Keep the local startup path for installing a definition with `shunt serve --workflow-definition PATH`. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
+
+States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. Preserve the recorded interpretation of past transitions and run results when the current definition changes.
+
+Every configured action uses the issue version and current definition revision observed by the caller. Check both in the transaction that checks the current state entry, actor authority, and action requirements. If either observation is stale, the caller must inspect the current issue and definition before deciding again.
 
 ### Workflow state and effective status
 
@@ -95,7 +99,7 @@ A runner can explicitly hand its issue off to effective blockers before finishin
 
 A wait state can target any eligible actor, any human, a named user, or a named external actor. A person using the CLI, a ChatGPT Dot, and a CI watcher can all participate without registering as runners. An actor subscribes to its authorized issue query, reads current state, and takes a valid transition with its own key. For a Check state, the watcher reads the linked pull request, checks CI, and submits the transition against the issue version it inspected. A changed PR reference forces a new decision.
 
-Represent acceptance milestones as ordinary issues with criteria, prerequisites, evidence, and an ordinary workflow state assigned to an external actor. Accept and Reopen are named transitions. Check the applicable permissions, current version, workflow guards, and required evidence at commit time. Preserve the evidence versions and actor behind acceptance so later edits cannot rewrite the record. Ordinary milestone acceptance and approval of a runner-created issue serve different purposes.
+Represent acceptance milestones as ordinary issues with criteria, prerequisites, evidence, and an ordinary workflow state assigned to an external actor. Accept and Reopen are named transitions. Preserve the evidence versions and actor behind acceptance so later edits cannot rewrite the record. Ordinary milestone acceptance and approval of a runner-created issue serve different purposes.
 
 ## Routing and dispatch
 
@@ -192,7 +196,7 @@ Clients can start at a sequence or timestamp, request a snapshot, or follow even
 
 Support scoped prompt items, skills, repositories, and environment entries. Within an instance, match every supplied dimension of a context entry against the project, workflow state, label, or issue. Apply matching entries in deterministic order, from broader scopes to more specific scopes. The implementation chooses the precedence among partially overlapping scopes. Matching prompt items concatenate even if their names coincide. For a named skill, repository, or environment variable, the more specific matching entry replaces the whole value. Validate repository destinations and skill paths before execution.
 
-At assignment, capture the resolved launch inputs, workflow revision, state entry, and policy decision. Fetch those inputs through the run API, so edits made while an executor is starting cannot silently change its instructions. Keep launch instructions bounded and make older discussion, complete skills, and evidence retrievable with the run key. Tell the executor what was omitted. If required instructions alone exceed the supported bound, expose the problem and hold launch. Keep secret values out of ordinary context reads, activity, and diagnostics.
+At assignment, capture the resolved launch inputs, workflow identity, current definition revision, state entry, and policy decision. Fetch those frozen inputs through the run API. A workflow edit cannot rewrite a run's launch record, settlement, or stop evidence. Keep launch instructions bounded and make older discussion, complete skills, and evidence retrievable with the run key. Tell the executor what was omitted. If required instructions alone exceed the supported bound, expose the problem and hold launch. Keep secret values out of ordinary context reads, activity, and diagnostics.
 
 Project/state journals carry working knowledge across runs. Append atomically even on first creation, retain versions, and guard rewrites with the observed version. An admitted run can launch work and make fresh work mutations only while its assigned state entry remains current. After exit it can report final logs and settle. The runner must still prove that execution stopped before its slot becomes available. Journal contributions stay anchored to their launch context. Team-wide journal maintenance uses an appropriately authorized key. A subsequent visit to the same state can read the accumulated guidance from a fresh workspace.
 
@@ -215,7 +219,7 @@ The CLI should be sufficient to operate a self-hosted deployment. Use machine-re
 | CLI area | Operations an operator or integration needs |
 | --- | --- |
 | Instances and identities | Select instance, grant access, create and revoke named keys, configure actor capabilities, register runners, inspect own activity. |
-| Projects and workflows | Create, inspect, update, and archive projects, publish and read workflow definitions and revisions, create, inspect, and update context records, and inspect an issue’s valid next transitions. |
+| Projects and workflows | Create, inspect, update, and archive projects. Create and inspect named workflows and update their definitions at an observed revision. Manage context records and inspect an issue’s valid next transitions. |
 | Issues | Create, search and filter, edit at an observed version, comment, link, opt runners in/out, inspect blockers, approve/reject quarantine, and transition. |
 | Evidence | Append or inspect journals, upload/download artifact versions and folders, reaffirm evidence, inspect launch guidance and secret metadata according to authority. |
 | Dispatch and runs | Inspect why an issue is held, distinguish unavailable capacity from a routing error, replace instance policy, inspect active claims, cancel, resume eligible work, inspect results and usage. |
@@ -234,7 +238,7 @@ This register defines the product boundary. Keep it current when adopting a Tine
 | Run authority | Project-scoped and workspace-wide administrative runs | All run keys are issue-scoped. External actors can perform authorized project work. |
 | Legacy execution and routing | Tines assignment polling contract, runner types fixed to a harness, ordered runner targets, fixed-precedence routing rules | Stream a four-field assignment, evaluate an instance policy, dispatch an equally acceptable model/effort pair. Ranked options are outside the initial contract. |
 | User and organization product | Organizations, invitation workflows, general member roles, interactive browser accounts/sessions, OAuth/SSO, collaborative issue transfer | Direct-user and named integration keys, instance access grants, issue-level runner consent, and limited key capabilities. |
-| Publication and distribution | Workflow marketplace, marketplace publication and moderation, hosted libraries, hosted package installation | Publish and read workflow definitions and manage context records through Shunt’s API. |
+| Publication and distribution | Workflow marketplace, marketplace publication and moderation, hosted libraries, hosted package installation | Manage named workflows and context records through Shunt’s API. |
 | Automation frameworks | General trigger/action engine, context-inheritance graphs, generic bulk orchestration, separate epic/subtask hierarchy | Declarative workflows, direct context matching, issue relations, instance routing policy, and external actors. |
 | Interfaces and integrations | Bundled web UI, server-side GitHub integration, mandatory compatibility with the existing CLI, MCP adapter, runner wire API, or harness-specific prompt format | Native Shunt CLI/API. Bespoke clients and CI watchers can live outside the server. |
 | Hosting and infrastructure | Public HTML artifact hosting, Cloudflare-specific infrastructure, distributed control plane | Self-hosted Rust server, local databases, downloadable evidence. |
@@ -258,7 +262,7 @@ Start with one instance, project, workflow state, runner, executor, and fixed po
 
 ### First-release acceptance
 
-Rehearse the complete path in the configured project from an installed Shunt binary. The owner creates an ordinary issue and follows its pinned workflow through assignment, execution, an external wait, and acceptance.
+Rehearse the complete path in the configured project from an installed Shunt binary. The owner creates an ordinary issue in a named workflow and follows it through assignment, execution, an external wait, and acceptance.
 
 | Gate | Observable acceptance |
 | --- | --- |
@@ -280,7 +284,7 @@ The following gates retain the broader roadmap, including operation with multipl
 | Programmable routing | Replace the policy while issues are ready, waiting, and assigned. Only affected ready issues reroute. Verify invalid output, temporarily unavailable models, equally acceptable alternatives, and concurrent reservations against the runner’s total limit. |
 | Integration and recovery | A CI actor subscribes, disconnects, resynchronizes, and advances only the current PR version. Kill and restart a runner before and after acknowledgement. Verify server settlement, run-key revocation, and local cancellation. |
 | Self-development | Execute, verify, and accept a small change to Shunt through Shunt. Deployment of the new server build stays under operator control. |
-| Multi-project workflow rehearsals | Create multiple projects, manage their context records, and publish workflow definitions through the ordinary APIs. Verify project-local numbering, scoped queries, and authorized cross-project relations. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-dependent routing. Rework starts a fresh execution. |
+| Multi-project workflow rehearsals | Create multiple projects and manage their named workflows and context records through the ordinary APIs. Verify project-local numbering, scoped queries, and authorized cross-project relations. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-dependent routing. Rework starts a fresh execution. |
 | Multi-project and instance restore | Restore a validated backup with dispatch held. Preserve separate project and instance histories and their access boundaries. Reconcile claims and stop holds, confirm the original deployment is fenced, and resume both project workflows. |
 
 ### Verification
