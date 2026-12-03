@@ -177,7 +177,7 @@ fn frozen_guidance_and_journal_survive_transition_retries_and_offline_restore() 
     ok(post(
         &format!("{url}/v1/issues/{issue}/workflow/complete"),
         EXTERNAL,
-        &json!({"base_version":before["version"]}),
+        &json!({"workflow_revision":before["workflow_revision"],"base_version":before["version"]}),
     ));
     let late_append = request("after state exit");
     assert_eq!(
@@ -500,7 +500,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
     ok(post(
         &format!("{url}/v1/issues/{issue}/workflow/activate"),
         EXTERNAL,
-        &json!({"base_version":waiting["version"]}),
+        &json!({"workflow_revision":waiting["workflow_revision"],"base_version":waiting["version"]}),
     ));
     let (_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
@@ -648,7 +648,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
     ok(post(
         &format!("{new_route}/workflow/complete"),
         new_key,
-        &json!({"execution_id":owner,"report":{"base_version":v}}),
+        &json!({"execution_id":owner,"report":{"workflow_revision":13,"base_version":v}}),
     ));
     assert_eq!(
         post(

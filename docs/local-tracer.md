@@ -149,14 +149,15 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 ## Complete an issue
 
-Start the server again with the same database and external key. The actor can inspect an issue's workflow and take `complete` from `implement` to `done`. Use the version from the inspection that informed the decision.
+Start the server again with the same database and external key. The actor can inspect an issue's workflow and take `complete` from `implement` to `done`. Use the issue version and workflow revision from the same inspection.
 
 ```bash
 : > "$work/address"
 start_server 127.0.0.1:0
 workflow() { SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
-version=$(workflow inspect "$id" | jq -er .version)
-workflow take "$id" complete --base-version "$version" |
+observed=$(workflow inspect "$id")
+workflow take "$id" complete --base-version "$(jq -er .version <<< "$observed")" \
+    --workflow-revision "$(jq -er .workflow_revision <<< "$observed")" |
     jq -e '.workflow_state == "done" and .state_entry_version == .version and .available_actions == []'
 issue show "$id" | jq -e '.status == "idle" and .run.result.outcome == "stalled"'
 kill "$server_pid"
@@ -166,7 +167,7 @@ server_pid=
 
 The completed issue keeps its earlier attempt and receipt. A repeated write with the old version returns HTTP 409. Read the workflow again and decide whether the action still applies. The state entry version identifies the visit to the state. Issue updates such as starting a run can advance the issue version during the same visit.
 
-An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /v1/runs/{id}/workflow/complete` with its run key and a JSON body such as `{"execution_id":"<admitted UUID>","report":{"base_version":3}}`. Use the issue version from the current workflow read. The launch snapshot keeps the workflow revision and state entry from assignment. The external CLI uses the corresponding `/v1/issues/{id}/workflow` routes. These routes expose the issue ID, current workflow revision, state, entry version, issue version and available actions. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
+An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /v1/runs/{id}/workflow/complete` with its run key and a JSON body such as `{"execution_id":"<admitted UUID>","report":{"base_version":3,"workflow_revision":2}}`. The external CLI uses the corresponding `/v1/issues/{id}/workflow` routes, with `base_version` and `workflow_revision` at the top level. Both routes require the issue version and current workflow revision from the inspection that informed the decision. The launch snapshot keeps the workflow revision and state entry from assignment. These routes expose the issue ID, current workflow revision, state, entry version, issue version and available actions. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
 
 If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its admitted execution committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
 
@@ -316,22 +317,27 @@ the built-in revision 2. Retrying a create requires the original revision.
 ```sh
 id=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue create \
   --task "Assess the fixture" --workflow-revision 13 | jq -er .issue_id)
-version=$(workflow inspect "$id" | jq -er .version)
-workflow take "$id" activate --base-version "$version"
+observed=$(workflow inspect "$id")
+version=$(printf '%s\n' "$observed" | jq -er .version)
+revision=$(printf '%s\n' "$observed" | jq -er .workflow_revision)
+workflow take "$id" activate --base-version "$version" --workflow-revision "$revision"
 ```
 
 The issue begins in `intake` with effective status `external_wait` when it has
-no other hold. The external actor can activate that entry. A stale write
-returns HTTP 409. Activation makes the issue eligible for normal routing
-subject to its other holds and available runner capacity. It records no runner
-consent and earns no run progress. In `build`, an admitted run can take
-`complete`. That transition enters `shipped` and completes the canonical
+no other hold. The external actor can activate that entry. A stale issue
+version or workflow revision returns HTTP 409. Inspect again before deciding
+whether to take an action. After a lost response, inspect the issue to see
+whether activation committed. An exact retry of a committed activation returns
+HTTP 409 without activating again. Activation makes the issue eligible
+for normal routing subject to its other holds and available runner capacity.
+It records no runner consent and earns no run progress. In `build`, an admitted
+run can take `complete`. That transition enters `shipped` and completes the canonical
 prerequisite for dependent issues. A command that simply exits can still
 settle as stalled in the work state.
 
-An imported workflow revision can require one immutable file or folder on a named action. Add `"evidence":{"kind":"file","name":"assessment"}` to that entry in `actions`. This example adds the requirement to `activate`. The direct owner supplies the version ID to the external actor. Run `workflow take "$id" activate --base-version "$version" --evidence-version "$artifact_version"`. Each request explicitly submits that version for this visit. Uploading a replacement advances the issue version, so inspect again before submitting an earlier version. Owner `issue show` displays the latest evidence pin in `transition_evidence`, including the action, actor, source entry, and exact artifact. Earlier pins remain recorded with their transitions. The external key retains its existing inspection scope.
+An imported workflow revision can require one immutable file or folder on a named action. Add `"evidence":{"kind":"file","name":"assessment"}` to that entry in `actions`. This example adds the requirement to `activate`. The direct owner supplies the version ID to the external actor. Run `workflow take "$id" activate --base-version "$version" --workflow-revision "$revision" --evidence-version "$artifact_version"`. Each request explicitly submits that version for this visit. Uploading a replacement advances the issue version, so inspect again before submitting an earlier version. Owner `issue show` displays the latest evidence pin in `transition_evidence`, including the action, actor, source entry, and exact artifact. Earlier pins remain recorded with their transitions. The external key retains its existing inspection scope.
 
-A configured return to work starts a new state entry. From a terminal state it also reblocks affected dependents, including those that name a duplicate alias. An admitted run can still report its result after the issue moves. New work waits for verified stop and existing dispatch holds. Use the current issue version and supply exact evidence again when the named action requires it.
+A configured return to work starts a new state entry. From a terminal state it also reblocks affected dependents, including those that name a duplicate alias. An admitted run can still report its result after the issue moves. New work waits for verified stop and existing dispatch holds. Inspect the issue version and workflow revision again, and supply exact evidence when the named action requires it.
 
 An external actor can also observe workflow changes and resume from a saved activity sequence. [Follow one issue's activity](issue-activity.md)
 

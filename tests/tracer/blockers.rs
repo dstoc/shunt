@@ -63,6 +63,8 @@ pub(super) fn complete(url: &str, issue: &str) {
             "complete",
             "--base-version",
             &version,
+            "--workflow-revision",
+            "2",
         ])
         .output()
         .unwrap();
@@ -428,7 +430,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     http()
         .post(format!("{path}/workflow/complete"))
         .bearer_auth(key)
-        .json(&json!({"execution_id":execution,"report":{"base_version":v["version"]}}))
+        .json(&json!({"execution_id":execution,"report":{"workflow_revision":v["workflow_revision"],"base_version":v["version"]}}))
         .send()
         .unwrap()
         .error_for_status()
@@ -568,7 +570,7 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
     let failed_completion = http()
         .post(format!("{url}/v1/issues/{b}/workflow/complete"))
         .bearer_auth(EXTERNAL)
-        .json(&json!({"base_version":old["version"]}))
+        .json(&json!({"workflow_revision":old["workflow_revision"],"base_version":old["version"]}))
         .send()
         .unwrap();
     assert_eq!(failed_completion.status(), 500);

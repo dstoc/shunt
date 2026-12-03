@@ -41,16 +41,18 @@ id=$("$bin" --server "$url" issue create --task "Verify installed workflow" \
 Use the real [assignment stream](local-tracer.md#declare-the-runners-slot) and feed its four-field assignment to the installed `"$bin" --server "$url" execute -- /bin/sh -ec COMMAND` with the deterministic checkout check from [verification](verification.md#first-end-to-end-milestone). The executor emits its `execution_id` on private stdout before sending the start request. Confirm admission by waiting for the fixture command's ready marker after its checkout check, or by successfully reading the admitted run with `run inspect`. Keep the fixture command waiting at a bounded gate while the trusted executor-side client takes `submit`. Use the assigned `run_id`, run key, and confirmed execution ID. Keep the run key in the executor-side client environment and out of the fixture command and transcripts.
 
 ```bash
-run_version=$("$bin" --server "$url" run inspect "$run_id" |
-  jq -er 'select(.available_actions | index("submit")) | .version')
+run_view=$("$bin" --server "$url" run inspect "$run_id" |
+  jq -er 'select(.available_actions | index("submit"))')
 "$bin" --server "$url" run take "$run_id" submit \
-  --execution-id "$execution_id" --base-version "$run_version"
+  --execution-id "$execution_id" --base-version "$(jq -er .version <<< "$run_view")" \
+  --workflow-revision "$(jq -er .workflow_revision <<< "$run_view")"
 issue_version=$("$bin" --server "$url" issue show "$id" | jq -er .version)
 proof=$("$bin" --server "$url" artifact upload "$id" verification ./proof.txt \
   --base-version "$issue_version" | jq -er .version_id)
-actor_version=$("$bin" --server "$url" workflow inspect "$id" | jq -er .version)
+actor_view=$("$bin" --server "$url" workflow inspect "$id")
 "$bin" --server "$url" workflow take "$id" accept \
-  --base-version "$actor_version" --evidence-version "$proof"
+  --base-version "$(jq -er .version <<< "$actor_view")" \
+  --workflow-revision "$(jq -er .workflow_revision <<< "$actor_view")" --evidence-version "$proof"
 "$bin" --server "$url" artifact download "$id" "$proof" ./pinned-proof.txt
 cmp ./proof.txt ./pinned-proof.txt
 ```

@@ -358,6 +358,8 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
             "activate",
             "--base-version",
             "1",
+            "--workflow-revision",
+            "13",
         ])
         .output()
         .unwrap();

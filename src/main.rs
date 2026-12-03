@@ -112,6 +112,9 @@ enum Workflow {
         evidence_version: Option<Uuid>,
         #[arg(long)]
         base_version: i64,
+        /// Workflow definition revision from the same inspection as --base-version.
+        #[arg(long)]
+        workflow_revision: u32,
     },
 }
 
@@ -127,6 +130,9 @@ enum RunCommand {
         execution_id: Uuid,
         #[arg(long)]
         base_version: i64,
+        /// Workflow definition revision from the same inspection as --base-version.
+        #[arg(long)]
+        workflow_revision: u32,
         #[arg(long)]
         evidence_version: Option<Uuid>,
     },
@@ -313,6 +319,7 @@ fn main() -> Result<()> {
                     id,
                     action,
                     base_version,
+                    workflow_revision,
                     evidence_version,
                 } => {
                     anyhow::ensure!(
@@ -324,6 +331,7 @@ fn main() -> Result<()> {
                         &key,
                         &TakeAction {
                             base_version,
+                            workflow_revision,
                             evidence_version,
                         },
                     ))
@@ -342,6 +350,7 @@ fn main() -> Result<()> {
                     action,
                     execution_id,
                     base_version,
+                    workflow_revision,
                     evidence_version,
                 } => {
                     anyhow::ensure!(
@@ -355,6 +364,7 @@ fn main() -> Result<()> {
                             execution_id,
                             report: TakeAction {
                                 base_version,
+                                workflow_revision,
                                 evidence_version,
                             },
                         },

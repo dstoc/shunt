@@ -83,7 +83,7 @@ fn scoped_subscriber_resumes_after_restart_and_completes_the_version_it_inspects
     write(
         &format!("{url}/v1/issues/{b}/workflow/complete"),
         EXTERNAL,
-        json!({"base_version":1}),
+        json!({"workflow_revision":2,"base_version":1}),
     )
     .error_for_status()
     .unwrap();
@@ -93,7 +93,7 @@ fn scoped_subscriber_resumes_after_restart_and_completes_the_version_it_inspects
     let stale = write(
         &format!("{url}/v1/issues/{a}/workflow/complete"),
         EXTERNAL,
-        json!({"base_version":assigned["issue_version"]}),
+        json!({"workflow_revision":2,"base_version":assigned["issue_version"]}),
     );
     assert_eq!(stale.status(), 409);
     drop(server);
@@ -121,7 +121,7 @@ fn scoped_subscriber_resumes_after_restart_and_completes_the_version_it_inspects
     let result: Value = write(
         &format!("{workflow}/complete"),
         EXTERNAL,
-        json!({"base_version":view["version"]}),
+        json!({"workflow_revision":view["workflow_revision"],"base_version":view["version"]}),
     )
     .error_for_status()
     .unwrap()
@@ -231,7 +231,7 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     write(
         &format!("{url}/v1/issues/{a}/workflow/complete"),
         EXTERNAL,
-        json!({"base_version":1}),
+        json!({"workflow_revision":2,"base_version":1}),
     )
     .error_for_status()
     .unwrap();
@@ -336,6 +336,8 @@ fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
                 "complete",
                 "--base-version",
                 "1",
+                "--workflow-revision",
+                "2",
             ])
             .output()
             .unwrap();
@@ -518,7 +520,7 @@ fn actor_queue_replay_uses_the_definition_recorded_for_each_issue_event() {
     write(
         &format!("{url}/v1/issues/{hidden}/workflow/accept"),
         EXTERNAL,
-        json!({"base_version":snapshot["issues"][0]["version"]}),
+        json!({"workflow_revision":snapshot["issues"][0]["workflow_revision"],"base_version":snapshot["issues"][0]["version"]}),
     )
     .error_for_status()
     .unwrap();
@@ -661,7 +663,7 @@ fn actor_queue_projects_current_targets_and_resumes_without_exit_payloads() {
         write(
             &format!("{url}/v1/issues/{first}/workflow/{action}"),
             EXTERNAL,
-            json!({"base_version":base}),
+            json!({"workflow_revision":13,"base_version":base}),
         )
         .error_for_status()
         .unwrap();
@@ -730,18 +732,18 @@ fn actor_queue_projects_current_targets_and_resumes_without_exit_payloads() {
 
     // Exact-ID authority to leave ordinary work is unaffected. Entering a
     // targeted wait from such work produces an entry, rather than an update.
-    let take = |id: &str, action: &str, base| {
+    let take = |id: &str, action: &str, base, revision| {
         write(
             &format!("{url}/v1/issues/{id}/workflow/{action}"),
             EXTERNAL,
-            json!({"base_version":base}),
+            json!({"workflow_revision":revision,"base_version":base}),
         )
         .error_for_status()
         .unwrap();
     };
-    take(&starter, "complete", 1);
+    take(&starter, "complete", 1, 2);
     assert_eq!(queue_frame(&frames), checkpoint("tail", 12));
-    take(&hidden, "send", 2);
+    take(&hidden, "send", 2, 14);
     let entered = queue_frame(&frames);
     assert_eq!(entered["event"]["issue_id"], hidden);
     assert_eq!(entered["event"]["membership"], "entered");
@@ -788,7 +790,7 @@ fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
     write(
         &format!("{url}/v1/issues/{exited}/workflow/activate"),
         EXTERNAL,
-        json!({"base_version":1}),
+        json!({"workflow_revision":13,"base_version":1}),
     )
     .error_for_status()
     .unwrap();

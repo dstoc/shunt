@@ -188,6 +188,7 @@ mod tests {
             TakeAction {
                 evidence_version: None,
                 base_version: snapshot.version,
+                workflow_revision: snapshot.workflow_revision,
             },
         )?;
         let page = store.activity_page(&sub, sub.high_water, None, None, None)?;

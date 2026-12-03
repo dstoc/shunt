@@ -194,6 +194,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
             "complete",
             TakeAction {
                 evidence_version: None,
+                workflow_revision: WORKFLOW_REVISION,
                 base_version: version
             }
         ),
@@ -506,6 +507,7 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
         "complete",
         TakeAction {
             evidence_version: None,
+            workflow_revision: WORKFLOW_REVISION,
             base_version: 1,
         },
     )
@@ -594,6 +596,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
             "complete",
             TakeAction {
                 evidence_version: None,
+                workflow_revision: WORKFLOW_REVISION,
                 base_version: 1,
             },
         )
@@ -1070,6 +1073,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
             "activate",
             TakeAction {
                 evidence_version: None,
+                workflow_revision: 12,
                 base_version: 1
             }
         ),
@@ -1220,6 +1224,65 @@ fn advance_starter_head(store: &mut Store) {
     )
     .unwrap();
     tx.commit().unwrap();
+}
+
+#[test]
+fn workflow_action_rejects_a_stale_definition_at_the_current_issue_version() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let issue = issue(&mut s);
+    let a = claim(&mut s);
+    let execution = start(&mut s, &a);
+    let observed = s.external_workflow(issue, "ext_test").unwrap();
+    let launch = s.launch(a.run_id, &a.run_key).unwrap();
+    advance_starter_head(&mut s);
+    let current = s.run_workflow(a.run_id, &a.run_key).unwrap();
+    assert_eq!(current.version, observed.version);
+    assert_eq!(current.available_actions, observed.available_actions);
+    assert_ne!(current.workflow_revision, observed.workflow_revision);
+    let before = s.show(USER, issue).unwrap();
+    let changes = events(&s, "issue_transitioned");
+    let action = |revision| TakeAction {
+        base_version: observed.version,
+        workflow_revision: revision,
+        evidence_version: None,
+    };
+    for result in [
+        s.external_action(
+            issue,
+            "ext_test",
+            "complete",
+            action(observed.workflow_revision),
+        ),
+        s.run_action(
+            a.run_id,
+            &a.run_key,
+            execution,
+            "complete",
+            action(observed.workflow_revision),
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(Error::Conflict(message)) if message.starts_with("stale workflow_revision"))
+        );
+    }
+    assert_eq!(s.show(USER, issue).unwrap(), before);
+    assert_eq!(events(&s, "issue_transitioned"), changes);
+    let done = s
+        .run_action(
+            a.run_id,
+            &a.run_key,
+            execution,
+            "complete",
+            action(current.workflow_revision),
+        )
+        .unwrap();
+    assert_eq!(done.version, current.version + 1);
+    assert_eq!(events(&s, "issue_transitioned"), changes + 1);
+    assert_eq!(
+        s.show(USER, issue).unwrap()["run"]["launch"],
+        serde_json::to_value(launch).unwrap()
+    );
 }
 
 #[test]

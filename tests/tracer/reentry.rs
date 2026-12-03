@@ -71,6 +71,8 @@ fn take(url: &str, issue: &str, action: &str, base: i64, proof: &str) -> Value {
             action,
             "--base-version",
             &base.to_string(),
+            "--workflow-revision",
+            "13",
             "--evidence-version",
             proof,
         ])
@@ -132,7 +134,7 @@ impl Attempt {
         post(
             &self.path(url, "workflow/submit"),
             &self.key,
-            json!({"execution_id":self.execution,"report":{"base_version":base}}),
+            json!({"execution_id":self.execution,"report":{"workflow_revision":13,"base_version":base}}),
         )
     }
     fn finish(&self, url: &str) -> Value {
@@ -196,7 +198,7 @@ fn old_resume_replay_keeps_new_entry_parked() {
         &url,
         &issue,
         "send",
-        json!({"base_version":version(&url, &issue)}),
+        json!({"workflow_revision":13,"base_version":version(&url, &issue)}),
     )
     .error_for_status()
     .unwrap();
@@ -276,8 +278,8 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let _replacement = publish(&url, &issue);
     let base = version(&url, &issue);
     for request in [
-        json!({"base_version":base}),
-        json!({"base_version":check,"evidence_version":old_proof}),
+        json!({"workflow_revision":13,"base_version":base}),
+        json!({"workflow_revision":13,"base_version":check,"evidence_version":old_proof}),
     ] {
         assert_eq!(issue_action(&url, &issue, "rework", request).status(), 409);
     }
@@ -405,7 +407,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             &url,
             &issue,
             "rework",
-            json!({"base_version":version(&url,&issue)})
+            json!({"workflow_revision":13,"base_version":version(&url,&issue)})
         )
         .status(),
         409
@@ -432,7 +434,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             &url,
             &issue,
             "accept",
-            json!({"base_version":version(&url,&issue)}),
+            json!({"workflow_revision":13,"base_version":version(&url,&issue)}),
         )
         .error_for_status()
         .unwrap();
@@ -466,7 +468,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
                     &url,
                     &issue,
                     "reopen",
-                    json!({"base_version":base,"evidence_version":proof})
+                    json!({"workflow_revision":13,"base_version":base,"evidence_version":proof})
                 )
                 .status(),
                 500

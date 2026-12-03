@@ -120,6 +120,7 @@ pub struct TakeAction {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence_version: Option<Uuid>,
     pub base_version: i64,
+    pub workflow_revision: u32,
 }
 
 #[derive(Serialize)]

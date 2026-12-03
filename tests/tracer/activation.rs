@@ -87,6 +87,8 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
                     "activate",
                     "--base-version",
                     &base.to_string(),
+                    "--workflow-revision",
+                    &snapshot["issue"]["workflow_revision"].to_string(),
                 ],
             )
         };
@@ -174,7 +176,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
             post(
                 &format!("{path}/activate"),
                 key,
-                json!({"base_version":base})
+                json!({"workflow_revision":13,"base_version":base})
             )
             .status(),
             403
@@ -184,7 +186,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         post(
             &format!("{path}/activate"),
             EXTERNAL,
-            json!({"base_version":base-1})
+            json!({"workflow_revision":13,"base_version":base-1})
         )
         .status(),
         409
@@ -193,7 +195,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         post(
             &format!("{path}/activate"),
             EXTERNAL,
-            json!({"base_version":base})
+            json!({"workflow_revision":13,"base_version":base})
         )
         .status(),
         200
@@ -220,7 +222,8 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         .json()
         .unwrap();
     assert_eq!(work["available_actions"], json!(["complete"]));
-    let body = json!({"base_version":work["version"]});
+    let body =
+        json!({"workflow_revision":work["workflow_revision"],"base_version":work["version"]});
     assert_eq!(
         post(&format!("{path}/complete"), EXTERNAL, body.clone()).status(),
         409
@@ -280,9 +283,20 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let parent = imported(&url, "activated parent");
     let wait = imported(&url, "waiting for assessment");
     assert!(
-        workflow(&url, &["take", &parent, "activate", "--base-version", "1"])
-            .status
-            .success()
+        workflow(
+            &url,
+            &[
+                "take",
+                &parent,
+                "activate",
+                "--base-version",
+                "1",
+                "--workflow-revision",
+                "13"
+            ]
+        )
+        .status
+        .success()
     );
     let (_a_stream, a) = assignment(&url);
     let run = a["run_id"].as_str().unwrap();
@@ -431,7 +445,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let terminal: Value = post(
         &format!("{route}/workflow/complete"),
         key,
-        json!({"execution_id":fresh_owner,"report":{"base_version":base}}),
+        json!({"execution_id":fresh_owner,"report":{"workflow_revision":13,"base_version":base}}),
     )
     .error_for_status()
     .unwrap()
@@ -480,9 +494,20 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let (mut server, url) = installed(&f);
     let id = imported(&url, "retained entry");
     assert!(
-        workflow(&url, &["take", &id, "activate", "--base-version", "1"])
-            .status
-            .success()
+        workflow(
+            &url,
+            &[
+                "take",
+                &id,
+                "activate",
+                "--base-version",
+                "1",
+                "--workflow-revision",
+                "13"
+            ]
+        )
+        .status
+        .success()
     );
     let (_assignment_stream, assignment) = assignment(&url);
     let run = assignment["run_id"].as_str().unwrap();
@@ -503,7 +528,9 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
                 &id,
                 "activate",
                 "--base-version",
-                &view["version"].to_string()
+                &view["version"].to_string(),
+                "--workflow-revision",
+                &view["workflow_revision"].to_string(),
             ]
         )
         .status
@@ -517,7 +544,9 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
                 &id,
                 "complete",
                 "--base-version",
-                &view["version"].to_string()
+                &view["version"].to_string(),
+                "--workflow-revision",
+                &view["workflow_revision"].to_string(),
             ]
         )
         .status
@@ -604,6 +633,8 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
             "activate",
             "--base-version",
             "1",
+            "--workflow-revision",
+            "14",
         ],
     );
     assert!(changed.status.success());
@@ -672,13 +703,20 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
                 .unwrap()
                 .status()
         };
-        assert_eq!(take(&url, EXTERNAL, json!({"base_version":5})), 409);
+        assert_eq!(
+            take(
+                &url,
+                EXTERNAL,
+                json!({"workflow_revision":13,"base_version":5})
+            ),
+            409
+        );
         for v in [&wrong_name, &wrong_kind, &foreign] {
             assert_eq!(
                 take(
                     &url,
                     EXTERNAL,
-                    json!({"base_version":5,"evidence_version":v})
+                    json!({"workflow_revision":13,"base_version":5,"evidence_version":v})
                 ),
                 409
             );
@@ -687,12 +725,16 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             take(
                 &url,
                 EXTERNAL,
-                json!({"base_version":2,"evidence_version":old})
+                json!({"workflow_revision":13,"base_version":2,"evidence_version":old})
             ),
             409
         );
         assert_eq!(
-            take(&url, USER, json!({"base_version":5,"evidence_version":old})),
+            take(
+                &url,
+                USER,
+                json!({"workflow_revision":13,"base_version":5,"evidence_version":old})
+            ),
             403
         );
         assert_eq!(cli(&url, &["show", &issue]), before);
@@ -705,7 +747,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             take(
                 &url,
                 EXTERNAL,
-                json!({"base_version":5,"evidence_version":old})
+                json!({"workflow_revision":13,"base_version":5,"evidence_version":old})
             ),
             500
         );
@@ -734,6 +776,8 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
                     "activate",
                     "--base-version",
                     "5",
+                    "--workflow-revision",
+                    "13",
                     "--evidence-version",
                     selected
                 ]
@@ -829,7 +873,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         post(
             &issue_action("submit"),
             EXTERNAL,
-            json!({"base_version":base})
+            json!({"workflow_revision":13,"base_version":base})
         )
         .status(),
         409
@@ -838,7 +882,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         post(
             &format!("{route}/workflow/complete"),
             key,
-            json!({"execution_id":execution,"report":{"base_version":base}})
+            json!({"execution_id":execution,"report":{"workflow_revision":13,"base_version":base}})
         )
         .status(),
         409
@@ -856,6 +900,8 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
             &execution.to_string(),
             "--base-version",
             &base.to_string(),
+            "--workflow-revision",
+            "13",
         ])
         .output()
         .unwrap();
@@ -878,7 +924,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         post(
             &format!("{route}/workflow/accept"),
             key,
-            json!({"execution_id":execution,"report":{"base_version":exit_entry}})
+            json!({"execution_id":execution,"report":{"workflow_revision":13,"base_version":exit_entry}})
         )
         .status(),
         409
@@ -920,7 +966,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         post(
             &issue_action("accept"),
             EXTERNAL,
-            json!({"base_version":version,"evidence_version":evidence})
+            json!({"workflow_revision":13,"base_version":version,"evidence_version":evidence})
         )
         .status(),
         409
@@ -933,6 +979,8 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
             "accept",
             "--base-version",
             &(version + 1).to_string(),
+            "--workflow-revision",
+            "13",
             "--evidence-version",
             evidence,
         ],

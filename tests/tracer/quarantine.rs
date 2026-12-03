@@ -321,7 +321,12 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     let r = format!("{url}/v1/issues/{child}/review");
     let workflow = format!("{url}/v1/issues/{child}/workflow/complete");
     assert_eq!(
-        post(&workflow, EXTERNAL, json!({"base_version":1})).status(),
+        post(
+            &workflow,
+            EXTERNAL,
+            json!({"workflow_revision":2,"base_version":1})
+        )
+        .status(),
         409
     );
     let held = cli(&url, &["show", &child]);
