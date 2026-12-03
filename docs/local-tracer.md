@@ -136,6 +136,8 @@ Use the direct user key. Set `id` to the `issue_id` returned by `issue create` o
 "$bin" --server "$url" issue comments "$id"
 ```
 
+Use `--body -` to read a comment from a file redirection, pipe, or heredoc. For example, replace the text argument above with `--body - < note.txt`. Standard input must be noninteractive UTF-8 and at most 4096 bytes. It must contain nonblank text and no NUL bytes. The command preserves whitespace, including a final newline. Use `--body=-text` for an argument beginning with a dash. An argument such as `--body '@note.txt'` posts the literal text.
+
 Use `--blind` for an observation that does not depend on the issue version you saw. Every successful new append advances the issue version and records `comment_added`. The comment body is available through the owner’s comment read. Activity carries the change and its metadata.
 
 The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`, and either `base_version` or `blind: true`. The body can contain up to 4096 UTF-8 bytes. After a lost response, retry with the same issue, request ID, body, and version or blind mode. An exact retry returns the original version and activity sequence. A stale new write or a changed request with the same ID returns HTTP 409.
