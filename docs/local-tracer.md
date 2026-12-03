@@ -335,3 +335,11 @@ A direct user can publish a named file of up to 64 KiB. Use the issue version fr
 Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue ID and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
 
 Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.
+
+## Publish a folder snapshot
+
+Use the direct-user key to send a single JSON body to `POST /v1/issues/{issue_id}/folders`. Supply `name`, `base_version` and `request_id` as query parameters. The body contains a `files` array. Each file has an `entry` object with `path`, `bytes` and lowercase `sha256`, and a `content_base64` string with standard padded Base64. The server sorts paths and validates the entire payload before publishing it. Paths are case-sensitive relative names with ASCII letters, digits, underscores, hyphens and periods in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB decoded content and 512 KiB on the wire.
+
+Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version receipt. Use `GET /v1/issues/{issue_id}/folders/{version_id}` to read the exact sorted manifest. Add `/member?path=...` to download one member as an opaque attachment. File and folder names and request IDs have separate namespaces. Both publication operations use the issue's current version.
+
+A failed upload leaves the prior folder version current. Replaying a matching request returns its original version receipt even after replacement. Offline backup verifies the manifest hash and member lengths in addition to the referenced file digests.

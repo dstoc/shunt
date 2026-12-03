@@ -590,7 +590,7 @@ fn version_five_create_receipt_and_activity_remain_replayable_after_upgrade() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        13
     );
     assert!(
         db.prepare("PRAGMA foreign_key_check")

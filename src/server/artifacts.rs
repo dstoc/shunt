@@ -43,7 +43,11 @@ pub(super) async fn download(
     let bytes = app
         .db(move |db| db.artifact_content(&key, issue, version))
         .await?;
-    Ok((
+    Ok(attachment(bytes))
+}
+
+pub(super) fn attachment(bytes: Vec<u8>) -> Response {
+    (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
             (header::CONTENT_DISPOSITION, "attachment"),
@@ -52,5 +56,5 @@ pub(super) async fn download(
         ],
         bytes,
     )
-        .into_response())
+        .into_response()
 }

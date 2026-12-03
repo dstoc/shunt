@@ -186,3 +186,6 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
 
 #[path = "tracer/artifacts.rs"]
 mod artifacts;
+
+#[path = "tracer/folders.rs"]
+mod folders;

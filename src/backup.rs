@@ -92,6 +92,9 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         crate::store::restore::identity(db)?;
     }
     verify_artifact_blobs(db)?;
+    if schema >= 13 {
+        crate::store::folders::verify_manifests(db)?;
+    }
     Ok(Report {
         restore: None,
         schema,
@@ -298,8 +301,8 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         "database fingerprint mismatch"
     );
     let previous;
-    let expected = if m.schema == 11 {
-        previous = crate::store::previous_schema_reference()?;
+    let expected = if matches!(m.schema, 11 | 12) {
+        previous = crate::store::previous_schema_reference(m.schema)?;
         &previous
     } else {
         reference
