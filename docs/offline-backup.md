@@ -4,7 +4,7 @@ Stop the server before taking a backup. Use directories owned by the operator fo
 
 The bundle contains `manifest.json` and `shunt.sqlite`. The database can contain sensitive task text, comments, logs, routing policy, and execution history. Restrict access to the bundle. Back up the server seed, credentials, and Git repositories separately. The SHA-256 digest detects changes relative to the manifest. The operator must establish the provenance of the manifest.
 
-Backup creation, verification, and restore require the current schema. Before 1.0.0, Shunt leaves earlier database formats untouched. Keep the original database and backup bundle if the current build cannot use them.
+Backup creation, verification, and restore require the current schema. Before 1.0.0, Shunt does not migrate older databases. Keep the original database and backup bundle if the current build cannot use them.
 
 Verification checks the manifest, SQLite integrity, foreign keys, artifact hashes, and folder manifests. It checks transition evidence against the action requirement recorded at the time. Primary and related activity retain the definition revision of the issue they describe. Verification checks each revision against its issue’s workflow and any explicit transition revision. It also checks the activity that records settlements, comments, owner cancellation, and resume.
 
