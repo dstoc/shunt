@@ -53,6 +53,7 @@ const RUNNER_ID: &str = "runner";
 pub(crate) const USAGE_SETTLEMENT_SCHEMA: u32 = 18;
 pub(crate) const COMMENT_SCHEMA: u32 = 19;
 pub(crate) const PENDING_CANCELLATION_SCHEMA: u32 = 20;
+pub(crate) const WORKFLOW_EVENT_SCHEMA: u32 = 21;
 
 enum RunAccess {
     Read,
@@ -88,7 +89,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     anyhow::ensure!(
-        version <= PENDING_CANCELLATION_SCHEMA,
+        version <= WORKFLOW_EVENT_SCHEMA,
         "unsupported Shunt schema version"
     );
     migrate_through_guidance(tx, version)?;
@@ -138,6 +139,11 @@ pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
         tx.execute_batch(include_str!("pending-cancellation-schema.sql"))?;
         tx.pragma_update(None, "user_version", PENDING_CANCELLATION_SCHEMA)?;
     }
+    if version <= PENDING_CANCELLATION_SCHEMA {
+        tx.execute_batch(include_str!("workflow-event-schema.sql"))?;
+        actor_activity::verify_provenance(tx)?;
+        tx.pragma_update(None, "user_version", WORKFLOW_EVENT_SCHEMA)?;
+    }
     restore::identity(tx)?;
     Ok(())
 }
@@ -169,9 +175,13 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
         tx.execute_batch(include_str!("usage-settlement-schema.sql"))?;
         tx.pragma_update(None, "user_version", USAGE_SETTLEMENT_SCHEMA)?;
     }
-    if version == COMMENT_SCHEMA {
+    if version >= COMMENT_SCHEMA {
         tx.execute_batch(include_str!("issue-comments-schema.sql"))?;
         tx.pragma_update(None, "user_version", COMMENT_SCHEMA)?;
+    }
+    if version >= PENDING_CANCELLATION_SCHEMA {
+        tx.execute_batch(include_str!("pending-cancellation-schema.sql"))?;
+        tx.pragma_update(None, "user_version", PENDING_CANCELLATION_SCHEMA)?;
     }
     tx.commit()?;
     Ok(db)

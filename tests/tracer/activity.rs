@@ -425,6 +425,92 @@ pub(super) fn stop_activity_server(mut process: Process) {
 }
 
 #[test]
+fn actor_queue_replay_uses_the_definition_recorded_for_each_issue_event() {
+    let f = Fixture::new();
+    let definition = f.root.path().join("workflow.json");
+    let install = |revision, actions| {
+        fs::write(
+            &definition,
+            json!({
+                "revision":revision, "initial":"triage",
+                "states":{"triage":"external_wait","done":"terminal"},
+                "actions":actions
+            })
+            .to_string(),
+        )
+        .unwrap();
+        f.server_with_workflow("", "127.0.0.1:0", Some(&definition))
+    };
+    let (server, url) = install(
+        13,
+        json!([
+            {"id":"accept","from":"triage","to":"done","actors":["external:tracer"]}
+        ]),
+    );
+    let visible = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "original member",
+            "--workflow-revision",
+            "13",
+        ],
+    )["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    stop_activity_server(server);
+    let (server, url) = install(14, json!([]));
+    let hidden = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "originally outside queue",
+            "--workflow-revision",
+            "14",
+            "--blocked-by",
+            &visible,
+        ],
+    )["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    stop_activity_server(server);
+
+    // Simulate a later change to current definition selection without changing
+    // the old event rows. Each projection must keep its own historical scope.
+    let db = Connection::open(&f.db).unwrap();
+    db.execute(
+        "UPDATE issues SET workflow_revision=CASE id WHEN ?1 THEN 14 ELSE 13 END
+         WHERE id IN (?1,?2)",
+        rusqlite::params![visible, hidden],
+    )
+    .unwrap();
+    drop(db);
+    let (_server, url) = f.server("");
+    let (_client, frames) = actor_queue(&url, &["--snapshot", "--after", "0"]);
+    let snapshot = queue_frame(&frames);
+    assert_eq!(snapshot["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["issues"][0]["issue_id"], hidden);
+    for (sequence, membership, kind) in [
+        (1, "entered", "issue_created"),
+        (2, "updated", "blocking_relations_added"),
+    ] {
+        let packet = queue_frame(&frames);
+        assert_eq!(packet["type"], "replay");
+        let event = &packet["event"];
+        assert_eq!(event["sequence"], sequence);
+        assert_eq!(event["membership"], membership);
+        assert_eq!(event["kind"], kind);
+        assert_eq!(event["issue_id"], visible);
+        assert_eq!(event["workflow_revision"], 13);
+    }
+    assert_eq!(queue_frame(&frames), checkpoint("replay", 2));
+}
+
+#[test]
 fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     let f = Fixture::new();
     let def = f.root.path().join("workflow.json");
