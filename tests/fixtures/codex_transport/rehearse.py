@@ -68,15 +68,14 @@ def cli(url, *args):
 
 
 def attempt(case, code, root, revision, url):
-    report = root / (case + "-usage.json")  # private to this one attempt
+    ready = root / (case + ".ready")
     issue = cli(url, "create", "--task", "No-op protocol rehearsal.")["issue_id"]
-    args = ["--server", url, "runner", "--usage-file", report, "--",
-            DRIVER, "--fixture-command", case, report]
+    args = ["--server", url, "runner", "--", DRIVER, "--fixture-command", case, ready]
     with child(args, RUNNER) as runner:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             assert os.waitid(os.P_PID, runner.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
-            if case == "early-assertion" and report.with_suffix(".ready").exists():
+            if case == "early-assertion" and ready.exists():
                 raise InjectedFailure("synthetic peer reached the live turn")
             attempt = cli(url, "show", issue)["run"]
             if attempt and attempt["phase"] == "settled" and not attempt["stop_pending"]:
@@ -112,7 +111,7 @@ def attempt(case, code, root, revision, url):
         assert usage["cache_read_tokens"] == 3 and usage["cache_write_tokens"] is None
         assert usage["raw"]["tokenUsage"]["last"]["inputTokens"] == 6
     else:
-        assert usage is None and not report.exists()
+        assert usage is None
     print(f"{case}: {receipt['process']['code']}, {receipt['outcome']}, stop confirmed", flush=True)
 
 

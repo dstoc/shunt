@@ -43,7 +43,7 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
     for activate in [false, true] {
         let (_server, url) = f.server("");
         let mut observer = assignments(&url);
-        let _runner = run_runner(&url, "echo invoked >> \"$1\"", &[&calls], None);
+        let _runner = run_runner(&url, "echo invoked >> \"$1\"", &[&calls]);
         // The daemon's declaration closes our previous generation. Receiving its
         // final frame proves the real runner reached the server on each boot.
         let mut frames = String::new();

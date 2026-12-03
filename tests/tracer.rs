@@ -26,6 +26,8 @@ mod restore;
 mod shutdown;
 #[path = "tracer/transitions.rs"]
 mod transitions;
+#[path = "tracer/usage.rs"]
+mod usage;
 
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -213,18 +215,20 @@ fn http() -> Client {
         .unwrap()
 }
 
-fn run_runner(url: &str, shell: &str, args: &[&Path], usage: Option<&Path>) -> Process {
+fn runner_command(url: &str) -> Command {
     let mut cmd = command();
     // Deliberately give the daemon both credentials to test the child environment allowlist.
     cmd.env("SHUNT_EXTERNAL_KEY", EXTERNAL)
         .env("SHUNT_USER_KEY", USER)
         .env("SHUNT_RUNNER_KEY", RUNNER)
         .args(["--server", url, "runner"]);
-    if let Some(f) = usage {
-        cmd.arg("--usage-file").arg(f);
-    }
+    cmd
+}
+
+fn run_runner(url: &str, shell: &str, args: &[&Path]) -> Process {
     Process(
-        cmd.args(["--", "/bin/sh", "-ec", shell, "fixture"])
+        runner_command(url)
+            .args(["--", "/bin/sh", "-ec", shell, "fixture"])
             .args(args)
             .spawn()
             .unwrap(),
@@ -284,8 +288,8 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let proxy = proxy::Proxy::start(url.clone());
     let fixture_usage = json!({"input_tokens":13, "cache_write_tokens":-3, "model":"synthetic",
         "effort":"unsupported", "effort_applied":false, "scope":"cumulative_provider_total", "provider":"fixture"});
-    let usage_file = fixture.root.path().join("usage.json");
-    fs::write(&usage_file, fixture_usage.to_string()).unwrap();
+    let usage_input = fixture.root.path().join("usage-input.json");
+    fs::write(&usage_input, fixture_usage.to_string()).unwrap();
     let invocations = fixture.root.path().join("invocations");
     let runner = run_runner(
         &proxy.url,
@@ -300,11 +304,11 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         case "$input" in *run_key*) exit 92;; esac
         case "$input" in *"task from CLI"*"verify the fixture"*) :;; *) exit 93;; esac
         echo "$PWD" >> "$1"
+        cp "$2" "$SHUNT_USAGE_FILE"
         echo tracer-log-marker
         exit 7
     "#,
-        &[&invocations],
-        Some(&usage_file),
+        &[&invocations, &usage_input],
     );
     proxy
         .connected
@@ -624,47 +628,6 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     assert_eq!(append(&conflict), 409);
 }
 
-#[test]
-fn successful_fixture_needs_no_usage_and_repeated_runs_get_fresh_workspaces() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
-    let dirs = fixture.root.path().join("checkouts");
-    let usage_file = fixture.root.path().join("optional-usage.json");
-    let _runner = run_runner(
-        &url,
-        r#"
-        test "$(cat fixture)" = "committed fixture"
-        test ! -e previous-run
-        touch previous-run
-        echo "$PWD" >> "$1"
-        echo success-marker
-    "#,
-        &[&dirs],
-        Some(&usage_file),
-    );
-    for attempt in 0..2 {
-        if attempt == 1 {
-            fs::write(
-                &usage_file,
-                json!({"raw":"x".repeat(shunt::protocol::USAGE_LIMIT)}).to_string(),
-            )
-            .unwrap();
-        }
-        let created = cli(&url, &["create", "--task", "verify checkout"]);
-        let issue = created["issue_id"].as_str().unwrap();
-        wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
-        let run = &cli(&url, &["show", issue])["run"];
-        assert_eq!(run["result"]["process"]["code"], 0);
-        assert_eq!(run["result"]["process"]["revision"], fixture.revision);
-        assert!(run["result"]["usage"].is_null());
-        assert_eq!(run["logs"][0]["text"], "success-marker\n");
-    }
-    let paths = fs::read_to_string(dirs).unwrap();
-    let paths: Vec<_> = paths.lines().collect();
-    assert_eq!(paths.len(), 2);
-    assert_ne!(paths[0], paths[1]);
-}
-
 fn fail_activity(db: &Path, kind: &str) {
     // The final event insert takes place after the other changes in the same transaction.
     Connection::open(db)
@@ -725,7 +688,7 @@ fn failed_claim_commits_no_assignment_or_activity() {
     db.execute_batch("DROP TRIGGER injected_failure").unwrap();
     drop(db);
     let (_server, url) = fixture.server("");
-    let _runner = run_runner(&url, "echo claim-recovered", &[], None);
+    let _runner = run_runner(&url, "echo claim-recovered", &[]);
     wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
     assert_eq!(
         cli(&url, &["show", issue])["run"]["logs"][0]["text"],
@@ -849,7 +812,7 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
         );
     }
     let marker = fixture.root.path().join("should-never-exist");
-    let _runner = run_runner(&url, "touch \"$1\"", &[&marker], None);
+    let _runner = run_runner(&url, "touch \"$1\"", &[&marker]);
     wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
     let view = cli(&url, &["show", issue]);
     assert_eq!(view["status"], "idle");
@@ -1000,12 +963,12 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
         r#"
         echo "$PWD" >> "$1"
         while test ! -e "$2"; do sleep 0.02; done
+        cp "$4" "$SHUNT_USAGE_FILE"
         echo outage-marker
         echo error-marker >&2
         touch "$3"
     "#,
-        &[&invocations, &gate, &done],
-        Some(&usage),
+        &[&invocations, &gate, &done, &usage],
     );
     let first = cli(&url, &["create", "--task", "survive outage"]);
     let first_id = first["issue_id"].as_str().unwrap();
@@ -1054,7 +1017,7 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
 fn settled_history_reopens_when_configured_branch_repository_disappears() {
     let f = Fixture::new();
     let (server, url) = f.server("");
-    let runner = run_runner(&url, "echo history-marker", &[], None);
+    let runner = run_runner(&url, "echo history-marker", &[]);
     let created = cli(&url, &["create", "--task", "retain history"]);
     let id = created["issue_id"].as_str().unwrap();
     wait_until(|| cli(&url, &["show", id])["run"]["phase"] == "settled");
@@ -1067,7 +1030,7 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
     assert_eq!(cli(&url, &["show", id]), before);
     let waiting = cli(&url, &["create", "--task", "hold unresolved repository"]);
     let waiting_id = waiting["issue_id"].as_str().unwrap();
-    let _runner = run_runner(&url, "echo unexpected", &[], None);
+    let _runner = run_runner(&url, "echo unexpected", &[]);
     wait_until(|| cli(&url, &["show", waiting_id])["status"] == "repository_unavailable");
     assert!(cli(&url, &["show", waiting_id])["run"].is_null());
 }

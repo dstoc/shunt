@@ -1,4 +1,4 @@
-use super::blockers::{issue_activity, new_issue, run_executor_with_usage, set};
+use super::blockers::{issue_activity, new_issue, run_executor, set};
 use super::*;
 
 fn invoke(url: &str, credential: &str, key: &str, args: &[&str]) -> std::process::Output {
@@ -55,12 +55,11 @@ fn confirmed_handoff_survives_both_finish_reject_orders_with_scoped_replay() {
         let key = a["run_key"].as_str().unwrap();
         let release = f.root.path().join("release");
         let started = f.root.path().join("started");
-        let script = "cat >/dev/null; echo first-handoff-stdout; echo first-handoff-stderr >&2; touch \"$1\"; for i in $(seq 1 400); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
+        let script = "cat >/dev/null; cp \"$3\" \"$SHUNT_USAGE_FILE\"; echo first-handoff-stdout; echo first-handoff-stderr >&2; touch \"$1\"; for i in $(seq 1 400); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
         let raw = json!({"input_tokens":0,"output_tokens":"unknown","scope":"per_attempt"});
         let usage_file = f.root.path().join("usage.json");
         fs::write(&usage_file, raw.to_string()).unwrap();
-        let mut harness =
-            run_executor_with_usage(&url, &a, script, &[&started, &release], Some(&usage_file));
+        let mut harness = run_executor(&url, &a, script, &[&started, &release, &usage_file]);
         let execution_id = harness.execution_id();
         let owner = execution_id.as_str();
         wait_until(|| started.exists());
@@ -518,7 +517,7 @@ fn free_runner_skips_quarantined_child_until_owner_approves_implement() {
     assert_eq!(receipt["outcome"], "stalled");
     stop(&url, run, &execution);
     let witness = new_issue(&url, "later issue");
-    let _runner = run_runner(&url, "cat >/dev/null; echo executed", &[], None);
+    let _runner = run_runner(&url, "cat >/dev/null; echo executed", &[]);
     wait_until(|| {
         let view = cli(&url, &["show", &witness]);
         view["run"]["result"]["process"]["code"] == 0 && view["run"]["stop_pending"] == false

@@ -82,7 +82,7 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
     );
     let (_replay_stream, replay) = assignment(&url);
     assert!(replay == frozen);
-    let runner = run_runner(&url, "cat >/dev/null; echo policy-frozen", &[], None);
+    let runner = run_runner(&url, "cat >/dev/null; echo policy-frozen", &[]);
     wait_until(|| cli(&url, &["show", &eligible])["run"]["phase"] == "settled");
     let view = cli(&url, &["show", &eligible]);
     assert_eq!(view["run"]["launch"], launch);

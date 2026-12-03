@@ -234,9 +234,6 @@ fn spawn_executor(api: &Api, config: &CommandConfig) -> Result<Child> {
         .env_clear()
         .env("PATH", crate::path())
         .args(["--server", &api.endpoint, "executor"]);
-    if let Some(file) = &config.usage_file {
-        command.arg("--usage-file").arg(file);
-    }
     command
         .arg("--")
         .args(&config.command)

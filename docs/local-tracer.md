@@ -315,6 +315,8 @@ To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$
 
 Use `issue usage "$issue_id" --run "$run_id"` with the direct user key to inspect usage for one attempt. The API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns the issue ID, run ID, phase, and usage from the accepted receipt. Usage is null until a finish records evidence. Unknown counters are null. A reported zero remains zero. Read the reported scope before interpreting cumulative counts. The raw report is JSON and is limited to 16 KiB at ingestion.
 
+Remove `--usage-file` from the runner command line when upgrading. The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory. A missing, invalid or oversized report leaves usage unknown. Shunt passes only `PATH` and the capture path in the command environment. Keep credentials out of the report.
+
 ### Updating executors that send run reports
 
 Drain active executions before the upgrade. Use `issue show` to confirm each run has settled and its daemon has reported `stop_pending: false`. Stop the old daemon, upgrade the server, daemon, and executors together, then resume assignments. The new server requires the admitted execution ID and a `report` body for log appends, finish reports, and run-authored workflow completion. Old executors send a flat body and receive HTTP 422.

@@ -15,7 +15,6 @@ fn runner_reaps_the_executor_tree_after_executor_death() {
         wait
     "#,
         &[&markers],
-        None,
     );
     cli(&url, &["create", "--task", "observe local stop"]);
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
@@ -57,7 +56,6 @@ fn next_command_starts_after_orphan_from_successful_command_is_reaped() {
         fi
     "#,
         &[&marker],
-        None,
     );
     let first = cli(&url, &["create", "--task", "background child"]);
     let second = cli(&url, &["create", "--task", "next command"]);
@@ -98,7 +96,6 @@ fn verified_stop_releases_capacity_after_interruption() {
         fi
     "#,
         &[&markers],
-        None,
     );
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
     let ids: Vec<i32> = fs::read_to_string(&markers)
@@ -169,7 +166,6 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
         fi
     "#,
         &[&marker, &gate],
-        None,
     );
     let first = cli(&url, &["create", "--task", "pause supervisor"]);
     let first_id = first["issue_id"].as_str().unwrap();
@@ -220,7 +216,6 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
         echo retained-finish
     "#,
         &[&active, &release],
-        None,
     );
     let first = cli(&url, &["create", "--task", "lose daemon"]);
     let id = first["issue_id"].as_str().unwrap();

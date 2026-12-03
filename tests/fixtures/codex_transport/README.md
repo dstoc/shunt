@@ -43,7 +43,7 @@ session to 128 incoming records. One six-second deadline covers writes, reads,
 interrupt acknowledgement, EOF and peer exit. On failure the client closes the
 pipes, kills the direct child and waits up to two seconds to reap it. The
 executor and runner retain their existing process supervision. The command
-publishes usage to a unique per-attempt fixture file only after a clean
+publishes usage to the executor-provided `SHUNT_USAGE_FILE` only after a clean
 exchange. These limits apply to this short synthetic workload.
 
 The Rust transport is compiled by the dedicated test target. Live integration
