@@ -6,6 +6,7 @@ mod executor;
 mod issue_comments;
 mod issue_edit;
 mod issue_list;
+mod pending_attempt;
 mod recovery;
 mod server;
 mod store;
@@ -166,6 +167,10 @@ enum Issue {
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
+    /// Cancel the issue's unadmitted assignment as the direct owner.
+    Cancel(pending_attempt::PendingAttempt),
+    /// Resume an assignment canceled by the direct owner.
+    Resume(pending_attempt::PendingAttempt),
     Approve {
         id: Uuid,
         #[arg(long)]
@@ -394,6 +399,35 @@ fn main() -> Result<()> {
                     )
                     .with_context(|| {
                         format!("edit failed. Inspect with `shunt issue show {id}`")
+                    })?;
+                    return Ok(());
+                }
+                Issue::Cancel(ref args) | Issue::Resume(ref args) => {
+                    let action = if matches!(command, Issue::Cancel(_)) {
+                        pending_attempt::PendingAction::Cancel
+                    } else {
+                        pending_attempt::PendingAction::Resume
+                    };
+                    let id = args.id;
+                    let run = args.run;
+                    let operation = action.name();
+                    client::request(api.post(
+                        &format!("/v1/issues/{id}/runs/{run}/{operation}"),
+                        &key,
+                        &pending_attempt::AttemptVersion {
+                            base_version: args.base_version,
+                        },
+                    ))
+                    .with_context(|| {
+                        let rule = match action {
+                            pending_attempt::PendingAction::Cancel => {
+                                "Only unadmitted assignments can be canceled."
+                            }
+                            pending_attempt::PendingAction::Resume => {
+                                "Only the current owner-canceled assignment can be resumed."
+                            }
+                        };
+                        format!("{operation} failed. {rule} Inspect with `shunt issue show {id}`")
                     })?;
                     return Ok(());
                 }

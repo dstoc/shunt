@@ -159,6 +159,8 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
+        .route("/v1/issues/{id}/runs/{run}/cancel", post(issues::cancel))
+        .route("/v1/issues/{id}/runs/{run}/resume", post(issues::resume))
         .route(
             "/v1/issues/{id}/artifacts",
             get(artifacts::current)

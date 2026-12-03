@@ -277,7 +277,7 @@ fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() ->
 
 #[test]
 fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_id() -> Result<()> {
-    for version in [11, 16, 17, 18] {
+    for version in [11, 16, 17, 18, 19] {
         let old = crate::store::previous_schema_reference(version)?;
         let f = Fixture::new()?;
         let original = f.root.path().join("previous.sqlite");
@@ -291,7 +291,7 @@ fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_i
         let image = fs::read(f.bundle.join(DATABASE))?;
         assert_eq!(verify(&f.bundle, &f.reference)?.schema, version);
         let first = f.restore()?;
-        assert_eq!(first.schema, crate::store::COMMENT_SCHEMA);
+        assert_eq!(first.schema, crate::store::PENDING_CANCELLATION_SCHEMA);
         let second = restore(&f.bundle, &f.root.path().join("another"), &f.reference)?;
         assert_ne!(
             first.restore.unwrap().restore_id,

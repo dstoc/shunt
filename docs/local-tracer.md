@@ -189,6 +189,42 @@ Shunt upgrades tracer database versions 1 through 10 when it opens them. Schema 
 
 Schema version 10 adds immutable file versions and their content hashes. Schema version 11 adds [guidance and state journals](guidance-and-journals.md). Existing attempts keep their original launch and stop status. Schema version 12 adds a persistent dispatch hold for restored copies. Schema version 13 adds folder snapshots. Schema version 14 pins exact evidence on configured actions. Schema version 15 stores the initial state and action edges of each pinned definition. See [offline database maintenance](offline-backup.md).
 
+## Cancel or resume an unadmitted assignment
+
+Use the direct owner key. Read the issue ID, run ID and current version with `issue show`.
+Cancel the exact assignment before start admission.
+
+```bash
+issue cancel "$id" --run "$run" --base-version "$version"
+```
+
+The attempt settles as `cancelled_before_start`. Its run key cannot start the
+executor. The issue keeps its workflow entry and strikes, and routing holds
+that entry until the owner resumes it. A configured transition into a fresh
+work entry follows its own eligibility.
+
+This first release supports owner cancellation only before admission. A
+cancel request for an admitted attempt returns HTTP 409. Even after settlement,
+the runner slot stays reserved until the supervising daemon verifies that its
+executor and managed descendants stopped. A replacement daemon cannot verify
+stop for the prior daemon's process tree.
+
+Fetch the current issue version again before resuming the canceled attempt.
+
+```bash
+issue resume "$id" --run "$run" --base-version "$version"
+```
+
+Resume allows normal routing to consider the entry. Open blockers, runner
+capacity and outstanding stop proof still apply. A restored copy must be
+activated before a fresh resume. A subsequent assignment has a new run ID.
+Read the original result with `issue show "$id" --run "$run"`.
+
+The HTTP operations are `POST /v1/issues/{id}/runs/{run}/cancel` and
+`POST /v1/issues/{id}/runs/{run}/resume` with a JSON `base_version`. An exact
+retry returns HTTP 204, including after restart. A stale change returns
+HTTP 409 with the issue detail path.
+
 ## Declare the runner’s slot
 
 The daemon opens its assignment stream with an authenticated `POST /v1/assignments`. Its declaration uses this JSON shape.
