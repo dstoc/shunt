@@ -106,16 +106,19 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 ## Find issues
 
-Use the direct user key to list issues in the server's single project. The list returns issue ID, number, task, version, current workflow definition revision and state. A proposed issue that has never entered a workflow has a null state. Use `issue show 1` to read issue number 1 in the configured project. The owner CLI also accepts numbers for edits, comments, review, cancel and resume, usage, artifact commands, and issue links. For link commands, the CLI prints each number's resolved UUID and argument name on stderr before sending the write. Issue UUIDs continue to work in these commands. Run-scoped blocker edits use UUIDs for both issue references. Run IDs, artifact version IDs, and references sent directly to the API still use UUIDs.
+With the server running, use the direct user key to list issues in the server's single project. The default view shows the project-local number, current workflow state, and a single-line task summary. A dash means the issue has never entered a workflow. Use `--json` in scripts to get the issue UUID, number, full task, version, current workflow definition revision, and current workflow state. In JSON, an issue that has never entered a workflow has a null state.
+
+Use `issue show 1` to read issue number 1 in the configured project. The owner CLI also accepts numbers for edits, comments, review, cancel and resume, usage, artifact commands, and issue links. For link commands, the CLI prints each number's resolved UUID and argument name on stderr before sending the write. Issue UUIDs continue to work in these commands. Run-scoped blocker edits use UUIDs for both issue references. Run IDs, artifact version IDs, and references sent directly to the API still use UUIDs.
 
 ```sh
-"$bin" --server "$url" issue list --number 1
-"$bin" --server "$url" issue list --search 'review checklist' --state implement --workflow-revision 2 --limit 10
+issue list --number 1
+issue list --search 'review checklist' --state implement --workflow-revision 2 --limit 10
+issue list --number 1 --json
 ```
 
 Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. The HTTP equivalent is `GET /v1/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
 
-Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass `next_cursor` as `--cursor` with the same filters to continue, even when `items` is empty. A null cursor ends the scan. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
+Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass the printed cursor, or `next_cursor` in JSON, to `--cursor` with the same filters to continue. An empty page can still have a cursor. If the list prints no cursor or returns a null `next_cursor`, the scan has ended. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
 
 ## Edit an issue's task
 
@@ -129,7 +132,7 @@ The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base
 
 ## Add and read issue comments
 
-Use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
+Use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list --json`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
 
 ```sh
 "$bin" --server "$url" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the updated checklist.'

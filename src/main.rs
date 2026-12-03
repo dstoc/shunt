@@ -155,7 +155,7 @@ enum RunCommand {
 #[derive(Subcommand)]
 enum Issue {
     /// List or search issues as the direct owner.
-    List(issue_list::IssueList),
+    List(issue_list::Options),
     /// Append a comment as the direct owner.
     Comment {
         id: IssueReference,
@@ -406,7 +406,7 @@ fn main() -> Result<()> {
                 owner_key: &key,
             };
             let bytes = match command {
-                Issue::List(query) => client::request(api.get("/v1/issues", &key).query(&query))?,
+                Issue::List(options) => return options.run(&api, &key),
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
                     let id = project.resolve(id)?;
