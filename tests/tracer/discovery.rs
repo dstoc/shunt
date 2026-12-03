@@ -9,9 +9,12 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
         &workflow,
         json!({
             "revision": 13,
-            "initial_external_wait": "done",
-            "activate": {"actor": "external:tracer", "to_work": "build"},
-            "complete": {"to_terminal": "shipped"}
+            "initial": "done",
+            "states": {"done":"external_wait","build":"work","shipped":"terminal"},
+            "actions": [
+                {"id":"activate","from":"done","to":"build","actors":["external:tracer"]},
+                {"id":"complete","from":"build","to":"shipped","actors":["run"]}
+            ]
         })
         .to_string(),
     )
@@ -76,8 +79,9 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
             "--server",
             &url,
             "workflow",
-            "activate",
+            "take",
             &third,
+            "activate",
             "--base-version",
             "1",
         ])

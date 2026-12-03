@@ -25,72 +25,66 @@ impl WorkflowStateId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Action {
-    Activate,
-    Complete,
-}
-
-impl Action {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Activate => "activate",
-            Self::Complete => "complete",
-        }
-    }
-    pub fn destination_kind(self) -> &'static str {
-        match self {
-            Self::Activate => "work",
-            Self::Complete => "terminal",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
 pub enum Actor {
+    #[serde(rename = "external:tracer")]
     External,
     Run,
 }
 
-pub fn available_actions(revision: u32, kind: &str, actor: Actor) -> &'static [Action] {
-    match (kind, actor) {
-        ("external_wait", Actor::External) if revision > WORKFLOW_REVISION => &[Action::Activate],
-        ("work", Actor::Run) => &[Action::Complete],
-        ("work", Actor::External) if revision == WORKFLOW_REVISION => &[Action::Complete],
-        _ => &[],
-    }
-}
-
-/// The file declares one linear path. The action fields determine the edges.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     pub revision: u32,
-    pub initial_external_wait: String,
-    pub activate: Activation,
-    pub complete: Completion,
+    pub initial: String,
+    pub states: std::collections::BTreeMap<String, StateKind>,
+    pub actions: Vec<Edge>,
 }
-#[derive(Deserialize)]
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StateKind {
+    ExternalWait,
+    Work,
+    Terminal,
+}
+
+impl StateKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ExternalWait => "external_wait",
+            Self::Work => "work",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Activation {
+pub struct Edge {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub actors: Vec<Actor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EvidenceRequirement>,
-    pub actor: ExternalTracer,
-    pub to_work: String,
 }
-#[derive(Deserialize)]
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceRequirement {
     pub kind: EvidenceKind,
     pub name: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
     File,
     Folder,
 }
+
 impl EvidenceKind {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -104,48 +98,71 @@ pub fn valid_artifact_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
-#[derive(Deserialize)]
-pub enum ExternalTracer {
-    #[serde(rename = "external:tracer")]
-    Tracer,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Completion {
-    pub to_terminal: String,
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
 impl Definition {
-    pub fn states(&self) -> [(&str, &str); 3] {
-        [
-            ("external_wait", &self.initial_external_wait),
-            ("work", &self.activate.to_work),
-            ("terminal", &self.complete.to_terminal),
-        ]
-    }
-
     pub fn validate(&self) -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
         anyhow::ensure!(
-            self.revision > WORKFLOW_REVISION,
-            "revision must exceed the built-in revision"
+            self.revision >= WORKFLOW_REVISION,
+            "invalid workflow revision"
         );
-        if let Some(requirement) = &self.activate.evidence {
+        anyhow::ensure!(
+            self.states.contains_key(&self.initial)
+                && self.states.keys().all(|id| valid_id(id))
+                && self
+                    .states
+                    .values()
+                    .filter(|kind| **kind == StateKind::Work)
+                    .count()
+                    <= 1,
+            "invalid workflow states or initial state"
+        );
+        let mut ids = BTreeSet::new();
+        for edge in &self.actions {
+            let source = self.states.get(&edge.from);
             anyhow::ensure!(
-                valid_artifact_name(&requirement.name),
-                "invalid action evidence name"
+                source.is_some_and(|kind| *kind != StateKind::Terminal)
+                    && self.states.contains_key(&edge.to)
+                    && valid_id(&edge.id)
+                    && ids.insert((&edge.from, &edge.id)),
+                "invalid or duplicate workflow action"
             );
+            anyhow::ensure!(
+                !edge.actors.is_empty()
+                    && edge.actors.len() <= 2
+                    && (edge.actors.len() == 1 || edge.actors[0] != edge.actors[1])
+                    && (!edge.actors.contains(&Actor::Run) || source == Some(&StateKind::Work)),
+                "invalid workflow action actors"
+            );
+            if let Some(requirement) = &edge.evidence {
+                anyhow::ensure!(
+                    valid_artifact_name(&requirement.name),
+                    "invalid action evidence name"
+                );
+            }
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for (_, id) in self.states() {
+        // Peel sinks to reject cycles in any part of the pinned definition.
+        let mut remaining: BTreeSet<_> = self.states.keys().collect();
+        while !remaining.is_empty() {
+            let before = remaining.len();
+            let sources: BTreeSet<_> = self
+                .actions
+                .iter()
+                .filter(|edge| remaining.contains(&edge.to))
+                .map(|edge| &edge.from)
+                .collect();
+            remaining.retain(|state| sources.contains(state));
             anyhow::ensure!(
-                !id.is_empty()
-                    && id.len() <= 64
-                    && id.bytes().all(|b| b.is_ascii_lowercase()
-                        || b.is_ascii_digit()
-                        || matches!(b, b'-' | b'_')),
-                "invalid workflow state ID"
+                remaining.len() < before,
+                "workflow actions must be forward-only"
             );
-            anyhow::ensure!(seen.insert(id), "state IDs must be distinct");
         }
         Ok(())
     }
@@ -193,6 +210,30 @@ impl StateEntry {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_work_revisit_is_rejected_during_definition_validation() {
+        let mut definition: Definition = serde_json::from_str(
+            r#"{
+            "revision": 13, "initial": "build",
+            "states": {"build":"work","check":"external_wait","done":"terminal"},
+            "actions": [
+                {"id":"submit","from":"build","to":"check","actors":["run"]},
+                {"id":"accept","from":"check","to":"done","actors":["external:tracer"]}
+            ]
+        }"#,
+        )
+        .unwrap();
+        assert!(definition.validate().is_ok());
+        definition.actions[1].to = "build".into();
+        assert!(
+            definition
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("forward-only")
+        );
+    }
+
     const INITIAL: StateEntry = StateEntry {
         state: WorkflowStateId::IMPLEMENT,
         entry_version: 1,
@@ -201,10 +242,6 @@ mod tests {
     #[test]
     fn complete_uses_the_issue_version_observed_by_the_actor() {
         // Assignment and start advanced the issue version during the same state entry.
-        assert_eq!(
-            available_actions(WORKFLOW_REVISION, "work", Actor::External),
-            &[Action::Complete]
-        );
         assert_eq!(
             INITIAL.transition(Some(WorkflowStateId::DONE), 3, 1),
             Err(TransitionError::StaleVersion)
@@ -222,7 +259,6 @@ mod tests {
         let done = INITIAL
             .transition(Some(WorkflowStateId::DONE), 1, 1)
             .unwrap();
-        assert!(available_actions(WORKFLOW_REVISION, "terminal", Actor::Run).is_empty());
         assert_eq!(
             done.transition(None, 2, 1),
             Err(TransitionError::StaleVersion)

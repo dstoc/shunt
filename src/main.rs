@@ -88,17 +88,12 @@ enum Workflow {
     Inspect {
         id: Uuid,
     },
-    Activate {
+    Take {
         id: Uuid,
+        action: String,
         /// Immutable file or folder version required by this action.
         #[arg(long)]
         evidence_version: Option<Uuid>,
-        #[arg(long)]
-        base_version: i64,
-    },
-    Complete {
-        id: Uuid,
-        /// Issue version returned by workflow inspection.
         #[arg(long)]
         base_version: i64,
     },
@@ -108,6 +103,16 @@ enum Workflow {
 enum RunCommand {
     Inspect {
         id: Uuid,
+    },
+    Take {
+        id: Uuid,
+        action: String,
+        #[arg(long)]
+        execution_id: Uuid,
+        #[arg(long)]
+        base_version: i64,
+        #[arg(long)]
+        evidence_version: Option<Uuid>,
     },
     Propose {
         id: Uuid,
@@ -251,30 +256,26 @@ fn main() -> Result<()> {
                 Workflow::Inspect { id } => {
                     client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
                 }
-                Workflow::Activate {
+                Workflow::Take {
                     id,
+                    action,
                     base_version,
                     evidence_version,
-                } => client::request(api.post(
-                    &format!("/v1/issues/{id}/workflow/activate"),
-                    &key,
-                    &TakeAction {
-                        base_version,
-                        evidence_version,
-                    },
-                ))
-                .context("activation failed; inspect the workflow again")?,
-                Workflow::Complete { id, base_version } => client::request(api.post(
-                    &format!("/v1/issues/{id}/workflow/complete"),
-                    &key,
-                    &TakeAction {
-                        base_version,
-                        evidence_version: None,
-                    },
-                ))
-                .context(
-                    "complete failed; inspect the workflow before deciding whether to try again",
-                )?,
+                } => {
+                    anyhow::ensure!(
+                        shunt::workflow::valid_id(&action),
+                        "invalid workflow action ID"
+                    );
+                    client::request(api.post(
+                        &format!("/v1/issues/{id}/workflow/{action}"),
+                        &key,
+                        &TakeAction {
+                            base_version,
+                            evidence_version,
+                        },
+                    ))
+                    .context("transition failed; inspect the workflow again")?
+                }
             };
             print_json(&bytes)
         }
@@ -283,6 +284,29 @@ fn main() -> Result<()> {
             let key = secret("SHUNT_RUN_KEY")?;
             let request = match command {
                 RunCommand::Inspect { id } => api.get(&format!("/v1/runs/{id}/workflow"), &key),
+                RunCommand::Take {
+                    id,
+                    action,
+                    execution_id,
+                    base_version,
+                    evidence_version,
+                } => {
+                    anyhow::ensure!(
+                        shunt::workflow::valid_id(&action),
+                        "invalid workflow action ID"
+                    );
+                    api.post(
+                        &format!("/v1/runs/{id}/workflow/{action}"),
+                        &key,
+                        &shunt::protocol::ExecutionReport {
+                            execution_id,
+                            report: TakeAction {
+                                base_version,
+                                evidence_version,
+                            },
+                        },
+                    )
+                }
                 RunCommand::Propose {
                     id,
                     execution_id,

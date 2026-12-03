@@ -159,10 +159,11 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
     assert!(s.launch(a.run_id, &a.run_key).is_err());
     let version = s.show(USER, id).unwrap()["version"].as_i64().unwrap();
     assert!(matches!(
-        s.run_complete(
+        s.run_action(
             a.run_id,
             &a.run_key,
             Uuid::new_v4(),
+            "complete",
             TakeAction {
                 evidence_version: None,
                 base_version: version
@@ -530,10 +531,11 @@ fn admitted_v2_run_retains_recovery_but_cannot_act_on_another_revision() {
         (2, 1, 5)
     );
     assert!(current.available_actions.is_empty());
-    let completion = s.run_complete(
+    let completion = s.run_action(
         run_id,
         &key,
         execution_id,
+        "complete",
         TakeAction {
             evidence_version: None,
             base_version: 5,
@@ -651,7 +653,7 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
     s.external_action(
         other,
         "ext_test",
-        shunt::workflow::Action::Complete,
+        "complete",
         TakeAction {
             evidence_version: None,
             base_version: 1,
@@ -739,7 +741,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
         .external_action(
             root,
             "ext_test",
-            shunt::workflow::Action::Complete,
+            "complete",
             TakeAction {
                 evidence_version: None,
                 base_version: 1,
@@ -1231,7 +1233,7 @@ fn v7_pending_run_keeps_its_local_group_key_and_launch_after_migration() {
 
 #[test]
 fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
-    use shunt::workflow::{Action, Definition};
+    use shunt::workflow::Definition;
     fn install(store: &mut Store, definition: &Definition) -> anyhow::Result<()> {
         let tx = store.db.transaction()?;
         definitions::install(&tx, definition)?;
@@ -1240,13 +1242,13 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     }
     let f = Fixture::new();
     let mut store = f.open();
-    let mut definition:Definition=serde_json::from_str(r#"{"revision":12,"initial_external_wait":"intake","activate":{"actor":"external:tracer","to_work":"work"},"complete":{"to_terminal":"retired"}}"#).unwrap();
+    let mut definition:Definition=serde_json::from_str(r#"{"revision": 12, "initial": "intake", "states": {"intake": "external_wait", "work": "work", "retired": "terminal"}, "actions": [{"id": "activate", "from": "intake", "to": "work", "actors": ["external:tracer"]}, {"id": "complete", "from": "work", "to": "retired", "actors": ["run"]}]}"#).unwrap();
     install(&mut store, &definition).unwrap();
     install(&mut store, &definition).unwrap();
-    definition.complete.to_terminal = "changed".into();
+    definition.actions[1].to = "changed".into();
     assert!(install(&mut store, &definition).is_err());
     definition.revision = 13;
-    definition.complete.to_terminal = "work".into();
+    definition.actions[1].to = "work".into();
     assert!(install(&mut store, &definition).is_err());
     let request = Uuid::new_v4();
     let create = |revision| CreateIssue {
@@ -1272,7 +1274,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
         store.external_action(
             id,
             "ext_test",
-            Action::Activate,
+            "activate",
             TakeAction {
                 evidence_version: None,
                 base_version: 1

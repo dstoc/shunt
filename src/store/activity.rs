@@ -182,7 +182,7 @@ mod tests {
         let done = store.external_action(
             issue_id,
             actor,
-            shunt::workflow::Action::Complete,
+            "complete",
             TakeAction {
                 evidence_version: None,
                 base_version: snapshot.version,

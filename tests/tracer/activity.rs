@@ -331,8 +331,9 @@ fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
                 "--server",
                 url,
                 "workflow",
-                "complete",
+                "take",
                 issue,
+                "complete",
                 "--base-version",
                 "1",
             ])

@@ -1,7 +1,6 @@
 use super::*;
 
-const DEFINITION: &str = r#"{"revision":13,"initial_external_wait":"intake",
-    "activate":{"actor":"external:tracer","to_work":"build"},"complete":{"to_terminal":"shipped"}}"#;
+const DEFINITION: &str = r#"{"revision": 13, "initial": "intake", "states": {"intake": "external_wait", "build": "work", "shipped": "terminal"}, "actions": [{"id": "activate", "from": "intake", "to": "build", "actors": ["external:tracer"]}, {"id": "complete", "from": "build", "to": "shipped", "actors": ["run"]}]}"#;
 
 fn workflow(url: &str, args: &[&str]) -> std::process::Output {
     command()
@@ -82,7 +81,13 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
             barrier.wait();
             workflow(
                 &url,
-                &["activate", &issue, "--base-version", &base.to_string()],
+                &[
+                    "take",
+                    &issue,
+                    "activate",
+                    "--base-version",
+                    &base.to_string(),
+                ],
             )
         };
         let first = scope.spawn(call);
@@ -275,7 +280,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let parent = imported(&url, "activated parent");
     let wait = imported(&url, "waiting for assessment");
     assert!(
-        workflow(&url, &["activate", &parent, "--base-version", "1"])
+        workflow(&url, &["take", &parent, "activate", "--base-version", "1"])
             .status
             .success()
     );
@@ -475,7 +480,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let (mut server, url) = installed(&f);
     let id = imported(&url, "retained entry");
     assert!(
-        workflow(&url, &["activate", &id, "--base-version", "1"])
+        workflow(&url, &["take", &id, "activate", "--base-version", "1"])
             .status
             .success()
     );
@@ -494,8 +499,9 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         !workflow(
             &url,
             &[
-                "activate",
+                "take",
                 &id,
+                "activate",
                 "--base-version",
                 &view["version"].to_string()
             ]
@@ -507,8 +513,9 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         !workflow(
             &url,
             &[
-                "complete",
+                "take",
                 &id,
+                "complete",
                 "--base-version",
                 &view["version"].to_string()
             ]
@@ -540,7 +547,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         DEFINITION.replace("13", "2"),
         DEFINITION.replace("build", "intake"),
         DEFINITION.replace("build", "two words"),
-        DEFINITION.replace("to_work", "to_other"),
+        DEFINITION.replace("\"to\": \"build\"", "\"to\": \"missing\""),
         " ".repeat(8193),
         DEFINITION.replace("build", "revised"),
     ] {
@@ -592,8 +599,9 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let changed = workflow(
         &url,
         &[
-            "activate",
+            "take",
             fresh["issue_id"].as_str().unwrap(),
+            "activate",
             "--base-version",
             "1",
         ],
@@ -611,7 +619,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         let mut f = Fixture::new();
         let definition = f.root.path().join("evidence.json");
         let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
-        spec["activate"]["evidence"] = json!({"kind":kind,"name":"assessment"});
+        spec["actions"][0]["evidence"] = json!({"kind":kind,"name":"assessment"});
         fs::write(&definition, spec.to_string()).unwrap();
         let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
         let issue = imported(&url, "assess");
@@ -721,8 +729,9 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             workflow(
                 &url,
                 &[
-                    "activate",
+                    "take",
                     &issue,
+                    "activate",
                     "--base-version",
                     "5",
                     "--evidence-version",
@@ -760,4 +769,203 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             .unwrap();
         assert!(serde_json::from_slice::<Value>(&hold.stdout).unwrap()["restore_id"].is_string());
     }
+}
+
+#[test]
+fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
+    let f = Fixture::new();
+    let path = f.root.path().join("check.json");
+    fs::write(
+        &path,
+        r#"{
+        "revision":13,"initial":"build",
+        "states":{"build":"work","check":"external_wait","accepted":"terminal"},
+        "actions":[
+            {"id":"submit","from":"build","to":"check","actors":["run"]},
+            {"id":"accept","from":"check","to":"accepted","actors":["external:tracer"],
+             "evidence":{"kind":"file","name":"proof"}}
+        ]
+    }"#,
+    )
+    .unwrap();
+    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&path));
+    let issue = imported(&url, "ordinary decision");
+    let (mut stream, assignment) = assignment(&url);
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let route = format!("{url}/v1/runs/{run}");
+    let post = |route: &str, key: &str, body: Value| {
+        http()
+            .post(route)
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    let queued = imported(&url, "eligible next issue");
+    assert_eq!(
+        post(
+            &format!("{route}/start"),
+            key,
+            json!({"execution_id":execution})
+        )
+        .status(),
+        204
+    );
+    let run_view: Value = http()
+        .get(format!("{route}/workflow"))
+        .bearer_auth(key)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(run_view["available_actions"], json!(["submit"]));
+    let base = run_view["version"].as_i64().unwrap();
+    let issue_action = |name: &str| format!("{url}/v1/issues/{issue}/workflow/{name}");
+    assert_eq!(
+        post(
+            &issue_action("submit"),
+            EXTERNAL,
+            json!({"base_version":base})
+        )
+        .status(),
+        409
+    );
+    assert_eq!(
+        post(
+            &format!("{route}/workflow/complete"),
+            key,
+            json!({"execution_id":execution,"report":{"base_version":base}})
+        )
+        .status(),
+        409
+    );
+    let submit = command()
+        .env("SHUNT_RUN_KEY", key)
+        .args([
+            "--server",
+            &url,
+            "run",
+            "take",
+            run,
+            "submit",
+            "--execution-id",
+            &execution.to_string(),
+            "--base-version",
+            &base.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        submit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submit.stderr)
+    );
+    let run_view: Value = serde_json::from_slice(&submit.stdout).unwrap();
+    assert_eq!(run_view["workflow_state"], "check");
+    assert_eq!(run_view["available_actions"], json!([]));
+    let mut changes = activity::stream(&format!("{url}/v1/issues/{issue}/activity?snapshot=true"));
+    assert_eq!(
+        frame(&mut changes)["issue"]["available_actions"],
+        json!(["accept"])
+    );
+    drop(changes);
+    let exit_entry = run_view["state_entry_version"].as_i64().unwrap();
+    assert_eq!(
+        post(
+            &format!("{route}/workflow/accept"),
+            key,
+            json!({"execution_id":execution,"report":{"base_version":exit_entry}})
+        )
+        .status(),
+        409
+    );
+    let report = json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"}}});
+    let finish = || {
+        post(&format!("{route}/finish"), key, report.clone())
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let receipt = finish();
+    assert_eq!(receipt["outcome"], "progress");
+    assert_eq!(finish(), receipt);
+    let current = cli(&url, &["show", &issue]);
+    assert_eq!(current["status"], "external_wait");
+    assert_eq!(current["run"]["stop_pending"], true);
+    let version = current["version"].as_i64().unwrap();
+    let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, b"evidence"));
+    let proof: Value = http()
+        .post(format!("{url}/v1/issues/{issue}/artifacts"))
+        .bearer_auth(USER)
+        .query(&[
+            ("name", "proof".to_owned()),
+            ("base_version", version.to_string()),
+            ("request_id", Uuid::new_v4().to_string()),
+            ("sha256", digest),
+        ])
+        .body("evidence")
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let evidence = proof["version_id"].as_str().unwrap();
+    assert_eq!(
+        post(
+            &issue_action("accept"),
+            EXTERNAL,
+            json!({"base_version":version,"evidence_version":evidence})
+        )
+        .status(),
+        409
+    );
+    let accept = workflow(
+        &url,
+        &[
+            "take",
+            &issue,
+            "accept",
+            "--base-version",
+            &(version + 1).to_string(),
+            "--evidence-version",
+            evidence,
+        ],
+    );
+    assert!(
+        accept.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accept.stderr)
+    );
+    let done = cli(&url, &["show", &issue]);
+    assert_eq!(done["workflow_state"], "accepted");
+    assert_eq!(done["transition_evidence"]["actor"], "external:tracer");
+    assert_eq!(done["transition_evidence"]["version_id"], evidence);
+    assert_eq!(
+        done["transition_evidence"]["from_entry_version"],
+        exit_entry
+    );
+    assert!(cli(&url, &["show", &queued])["run"].is_null());
+    post(
+        &format!("{route}/ownership"),
+        RUNNER,
+        json!({"execution_id":Uuid::new_v4(),"observation":"stopped"}),
+    )
+    .error_for_status()
+    .unwrap();
+    assert!(cli(&url, &["show", &queued])["run"].is_null());
+    post(
+        &format!("{route}/ownership"),
+        RUNNER,
+        json!({"execution_id":execution,"observation":"stopped"}),
+    )
+    .error_for_status()
+    .unwrap();
+    let next = frame(&mut stream);
+    assert_eq!(cli(&url, &["show", &queued])["run"]["id"], next["run_id"]);
 }

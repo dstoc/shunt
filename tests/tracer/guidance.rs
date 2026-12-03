@@ -464,8 +464,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
     use super::quarantine::{run_cli, stop};
     let f = Fixture::new();
     let definition = f.root.path().join("workflow.json");
-    fs::write(&definition,r#"{"revision":13,"initial_external_wait":"intake",
-        "activate":{"actor":"external:tracer","to_work":"implement"},"complete":{"to_terminal":"shipped"}}"#).unwrap();
+    fs::write(&definition,r#"{"revision": 13, "initial": "intake", "states": {"intake": "external_wait", "implement": "work", "shipped": "terminal"}, "actions": [{"id": "activate", "from": "intake", "to": "implement", "actors": ["external:tracer"]}, {"id": "complete", "from": "implement", "to": "shipped", "actors": ["run"]}]}"#).unwrap();
     let (mut server, url) = f.server_with_workflow("base", "127.0.0.1:0", Some(&definition));
     let item = format!("{url}/v1/prompts/{}", Uuid::new_v4());
     let edit = |base, rev, state: &str, body: &str| {

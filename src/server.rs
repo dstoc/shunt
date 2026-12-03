@@ -5,7 +5,7 @@ mod guidance;
 mod health;
 mod issues;
 
-use shunt::workflow::{Action, Definition};
+use shunt::workflow::Definition;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -183,7 +183,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/{action}", post(external_action))
         .route("/v1/runs/{id}/workflow", get(run_workflow))
-        .route("/v1/runs/{id}/workflow/complete", post(run_complete))
+        .route("/v1/runs/{id}/workflow/{action}", post(run_action))
         .route(
             "/v1/assignments",
             post(assignments).layer(DefaultBodyLimit::max(4096)),
@@ -754,13 +754,13 @@ async fn external_workflow(
 
 async fn external_action(
     State(app): State<App>,
-    Path((id, action)): Path<(Uuid, Action)>,
+    Path((id, action)): Path<(Uuid, String)>,
     h: HeaderMap,
     Json(body): Json<TakeAction>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
-        .change(move |db| db.external_action(id, &key, action, body))
+        .change(move |db| db.external_action(id, &key, &action, body))
         .await?;
     Ok(Json(view))
 }
@@ -774,15 +774,15 @@ async fn run_workflow(
     Ok(Json(app.db(move |db| db.run_workflow(id, &key)).await?))
 }
 
-async fn run_complete(
+async fn run_action(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path((id, action)): Path<(Uuid, String)>,
     h: HeaderMap,
     Json(body): Json<ExecutionReport<TakeAction>>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
-        .change(move |db| db.run_complete(id, &key, body.execution_id, body.report))
+        .change(move |db| db.run_action(id, &key, body.execution_id, &action, body.report))
         .await?;
     Ok(Json(view))
 }

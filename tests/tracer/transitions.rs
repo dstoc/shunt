@@ -66,7 +66,7 @@ fn terminal_transition_fences_a_delivered_executor_and_releases_the_slot() {
         json!({"issue_id":issue,"workflow_revision":2,"workflow_state":"implement",
         "state_entry_version":1,"version":2,"available_actions":["complete"]})
     );
-    let done = external_cli(&url, &["complete", &issue, "--base-version", "2"]);
+    let done = external_cli(&url, &["take", &issue, "complete", "--base-version", "2"]);
     assert_eq!(
         done,
         json!({"issue_id":issue,"workflow_revision":2,"workflow_state":"done",
@@ -475,7 +475,7 @@ fn issue_completed_before_assignment_stays_idle_and_is_skipped_by_dispatch() {
     let f = Fixture::new();
     let (server, url) = f.server("");
     let done = create(&url);
-    external_cli(&url, &["complete", &done, "--base-version", "1"]);
+    external_cli(&url, &["take", &done, "complete", "--base-version", "1"]);
     let waiting = create(&url);
     let (_stream, a) = assignment(&url);
     assert_eq!(cli(&url, &["show", &waiting])["run"]["id"], a["run_id"]);
