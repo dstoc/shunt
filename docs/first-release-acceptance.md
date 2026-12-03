@@ -1,6 +1,6 @@
 # First-release acceptance runbook
 
-Use one owner, one configured project, disposable data, and a local fixture repository. Run the [locked checks](verification.md#executable-checks), then [install the release binary](installed-server.md) from the commit under test. Record the Shunt commit and the fixture repository commit.
+Use one owner, one configured project, disposable data, and a local fixture repository. Run the [locked checks](verification.md#executable-checks), then [build and install Shunt from source](installed-server.md#build-from-source) at the commit under test. Record the Shunt commit and the fixture repository commit.
 
 ## Run the installed command check
 
