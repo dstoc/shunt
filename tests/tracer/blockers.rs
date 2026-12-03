@@ -80,7 +80,7 @@ pub(super) fn run_executor(
     paths: &[&Path],
 ) -> Process {
     let mut executor = command();
-    executor.args(["--server", url, "executor"]);
+    executor.args(["--server", url, "execute"]);
     let mut child = Process(
         executor
             .args(["--", "/bin/sh", "-ec", script, "fixture"])
