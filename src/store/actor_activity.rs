@@ -1,6 +1,6 @@
 //! Activity discovery for the configured external:tracer actor.
 use super::*;
-use shunt::activity::{Membership, project_membership};
+use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership, project_membership};
 
 const SNAPSHOT_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 64;
@@ -82,9 +82,7 @@ impl Store {
             ])?;
             while let Some(row) = rows.next()? {
                 if issues.len() == SNAPSHOT_LIMIT {
-                    return Err(Error::Conflict(
-                        "actor activity snapshot exceeds 128 issues",
-                    ));
+                    return Err(Error::Conflict(ACTOR_SNAPSHOT_LIMIT_CONFLICT));
                 }
                 issues.push(json!({
                     "issue_id":row.get::<_,String>(0)?,

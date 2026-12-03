@@ -54,6 +54,14 @@ A proposed child has no workflow state until approval. Its stream records `issue
 
 Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. Queue membership depends on each issue's pinned workflow. A state belongs to the queue when its kind is `external_wait` and an outgoing action names `external:tracer`. An evidence requirement still applies when the actor takes that action.
 
-The snapshot contains an `issues` array and the opening `high_water`. It holds at most 128 issues. If it exceeds that limit, Shunt returns HTTP 409. Use `--state` to narrow the snapshot or follow events alone. The same state name can belong to different actors in different workflow revisions.
+The snapshot contains an `issues` array and the opening `high_water`. It holds at most 128 issues. If it exceeds that limit, Shunt returns HTTP 409. Use `--state` if you need a subset small enough for a snapshot. The same state name can belong to different actors in different workflow revisions.
+
+To build the full queue after a snapshot-limit error, the server must retain the full activity history. Drop `--snapshot` and run this command against the same server with the same actor key.
+
+```sh
+shunt workflow watch --queue --after 0
+```
+
+Start with an empty queue. Apply each replayed frame in order. Add or update an issue on `entered` or `updated`, and remove it on `exited`. The replay reaches the opening queue state when a checkpoint reaches the opening `high_water`. Save each `through` with the resulting queue only after processing the entire page. Use the saved sequence in `--after` when reconnecting. The command `shunt workflow watch --queue` starts at the current high water and follows future changes only.
 
 An exit carries only the issue UUID, sequence and membership. Later changes appear when the issue returns to an eligible state. A blocker change can produce several issue projections at one sequence. Save the checkpoint only after processing those frames, and deduplicate replays by sequence and issue UUID within the instance. The queue follows the same historical bounds and resume rules as the exact-issue stream.

@@ -1,10 +1,12 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Args;
+use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::Serialize;
 use serde_json::Value;
+use shunt::activity::ACTOR_SNAPSHOT_LIMIT_CONFLICT;
 use uuid::Uuid;
 
 use crate::client::Api;
@@ -58,11 +60,19 @@ impl Watch {
             .header(ACCEPT, "text/event-stream")
             .send()
             .map_err(|_| anyhow::anyhow!("could not open activity stream"))?;
-        if !response.status().is_success() {
-            bail!(
-                "Shunt activity request rejected (HTTP {})",
-                response.status().as_u16()
-            );
+        let status = response.status();
+        if !status.is_success() {
+            let rejection = anyhow!("Shunt activity request rejected (HTTP {})", status.as_u16());
+            if self.queue
+                && self.snapshot
+                && status == StatusCode::CONFLICT
+                && is_actor_snapshot_limit(response)
+            {
+                return Err(rejection.context(
+                    "The actor queue exceeds the snapshot limit. Drop `--snapshot`. If the full history is retained, run `shunt workflow watch --queue --after 0` against the same server with the same actor key.",
+                ));
+            }
+            return Err(rejection);
         }
         ensure!(
             response
@@ -74,6 +84,16 @@ impl Watch {
         );
         copy_frames(BufReader::new(response), io::stdout().lock())
     }
+}
+
+fn is_actor_snapshot_limit(body: impl Read) -> bool {
+    let expected = ACTOR_SNAPSHOT_LIMIT_CONFLICT.as_bytes();
+    let mut bytes = Vec::new();
+    // Read one extra byte to reject responses that only share the known prefix.
+    body.take((expected.len() + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && bytes == expected
 }
 
 fn copy_frames(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
@@ -114,6 +134,16 @@ fn copy_frames(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_limit_matches_only_the_exact_bounded_conflict() {
+        let reason = ACTOR_SNAPSHOT_LIMIT_CONFLICT.as_bytes();
+        assert!(is_actor_snapshot_limit(reason));
+        assert!(!is_actor_snapshot_limit(&b"unrecognized conflict"[..]));
+        assert!(!is_actor_snapshot_limit(
+            reason.chain(std::io::repeat(b'x'))
+        ));
+    }
 
     #[test]
     fn incomplete_or_oversized_frame_does_not_emit_a_checkpoint() {

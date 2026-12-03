@@ -636,9 +636,7 @@ fn actor_queue_projects_pinned_targets_and_resumes_without_exit_payloads() {
     assert_eq!(queue_frame(&frames), checkpoint("tail", 13));
 }
 
-#[test]
-fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
-    let f = Fixture::new();
+fn queue_workflow(f: &Fixture) -> PathBuf {
     let definition = f.root.path().join("target.json");
     fs::write(
         &definition,
@@ -648,6 +646,98 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
                    {"id":"complete","from":"work","to":"done","actors":["run"]}]}"#,
     )
     .unwrap();
+    definition
+}
+
+#[test]
+fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
+    let f = Fixture::new();
+    let definition = queue_workflow(&f);
+    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    create(&url, "ordinary work outside the queue");
+    let api = http();
+    let mut expected: std::collections::BTreeSet<String> = (0..130)
+        .map(|_| {
+            let issue: Value = api
+                .post(format!("{url}/v1/issues"))
+                .bearer_auth(USER)
+                .json(&json!({"task":"queue fixture","request_id":Uuid::new_v4(),"workflow_revision":13}))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            issue["issue_id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let exited = expected.pop_first().unwrap();
+    write(
+        &format!("{url}/v1/issues/{exited}/workflow/activate"),
+        EXTERNAL,
+        json!({"base_version":1}),
+    )
+    .error_for_status()
+    .unwrap();
+    assert_eq!(expected.len(), 129);
+
+    let reject = |options: &[&str]| {
+        let mut cli = Process(
+            watch_command(&url, "--queue", EXTERNAL)
+                .args(options)
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(cli.wait_for_exit().code(), Some(1));
+        assert!(
+            std::io::read_to_string(cli.0.stdout.take().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        std::io::read_to_string(cli.0.stderr.take().unwrap()).unwrap()
+    };
+    let limit = reject(&["--snapshot"]);
+    assert!(limit.contains("HTTP 409") && limit.contains("workflow watch --queue --after 0"));
+    assert!(!limit.contains("actor activity snapshot exceeds 128 issues"));
+    assert!(!limit.contains(EXTERNAL));
+    assert_eq!(
+        reject(&["--snapshot", "--state", "done", "--after", "9999"]).trim(),
+        "Error: Shunt activity request rejected (HTTP 409)"
+    );
+
+    let (_client, frames) = actor_queue(&url, &["--after", "0"]);
+    let opened = queue_frame(&frames);
+    assert_eq!(opened["type"], "opened");
+    let high_water = opened["high_water"].as_i64().unwrap();
+    let mut members = std::collections::BTreeSet::new();
+    loop {
+        let packet = queue_frame(&frames);
+        if packet["type"] == "checkpoint" {
+            assert_eq!(packet["phase"], "replay");
+            if packet["through"] == high_water {
+                break;
+            }
+            continue;
+        }
+        assert_eq!(packet["type"], "replay");
+        let event = &packet["event"];
+        let issue = event["issue_id"].as_str().unwrap();
+        if event["membership"] == "exited" {
+            assert_eq!(issue, exited);
+            assert!(members.remove(issue));
+        } else {
+            assert_eq!(event["membership"], "entered");
+            assert_eq!(event["workflow_state"], "queue");
+            assert!(members.insert(issue.to_owned()));
+        }
+    }
+    assert_eq!(members, expected);
+}
+
+#[test]
+fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
+    let f = Fixture::new();
+    let definition = queue_workflow(&f);
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     let issue = cli(
         &url,
