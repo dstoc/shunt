@@ -1,28 +1,204 @@
 use super::blockers::{complete, new_issue};
 use super::*;
 
+fn issue_command(url: &str, args: &[&str]) -> std::process::Output {
+    command()
+        .env("SHUNT_USER_KEY", USER)
+        .args(["--server", url, "issue"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 #[test]
-fn issue_show_explains_how_to_find_the_issue_uuid() {
-    let help = command()
-        .args(["issue", "show", "--help"])
+fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
+    let left = Fixture::new();
+    let right = Fixture::new();
+    let (_left, left_url) = left.server("");
+    let (_right, right_url) = right.server("");
+    let left_id = new_issue(&left_url, "first in left project");
+    let right_id = new_issue(&right_url, "first in right project");
+    let left_second = new_issue(&left_url, "only in left project");
+    assert_ne!(left_id, right_id);
+
+    for (url, id) in [(&left_url, &left_id), (&right_url, &right_id)] {
+        let expected = cli(url, &["show", id]);
+        assert_eq!(expected["number"], 1);
+        let output = issue_command(url, &["show", "1"]);
+        assert!(output.status.success(), "{:?}", output);
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+        let simple = id.replace('-', "");
+        assert_eq!(cli(url, &["show", &simple]), expected);
+    }
+    assert_eq!(cli(&left_url, &["show", "2"])["issue_id"], left_second);
+    let missing = issue_command(&right_url, &["show", "2"]);
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("issue number 2 was not found in the configured project")
+    );
+
+    // This valid simple UUID also parses as decimal 1. Keep its UUID meaning.
+    let numeric_uuid = "00000000000000000000000000000001";
+    let missing = issue_command(&left_url, &["show", numeric_uuid]);
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("HTTP 404"));
+
+    for value in ["0", "9223372036854775808", "1%2f2", "project/1"] {
+        let invalid = issue_command(&left_url, &["show", value]);
+        assert_eq!(invalid.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains("expected a positive issue number")
+        );
+    }
+    let help = issue_command(&left_url, &["show", "--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stdout)
+            .contains("Issue number in the configured project or issue UUID")
+    );
+}
+
+#[test]
+fn issue_link_commands_resolve_number_operands_before_writing() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let prerequisite = new_issue(&url, "prerequisite");
+    let dependent = new_issue(&url, "dependent");
+    let missing = issue_command(
+        &url,
+        &[
+            "create",
+            "--task",
+            "do not create",
+            "--blocked-by",
+            "1",
+            "--blocks",
+            "99",
+        ],
+    );
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(error.contains("resolve --blocks") && error.contains("issue number 99"));
+    assert_eq!(cli(&url, &["list"])["items"].as_array().unwrap().len(), 2);
+
+    let created = issue_command(
+        &url,
+        &[
+            "create",
+            "--task",
+            "linked issue",
+            "--blocked-by",
+            "1",
+            "--blocks",
+            &dependent,
+        ],
+    );
+    assert!(created.status.success(), "{:?}", created);
+    assert_eq!(
+        String::from_utf8_lossy(&created.stderr),
+        format!("Resolved --blocked-by issue number 1 to {prerequisite}\n")
+    );
+    let body: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let linked = body["issue_id"].as_str().unwrap();
+    assert_eq!(
+        cli(&url, &["show", "3"])["blockers"][0]["issue_id"],
+        prerequisite
+    );
+    assert_eq!(cli(&url, &["show", "2"])["blockers"][0]["issue_id"], linked);
+
+    let removed = issue_command(&url, &["blocker", "remove", "3", "1"]);
+    assert!(
+        removed.status.success() && removed.stdout.is_empty(),
+        "{:?}",
+        removed
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&removed.stderr),
+        format!(
+            "Resolved dependent issue number 3 to {linked}\nResolved prerequisite issue number 1 to {prerequisite}\n"
+        )
+    );
+    assert_eq!(cli(&url, &["show", "3"])["blockers"], json!([]));
+
+    let alias = issue_command(&url, &["duplicate", "add", "3", "1"]);
+    assert!(
+        alias.status.success() && alias.stdout.is_empty(),
+        "{:?}",
+        alias
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&alias.stderr),
+        format!(
+            "Resolved alias issue number 3 to {linked}\nResolved target issue number 1 to {prerequisite}\n"
+        )
+    );
+    assert_eq!(cli(&url, &["show", "3"])["duplicate_of"], prerequisite);
+
+    let run_scoped = command()
+        .env("SHUNT_RUN_KEY", "synthetic-run-credential")
+        .args([
+            "--server",
+            &url,
+            "issue",
+            "blocker",
+            "add",
+            "3",
+            &prerequisite,
+            "--run-id",
+            &Uuid::new_v4().to_string(),
+            "--execution-id",
+            &Uuid::new_v4().to_string(),
+        ])
         .output()
         .unwrap();
-    assert!(help.status.success());
-    let help = String::from_utf8(help.stdout).unwrap();
-    assert!(help.contains("Opaque issue UUID"));
-    assert!(help.contains("issue list --number N"));
+    assert!(!run_scoped.status.success() && run_scoped.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&run_scoped.stderr)
+            .contains("run-scoped blocker edits require issue UUIDs")
+    );
+}
 
-    for server in [vec![], vec!["--server", "http://127.0.0.1:8123"]] {
-        let invalid = command()
-            .args(server)
-            .args(["issue", "show", "1"])
+#[test]
+fn owner_commands_resolve_issue_arguments_without_changing_results() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let id = new_issue(&url, "edit by number");
+    let changed = issue_command(
+        &url,
+        &["edit", "1", "--task", "updated", "--base-version", "1"],
+    );
+    assert!(changed.status.success() && changed.stdout.is_empty() && changed.stderr.is_empty());
+    assert_eq!(cli(&url, &["show", &id])["task"], "updated");
+    cli(&url, &["comment", "1", "--body", "owner note", "--blind"]);
+    assert_eq!(cli(&url, &["comments", "1"]), cli(&url, &["comments", &id]));
+
+    let proof = f.root.path().join("proof");
+    fs::write(&proof, "local evidence").unwrap();
+    let artifact = |args: &[&str]| {
+        let output = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", &url, "artifact"])
+            .args(args)
             .output()
             .unwrap();
-        assert_eq!(invalid.status.code(), Some(2));
-        let error = String::from_utf8(invalid.stderr).unwrap();
-        assert!(error.contains("expected an issue UUID"));
-        assert!(error.contains("issue list --number N"));
-    }
+        assert!(output.status.success(), "{:?}", output);
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let receipt = artifact(&[
+        "upload",
+        "1",
+        "proof",
+        proof.to_str().unwrap(),
+        "--base-version",
+        "3",
+    ]);
+    assert_eq!(artifact(&["current", &id, "proof"]), receipt);
 }
 
 #[test]

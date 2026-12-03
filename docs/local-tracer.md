@@ -106,7 +106,7 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 ## Find issues
 
-Use the direct user key to list issues in the server's single project. The list returns issue ID, number, task, version, pinned workflow revision and current workflow state. A proposed issue that has never entered a workflow has a null state. If you have an issue number, run `issue list --number N`, then pass the returned `issue_id` UUID to `issue show` against the same server.
+Use the direct user key to list issues in the server's single project. The list returns issue ID, number, task, version, pinned workflow revision and current workflow state. A proposed issue that has never entered a workflow has a null state. Use `issue show 1` to read issue number 1 in the configured project. The owner CLI also accepts numbers for edits, comments, review, cancel and resume, usage, artifact commands, and issue links. For link commands, the CLI prints each number's resolved UUID and argument name on stderr before sending the write. Issue UUIDs continue to work in these commands. Run-scoped blocker edits use UUIDs for both issue references. Run IDs, artifact version IDs, and references sent directly to the API still use UUIDs.
 
 ```sh
 "$bin" --server "$url" issue list --number 1

@@ -11,6 +11,8 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::issue_reference::{ConfiguredProject, IssueReference};
+
 use crate::{client, store::Error};
 
 pub const LIMIT: usize = 64 * 1024;
@@ -67,7 +69,7 @@ pub struct Receipt {
 pub enum Command {
     /// Publish a new immutable version of a named file (up to 64 KiB).
     Upload {
-        issue: Uuid,
+        issue: IssueReference,
         name: String,
         file: PathBuf,
         #[arg(long)]
@@ -76,10 +78,10 @@ pub enum Command {
         request_id: Uuid,
     },
     /// Find the current version of a named file.
-    Current { issue: Uuid, name: String },
+    Current { issue: IssueReference, name: String },
     /// Download the exact version into a new local file.
     Download {
-        issue: Uuid,
+        issue: IssueReference,
         version: Uuid,
         file: PathBuf,
     },
@@ -89,6 +91,10 @@ impl Command {
     pub fn run(self, endpoint: &str) -> Result<()> {
         let api = client::Api::new(endpoint)?;
         let key = crate::secret("SHUNT_USER_KEY")?;
+        let project = ConfiguredProject {
+            api: &api,
+            owner_key: &key,
+        };
         match self {
             Self::Upload {
                 issue,
@@ -97,6 +103,7 @@ impl Command {
                 base_version,
                 request_id,
             } => {
+                let issue = project.resolve(issue)?;
                 let mut bytes = Vec::new();
                 File::open(file)?
                     .take(LIMIT as u64 + 1)
@@ -119,6 +126,7 @@ impl Command {
                 crate::print_json(&client::request(req)?)
             }
             Self::Current { issue, name } => {
+                let issue = project.resolve(issue)?;
                 let req = api
                     .get(&format!("/v1/issues/{issue}/artifacts"), &key)
                     .query(&[("name", name)]);
@@ -129,6 +137,7 @@ impl Command {
                 version,
                 file,
             } => {
+                let issue = project.resolve(issue)?;
                 let bytes = client::request(
                     api.get(&format!("/v1/issues/{issue}/artifacts/{version}"), &key),
                 )?;
