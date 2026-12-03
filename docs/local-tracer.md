@@ -455,6 +455,17 @@ Both commands accept the issue UUID or its number in the configured project. Use
 
 The owner-only HTTP endpoints are `GET /v1/issues/{id}/artifacts/names` with optional `after` and `GET /v1/issues/{id}/artifacts/versions` with `name` and optional `before`. They return file metadata.
 
+### Download a file by name
+
+```bash
+"$bin" --server "$url" artifact get "$id" test-output --out ./saved-result.txt
+"$bin" --server "$url" artifact get "$id" test-output --version "$version_id" --out ./earlier-result.txt
+```
+
+`artifact get` accepts an issue UUID or its number in the configured project. It resolves the current version of the exact name before downloading. With `--version`, the version UUID must belong to that issue and name. Use a fresh destination path. The command creates the file after receiving all the bytes and leaves an existing destination intact.
+
+The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current version receipt. Add `version` to look up an exact version UUID for that name. Download the returned version from `GET /v1/issues/{id}/artifacts/{version_id}`.
+
 ## Publish a folder snapshot
 
 Use the direct-user key to send a single JSON body to `POST /v1/issues/{issue_id}/folders`. Supply `name`, `base_version` and `request_id` as query parameters. The body contains a `files` array. Each file has an `entry` object with `path`, `bytes` and lowercase `sha256`, and a `content_base64` string with standard padded Base64. The server sorts paths and validates the entire payload before publishing it. Paths are case-sensitive relative names with ASCII letters, digits, underscores, hyphens and periods in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB decoded content and 512 KiB on the wire.
@@ -462,3 +473,12 @@ Use the direct-user key to send a single JSON body to `POST /v1/issues/{issue_id
 Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version receipt. Use `GET /v1/issues/{issue_id}/folders/{version_id}` to read the exact sorted manifest. Add `/member?path=...` to download one member as an opaque attachment. File and folder names and request IDs have separate namespaces. Both publication operations use the issue's current version.
 
 A failed upload leaves the prior folder version current. Replaying a matching request returns its original version receipt even after replacement. Offline backup verifies the manifest hash and member lengths in addition to the referenced file digests.
+
+Use the direct user key to inspect folder metadata. Both commands accept an issue UUID or its number in the configured project.
+
+```bash
+"$bin" --server "$url" artifact folder current "$id" proof
+"$bin" --server "$url" artifact folder show "$id" "$version_id" --json
+```
+
+`current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.

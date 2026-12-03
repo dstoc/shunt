@@ -65,6 +65,13 @@ pub struct Receipt {
     pub issue_version: i64,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FindVersion {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<Uuid>,
+}
+
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListNames {
@@ -135,11 +142,27 @@ pub enum Command {
     },
     /// Find the current version of a named file.
     Current { issue: IssueReference, name: String },
+    /// Download a named file into a new local file.
+    Get {
+        issue: IssueReference,
+        name: String,
+        /// Exact version UUID. Defaults to the current version.
+        #[arg(long)]
+        version: Option<Uuid>,
+        /// Create this destination file.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Download the exact version into a new local file.
     Download {
         issue: IssueReference,
         version: Uuid,
         file: PathBuf,
+    },
+    /// Inspect folder snapshot metadata.
+    Folder {
+        #[command(subcommand)]
+        command: folder::Command,
     },
 }
 
@@ -152,6 +175,7 @@ impl Command {
             owner_key: &key,
         };
         match self {
+            Self::Folder { command } => command.run(&project),
             Self::List { issue, query, json } => {
                 let issue = project.resolve(issue)?;
                 let bytes = client::request(
@@ -235,10 +259,31 @@ impl Command {
             }
             Self::Current { issue, name } => {
                 let issue = project.resolve(issue)?;
-                let req = api
-                    .get(&format!("/v1/issues/{issue}/artifacts"), &key)
-                    .query(&[("name", name)]);
-                crate::print_json(&client::request(req)?)
+                let query = FindVersion {
+                    name,
+                    version: None,
+                };
+                crate::print_json(&read_version(&project, issue, &query)?)
+            }
+            Self::Get {
+                issue,
+                name,
+                version,
+                out,
+            } => {
+                let issue = project.resolve(issue)?;
+                let query = FindVersion { name, version };
+                let bytes = read_version(&project, issue, &query).with_context(|| {
+                    format!("find file artifact {:?} on issue {issue}", query.name)
+                })?;
+                let receipt: Receipt = serde_json::from_slice(&bytes)?;
+                let resolved =
+                    Uuid::parse_str(&receipt.version_id).context("invalid artifact version ID")?;
+                ensure!(
+                    version.is_none_or(|requested| requested == resolved),
+                    "server did not return the requested artifact version"
+                );
+                download(&project, issue, resolved, out)
             }
             Self::Download {
                 issue,
@@ -246,18 +291,41 @@ impl Command {
                 file,
             } => {
                 let issue = project.resolve(issue)?;
-                let bytes = client::request(
-                    api.get(&format!("/v1/issues/{issue}/artifacts/{version}"), &key),
-                )?;
-                let parent = file
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-                staged.write_all(&bytes)?;
-                staged.persist_noclobber(file)?;
-                Ok(())
+                download(&project, issue, version, file)
             }
         }
     }
+}
+
+fn read_version(
+    project: &ConfiguredProject<'_>,
+    issue: Uuid,
+    query: &FindVersion,
+) -> Result<Vec<u8>> {
+    client::request(
+        project
+            .api
+            .get(&format!("/v1/issues/{issue}/artifacts"), project.owner_key)
+            .query(query),
+    )
+}
+
+fn download(
+    project: &ConfiguredProject<'_>,
+    issue: Uuid,
+    version: Uuid,
+    file: PathBuf,
+) -> Result<()> {
+    let bytes = client::request(project.api.get(
+        &format!("/v1/issues/{issue}/artifacts/{version}"),
+        project.owner_key,
+    ))?;
+    let parent = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(&bytes)?;
+    staged.persist_noclobber(file)?;
+    Ok(())
 }

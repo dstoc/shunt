@@ -73,11 +73,15 @@ pub(crate) fn canonical_origin(endpoint: &str) -> Result<String> {
 
 /// CLI calls have a finite retry budget so the caller can recover interactively.
 pub fn request(request: RequestBuilder) -> Result<Vec<u8>> {
-    send(request, Some(4), rejected)
+    send(request, Some(4), None, rejected)
+}
+
+pub(crate) fn request_bounded(request: RequestBuilder, max_bytes: u64) -> Result<Vec<u8>> {
+    send(request, Some(4), Some(max_bytes), rejected)
 }
 
 pub fn request_restore_activation(request: RequestBuilder) -> Result<Vec<u8>> {
-    send(request, Some(4), |mut response| {
+    send(request, Some(4), None, |mut response| {
         if response.status() == StatusCode::CONFLICT
             && let Some(reason) = ActivationConflict::read(&mut response)
         {
@@ -98,7 +102,7 @@ pub fn request_restore_activation(request: RequestBuilder) -> Result<Vec<u8>> {
 /// The live executor owns this request until acknowledgement or permanent rejection.
 /// Retrying a cloned, already encoded body keeps an ambiguous write replayable.
 pub fn until_acknowledged(request: RequestBuilder) -> Result<Vec<u8>> {
-    send(request, None, rejected)
+    send(request, None, None, rejected)
 }
 
 fn rejected(response: Response) -> anyhow::Error {
@@ -111,6 +115,7 @@ fn rejected(response: Response) -> anyhow::Error {
 fn send(
     request: RequestBuilder,
     limit: Option<usize>,
+    max_bytes: Option<u64>,
     rejection: fn(Response) -> anyhow::Error,
 ) -> Result<Vec<u8>> {
     let mut delay = Duration::from_millis(100);
@@ -122,7 +127,20 @@ fn send(
             .send();
         match response {
             Ok(response) if response.status().is_success() => {
-                if let Ok(body) = response.bytes() {
+                if let Some(max_bytes) = max_bytes {
+                    let mut body = Vec::new();
+                    if response
+                        .take(max_bytes.saturating_add(1))
+                        .read_to_end(&mut body)
+                        .is_ok()
+                    {
+                        ensure!(
+                            body.len() as u64 <= max_bytes,
+                            "Shunt response exceeds {max_bytes} bytes"
+                        );
+                        return Ok(body);
+                    }
+                } else if let Ok(body) = response.bytes() {
                     return Ok(body.to_vec());
                 }
             }

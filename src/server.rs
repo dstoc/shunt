@@ -163,7 +163,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}/runs/{run}/resume", post(issues::resume))
         .route(
             "/v1/issues/{id}/artifacts",
-            get(artifacts::current)
+            get(artifacts::find_version)
                 .post(artifacts::upload)
                 .layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
         )
