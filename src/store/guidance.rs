@@ -295,6 +295,7 @@ impl Store {
                 }
                 revision
             } else {
+                run.current_entry(tx)?;
                 if req.body.trim().is_empty() || req.body.len() > BODY_LIMIT {
                     return Err(Error::Invalid(
                         "expected nonblank journal text of at most 8192 bytes",

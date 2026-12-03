@@ -604,3 +604,160 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         "revised"
     );
 }
+
+#[test]
+fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
+    for kind in ["file", "folder"] {
+        let mut f = Fixture::new();
+        let definition = f.root.path().join("evidence.json");
+        let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
+        spec["activate"]["evidence"] = json!({"kind":kind,"name":"assessment"});
+        fs::write(&definition, spec.to_string()).unwrap();
+        let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+        let issue = imported(&url, "assess");
+        let other = imported(&url, "other");
+        let publish = |id: &str, base: i64, name: &str, kind: &str| {
+            let query = [
+                ("name", name.to_string()),
+                ("base_version", base.to_string()),
+                ("request_id", Uuid::new_v4().to_string()),
+            ];
+            let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, b"a"));
+            let request = if kind == "file" {
+                http()
+                    .post(format!("{url}/v1/issues/{id}/artifacts"))
+                    .query(&[("sha256", &digest)])
+                    .body("a")
+            } else {
+                http().post(format!("{url}/v1/issues/{id}/folders")).json(&json!({"files":[{"entry":{"path":"a","bytes":1,"sha256":digest},"content_base64":"YQ=="}]}))
+            };
+            let receipt: Value = request
+                .bearer_auth(USER)
+                .query(&query)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            receipt["version_id"].as_str().unwrap().to_owned()
+        };
+        let old = publish(&issue, 1, "assessment", kind);
+        let fresh = publish(&issue, 2, "assessment", kind);
+        let wrong_name = publish(&issue, 3, "other", kind);
+        let wrong_kind = publish(
+            &issue,
+            4,
+            "assessment",
+            if kind == "file" { "folder" } else { "file" },
+        );
+        let foreign = publish(&other, 1, "assessment", kind);
+        let before = cli(&url, &["show", &issue]);
+        assert_eq!(before["version"], 5);
+        assert_eq!(before["workflow_state"], "intake");
+        let take = |url: &str, key: &str, body: Value| {
+            http()
+                .post(format!("{url}/v1/issues/{issue}/workflow/activate"))
+                .bearer_auth(key)
+                .json(&body)
+                .send()
+                .unwrap()
+                .status()
+        };
+        assert_eq!(take(&url, EXTERNAL, json!({"base_version":5})), 409);
+        for v in [&wrong_name, &wrong_kind, &foreign] {
+            assert_eq!(
+                take(
+                    &url,
+                    EXTERNAL,
+                    json!({"base_version":5,"evidence_version":v})
+                ),
+                409
+            );
+        }
+        assert_eq!(
+            take(
+                &url,
+                EXTERNAL,
+                json!({"base_version":2,"evidence_version":old})
+            ),
+            409
+        );
+        assert_eq!(
+            take(&url, USER, json!({"base_version":5,"evidence_version":old})),
+            403
+        );
+        assert_eq!(cli(&url, &["show", &issue]), before);
+        drop(server);
+        let db = Connection::open(&f.db).unwrap();
+        db.execute_batch("CREATE TRIGGER fail_pin BEFORE INSERT ON transition_evidence BEGIN SELECT RAISE(ABORT,'fixture'); END").unwrap();
+        drop(db);
+        let (server, url) = f.server("");
+        assert_eq!(
+            take(
+                &url,
+                EXTERNAL,
+                json!({"base_version":5,"evidence_version":old})
+            ),
+            500
+        );
+        assert_eq!(cli(&url, &["show", &issue]), before);
+        drop(server);
+        let db = Connection::open(&f.db).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM activity WHERE action='activate'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )
+            .unwrap(),
+            0
+        );
+        db.execute_batch("DROP TRIGGER fail_pin").unwrap();
+        drop(db);
+        let (server, url) = f.server("");
+        let selected = if kind == "file" { &old } else { &fresh };
+        assert!(
+            workflow(
+                &url,
+                &[
+                    "activate",
+                    &issue,
+                    "--base-version",
+                    "5",
+                    "--evidence-version",
+                    selected
+                ]
+            )
+            .status
+            .success()
+        );
+        let expected = json!({"action":"activate","actor":"external:tracer","kind":kind,"name":"assessment","version_id":selected,"workflow_revision":13,"issue_version":6,"from_entry_version":1});
+        assert_eq!(
+            cli(&url, &["show", &issue])["transition_evidence"],
+            expected
+        );
+        let mut server = server;
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&server.0),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        assert!(server.wait_for_exit().success());
+        let bundle = f.root.path().join("bundle");
+        let restore = f.root.path().join("restored");
+        backup("create", &[&f.db, &bundle]);
+        backup("verify", &[&bundle]);
+        backup("restore", &[&bundle, &restore]);
+        f.db = restore.join("shunt.sqlite");
+        let (_server, url) = f.server("");
+        let restored = cli(&url, &["show", &issue]);
+        assert_eq!(restored["transition_evidence"], expected);
+        let hold = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", &url, "restore", "status"])
+            .output()
+            .unwrap();
+        assert!(serde_json::from_slice::<Value>(&hold.stdout).unwrap()["restore_id"].is_string());
+    }
+}

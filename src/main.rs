@@ -87,6 +87,9 @@ enum Workflow {
     },
     Activate {
         id: Uuid,
+        /// Immutable file or folder version required by this action.
+        #[arg(long)]
+        evidence_version: Option<Uuid>,
         #[arg(long)]
         base_version: i64,
     },
@@ -232,16 +235,26 @@ fn main() -> Result<()> {
                 Workflow::Inspect { id } => {
                     client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
                 }
-                Workflow::Activate { id, base_version } => client::request(api.post(
+                Workflow::Activate {
+                    id,
+                    base_version,
+                    evidence_version,
+                } => client::request(api.post(
                     &format!("/v1/issues/{id}/workflow/activate"),
                     &key,
-                    &TakeAction { base_version },
+                    &TakeAction {
+                        base_version,
+                        evidence_version,
+                    },
                 ))
                 .context("activation failed; inspect the workflow again")?,
                 Workflow::Complete { id, base_version } => client::request(api.post(
                     &format!("/v1/issues/{id}/workflow/complete"),
                     &key,
-                    &TakeAction { base_version },
+                    &TakeAction {
+                        base_version,
+                        evidence_version: None,
+                    },
                 ))
                 .context(
                     "complete failed; inspect the workflow before deciding whether to try again",

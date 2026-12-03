@@ -181,6 +181,7 @@ mod tests {
             actor,
             shunt::workflow::Action::Complete,
             TakeAction {
+                evidence_version: None,
                 base_version: snapshot.version,
             },
         )?;

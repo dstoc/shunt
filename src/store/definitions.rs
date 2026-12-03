@@ -27,6 +27,25 @@ pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Resu
             );
         }
     }
+    let required = definition
+        .activate
+        .evidence
+        .as_ref()
+        .map(|e| (e.kind.as_str(), e.name.as_str()));
+    if existing == 0 {
+        if let Some((kind, name)) = required {
+            tx.execute("INSERT INTO action_requirements(revision,source,action,kind,name) VALUES(?,?,'activate',?,?)",
+                params![definition.revision, definition.initial_external_wait, kind, name])?;
+        }
+    } else {
+        let stored: Option<(String,String)> = tx.query_row(
+            "SELECT kind,name FROM action_requirements WHERE revision=? AND source=? AND action='activate'",
+            params![definition.revision, definition.initial_external_wait], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        anyhow::ensure!(
+            stored.as_ref().map(|(k, n)| (k.as_str(), n.as_str())) == required,
+            "workflow revision already has a different definition"
+        );
+    }
     Ok(())
 }
 

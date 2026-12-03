@@ -209,6 +209,24 @@ fn admitted_commands_keep_their_process_result_and_only_the_authoring_run_makes_
         assert_eq!(running["run"]["launch"]["state_entry_version"], 1);
         assert_eq!(running["run"]["launch"]["workflow_state"], "implement");
         assert_eq!(running["run"]["stop_pending"], true);
+        let run_route = format!("{url}/v1/runs/{run}");
+        assert_eq!(get(&format!("{run_route}/launch"), key).status(), 409);
+        for (operation, body) in [
+            (
+                "proposals",
+                json!({"execution_id":execution,"request_id":Uuid::new_v4(),"task":"late proposal","blocks_parent":false}),
+            ),
+            (
+                "handoff",
+                json!({"execution_id":execution,"base_version":running["version"]}),
+            ),
+        ] {
+            assert_eq!(
+                post(&format!("{run_route}/{operation}"), key, body).status(),
+                409
+            );
+        }
+        assert_eq!(cli(&url, &["show", &issue]), running);
         fs::write(release, "exit").unwrap();
         wait_until(|| cli(&url, &["show", &issue])["run"]["stop_pending"] == false);
         let settled = cli(&url, &["show", &issue]);

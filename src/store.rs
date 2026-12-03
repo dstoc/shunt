@@ -80,13 +80,16 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 13, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 14, "unsupported Shunt schema version");
     migrate_through_guidance(tx, version)?;
     if version <= 11 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
     }
     if version <= 12 {
         tx.execute_batch(include_str!("folder-schema.sql"))?;
+    }
+    if version <= 13 {
+        tx.execute_batch(include_str!("action-evidence-schema.sql"))?;
     }
     restore::identity(tx)?;
     Ok(())
@@ -97,8 +100,11 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
     db.execute_batch("PRAGMA foreign_keys=OFF")?;
     let tx = db.transaction()?;
     migrate_through_guidance(&tx, 0)?;
-    if version == 12 {
+    if version >= 12 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
+    }
+    if version == 13 {
+        tx.execute_batch(include_str!("folder-schema.sql"))?;
     }
     tx.commit()?;
     Ok(db)
@@ -425,7 +431,7 @@ impl Store {
         self.with_run(id, key, RunAccess::Read, |tx, run, _| {
             run.running()?;
             restore::allow_work(tx)?;
-            Ok(serde_json::from_str(&run.launch)?)
+            run.current_entry(tx)
         })
     }
 
@@ -746,7 +752,17 @@ impl Store {
                 .into(),
             );
         }
-        Ok(json!({
+        let evidence = self.db.query_row(
+            "SELECT a.actor,a.action,a.from_entry_version,a.issue_version,a.workflow_revision,
+                coalesce(f.id,d.id),coalesce(f.name,d.name),CASE WHEN e.file_id IS NULL THEN 'folder' ELSE 'file' END
+             FROM activity a JOIN transition_evidence e USING(sequence)
+             LEFT JOIN artifact_versions f ON f.id=e.file_id LEFT JOIN artifact_folders d ON d.id=e.folder_id
+             WHERE e.issue=? ORDER BY e.sequence DESC LIMIT 1",
+            [&issue], |r| Ok(json!({"actor":r.get::<_,String>(0)?, "action":r.get::<_,String>(1)?,
+                "from_entry_version":r.get::<_,i64>(2)?, "issue_version":r.get::<_,i64>(3)?,
+                "workflow_revision":r.get::<_,u32>(4)?, "version_id":r.get::<_,String>(5)?,
+                "name":r.get::<_,String>(6)?, "kind":r.get::<_,String>(7)?}))).optional()?;
+        let mut view = json!({
             "proposal":proposal,
             "duplicate_of": duplicate,
             "blockers": blockers,
@@ -762,7 +778,11 @@ impl Store {
             "status": status,
             "hold_reason": hold,
             "run": view,
-        }))
+        });
+        if let Some(evidence) = evidence {
+            view["transition_evidence"] = evidence;
+        }
+        Ok(view)
     }
 }
 
@@ -806,6 +826,28 @@ impl Run {
             recovery: row.get(6)?,
             stop_pending: row.get(7)?,
         })
+    }
+
+    fn launch_in_current_entry(&self, db: &Connection) -> Result<Option<Launch>> {
+        let launch: Launch = serde_json::from_str(&self.launch)?;
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issues WHERE id=? AND id=? AND workflow_revision=?
+                AND workflow_state=? AND state_entry_version=?)",
+            params![
+                self.issue,
+                launch.issue_id.to_string(),
+                launch.workflow_revision,
+                launch.workflow_state.as_str(),
+                launch.state_entry_version
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(current.then_some(launch))
+    }
+
+    fn current_entry(&self, db: &Connection) -> Result<Launch> {
+        self.launch_in_current_entry(db)?
+            .ok_or(Error::Conflict("run has left its workflow entry"))
     }
 
     fn require_execution(&self, execution: Uuid) -> Result<()> {

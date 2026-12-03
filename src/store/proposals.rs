@@ -72,6 +72,7 @@ impl Store {
                 return Ok(Created { issue_id: parse_id(&child)? });
             }
 
+            run.current_entry(tx)?;
             let issue_id = Uuid::new_v4();
             let child = issue_id.to_string();
             tx.execute(
@@ -166,6 +167,7 @@ impl Store {
                     "handoff already confirmed at a different version",
                 ));
             }
+            run.current_entry(tx)?;
             let version: i64 =
                 tx.query_row("SELECT version FROM issues WHERE id=?", [&run.issue], |r| {
                     r.get(0)
