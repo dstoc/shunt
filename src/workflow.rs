@@ -42,6 +42,33 @@ pub struct Definition {
     pub actions: Vec<Edge>,
 }
 
+pub const DEFINITION_LIMIT: usize = 8192;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefinitionInput {
+    pub initial: String,
+    pub states: std::collections::BTreeMap<String, StateKind>,
+    pub actions: Vec<Edge>,
+}
+
+impl DefinitionInput {
+    pub fn at_revision(self, revision: u32) -> Definition {
+        Definition {
+            revision,
+            initial: self.initial,
+            states: self.states,
+            actions: self.actions,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct NamedDefinition {
+    pub workflow_id: String,
+    pub definition: Definition,
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StateKind {

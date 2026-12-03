@@ -42,6 +42,8 @@ mod transitions;
 mod usage;
 #[path = "tracer/usage_export.rs"]
 mod usage_export;
+#[path = "tracer/workflow_definitions.rs"]
+mod workflow_definitions;
 
 use std::fs;
 use std::io::{BufRead, BufReader};

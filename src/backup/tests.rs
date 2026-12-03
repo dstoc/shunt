@@ -94,6 +94,20 @@ fn backup_rejects_missing_workflow_activity_provenance() -> Result<()> {
 }
 
 #[test]
+fn workflow_publication_cannot_supply_related_issue_activity() -> Result<()> {
+    let f = Fixture::new()?;
+    Connection::open(&f.source)?.execute_batch(
+        "INSERT INTO activity(kind,actor,definition_revision)
+         VALUES('workflow_definition_published','user',2);
+         INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+         VALUES(last_insert_rowid(),'i','blocking_relations_added','implement',1);",
+    )?;
+    assert!(f.backup().is_err());
+    assert!(!f.bundle.exists());
+    Ok(())
+}
+
+#[test]
 fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Result<()> {
     for corruption in [
         "UPDATE activity SET definition_revision=13",

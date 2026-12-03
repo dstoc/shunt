@@ -178,17 +178,25 @@ CREATE VIEW resumable_issues AS
         ORDER BY r.rowid DESC LIMIT 1
     ),1);
 
--- Issue activity and receipts.
+-- Instance activity and issue receipts.
 
 CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
-    kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT NOT NULL REFERENCES issues(id),
+    kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
     run_id TEXT REFERENCES runs(id), workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
-    definition_revision INTEGER REFERENCES workflow_definitions(revision)
+    definition_revision INTEGER REFERENCES workflow_definitions(revision),
+    CHECK ((kind='workflow_definition_published') = (issue_id IS NULL)),
+    CHECK (issue_id IS NOT NULL OR (
+        actor='user' AND definition_revision IS NOT NULL AND run_id IS NULL
+        AND workflow_state IS NULL AND issue_version IS NULL AND action IS NULL
+        AND from_state IS NULL AND from_entry_version IS NULL AND workflow_revision IS NULL
+    ))
 ) STRICT;
 
 CREATE INDEX transition_by_run ON activity(issue_id,run_id) WHERE kind='issue_transitioned';
+CREATE UNIQUE INDEX workflow_publication_by_revision ON activity(definition_revision)
+    WHERE kind='workflow_definition_published';
 
 CREATE TABLE activity_related (
     sequence INTEGER NOT NULL REFERENCES activity(sequence), issue_id TEXT NOT NULL REFERENCES issues(id),
@@ -205,6 +213,7 @@ CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_seque
 
 CREATE TRIGGER capture_activity_definition
 AFTER INSERT ON activity
+WHEN NEW.issue_id IS NOT NULL
 BEGIN
     UPDATE activity SET definition_revision=
         (SELECT h.revision FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=NEW.issue_id)
