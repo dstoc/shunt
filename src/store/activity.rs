@@ -78,12 +78,15 @@ impl Store {
             .optional()?
             .unwrap_or(upper);
         let mut stmt = self.db.prepare(
-            "SELECT sequence,timestamp,kind,issue_id,
-                    CASE WHEN kind='issue_proposed' THEN 'run' ELSE actor END,
-                    CASE WHEN kind='issue_proposed' THEN NULL ELSE run_id END,workflow_state,issue_version,
-                    action,from_state,from_entry_version,workflow_revision
-             FROM activity WHERE sequence>?1 AND sequence<=?2 AND issue_id=?3
-             AND (?4 IS NULL OR timestamp>=?4) AND (?5 IS NULL OR timestamp<?5)
+            "SELECT a.sequence,a.timestamp,a.kind,a.issue_id,
+                    CASE WHEN a.kind='issue_proposed' OR peer_run.id IS NOT NULL THEN 'run' ELSE a.actor END,
+                    CASE WHEN a.kind='issue_proposed' OR peer_run.id IS NOT NULL THEN NULL ELSE a.run_id END,
+                    a.workflow_state,a.issue_version,a.action,a.from_state,a.from_entry_version,a.workflow_revision
+             FROM activity a LEFT JOIN runs peer_run
+             ON a.kind IN ('blocking_relations_added','blocking_relations_removed')
+                AND a.actor=a.run_id AND peer_run.id=a.run_id AND peer_run.issue_id<>a.issue_id
+             WHERE a.sequence>?1 AND a.sequence<=?2 AND a.issue_id=?3
+             AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              UNION ALL
              SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
                     CASE WHEN a.run_id=a.actor AND r.run_id IS NOT a.run_id THEN 'run' ELSE a.actor END,

@@ -190,8 +190,20 @@ enum Issue {
 
 #[derive(Subcommand)]
 enum Blocker {
-    Add { dependent: Uuid, prerequisite: Uuid },
-    Remove { dependent: Uuid, prerequisite: Uuid },
+    Add(BlockerArgs),
+    Remove(BlockerArgs),
+}
+
+#[derive(clap::Args)]
+struct BlockerArgs {
+    dependent: Uuid,
+    prerequisite: Uuid,
+    /// Use the key for this admitted run.
+    #[arg(long, requires = "execution_id")]
+    run_id: Option<Uuid>,
+    /// The ID presented at start admission.
+    #[arg(long, requires = "run_id")]
+    execution_id: Option<Uuid>,
 }
 
 #[derive(Subcommand)]
@@ -306,7 +318,12 @@ fn main() -> Result<()> {
         }
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
-            let key = secret("SHUNT_USER_KEY")?;
+            let key = secret(match &command {
+                Issue::Blocker {
+                    command: Blocker::Add(args) | Blocker::Remove(args),
+                } if args.run_id.is_some() => "SHUNT_RUN_KEY",
+                _ => "SHUNT_USER_KEY",
+            })?;
             let bytes = match command {
                 Issue::List(query) => client::request(api.get("/v1/issues", &key).query(&query))?,
                 Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {
@@ -344,21 +361,25 @@ fn main() -> Result<()> {
                     client::request(api.post("/v1/issues", &key, &body))?
                 }
                 Issue::Blocker { command } => {
-                    let (method, dependent, prerequisite) = match command {
-                        Blocker::Add {
-                            dependent,
-                            prerequisite,
-                        } => (reqwest::Method::PUT, dependent, prerequisite),
-                        Blocker::Remove {
-                            dependent,
-                            prerequisite,
-                        } => (reqwest::Method::DELETE, dependent, prerequisite),
+                    let (method, args) = match command {
+                        Blocker::Add(args) => (reqwest::Method::PUT, args),
+                        Blocker::Remove(args) => (reqwest::Method::DELETE, args),
                     };
-                    client::request(api.request(
+                    let request = api.request(
                         method,
-                        &format!("/v1/issues/{dependent}/blockers/{prerequisite}"),
+                        &format!(
+                            "/v1/issues/{}/blockers/{}",
+                            args.dependent, args.prerequisite
+                        ),
                         &key,
-                    ))?;
+                    );
+                    let request =
+                        if let (Some(run), Some(execution)) = (args.run_id, args.execution_id) {
+                            request.query(&[("run_id", run), ("execution_id", execution)])
+                        } else {
+                            request
+                        };
+                    client::request(request)?;
                     return Ok(());
                 }
                 Issue::Duplicate { command } => {

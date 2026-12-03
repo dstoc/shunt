@@ -108,9 +108,9 @@ fn fence_unstarted(tx: &Transaction<'_>, issue: &str) -> Result<Option<String>> 
     ).optional()?)
 }
 
-fn record_blocked_reservation(tx: &Transaction<'_>, issue: &str) -> Result<()> {
+fn record_blocked_reservation(tx: &Transaction<'_>, issue: &str, actor: &str) -> Result<()> {
     if let Some(run) = fence_unstarted(tx, issue)? {
-        event(tx, "run_blocked_before_start", "user", issue, Some(&run))?;
+        event(tx, "run_blocked_before_start", actor, issue, Some(&run))?;
     }
     Ok(())
 }
@@ -170,6 +170,50 @@ fn canonical(tx: &Transaction<'_>, issue: &str) -> Result<String> {
         [issue],
         |r| r.get(0),
     )?)
+}
+
+fn edit_blocker(
+    tx: &Transaction<'_>,
+    dependent: &str,
+    prerequisite: &str,
+    add: bool,
+    author: Option<&Run>,
+    now: i64,
+) -> Result<bool> {
+    require_issue(tx, dependent)?;
+    require_issue(tx, prerequisite)?;
+    let changed = if add {
+        insert(tx, dependent, prerequisite)?
+    } else {
+        tx.execute(
+            "DELETE FROM issue_blockers WHERE dependent=? AND prerequisite=?",
+            params![dependent, prerequisite],
+        )?
+    };
+    if changed == 0 {
+        return Ok(false);
+    }
+    if add {
+        validate(tx, dependent)?;
+    }
+    // The run-authorized path already sweeps deadlines in with_run.
+    let expired = add && author.is_none() && recovery::expire(tx, now)?;
+    let kind = if add { ADDED } else { REMOVED };
+    let run = author.map(|run| run.id.as_str());
+    tx.execute(
+        "UPDATE issues SET version=version+1 WHERE id=?",
+        [dependent],
+    )?;
+    event(tx, kind, run.unwrap_or("user"), dependent, run)?;
+    let related_run = author
+        .filter(|run| run.issue == prerequisite)
+        .map(|run| run.id.as_str());
+    related(tx, tx.last_insert_rowid(), prerequisite, kind, related_run)?;
+    if add {
+        let actor = if author.is_some() { "server" } else { "user" };
+        record_blocked_reservation(tx, dependent, actor)?;
+    }
+    Ok(expired)
 }
 
 impl Store {
@@ -269,7 +313,7 @@ impl Store {
             related(&tx, sequence, &target, "duplicate_changed", None)?;
         } else {
             for peer in request.blocks {
-                record_blocked_reservation(&tx, &peer.to_string())?;
+                record_blocked_reservation(&tx, &peer.to_string(), "user")?;
             }
         }
         tx.commit()?;
@@ -288,38 +332,47 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let tx = self.db.transaction()?;
-        let dependent = dependent.to_string();
-        let prerequisite = prerequisite.to_string();
-        require_issue(&tx, &dependent)?;
-        require_issue(&tx, &prerequisite)?;
-        let changed = if add {
-            insert(&tx, &dependent, &prerequisite)?
-        } else {
-            tx.execute(
-                "DELETE FROM issue_blockers WHERE dependent=? AND prerequisite=?",
-                params![dependent, prerequisite],
-            )?
-        };
-        if changed == 0 {
-            return Ok(());
-        }
-        if add {
-            validate(&tx, &dependent)?;
-        }
-        let expired = add && recovery::expire(&tx, (self.clock)())?;
-        let kind = if add { ADDED } else { REMOVED };
-        tx.execute(
-            "UPDATE issues SET version=version+1 WHERE id=?",
-            [&dependent],
+        let expired = edit_blocker(
+            &tx,
+            &dependent.to_string(),
+            &prerequisite.to_string(),
+            add,
+            None,
+            (self.clock)(),
         )?;
-        event(&tx, kind, "user", &dependent, None)?;
-        related(&tx, tx.last_insert_rowid(), &prerequisite, kind, None)?;
-        if add {
-            record_blocked_reservation(&tx, &dependent)?;
-        }
         tx.commit()?;
         self.dispatch_changed |= expired;
         Ok(())
+    }
+
+    pub fn set_run_blocker(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        execution: Uuid,
+        dependent: Uuid,
+        prerequisite: Uuid,
+        add: bool,
+    ) -> Result<()> {
+        self.with_run(id, key, RunAccess::Report(execution), |tx, run, now| {
+            run.running()?;
+            restore::allow_work(tx)?;
+            run.current_entry(tx)?;
+            let dependent = dependent.to_string();
+            let prerequisite = prerequisite.to_string();
+            if dependent != run.issue && prerequisite != run.issue {
+                let created: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM proposals WHERE creator_run=? AND child IN (?,?))",
+                    params![run.id, dependent, prerequisite],
+                    |r| r.get(0),
+                )?;
+                if !created {
+                    return Err(Error::Unauthorized);
+                }
+            }
+            edit_blocker(tx, &dependent, &prerequisite, add, Some(run), now)?;
+            Ok(())
+        })
     }
 
     pub fn change_duplicate(&mut self, user: &str, id: Uuid, edit: ChangeDuplicate) -> Result<()> {
