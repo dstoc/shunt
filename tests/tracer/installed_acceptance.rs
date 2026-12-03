@@ -1,0 +1,381 @@
+//! Opt-in operator rehearsal using the installed binary and shared tracer fixtures.
+use super::activity::{actor_queue, queue_frame, stop_activity_server};
+use super::blockers::run_executor;
+use super::pending_cancel::{owner_cli, quiet};
+use super::quarantine::stop;
+use super::restore::restore_copy;
+use super::usage_export::export;
+use super::*;
+
+fn call(url: &str, name: &str, key: &str, args: &[&str]) -> std::process::Output {
+    command()
+        .env(name, key)
+        .args(["--server", url])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn read_json(output: std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "installed CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn conflict(output: std::process::Output) {
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 409"));
+}
+
+fn version(url: &str, issue: &str) -> String {
+    cli(url, &["show", issue])["version"].to_string()
+}
+
+// On failure, release the fixture gate and give the executor time to reap its command.
+struct Gate {
+    process: Process,
+    release: PathBuf,
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.release, "");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && matches!(self.process.0.try_wait(), Ok(None)) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn queue_event(events: &mpsc::Receiver<Value>) -> Value {
+    loop {
+        let frame = queue_frame(events);
+        if let Some(event) = frame.get("event") {
+            return event.clone();
+        }
+    }
+}
+
+struct InstalledBinary;
+
+impl Drop for InstalledBinary {
+    fn drop(&mut self) {
+        INSTALLED_BINARY.with(|binary| *binary.borrow_mut() = None);
+    }
+}
+
+#[test]
+#[ignore = "operator release check using SHUNT_ACCEPTANCE_BIN"]
+fn installed_command_acceptance() {
+    let path =
+        PathBuf::from(std::env::var_os("SHUNT_ACCEPTANCE_BIN").expect("set SHUNT_ACCEPTANCE_BIN"));
+    assert!(
+        path.is_absolute() && path.is_file(),
+        "supply the installed binary's absolute path"
+    );
+    INSTALLED_BINARY.with(|binary| *binary.borrow_mut() = Some(path));
+    let _installed = InstalledBinary;
+
+    let mut fixture = Fixture::new();
+    let definition = fixture.root.path().join("workflow.json");
+    fs::write(
+        &definition,
+        r#"{
+        "revision":13,"initial":"work",
+        "states":{"work":"work","check":"external_wait","accepted":"terminal"},
+        "actions":[
+            {"id":"submit","from":"work","to":"check","actors":["run"]},
+            {"id":"accept","from":"check","to":"accepted","actors":["external:tracer"],
+             "evidence":{"kind":"file","name":"verification"}}
+        ]
+    }"#,
+    )
+    .unwrap();
+
+    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    let issue = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "Verify installed workflow",
+            "--workflow-revision",
+            "13",
+        ],
+    );
+    let id = issue["issue_id"].as_str().unwrap();
+    let dependent = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "Wait for verified stop",
+            "--blocked-by",
+            id,
+        ],
+    );
+    let dependent = dependent["issue_id"].as_str().unwrap();
+    let (queue, events) = actor_queue(&url, &["--snapshot", "--state", "check"]);
+    assert_eq!(queue_frame(&events)["issues"], json!([]));
+    let (mut stream, offer) = assignment(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+
+    let ready = fixture.root.path().join("ready");
+    let release = fixture.root.path().join("release");
+    let usage = fixture.root.path().join("usage.json");
+    fs::write(
+        &usage,
+        r#"{"input_tokens":11,"output_tokens":0,"scope":"fixture"}"#,
+    )
+    .unwrap();
+    let expected = std::env::var_os("SHUNT_ACCEPTANCE_EXPECTED_FIXTURE")
+        .unwrap_or_else(|| "committed fixture".into());
+    let process = run_executor(
+        &url,
+        &offer,
+        r#"
+        cat >/dev/null
+        test "$(cat fixture)" = "$4"
+        printf ready > "$1"
+        for i in $(seq 1 300); do
+            if test -e "$2"; then
+                cp "$3" "$SHUNT_USAGE_FILE"
+                echo installed-checkout-ok
+                exit 0
+            fi
+            sleep 0.05
+        done
+        exit 9
+    "#,
+        &[&ready, &release, &usage, Path::new(&expected)],
+    );
+    let mut gate = Gate { process, release };
+    let execution = gate.process.execution_id();
+    let deadline = Instant::now() + WAIT;
+    while !ready.is_file() {
+        assert!(
+            gate.process.0.try_wait().unwrap().is_none(),
+            "installed checkout fixture failed before it reached the ready gate"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "installed checkout fixture did not become ready"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    read_json(call(
+        &url,
+        "SHUNT_RUN_KEY",
+        key,
+        &[
+            "run",
+            "take",
+            run,
+            "submit",
+            "--execution-id",
+            &execution,
+            "--base-version",
+            &version(&url, id),
+        ],
+    ));
+    let entered = queue_event(&events);
+    assert_eq!(entered["issue_id"], id);
+    assert_eq!(entered["membership"], "entered");
+
+    let comment_request = Uuid::new_v4().to_string();
+    let comment_base = version(&url, id);
+    let note = [
+        "comment",
+        id,
+        "--request-id",
+        &comment_request,
+        "--base-version",
+        &comment_base,
+        "--body",
+        "Verified local checkout",
+    ];
+    let receipt = cli(&url, &note);
+    let file = fixture.root.path().join("evidence.txt");
+    fs::write(&file, "verified fixture bytes\n").unwrap();
+    let publish = || {
+        read_json(call(
+            &url,
+            "SHUNT_USER_KEY",
+            USER,
+            &[
+                "artifact",
+                "upload",
+                id,
+                "verification",
+                file.to_str().unwrap(),
+                "--base-version",
+                &version(&url, id),
+            ],
+        ))
+    };
+    let proof = publish();
+    let proof = proof["version_id"].as_str().unwrap();
+    assert_eq!(cli(&url, &note), receipt);
+    let mut changed = note;
+    changed[7] = "Different note";
+    conflict(call(
+        &url,
+        "SHUNT_USER_KEY",
+        USER,
+        &[&["issue"], changed.as_slice()].concat(),
+    ));
+    let comments = cli(&url, &["comments", id]);
+    assert_eq!(comments["items"].as_array().unwrap().len(), 1);
+
+    let (snapshot, current) = actor_queue(&url, &["--snapshot", "--state", "check"]);
+    let current = queue_frame(&current);
+    assert_eq!(current["issues"][0]["issue_id"], id);
+    let base = current["issues"][0]["version"].to_string();
+    drop(snapshot);
+    read_json(call(
+        &url,
+        "SHUNT_EXTERNAL_KEY",
+        EXTERNAL,
+        &[
+            "workflow",
+            "take",
+            id,
+            "accept",
+            "--base-version",
+            &base,
+            "--evidence-version",
+            proof,
+        ],
+    ));
+    loop {
+        let exit = queue_event(&events);
+        if exit["membership"] == "exited" {
+            assert_eq!(exit["issue_id"], id);
+            break;
+        }
+    }
+    drop(queue);
+    let pin = cli(&url, &["show", id])["transition_evidence"].clone();
+    assert_eq!(pin["version_id"], proof);
+    fs::write(&file, "replacement\n").unwrap();
+    assert_ne!(publish()["version_id"], proof);
+    fs::write(&gate.release, "").unwrap();
+    assert!(gate.process.wait_for_exit().success());
+    let parent = cli(&url, &["show", id]);
+    assert_eq!(parent["run"]["result"]["outcome"], "progress");
+    assert_eq!(parent["run"]["result"]["process"]["code"], 0);
+    assert_eq!(
+        parent["run"]["result"]["process"]["revision"],
+        fixture.revision
+    );
+    assert_eq!(parent["run"]["logs"][0]["text"], "installed-checkout-ok\n");
+    stop(&url, run, &Uuid::new_v4().to_string());
+    assert_eq!(cli(&url, &["show", id])["run"]["stop_pending"], true);
+    assert!(cli(&url, &["show", dependent])["run"].is_null());
+    stop(&url, run, &execution);
+
+    let canceled = frame(&mut stream);
+    let canceled = canceled["run_id"].as_str().unwrap();
+    let base = version(&url, dependent).parse().unwrap();
+    owner_cli(&url, dependent, canceled, "cancel", base);
+    let parked = cli(&url, &["show", dependent]);
+    assert_eq!(parked["status"], "parked");
+    assert_eq!(parked["run"]["recovery"], "cancelled_before_start");
+    let rows = export(&url, "0", "9999999999", None);
+    let row = rows["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == run)
+        .unwrap();
+    let t = row["settled_at"].as_i64().unwrap();
+    assert_eq!(row["usage"]["input_tokens"], 11);
+    assert_eq!(row["usage"]["output_tokens"], 0);
+    let since = t.to_string();
+    let until = (t + 1).to_string();
+    let window = export(&url, &since, &until, None);
+    assert!(window["items"].as_array().unwrap().contains(row));
+    assert!(
+        !export(&url, &(t - 1).to_string(), &since, None)["items"]
+            .as_array()
+            .unwrap()
+            .contains(row)
+    );
+    drop(stream);
+    stop_activity_server(server);
+
+    let (server, url) = fixture.server("");
+    assert_eq!(cli(&url, &["show", dependent]), parked);
+    quiet(&url);
+    let mut stream = assignments(&url);
+    owner_cli(
+        &url,
+        dependent,
+        canceled,
+        "resume",
+        version(&url, dependent).parse().unwrap(),
+    );
+    let resumed = frame(&mut stream);
+    let resumed_id = resumed["run_id"].as_str().unwrap();
+    assert_ne!(resumed_id, canceled);
+    let mut executor = run_executor(
+        &url,
+        &resumed,
+        "cat >/dev/null; test -f fixture; echo resumed-fixture",
+        &[],
+    );
+    let resumed_owner = executor.execution_id();
+    assert!(executor.wait_for_exit().success());
+    let resumed = cli(&url, &["show", dependent]);
+    assert_eq!(resumed["run"]["result"]["process"]["code"], 0);
+    assert_eq!(resumed["run"]["stop_pending"], true);
+    drop(stream);
+
+    fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    let restore = call(&url, "SHUNT_USER_KEY", USER, &["restore", "status"]);
+    let status = read_json(restore);
+    let hold = status["restore_id"].as_str().unwrap();
+    let activate = ["restore", "activate", hold, "--original-fenced"];
+    conflict(call(&url, "SHUNT_USER_KEY", USER, &activate));
+    assert_eq!(cli(&url, &["show", id])["transition_evidence"], pin);
+    assert_eq!(cli(&url, &["comments", id]), comments);
+    assert_eq!(cli(&url, &note), receipt);
+    let restored_usage = export(&url, &since, &until, None);
+    let history = restored_usage["items"].as_array().unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|attempt| attempt["run_id"] == run)
+            .collect::<Vec<_>>(),
+        vec![row]
+    );
+    let dest = fixture.root.path().join("restored-evidence.txt");
+    assert!(
+        call(
+            &url,
+            "SHUNT_USER_KEY",
+            USER,
+            &["artifact", "download", id, proof, dest.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::read(dest).unwrap(), b"verified fixture bytes\n");
+    stop(&url, resumed_id, &resumed_owner);
+    assert_eq!(
+        cli(&url, &["show", dependent])["run"]["stop_pending"],
+        false
+    );
+    assert_eq!(
+        read_json(call(&url, "SHUNT_USER_KEY", USER, &activate))["restore_id"],
+        Value::Null
+    );
+    println!(
+        "Installed command executor: queue/evidence, comment replay, cancel/resume, usage window, verified stop, and held restore passed"
+    );
+}

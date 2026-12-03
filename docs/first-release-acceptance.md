@@ -2,6 +2,17 @@
 
 Use one owner, one configured project, disposable data, and a local fixture repository. Run the [locked checks](verification.md#executable-checks), then [install the release binary](installed-server.md) from the commit under test. Record the Shunt commit and the fixture repository commit.
 
+## Run the installed command check
+
+From the source checkout used to install Shunt, run this opt-in tracer test. It uses the installed executable for all Shunt processes, a temporary Git repository and database, and synthetic keys.
+
+```sh
+SHUNT_ACCEPTANCE_BIN="$prefix/bin/shunt" cargo test --locked --test tracer \
+  installed_acceptance::installed_command_acceptance -- --ignored --exact --nocapture
+```
+
+Expect one passing test and an `Installed command executor:` summary covering the queue and evidence, comment replay, cancel and resume, usage window, verified stop, and held restore. Child processes and temporary data are cleaned up by the fixture. To check failure reporting, repeat with `SHUNT_ACCEPTANCE_EXPECTED_FIXTURE="deliberate mismatch"` and require a nonzero exit with `installed checkout fixture failed before it reached the ready gate`. This check covers the command executor. The Codex preflight remains separate.
+
 ## Verified installed Shunt flow
 
 The installed-binary smoke exercised the commands below with a deterministic local command, an admitted client that submitted the run action, and a supervising fixture that reported exact stop. Use the [tracer fixture and disposable keys](local-tracer.md#build-and-prepare-the-fixture). In the installed-server command, set the disposable `SHUNT_EXTERNAL_KEY` and pass `--workflow-definition PATH` with this definition for a fresh database.

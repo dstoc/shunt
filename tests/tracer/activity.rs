@@ -407,15 +407,15 @@ fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
     assert_eq!(next(&frames), checkpoint("replay", 5));
 }
 
-fn actor_queue(url: &str, options: &[&str]) -> (Process, mpsc::Receiver<Value>) {
+pub(super) fn actor_queue(url: &str, options: &[&str]) -> (Process, mpsc::Receiver<Value>) {
     watch(url, "--queue", options)
 }
 
-fn queue_frame(frames: &mpsc::Receiver<Value>) -> Value {
+pub(super) fn queue_frame(frames: &mpsc::Receiver<Value>) -> Value {
     frames.recv_timeout(WAIT).expect("actor activity frame")
 }
 
-fn stop_activity_server(mut process: Process) {
+pub(super) fn stop_activity_server(mut process: Process) {
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&process.0),
         rustix::process::Signal::TERM,
