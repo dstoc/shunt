@@ -439,6 +439,19 @@ Upload and current return the immutable `version_id` and the issue version at pu
 
 Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.
 
+### Find file artifacts and versions
+
+```bash
+"$bin" --server "$url" artifact list "$id"
+"$bin" --server "$url" artifact show "$id" test-output --json
+```
+
+Both commands accept the issue UUID or its number in the configured project. Use `--json` for machine-readable metadata. Pass an exact, case-sensitive name to `artifact show`. Use a returned version UUID with `artifact download`.
+
+`artifact list` returns up to 32 names in ascending order, with the current version UUID and issue version at publication for each name. Pass `next_after` to `--after` for the next page. `artifact show` returns the current version and up to 32 older versions in descending issue version order. Pass `next_before` to `--before` for the next history page. The current version reflects the latest publication when each page is read. A null continuation value means the page reached the end.
+
+The owner-only HTTP endpoints are `GET /v1/issues/{id}/artifacts/names` with optional `after` and `GET /v1/issues/{id}/artifacts/versions` with `name` and optional `before`. They return file metadata.
+
 ## Publish a folder snapshot
 
 Use the direct-user key to send a single JSON body to `POST /v1/issues/{issue_id}/folders`. Supply `name`, `base_version` and `request_id` as query parameters. The body contains a `files` array. Each file has an `entry` object with `path`, `bytes` and lowercase `sha256`, and a `content_base64` string with standard padded Base64. The server sorts paths and validates the entire payload before publishing it. Paths are case-sensitive relative names with ASCII letters, digits, underscores, hyphens and periods in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB decoded content and 512 KiB on the wire.

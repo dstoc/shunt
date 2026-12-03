@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::body::Bytes;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ impl Upload {
     }
 }
 
-fn check_name(name: &str) -> std::result::Result<(), Error> {
+pub(crate) fn check_name(name: &str) -> std::result::Result<(), Error> {
     if !shunt::workflow::valid_artifact_name(name) {
         return Err(Error::Invalid(
             "artifact name must contain 1 to 128 bytes without control characters",
@@ -59,14 +59,70 @@ fn check_name(name: &str) -> std::result::Result<(), Error> {
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Receipt {
     pub version_id: String,
     pub issue_version: i64,
 }
 
+#[derive(clap::Args, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListNames {
+    /// Continue after the name returned as next_after.
+    #[arg(long)]
+    pub after: Option<String>,
+}
+
+#[derive(clap::Args, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ShowVersions {
+    pub name: String,
+    /// Read older history before the issue version returned as next_before.
+    #[arg(long)]
+    pub before: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct NamePage {
+    pub items: Vec<FileName>,
+    pub next_after: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FileName {
+    pub name: String,
+    #[serde(flatten)]
+    pub current: Receipt,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct VersionPage {
+    pub name: String,
+    pub current: Receipt,
+    pub history: Vec<Receipt>,
+    pub next_before: Option<i64>,
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// List current versions of named files on an issue.
+    List {
+        issue: IssueReference,
+        #[command(flatten)]
+        query: ListNames,
+        /// Print the page as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the current version and older versions of an exact file name.
+    Show {
+        issue: IssueReference,
+        #[command(flatten)]
+        query: ShowVersions,
+        /// Print the page as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Publish a new immutable version of a named file (up to 64 KiB).
     Upload {
         issue: IssueReference,
@@ -96,6 +152,58 @@ impl Command {
             owner_key: &key,
         };
         match self {
+            Self::List { issue, query, json } => {
+                let issue = project.resolve(issue)?;
+                let bytes = client::request(
+                    api.get(&format!("/v1/issues/{issue}/artifacts/names"), &key)
+                        .query(&query),
+                )
+                .with_context(|| format!("list file artifacts on issue {issue}"))?;
+                if json {
+                    return crate::print_json(&bytes);
+                }
+                let page: NamePage = serde_json::from_slice(&bytes)?;
+                if page.items.is_empty() {
+                    println!("No file artifacts on this page.");
+                } else {
+                    println!("NAME\tVERSION ID\tISSUE VERSION");
+                    for item in page.items {
+                        println!(
+                            "{:?}\t{}\t{}",
+                            item.name, item.current.version_id, item.current.issue_version
+                        );
+                    }
+                }
+                if let Some(next) = page.next_after {
+                    println!("Next --after value: {next:?}");
+                }
+                Ok(())
+            }
+            Self::Show { issue, query, json } => {
+                let issue = project.resolve(issue)?;
+                let bytes = client::request(
+                    api.get(&format!("/v1/issues/{issue}/artifacts/versions"), &key)
+                        .query(&query),
+                )
+                .with_context(|| format!("show file artifact {:?} on issue {issue}", query.name))?;
+                if json {
+                    return crate::print_json(&bytes);
+                }
+                let page: VersionPage = serde_json::from_slice(&bytes)?;
+                println!("File artifact {:?}", page.name);
+                println!("VERSION ID\tISSUE VERSION\tSTATUS");
+                println!(
+                    "{}\t{}\tcurrent",
+                    page.current.version_id, page.current.issue_version
+                );
+                for version in page.history {
+                    println!("{}\t{}\thistory", version.version_id, version.issue_version);
+                }
+                if let Some(next) = page.next_before {
+                    println!("Next --before value: {next}");
+                }
+                Ok(())
+            }
             Self::Upload {
                 issue,
                 name,

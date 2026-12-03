@@ -7,12 +7,14 @@ use std::net::{Shutdown, TcpStream};
 use uuid::Uuid;
 
 const USER: &str = "synthetic-test-user";
+fn owner_cli(url: &str) -> Command {
+    let mut cmd = cli();
+    cmd.env("SHUNT_USER_KEY", USER).args(["--server", url]);
+    cmd
+}
+
 fn run(url: &str, args: &[&str]) -> Result<Value> {
-    let output = cli()
-        .env("SHUNT_USER_KEY", USER)
-        .args(["--server", url])
-        .args(args)
-        .output()?;
+    let output = owner_cli(url).args(args).output()?;
     ensure!(
         output.status.success(),
         "{}",
@@ -22,6 +24,196 @@ fn run(url: &str, args: &[&str]) -> Result<Value> {
         return Ok(Value::Null);
     }
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[test]
+fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (_server, url) = start_server(&root.path().join("metadata.sqlite"), root.path())?;
+    let issue = run(&url, &["issue", "create", "--task", "find files"])?;
+    let id = issue["issue_id"].as_str().unwrap();
+    let number = run(&url, &["issue", "show", id])?["number"].to_string();
+    let other = run(&url, &["issue", "create", "--task", "empty issue"])?;
+    let other = other["issue_id"].as_str().unwrap();
+    let name = "QA/Result & notes?";
+    let path = root.path().join("input");
+    fs::write(&path, b"content only available through download")?;
+    let receipt = run(
+        &url,
+        &[
+            "artifact",
+            "upload",
+            &number,
+            name,
+            path.to_str().unwrap(),
+            "--base-version",
+            "1",
+        ],
+    )?;
+    assert_eq!(run(&url, &["artifact", "current", id, name])?, receipt);
+    assert_eq!(
+        run(&url, &["artifact", "show", id, name, "--json"])?,
+        serde_json::json!({"name": name, "current": receipt, "history": [], "next_before": null})
+    );
+    assert_eq!(
+        run(&url, &["artifact", "list", &number, "--json"])?,
+        serde_json::json!({
+            "items": [{"name": name, "version_id": receipt["version_id"], "issue_version": 2}],
+            "next_after": null
+        })
+    );
+    assert_eq!(
+        run(&url, &["artifact", "list", other, "--json"])?,
+        serde_json::json!({"items": [], "next_after": null})
+    );
+    assert_eq!(run(&url, &["issue", "show", id])?["version"], 2);
+    for args in [
+        &["artifact", "list", &number][..],
+        &["artifact", "show", id, name][..],
+    ] {
+        let output = owner_cli(&url).args(args).output()?;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout)?;
+        assert!(text.contains("VERSION ID") && text.contains(name));
+        assert!(text.contains(receipt["version_id"].as_str().unwrap()));
+    }
+    for args in [
+        &["artifact", "show", id, &name.to_lowercase(), "--json"][..],
+        &["artifact", "show", other, name, "--json"][..],
+        &["artifact", "list", &Uuid::new_v4().to_string(), "--json"][..],
+    ] {
+        let output = owner_cli(&url).args(args).output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
+        assert!(output.stdout.is_empty());
+    }
+
+    let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let base = format!("{url}/v1/issues/{id}/artifacts");
+    for tail in ["names", "versions?name=QA%2FResult%20%26%20notes%3F"] {
+        let response = web
+            .get(format!("{base}/{tail}"))
+            .bearer_auth(USER)
+            .send()?
+            .error_for_status()?;
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+    for tail in [
+        "names",
+        "versions?name=QA%2FResult%20%26%20notes%3F",
+        "versions?before=invalid",
+    ] {
+        let endpoint = format!("{base}/{tail}");
+        for key in [None, Some("synthetic-test-runner")] {
+            let request = web.get(&endpoint);
+            let response = match key {
+                Some(key) => request.bearer_auth(key),
+                None => request,
+            }
+            .send()?;
+            assert_eq!(response.status(), 403);
+            let body = response.text()?;
+            assert!(
+                !body.contains(name) && !body.contains(receipt["version_id"].as_str().unwrap())
+            );
+        }
+    }
+    let denied = owner_cli(&url)
+        .env("SHUNT_USER_KEY", "synthetic-test-runner")
+        .args(["artifact", "list", id, "--json"])
+        .output()?;
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 403"));
+    Ok(())
+}
+
+#[test]
+fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (_server, url) = start_server(&root.path().join("pages.sqlite"), root.path())?;
+    let issue = run(
+        &url,
+        &["issue", "create", "--task", "page artifact metadata"],
+    )?;
+    let id = issue["issue_id"].as_str().unwrap();
+    let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let endpoint = format!("{url}/v1/issues/{id}/artifacts");
+    let data = b"synthetic file";
+    let sha256 = hex::encode(ring::digest::digest(&ring::digest::SHA256, data));
+    let mut version = 1;
+    let mut publish = |name: &str| -> Result<Value> {
+        let response = web
+            .post(&endpoint)
+            .bearer_auth(USER)
+            .query(&[
+                ("name", name),
+                ("base_version", &version.to_string()),
+                ("request_id", &Uuid::new_v4().to_string()),
+                ("sha256", &sha256),
+            ])
+            .body(data.as_slice())
+            .send()?
+            .error_for_status()?
+            .json()?;
+        version += 1;
+        Ok(response)
+    };
+    // Publish in reverse name order so metadata ordering differs from publication order.
+    for number in (1..34).rev() {
+        publish(&format!("file-{number:02}"))?;
+    }
+    let mut versions = (0..34)
+        .map(|_| publish("file-00"))
+        .collect::<Result<Vec<_>>>()?;
+    versions.reverse();
+    let first = run(&url, &["artifact", "list", id, "--json"])?;
+    assert_eq!(first["items"].as_array().unwrap().len(), 32);
+    assert_eq!(first["items"][0]["version_id"], versions[0]["version_id"]);
+    assert_eq!(first["next_after"], "file-31");
+    let names_tail = run(
+        &url,
+        &[
+            "artifact",
+            "list",
+            id,
+            "--after",
+            first["next_after"].as_str().unwrap(),
+            "--json",
+        ],
+    )?;
+    let items = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(names_tail["items"].as_array().unwrap())
+        .map(|value| value["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        items,
+        (0..34).map(|n| format!("file-{n:02}")).collect::<Vec<_>>()
+    );
+    assert!(names_tail["next_after"].is_null());
+    let show = run(&url, &["artifact", "show", id, "file-00", "--json"])?;
+    assert_eq!(show["current"], versions[0]);
+    assert_eq!(show["history"].as_array().unwrap(), &versions[1..33]);
+    assert_eq!(show["next_before"], versions[32]["issue_version"]);
+    let newer = publish("file-00")?;
+    let tail = run(
+        &url,
+        &[
+            "artifact",
+            "show",
+            id,
+            "file-00",
+            "--before",
+            &show["next_before"].to_string(),
+            "--json",
+        ],
+    )?;
+    assert_eq!(tail["current"], newer);
+    assert_eq!(tail["history"].as_array().unwrap(), &versions[33..]);
+    assert!(tail["next_before"].is_null());
+    Ok(())
 }
 
 #[test]
@@ -168,6 +360,9 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     }
     let (_server, url) = start_server(&restored, root.path())?;
     assert_eq!(run(&url, &current)?, v2);
+    let shown = run(&url, &["artifact", "show", issue, "log", "--json"])?;
+    assert_eq!(shown["current"], v2);
+    assert_eq!(shown["history"], serde_json::json!([v1]));
     for (id, expected) in [
         (id1, first.as_slice()),
         (
@@ -186,6 +381,20 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
                 dest.to_str().context("test path")?,
             ],
         )?;
+        assert_eq!(fs::read(&dest)?, expected);
+        assert!(
+            run(
+                &url,
+                &[
+                    "artifact",
+                    "download",
+                    issue,
+                    id,
+                    dest.to_str().context("test path")?
+                ],
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&dest)?, expected);
     }
     Ok(())
