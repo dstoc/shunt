@@ -1335,3 +1335,61 @@ fn competing_execution_cannot_trigger_recovery_or_renew_the_owner() {
         "interrupted"
     );
 }
+
+#[test]
+fn restore_fences_pending_replay_and_admission_until_natural_claim_expiry() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    issue(&mut s);
+    let pending = claim(&mut s);
+    let id = Uuid::new_v4();
+    s.db.execute("UPDATE restore_control SET restore_id=?", [id.to_string()])
+        .unwrap();
+    assert!(assignment(&mut s).is_none());
+    let execution_id = Uuid::new_v4();
+    assert!(matches!(
+        s.start(pending.run_id, &pending.run_key, Start { execution_id }),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        report(&mut s, &pending, execution_id, Ownership::Live),
+        Directive::Stop
+    ));
+    assert!(matches!(
+        s.activate_restored(USER, id, true),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(events(&s, "run_started"), 0);
+    f.at(300);
+    assert!(assignment(&mut s).is_none());
+    s.activate_restored(USER, id, true).unwrap();
+    assert!(assignment(&mut s).is_none());
+    f.at(600);
+    assert_ne!(claim(&mut s).run_id, pending.run_id);
+}
+
+#[test]
+fn restore_hold_invalidates_policy_work_before_the_claim_commits() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    issue(&mut s);
+    s.declare(
+        RUNNER,
+        None,
+        shunt::runner_declaration::Declaration::local_command(),
+    )
+    .unwrap();
+    let work = s.next_work().unwrap().unwrap();
+    let outcome = guest(|| work.evaluate());
+    s.db.execute(
+        "UPDATE restore_control SET restore_id=?",
+        [Uuid::new_v4().to_string()],
+    )
+    .unwrap();
+    assert!(matches!(
+        s.apply(work, outcome).unwrap(),
+        dispatch::Applied::Stale
+    ));
+    assert!(assignment(&mut s).is_none());
+    assert_eq!(events(&s, "run_assigned"), 0);
+}

@@ -187,6 +187,9 @@ fn policy(db: &Connection) -> Result<Policy> {
 // Re-read the oldest ready issue without a current disposition at commit. A
 // capacity change can make an earlier issue eligible while the guest runs.
 fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> {
+    if restore::identity(db)?.is_some() {
+        return Ok(None);
+    }
     let policy = policy(db)?;
     let revision = policy.revision;
     let capacity = Capacity::read(db, connection)?;
@@ -417,6 +420,9 @@ impl Store {
             return Ok(Delivery::Superseded);
         };
         self.sweep_at((self.clock)())?;
+        if restore::identity(&self.db)?.is_some() {
+            return Ok(Delivery::Pending(sequence, None));
+        }
         let reservation = Reservation::read(&self.db)?;
         let Some(r) =
             reservation.filter(|r| self.connection.can_start_pending(r.charge(), &[r.charge()]))

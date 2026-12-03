@@ -210,7 +210,14 @@ fn frozen_guidance_and_journal_survive_transition_retries_and_offline_restore() 
     let (_server, url) = f.server("base");
     let route = format!("{url}/v1/runs/{run}");
     let journal = format!("{route}/journal");
-    assert_eq!(ok(get(&format!("{route}/launch"), key)), launch);
+    assert_eq!(
+        get(&format!("{route}/launch"), key)
+            .send()
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(cli(&url, &["show", &issue])["run"]["launch"], launch);
     assert_eq!(
         ok(get(&format!("{url}/v1/prompts/{scoped}?revision=1"), USER))["body"],
         "state one"
@@ -236,6 +243,12 @@ fn frozen_guidance_and_journal_survive_transition_retries_and_offline_restore() 
     .unwrap()
     .error_for_status()
     .unwrap();
+    let state = ok(get(&format!("{url}/v1/restore"), USER));
+    ok(post(
+        &format!("{url}/v1/restore"),
+        USER,
+        &json!({"restore_id":state["restore_id"],"original_fenced":true}),
+    ));
     let second = new_issue(&url, "next visit");
     let (_stream, a) = assignment(&url);
     let file = f.root.path().join("input");

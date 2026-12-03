@@ -159,7 +159,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let dest = root.path().join("restored");
     let report = maintenance("create", &[&db, &bundle])?;
     assert_eq!(maintenance("verify", &[&bundle])?, report);
-    assert_eq!(maintenance("restore", &[&bundle, &dest])?, report);
+    assert!(maintenance("restore", &[&bundle, &dest])?["restore"]["restore_id"].is_string());
     let restored = dest.join("shunt.sqlite");
     {
         let sql = Connection::open(&restored)?;

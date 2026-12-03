@@ -5,6 +5,7 @@ pub(crate) mod definitions;
 pub(crate) mod dispatch;
 mod guidance;
 mod proposals;
+pub(crate) mod restore;
 mod transitions;
 
 use std::path::Path;
@@ -75,9 +76,27 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
     Ok(db)
 }
 
-fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
+pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 11, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 12, "unsupported Shunt schema version");
+    migrate_through_guidance(tx, version)?;
+    if version <= 11 {
+        tx.execute_batch(include_str!("restore-schema.sql"))?;
+    }
+    restore::identity(tx)?;
+    Ok(())
+}
+
+pub(crate) fn previous_schema_reference() -> anyhow::Result<Connection> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=OFF")?;
+    let tx = db.transaction()?;
+    migrate_through_guidance(&tx, 0)?;
+    tx.commit()?;
+    Ok(db)
+}
+
+fn migrate_through_guidance(tx: &Transaction, version: u32) -> anyhow::Result<()> {
     migrate_through_quarantine(tx, version)?;
     if version <= 7 {
         // All claims made before declarations used the single local capacity group.
@@ -285,6 +304,9 @@ impl Store {
             return Ok((Directive::Stop, false));
         };
         if run.execution.is_none() {
+            if restore::identity(tx)?.is_some() {
+                return Ok((Directive::Stop, false));
+            }
             let directive = match observation {
                 Ownership::Live => Directive::Continue,
                 Ownership::Exited | Ownership::Stopped => Directive::AwaitAdmission,
@@ -372,10 +394,11 @@ impl Store {
         let connection = self.connection.clone();
         let access = RunAccess::Start(start.execution_id);
         self.with_run(id, key, access, |tx, run, now| {
-            let deadline = now + recovery::GRACE;
             if run.finish.is_some() {
                 return Err(Error::Unauthorized);
             }
+            restore::allow_work(tx)?;
+            let deadline = now + recovery::GRACE;
             if run.execution.is_some() {
                 return Ok(());
             }
@@ -391,8 +414,9 @@ impl Store {
     }
 
     pub fn launch(&mut self, id: Uuid, key: &str) -> Result<Launch> {
-        self.with_run(id, key, RunAccess::Read, |_, run, _| {
+        self.with_run(id, key, RunAccess::Read, |tx, run, _| {
             run.running()?;
+            restore::allow_work(tx)?;
             Ok(serde_json::from_str(&run.launch)?)
         })
     }

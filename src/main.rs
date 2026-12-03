@@ -35,6 +35,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve(server::Options),
+    /// Inspect or release the restored copy's dispatch hold.
+    Restore {
+        #[command(subcommand)]
+        command: Restore,
+    },
     /// Publish and retrieve issue evidence with the direct user key.
     Artifact {
         #[command(subcommand)]
@@ -61,6 +66,16 @@ enum Command {
     Issue {
         #[command(subcommand)]
         command: Issue,
+    },
+}
+
+#[derive(Subcommand)]
+enum Restore {
+    Status,
+    Activate {
+        restore_id: Uuid,
+        #[arg(long, required = true)]
+        original_fenced: bool,
     },
 }
 
@@ -195,6 +210,16 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?
             .block_on(server::serve(options)),
+        Command::Restore { command } => {
+            let api = client::Api::new(&cli.server)?;
+            let key = secret("SHUNT_USER_KEY")?;
+            let path = "/v1/restore";
+            let req = match command {
+                Restore::Status => api.get(path, &key),
+                Restore::Activate { restore_id, original_fenced } => api.post(path, &key, &serde_json::json!({ "restore_id": restore_id, "original_fenced": original_fenced })),
+            };
+            print_json(&client::request(req)?)
+        }
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Executor(config) => executor::execute(&cli.server, config),
         Command::Workflow { command } => {

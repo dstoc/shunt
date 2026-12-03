@@ -35,6 +35,15 @@ pub struct Report {
     pub schema: u32,
     pub live_claims: u64,
     pub stop_holds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreInfo>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct RestoreInfo {
+    pub restore_id: uuid::Uuid,
+    pub snapshot_sha256: String,
+    pub restored_sha256: String,
 }
 
 fn objects(db: &Connection) -> Result<Vec<(String, String, String)>> {
@@ -79,8 +88,12 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         "missing routing policy"
     );
     crate::store::definitions::verify(db)?;
+    if schema >= 12 {
+        crate::store::restore::identity(db)?;
+    }
     verify_artifact_blobs(db)?;
     Ok(Report {
+        restore: None,
         schema,
         live_claims: db.query_row(
             "SELECT count(*) FROM runs WHERE finish IS NULL AND recovery IS NULL",
@@ -284,7 +297,14 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         fingerprint(regular(dest)?)? == (m.bytes, m.sha256),
         "database fingerprint mismatch"
     );
-    let report = validate(&readonly(dest)?, reference)?;
+    let previous;
+    let expected = if m.schema == 11 {
+        previous = crate::store::previous_schema_reference()?;
+        &previous
+    } else {
+        reference
+    };
+    let report = validate(&readonly(dest)?, expected)?;
     ensure!(report.schema == m.schema, "manifest schema mismatch");
     output.sync_all()?;
     Ok(report)
@@ -304,7 +324,41 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
         "restore destination overlaps bundle"
     );
     let staging = stage(&target)?;
-    let report = checked_copy(&bundle, &staging.path().join(DATABASE), reference)?;
+    let image = staging.path().join(DATABASE);
+    let mut report = checked_copy(&bundle, &image, reference)?;
+    let (_, snapshot_sha256) = fingerprint(regular(&image)?)?;
+    let restore_id = uuid::Uuid::new_v4();
+    {
+        let mut db = Connection::open(&image)?;
+        let tx = db.transaction()?;
+        crate::store::migrate_schema(&tx)?;
+        ensure!(
+            tx.execute(
+                "UPDATE restore_control SET restore_id=? WHERE singleton=1",
+                [restore_id.to_string()]
+            )? == 1,
+            "missing restore control"
+        );
+        tx.commit()?;
+    }
+    let staged = readonly(&image)?;
+    report.schema = staged.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        validate(&staged, reference)? == report
+            && crate::store::restore::identity(&staged)? == Some(restore_id.to_string()),
+        "staged restore validation failed"
+    );
+    drop(staged);
+    let file = regular(&image)?;
+    file.sync_all()?;
+    report.restore = Some(RestoreInfo {
+        restore_id,
+        snapshot_sha256,
+        restored_sha256: fingerprint(file)?.1,
+    });
+    let mut destination_manifest = private_file(&staging.path().join("restore-manifest.json"))?;
+    serde_json::to_writer(&mut destination_manifest, &report)?;
+    destination_manifest.sync_all()?;
     publish(staging, &target)?;
     Ok(report)
 }
@@ -313,7 +367,7 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
 pub enum Command {
     /// Snapshot a stopped database into a new private bundle directory.
     Create { database: PathBuf, bundle: PathBuf },
-    /// Verify a bundle against this binary's schema.
+    /// Verify a bundle against a supported snapshot schema.
     Verify { bundle: PathBuf },
     /// Restore a verified database into a new directory without starting Shunt.
     Restore {

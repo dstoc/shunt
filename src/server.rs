@@ -141,6 +141,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/runs/{id}/journal",
             get(guidance::frozen).post(guidance::append),
         )
+        .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))
@@ -476,6 +477,28 @@ async fn show_run(
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.show_run(&key, issue, run)).await?))
+}
+
+async fn restore_status(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(app.db(move |db| db.restore_status(&key)).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct ActivateRestore {
+    restore_id: Uuid,
+    original_fenced: bool,
+}
+async fn activate_restore(
+    State(app): State<App>,
+    h: HeaderMap,
+    Json(req): Json<ActivateRestore>,
+) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.change(move |db| db.activate_restored(&key, req.restore_id, req.original_fenced))
+            .await?,
+    ))
 }
 
 async fn read_policy(State(app): State<App>, h: HeaderMap) -> Result<Json<Policy>, ApiError> {
