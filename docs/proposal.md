@@ -6,9 +6,13 @@ Shunt is a self-hosted work orchestrator written in Rust. An issue carries the w
 
 Consider an engineer breaking an issue into three prerequisites. The prerequisites can enter the same Implement state with different labels and use different models. Their parent can wait for them. A supervisor can inspect the proposed work before any child consumes runner capacity. Later, a GitHub integration can advance a child when CI passes. The engineer should be able to reconstruct all of this from the CLI after the original run and its workspace are gone.
 
-Shunt is a greenfield project. This proposal defines its capabilities and invariants. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. [Lessons from Tines](tines-lessons.md)
+Shunt is a greenfield project. This proposal defines first-release acceptance and the broader product requirements. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. [Lessons from Tines](tines-lessons.md)
 
 The current scope includes ordinary issue creation and authorized workflow actions by people and external actors. [Built-in issue schedules](#built-in-issue-schedules) and [bulk transfer and cutover tooling](#bulk-transfer-and-cutover-tooling) are deferred.
+
+### First-release scope
+
+The first release serves one owner and one configured project in a self-hosted instance. The owner operates the runner and can authorize an external actor to participate in the project's workflow. [First-release acceptance](#first-release-acceptance) defines the release gates. Multiple projects, instance sharing with other users, and operation across instances remain [later delivery gates](#later-delivery-gates). The architecture and logical records below describe the broader design.
 
 ### The Shunt manifesto
 
@@ -34,7 +38,7 @@ Use a single server deployment and local SQLite databases. A practical Rust stac
 
 ### Logical schema
 
-The registry answers who owns a resource, who can access an instance, and which runners are connected. An instance database answers what happened to the work. Stable opaque identifiers connect these boundaries. Project-local issue numbers remain convenient for people. The following are logical records and constraints for the first schema.
+The registry answers who owns a resource, who can access an instance, and which runners are connected. An instance database answers what happened to the work. Stable opaque identifiers connect these boundaries. Project-local issue numbers remain convenient for people. The following logical records and constraints describe the broader design. The first release implements the records it needs for one owner and one project.
 
 | Store | Records | Important relationships and invariants |
 | --- | --- | --- |
@@ -50,7 +54,7 @@ Keep artifact bytes in instance-owned, content-addressed storage. Stage and veri
 
 ## Users, keys, and execution consent
 
-Users own instances, runners, and named keys. An owner grants other users access to an instance. A runner inherits its owner’s instance access and issue opt-ins. A user with instance access may offer their runners to any issue there. The dispatcher intersects that consent with policy output, capacity, and runner capabilities. There is no second runner allow-list attached to an issue.
+Users own instances, runners, and named keys. In the later sharing design, an owner can grant other users access to an instance. A runner inherits its owner’s instance access and issue opt-ins. A user with instance access may offer their runners to any issue there. The dispatcher intersects that consent with policy output, capacity, and runner capabilities. There is no second runner allow-list attached to an issue.
 
 | Issue creation | Initial consent for the creator’s runners |
 | --- | --- |
@@ -65,7 +69,11 @@ Every run operates on an assigned issue. Its temporary key can read the launch m
 
 ## Issues and workflows
 
-Support projects with defaults and archive/unarchive, project-local issue references, search, labels, descriptions, and comment corrections. Authorized callers use ordinary APIs to create, inspect, and update project and context records.
+Support project-local issue references, search, labels, descriptions, and comment corrections. The broader project design includes defaults and archive/unarchive. Authorized callers use ordinary APIs to create, inspect, and update project and context records.
+
+When adding project-aware storage or operations, resolve the project at the boundary and pass its explicit ID through those operations. Scope project-owned queries and issue-number allocation to that ID. The first release uses the single-project adapter described below. Keep project switching, cross-project relations, and multi-project administration for the broader project work.
+
+The current single-project adapter uses `issues.number INTEGER PRIMARY KEY` and a two-number issue-list seek cursor. Keep allocation, lookup by number, and cursor handling confined to that adapter. New comments, exports, and links use the stable opaque `issues.id` for identity, as runs, relationships, and activity already do. They can also display the project-local issue number. When adding multiple projects, backfill the default project without changing issue IDs or their history. Allocate numbers and scope cursors per project, so a second project can have its own issue 1.
 
 A project can have several workflows. Authorized callers can create and inspect workflows, publish and read immutable declarative definitions, and update a workflow by publishing a new revision. Keep the local startup path for installing a definition with `shunt serve --workflow-definition PATH`. States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
 
@@ -202,7 +210,7 @@ Count an accepted terminal report once. Failed runs may report usage, canceled r
 
 ## Operator interfaces
 
-The CLI should be sufficient to operate a self-hosted deployment. Use machine-readable results with stable IDs for automation and concise human-readable output for interactive use. The command groups below specify capabilities; flag spelling and transport framing can be settled during implementation.
+The CLI should be sufficient to operate a self-hosted deployment. Use machine-readable results with stable IDs for automation and concise human-readable output for interactive use. The command groups below describe the broader product. Use the first-release gates to determine which commands are required for the first release.
 
 | CLI area | Operations an operator or integration needs |
 | --- | --- |
@@ -248,7 +256,22 @@ Start with one instance, project, workflow state, runner, executor, and fixed po
 
 5. Supply a usage fixture separately from the command. Verify missing counters, failed-run evidence, and replayed reports. This fixed one-shot issue can remain in its workflow state.
 
-### Delivery gates
+### First-release acceptance
+
+Rehearse the complete path in the configured project from an installed Shunt binary. The owner creates an ordinary issue and follows its pinned workflow through assignment, execution, an external wait, and acceptance.
+
+| Gate | Observable acceptance |
+| --- | --- |
+| Workflow and execution | Use the ordinary CLI/API to create and advance the issue. Run a supported harness on a small repository change in a fresh checkout. Inspect the frozen launch inputs, repository revision, logs, result, and any supplied usage. Verify that the project can run work under its configured routing policy. |
+| Scoped actor and evidence | An authorized actor follows its issue or queue, reconnects from a cursor, and takes a configured action at the version it inspected. Reject stale writes and actions outside its authority. Pin the exact required artifact version with the transition. Verify that the owner can retrieve those bytes after replacement. |
+| Settlement and verified stop | Reconnect around delivery or finish and recover one committed result. Preserve exact settlement after the workflow advances. Verify that the prior execution's stop hold blocks the next assignment until matching stop evidence arrives. |
+| Held restore | Back up and restore the project. Verify the issue, artifact and run history, and restart with dispatch held. Reconcile outstanding claims and stops before the owner confirms the source is fenced and releases the hold. Resume work in the restored project. |
+
+Review new storage and domain changes for dependencies on globally unique issue numbers or an implicit singleton project. Use focused fixtures to verify that references use opaque issue IDs and that numerical lookups and cursors stay in the single-project adapter. When adding project-aware storage, verify that the default-project backfill preserves IDs and history, that each project can have issue 1, and that scoped reads and writes select only the intended project. Verify that an issue-list cursor from another project is rejected even when its numeric bounds match. The release rehearsal uses the single configured project.
+
+### Later delivery gates
+
+The following gates retain the broader roadmap, including operation with multiple projects, sharing, and isolation across instances.
 
 | Gate | Observable acceptance |
 | --- | --- |
@@ -257,8 +280,8 @@ Start with one instance, project, workflow state, runner, executor, and fixed po
 | Programmable routing | Replace the policy while issues are ready, waiting, and assigned. Only affected ready issues reroute. Verify invalid output, temporarily unavailable models, equally acceptable alternatives, and concurrent reservations against the runner’s total limit. |
 | Integration and recovery | A CI actor subscribes, disconnects, resynchronizes, and advances only the current PR version. Kill and restart a runner before and after acknowledgement. Verify server settlement, run-key revocation, and local cancellation. |
 | Self-development | Execute, verify, and accept a small change to Shunt through Shunt. Deployment of the new server build stays under operator control. |
-| Project workflow rehearsals | Create project and context records and publish workflow definitions through the ordinary APIs. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-dependent routing. Rework starts a fresh execution. |
-| Backup and restore | Restore a validated Shunt backup with dispatch held. Inspect preserved history and reconcile claims and stop holds. The owner confirms the original deployment is fenced before releasing the hold. Resume both project workflows. |
+| Multi-project workflow rehearsals | Create multiple projects, manage their context records, and publish workflow definitions through the ordinary APIs. Verify project-local numbering, scoped queries, and authorized cross-project relations. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-dependent routing. Rework starts a fresh execution. |
+| Multi-project and instance restore | Restore a validated backup with dispatch held. Preserve separate project and instance histories and their access boundaries. Reconcile claims and stop holds, confirm the original deployment is fenced, and resume both project workflows. |
 
 ### Verification
 
@@ -270,7 +293,7 @@ Two cases deserve explicit regression tests. First, reject a runner-created chil
 
 Run one server against a local data volume with an exclusive application lock. Use foreign keys, durable transactions, versioned schema migrations, bounded uploads and logs, health/readiness reporting, and a separate encryption key for recoverable secrets. Keep bearer values and repository credentials out of ordinary read responses and diagnostics. A database or disk failure must not produce a successful write acknowledgement. Runner deployments control sandboxing and the credentials available to their harnesses.
 
-Provide an offline backup operation that captures the registry, instance databases, and all referenced immutable blobs consistently. Write a manifest of versions and hashes and back up secret material separately.
+Provide an offline backup operation that captures the instance database and all referenced immutable blobs consistently. As the registry and multiple instance databases are introduced, include them in the consistent backup. Write a manifest of versions and hashes and back up secret material separately.
 
 Restore in isolation with a persistent dispatch hold. Across restarts, the hold blocks new claims, assignment replay, start admission, execution launch, and run-authored workflow completion. Accept exact recovery reports for previously admitted runs under their existing authority and deadlines. Verify references, instance access, cursors, and artifact bytes. Reconcile credentials, claims, and stop holds before the owner confirms the original deployment is fenced and releases the observed restore hold. Release requires all live claims and stop holds to be resolved. See [offline database maintenance](offline-backup.md).
 
