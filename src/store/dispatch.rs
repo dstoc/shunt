@@ -185,7 +185,7 @@ fn policy(db: &Connection) -> Result<Policy> {
 }
 
 // Re-read the oldest ready issue without a current disposition at commit. A
-// capacity change can make an earlier issue eligible while the guest runs.
+// capacity change can make an earlier issue eligible during evaluation.
 fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> {
     if restore::identity(db)?.is_some() {
         return Ok(None);

@@ -8,7 +8,7 @@ prefix="$example/install"
 cargo install --locked --path . --root "$prefix"
 ```
 
-Cargo uses the release profile. The build needs the pinned toolchain and its `wasm32-unknown-unknown` target. The installed binary embeds the policy guest. At runtime, keep Git on the server's `PATH` to resolve a named branch. The example assumes the work repository has a committed `main` branch. The runner also needs Git and access to that repository.
+Cargo uses the release profile. The build uses the pinned native Rust toolchain. The installed binary includes the routing evaluator. At runtime, keep Git on the server's `PATH` to resolve a named branch. The example assumes the work repository has a committed `main` branch. The runner also needs Git and access to that repository.
 
 Set `repo` to the absolute path of a local test repository. Use the [local tracer fixture](local-tracer.md#build-and-prepare-the-fixture) to create a repository or generate disposable values for `seed`, `user_key`, and `runner_key`. Retain those values across restarts. Create the database's parent directory before starting the server.
 

@@ -269,7 +269,7 @@ impl App {
     }
 
     // A single worker coalesces schedule changes. Store guards are released
-    // before running the guest. A new wake during a scan triggers another pass.
+    // before evaluating the policy. A new wake during a scan triggers another pass.
     async fn schedule(self) {
         let mut wake = self.wake.subscribe();
         loop {
@@ -541,9 +541,7 @@ async fn replace_policy(
             if e.is::<shunt_policy::Busy>() {
                 ApiError::Busy
             } else {
-                ApiError::Domain(Error::Invalid(
-                    "invalid routing policy v1 or compilation limit exceeded",
-                ))
+                ApiError::Domain(Error::Invalid("invalid routing policy v1"))
             }
         })
     })

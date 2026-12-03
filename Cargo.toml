@@ -28,18 +28,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [workspace]
 members = ["policy"]
-exclude = ["policy/guest"]
 resolver = "3"
-
-# The debug CLI hosts the same fixed Wasm interpreter as the release server.
-# Optimize its compiler to keep per-process first-use latency practical.
-[profile.dev.package.cranelift-codegen]
-opt-level = 2
-debug = false
-
-[profile.dev.package.regalloc2]
-opt-level = 2
-debug = false
 
 [dev-dependencies]
 tokio = { version = "1", features = ["process", "io-util", "time"] }

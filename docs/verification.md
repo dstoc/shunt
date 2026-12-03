@@ -2,7 +2,7 @@
 
 ## Executable checks
 
-From the repository root, install the pinned Rust toolchain with rustfmt, Clippy, and the `wasm32-unknown-unknown` guest target. Then run the full suite.
+From the repository root, install the pinned Rust toolchain with rustfmt and Clippy. Then run the full suite.
 
 ```sh
 rustup toolchain install
@@ -19,14 +19,13 @@ These tests exercise CLI creation and readback, real executor processes, replay,
 
 ### Offline verification
 
-While online, run `rustup toolchain install` from the repository root. Cache both locked dependency graphs in the Cargo home you will use offline.
+While online, run `rustup toolchain install` from the repository root. Cache the locked workspace dependencies in the Cargo home you will use offline.
 
 ```sh
 cargo fetch --locked
-cargo fetch --locked --manifest-path policy/guest/Cargo.toml
 ```
 
-With that toolchain and cache installed, run the following command on Linux with Bash, Git and a native C build toolchain. The host build script passes its environment to the guest Cargo process, so both builds use offline mode. The tracer tests use loopback connections and local Git repositories.
+With that toolchain and cache installed, run the following command on Linux with Bash, Git and a native C build toolchain. The tracer tests use loopback connections and local Git repositories.
 
 ```sh
 CARGO_NET_OFFLINE=true scripts/all-checks.sh
@@ -82,7 +81,7 @@ In a separate run, create a single proposed blocker and confirm the parent's han
 
 ### Programmable routing
 
-The tracer suite installs a source through the loopback API, reads distinct routing holds through the CLI, and executes a frozen assignment after a policy replacement and a restart. A Store test stops after evaluation and changes the policy revision, connection state, workflow entry, or claim before committing. The selector and evaluator tests cover equal and unavailable choices, restricted source, malformed output, and execution budgets. The remaining rehearsal includes multiple users and instances.
+The tracer suite installs a source through the loopback API, reads distinct routing holds through the CLI, and executes a frozen assignment after a policy replacement and a restart. A Store test stops after evaluation and changes the policy revision, connection state, workflow entry, or claim before committing. The selector and evaluator tests cover equal and unavailable choices, restricted source, malformed output, serialized size limits, and evaluator contention. The remaining rehearsal includes multiple users and instances.
 
 Prepare ready, waiting and assigned issues. Pause the assigned executor before launch. Replace the policy and release the executor. Compare the delivered model and effort with the original assignment. Verify that ready issues affected by the change use the new policy and that another instance is unaffected. Compare activity cursors around a heartbeat, reevaluation and committed assignment. Only the assignment emits an instance event.
 

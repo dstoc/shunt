@@ -1,62 +1,21 @@
-//! Isolated evaluation of the Shunt routing language v1.
+//! Native evaluation of owner-authorized Shunt routing policies.
+mod subset;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicUsize, Ordering},
-};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Context, Result, bail, ensure};
-use wasmtime::{Config, Engine, Instance, Module, Store, StoreLimitsBuilder};
+use anyhow::{Context, Result, ensure};
+use regorus::{CompiledPolicy, Engine, Value};
 
-const GUEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shunt_policy_guest.wasm"));
 pub const SOURCE_MAX: usize = 16 * 1024;
 const INPUT_MAX: usize = 64 * 1024;
 const OUTPUT_MAX: usize = 16 * 1024;
-const MEMORY_MAX: usize = 8 * 1024 * 1024;
-const COMPILE_FUEL: u64 = 20_000_000;
-const EVALUATE_FUEL: u64 = 20_000_000;
-const DEADLINE_TICKS: u64 = 100;
 const MAX_ACTIVE: usize = 4;
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Choice {
     pub model: String,
     pub effort: String,
-}
-
-struct Runtime {
-    engine: Engine,
-    module: Module,
-}
-
-impl Runtime {
-    fn new() -> Result<Self> {
-        let mut cfg = Config::new();
-        cfg.consume_fuel(true)
-            .epoch_interruption(true)
-            .memory_reservation(MEMORY_MAX as u64)
-            .memory_reservation_for_growth(0)
-            .memory_guard_size(65536)
-            .max_wasm_stack(256 * 1024);
-        let engine = Engine::new(&cfg)?;
-        let module = Module::new(&engine, GUEST)?;
-        ensure!(
-            module.imports().next().is_none(),
-            "policy guest must be import-free"
-        );
-        let weak = engine.weak();
-        std::thread::Builder::new()
-            .name("policy-deadline".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(10));
-                    let Some(engine) = weak.upgrade() else { break };
-                    engine.increment_epoch();
-                }
-            })?;
-        Ok(Self { engine, module })
-    }
 }
 
 #[derive(Debug)]
@@ -87,119 +46,25 @@ impl Drop for Slot<'_> {
     }
 }
 
-fn runtime() -> Result<&'static Runtime> {
-    static SHARED: OnceLock<Result<Runtime, String>> = OnceLock::new();
-    SHARED
-        .get_or_init(|| Runtime::new().map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{e}"))
-}
-
 /// Returns the unordered, nonempty policy result. Runner availability belongs
-/// to the dispatcher. Each call drops its isolated store on success or error.
+/// to the dispatcher.
 pub fn evaluate_v1(source: &str, input_json: &[u8]) -> Result<BTreeSet<Choice>> {
     ensure!(
         source.len() <= SOURCE_MAX && input_json.len() <= INPUT_MAX,
         "policy source or input exceeds limit"
     );
     let _slot = Slot::acquire(&ACTIVE)?;
-    evaluate(
-        runtime()?,
-        source,
-        input_json,
-        COMPILE_FUEL,
-        EVALUATE_FUEL,
-        DEADLINE_TICKS,
-        MEMORY_MAX,
-    )
-}
-
-/// Checks the complete source in the same bounded guest used by dispatch.
-pub fn validate_v1(source: &str) -> Result<()> {
-    ensure!(source.len() <= SOURCE_MAX, "policy source exceeds limit");
-    let _slot = Slot::acquire(&ACTIVE)?;
-    install(runtime()?, source, COMPILE_FUEL, DEADLINE_TICKS, MEMORY_MAX)?;
-    Ok(())
-}
-
-type Guest = (
-    Store<wasmtime::StoreLimits>,
-    Instance,
-    wasmtime::Memory,
-    usize,
-);
-
-fn install(
-    rt: &Runtime,
-    source: &str,
-    fuel: u64,
-    deadline: u64,
-    memory_limit: usize,
-) -> Result<Guest> {
-    let limits = StoreLimitsBuilder::new()
-        .memory_size(memory_limit)
-        .instances(1)
-        .memories(1)
-        .tables(1)
-        .table_elements(65536)
-        .trap_on_grow_failure(true)
-        .build();
-    let mut store = Store::new(&rt.engine, limits);
-    store.limiter(|limits| limits);
-    store.set_epoch_deadline(deadline);
-    store.set_fuel(fuel)?;
-    let instance = Instance::new(&mut store, &rt.module, &[])?;
-    let memory = instance
-        .get_memory(&mut store, "memory")
-        .context("missing guest memory")?;
-    let input_ptr = instance
-        .get_typed_func::<(), u32>(&mut store, "input_ptr")?
-        .call(&mut store, ())? as usize;
-    memory.write(&mut store, input_ptr, source.as_bytes())?;
-    let install = instance.get_typed_func::<u32, i32>(&mut store, "install_v1")?;
-    ensure!(
-        install
-            .call(&mut store, source.len() as u32)
-            .map_err(anyhow::Error::from)
-            .context("policy compilation trapped")?
-            == 1,
-        "invalid routing policy v1"
-    );
-
-    Ok((store, instance, memory, input_ptr))
-}
-
-fn evaluate(
-    rt: &Runtime,
-    source: &str,
-    input: &[u8],
-    compile_fuel: u64,
-    eval_fuel: u64,
-    deadline: u64,
-    memory_limit: usize,
-) -> Result<BTreeSet<Choice>> {
-    let (mut store, instance, memory, input_ptr) =
-        install(rt, source, compile_fuel, deadline, memory_limit)?;
-    store.set_fuel(eval_fuel)?;
-    memory.write(&mut store, input_ptr, input)?;
-    let eval = instance.get_typed_func::<u32, i32>(&mut store, "evaluate_v1")?;
-    let len = eval
-        .call(&mut store, input.len() as u32)
-        .map_err(anyhow::Error::from)
-        .context("policy evaluation trapped")?;
-    let Ok(len) = usize::try_from(len) else {
-        bail!("invalid policy input or result")
-    };
-    ensure!(len <= OUTPUT_MAX, "policy output exceeds limit");
-    let ptr = instance
-        .get_typed_func::<(), u32>(&mut store, "output_ptr")?
-        .call(&mut store, ())? as usize;
-    let bytes = memory
-        .data(&store)
-        .get(ptr..ptr.checked_add(len).context("invalid output range")?)
-        .context("invalid output range")?;
+    let policy = compile(source)?;
+    let input =
+        Value::from_json_str(std::str::from_utf8(input_json)?).context("invalid policy input")?;
+    let output = policy
+        .eval_with_input(input)
+        .context("policy evaluation failed")?
+        .to_json_str()
+        .context("invalid policy result")?;
+    ensure!(output.len() <= OUTPUT_MAX, "policy output exceeds limit");
     let rows: Vec<BTreeMap<String, String>> =
-        serde_json::from_slice(bytes).context("expected an array of model and effort objects")?;
+        serde_json::from_str(&output).context("expected an array of model and effort objects")?;
     ensure!(!rows.is_empty(), "policy returned no choices");
     rows.into_iter()
         .map(|mut row| {
@@ -215,6 +80,28 @@ fn evaluate(
         .collect()
 }
 
+/// Checks source with the same compiler and validator used by dispatch.
+pub fn validate_v1(source: &str) -> Result<()> {
+    ensure!(source.len() <= SOURCE_MAX, "policy source exceeds limit");
+    let _slot = Slot::acquire(&ACTIVE)?;
+    compile(source)?;
+    Ok(())
+}
+
+fn compile(source: &str) -> Result<CompiledPolicy> {
+    let mut engine = Engine::new();
+    engine
+        .add_policy("route.rego".into(), source.into())
+        .context("invalid routing policy v1")?;
+    ensure!(
+        matches!(engine.get_modules().as_slice(), [module] if subset::accepts(module)),
+        "invalid routing policy v1"
+    );
+    engine
+        .compile_with_entrypoint(&"data.route.choices".into())
+        .context("invalid routing policy v1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,8 +115,7 @@ choices contains {"model":"absent","effort":"high"} if {
     const INPUT: &[u8] = br#"{"issue":{"state":"review","labels":["deep"]},"runners":[]}"#;
 
     #[test]
-    fn evaluates_with_no_imports_or_external_state() -> Result<()> {
-        assert_eq!(runtime()?.module.imports().count(), 0);
+    fn evaluates_repeatedly_and_deduplicates_choices() -> Result<()> {
         let expected = BTreeSet::from([Choice {
             model: "absent".into(),
             effort: "high".into(),
@@ -272,78 +158,21 @@ choices := [{"model":"absent","effort":"high"},{"effort":"high","model":"absent"
             "import rego.v1\nchoices := input.x",
             "count(x) := x\nchoices := count(input.x)",
         ] {
-            let err = evaluate(
-                runtime()?,
-                &format!("package route\n{fragment}"),
-                b"{}",
-                COMPILE_FUEL,
-                EVALUATE_FUEL,
-                DEADLINE_TICKS,
-                MEMORY_MAX,
-            )
-            .unwrap_err();
+            let source = format!("package route\n{fragment}");
+            let err = validate_v1(&source).unwrap_err();
+            assert!(evaluate_v1(&source, b"{}").is_err(), "{fragment}");
             assert_eq!(err.to_string(), "invalid routing policy v1", "{fragment}");
         }
         Ok(())
     }
 
     #[test]
-    fn enforces_each_execution_budget() -> Result<()> {
-        let rt = runtime()?;
-        let compile = evaluate(
-            rt,
-            SOURCE,
-            INPUT,
-            10_000,
-            EVALUATE_FUEL,
-            DEADLINE_TICKS,
-            MEMORY_MAX,
-        )
-        .unwrap_err();
-        assert!(format!("{compile:#}").contains("fuel"), "{compile:#}");
-        let eval = evaluate(
-            rt,
-            SOURCE,
-            INPUT,
-            COMPILE_FUEL,
-            1,
-            DEADLINE_TICKS,
-            MEMORY_MAX,
-        )
-        .unwrap_err();
-        assert!(format!("{eval:#}").contains("policy evaluation trapped"));
-        assert!(format!("{eval:#}").contains("fuel"));
-        let expired = evaluate(
-            rt,
-            SOURCE,
-            INPUT,
-            COMPILE_FUEL,
-            EVALUATE_FUEL,
-            0,
-            MEMORY_MAX,
-        )
-        .unwrap_err();
-        assert!(format!("{expired:#}").contains("interrupt"));
-        // The shipped guest cannot instantiate in a single 64 KiB Wasm page.
-        let small = evaluate(
-            rt,
-            SOURCE,
-            INPUT,
-            COMPILE_FUEL,
-            EVALUATE_FUEL,
-            DEADLINE_TICKS,
-            65536,
-        )
-        .unwrap_err();
-        assert!(format!("{small:#}").contains("memory"), "{small:#}");
-
-        Ok(())
-    }
-
-    #[test]
-    fn bounds_host_input_output_and_slots() -> Result<()> {
+    fn bounds_source_input_output_and_slots() -> Result<()> {
         assert!(evaluate_v1(&" ".repeat(SOURCE_MAX + 1), b"{}").is_err());
+        assert!(validate_v1(&" ".repeat(SOURCE_MAX + 1)).is_err());
         assert!(evaluate_v1(SOURCE, &vec![b' '; INPUT_MAX + 1]).is_err());
+        assert!(evaluate_v1(SOURCE, &[0xff]).is_err());
+        assert!(evaluate_v1(SOURCE, b"invalid JSON").is_err());
         let input = format!(
             r#"[{{"model":"{}","effort":"high"}}]"#,
             "x".repeat(OUTPUT_MAX)

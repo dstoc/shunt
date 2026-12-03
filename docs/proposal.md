@@ -105,7 +105,7 @@ Each instance has one replaceable policy for choosing acceptable model and effor
 
 Queue evaluation when an issue becomes ready, and again when a policy-visible input changes for an affected ready issue. Replacing the policy queues all ready issues in that instance, including those waiting for a runner. Changes may coalesce while the issue is `ready-awaiting-routing`. An evaluator can tag its work with input and policy revisions, discarding a stale result before assignment. Evaluation and reevaluation generate no activity events.
 
-Entering Assigned commits a specific runner, model, and effort and generates a run event. That assignment is frozen through launch. Retry keeps the prior model and effort when the routing decision is unchanged. Reevaluate relevant changes before assigning a new attempt. Rego is a candidate for the policy language, as in Gantry. The observable contract above is independent of the evaluator chosen. [Gantry](https://github.com/dstoc/gantry) · [Tines routing example](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/routing.ts)
+Entering Assigned commits a specific runner, model, and effort and generates a run event. That assignment is frozen through launch. Retry keeps the prior model and effort when the routing decision is unchanged. Reevaluate relevant changes before assigning a new attempt. The owner supplies or authorizes Rego source and Shunt treats it as trusted. The server evaluates it in process outside the Store lock. [Gantry](https://github.com/dstoc/gantry) · [Tines routing example](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/routing.ts)
 
 ```mermaid
 flowchart TD
