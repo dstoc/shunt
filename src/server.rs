@@ -399,20 +399,29 @@ async fn create(
     Ok(Json(result))
 }
 
+#[derive(serde::Deserialize)]
+struct BlockerActor {
+    run_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
+}
+
 async fn set_blocker(
     State(app): State<App>,
     Path((dependent, prerequisite)): Path<(Uuid, Uuid)>,
     method: axum::http::Method,
     headers: HeaderMap,
+    actor: Result<Query<BlockerActor>, axum::extract::rejection::QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
-    app.change(move |db| {
-        db.set_blocker(
-            &key,
-            dependent,
-            prerequisite,
-            method == axum::http::Method::PUT,
-        )
+    let Query(actor) =
+        actor.map_err(|_| ApiError::Domain(Error::Invalid("invalid blocker actor")))?;
+    let add = method == axum::http::Method::PUT;
+    app.change(move |db| match (actor.run_id, actor.execution_id) {
+        (None, None) => db.set_blocker(&key, dependent, prerequisite, add),
+        (Some(run), Some(execution)) => {
+            db.set_run_blocker(run, &key, execution, dependent, prerequisite, add)
+        }
+        _ => Err(Error::Invalid("provide both run_id and execution_id")),
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

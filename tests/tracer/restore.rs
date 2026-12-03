@@ -156,6 +156,16 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     let denied = complete(&owner);
     assert_eq!(denied.status(), 409);
     assert_eq!(denied.text().unwrap(), "dispatch held after restore");
+    for method in [reqwest::Method::PUT, reqwest::Method::DELETE] {
+        assert_eq!(
+            blockers::set_as_run(&url, method, (dependent, &issue), run, &owner, key),
+            409
+        );
+    }
+    assert_eq!(
+        blockers::set(&url, reqwest::Method::PUT, dependent, &issue, USER),
+        204
+    );
     assert_eq!(cli(&url, &["show", &issue]), prerequisite_before);
     assert_eq!(cli(&url, &["show", dependent]), dependent_before);
     assert_eq!(issue_activity(&url, &issue, 0), issue_events);

@@ -26,6 +26,27 @@ pub(super) fn set(
         .status()
 }
 
+pub(super) fn set_as_run(
+    url: &str,
+    method: Method,
+    endpoints: (&str, &str),
+    run: &str,
+    execution: &str,
+    key: &str,
+) -> reqwest::StatusCode {
+    let (dependent, prerequisite) = endpoints;
+    http()
+        .request(
+            method,
+            format!("{url}/v1/issues/{dependent}/blockers/{prerequisite}"),
+        )
+        .query(&[("run_id", run), ("execution_id", execution)])
+        .bearer_auth(key)
+        .send()
+        .unwrap()
+        .status()
+}
+
 pub(super) fn complete(url: &str, issue: &str) {
     let version = cli(url, &["show", issue])["version"]
         .as_i64()
@@ -450,4 +471,235 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
             .status()
             .is_success()
     );
+}
+
+#[test]
+fn admitted_run_edits_declared_endpoints_and_keeps_activity_scoped() {
+    use super::quarantine::{post, run_cli, stop};
+
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let source = new_issue(&url, "assigned issue");
+    let (mut stream, first) = assignment(&url);
+    let body = |execution: &str| json!({"execution_id":execution});
+    let run_path = |run: &str, op: &str| format!("{url}/v1/runs/{run}/{op}");
+    let first_run = first["run_id"].as_str().unwrap();
+    let first_key = first["run_key"].as_str().unwrap();
+    let first_owner = Uuid::new_v4().to_string();
+    let new_child = |run: &str, key: &str, owner: &str, blocks: bool| {
+        let mut args = vec!["propose", run, "--execution-id", owner, "--task", "child"];
+        if blocks {
+            args.push("--blocks-parent");
+        }
+        run_cli(&url, key, &args)["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let finish = |run: &str, key: &str, owner: &str| {
+        post(
+            &run_path(run, "finish"),
+            key,
+            json!({"execution_id":owner,"report":{"process":{"status":"exited","code":0,"revision":f.revision}}}),
+        )
+        .error_for_status()
+        .unwrap();
+    };
+    post(&run_path(first_run, "start"), first_key, body(&first_owner))
+        .error_for_status()
+        .unwrap();
+    let old_child = new_child(first_run, first_key, &first_owner, true);
+    let parent_version = cli(&url, &["show", &source])["version"].clone();
+    post(
+        &run_path(first_run, "handoff"),
+        first_key,
+        json!({"execution_id":first_owner,"base_version":parent_version}),
+    )
+    .error_for_status()
+    .unwrap();
+    finish(first_run, first_key, &first_owner);
+    stop(&url, first_run, &first_owner);
+    assert_eq!(set(&url, Method::DELETE, &source, &old_child, USER), 204);
+
+    let assigned = frame(&mut stream);
+    let run = assigned["run_id"].as_str().unwrap();
+    let key = assigned["run_key"].as_str().unwrap();
+    assert_eq!(
+        cli(&url, &["show", &source])["run"]["id"],
+        assigned["run_id"]
+    );
+    let peer = new_issue(&url, "peer");
+    let other = new_issue(&url, "other peer");
+    let owner = Uuid::new_v4().to_string();
+    let wrong = Uuid::new_v4().to_string();
+    let edit = |method, dependent: &str, prerequisite: &str| {
+        set_as_run(&url, method, (dependent, prerequisite), run, &owner, key).as_u16()
+    };
+    assert_ne!(run, first_run);
+    assert_eq!(edit(Method::DELETE, &source, &peer), 409);
+    post(&run_path(run, "start"), key, body(&owner))
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        set_as_run(&url, Method::DELETE, (&source, &peer), run, &wrong, key),
+        403
+    );
+    assert_eq!(
+        set_as_run(
+            &url,
+            Method::DELETE,
+            (&source, &peer),
+            first_run,
+            &owner,
+            key
+        ),
+        403
+    );
+    assert_eq!(
+        set_as_run(
+            &url,
+            Method::DELETE,
+            (&source, &peer),
+            first_run,
+            &first_owner,
+            first_key
+        ),
+        403
+    );
+    assert_eq!(edit(Method::DELETE, &peer, &other), 403);
+    assert_eq!(edit(Method::PUT, &old_child, &peer), 403);
+    assert_eq!(set(&url, Method::PUT, &source, &peer, key), 403);
+    assert_eq!(
+        http()
+            .put(format!("{url}/v1/issues/{source}/blockers/{peer}"))
+            .query(&[("run_id", run)])
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .status(),
+        422
+    );
+    let alias = cli(
+        &url,
+        &["create", "--task", "alias", "--duplicate-of", &source],
+    );
+    assert_eq!(
+        edit(Method::PUT, alias["issue_id"].as_str().unwrap(), &peer),
+        403
+    );
+    let child = new_child(run, key, &owner, false);
+    let assert_pair = |first: &str, second: &str, first_actor: &str, second_actor: &str| {
+        let a = issue_activity(&url, first, 0).pop().unwrap();
+        let b = issue_activity(&url, second, 0).pop().unwrap();
+        assert_eq!(a["sequence"], b["sequence"]);
+        for (event, issue, actor) in [(&a, first, first_actor), (&b, second, second_actor)] {
+            assert_eq!(event["kind"], "blocking_relations_added");
+            assert_eq!(event["actor"], actor);
+            assert_eq!(
+                event["issue_version"],
+                cli(&url, &["show", issue])["version"]
+            );
+            assert_eq!(
+                event["run_id"],
+                if actor == run {
+                    json!(run)
+                } else {
+                    Value::Null
+                }
+            );
+        }
+    };
+    let requested = command()
+        .env("SHUNT_RUN_KEY", key)
+        .args([
+            "--server",
+            &url,
+            "issue",
+            "blocker",
+            "add",
+            &source,
+            &peer,
+            "--run-id",
+            run,
+            "--execution-id",
+            &owner,
+        ])
+        .output()
+        .unwrap();
+    assert!(requested.status.success(), "{:?}", requested.stderr);
+    assert_pair(&source, &peer, run, "run");
+    let blocked = cli(&url, &["show", &source]);
+    let before_events = issue_activity(&url, &source, 0);
+    assert_eq!(blocked["status"], "running");
+    assert_eq!(blocked["blockers"][0]["issue_id"], peer);
+    assert_eq!(edit(Method::PUT, &source, &peer), 204);
+    assert_eq!(edit(Method::PUT, &peer, &source), 422);
+    assert_eq!(cli(&url, &["show", &source]), blocked);
+    assert_eq!(issue_activity(&url, &source, 0), before_events);
+    assert_eq!(edit(Method::DELETE, &source, &peer), 204);
+    let after_removal = issue_activity(&url, &source, 0);
+    assert_eq!(edit(Method::DELETE, &source, &peer), 204);
+    assert_eq!(issue_activity(&url, &source, 0), after_removal);
+    assert_eq!(edit(Method::PUT, &peer, &source), 204);
+    assert_pair(&peer, &source, "run", run);
+    assert_eq!(edit(Method::PUT, &child, &other), 204);
+    assert_pair(&child, &other, "run", "run");
+    assert_eq!(edit(Method::DELETE, &child, &other), 204);
+    assert_eq!(edit(Method::PUT, &other, &child), 204);
+    assert_pair(&other, &child, "run", "run");
+
+    // The terminal entry change revokes writes before the executor settles.
+    complete(&url, &source);
+    assert_eq!(edit(Method::PUT, &peer, &source), 409);
+    assert_eq!(edit(Method::DELETE, &other, &child), 409);
+    assert_eq!(cli(&url, &["show", &peer])["blockers"][0]["complete"], true);
+    finish(run, key, &owner);
+    assert_eq!(edit(Method::DELETE, &other, &child), 403);
+    stop(&url, run, &wrong);
+    assert_eq!(cli(&url, &["show", &source])["run"]["stop_pending"], true);
+    assert!(cli(&url, &["show", &peer])["run"].is_null());
+    stop(&url, run, &owner);
+    let next = frame(&mut stream);
+    assert_ne!(next["run_id"], assigned["run_id"]);
+    assert_eq!(cli(&url, &["show", &peer])["run"]["id"], next["run_id"]);
+    drop(server);
+}
+
+#[test]
+fn late_relation_projection_failure_rolls_back_run_edit() {
+    use super::quarantine::post;
+
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let source = new_issue(&url, "author");
+    let peer = new_issue(&url, "adjacent");
+    let (_stream, offer) = assignment(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4().to_string();
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let view = |url: &str, issue: &str| (cli(url, &["show", issue]), issue_activity(url, issue, 0));
+    let source_before = view(&url, &source);
+    let peer_before = view(&url, &peer);
+    drop(server);
+    let db = Connection::open(&f.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_related BEFORE INSERT ON activity_related
+        BEGIN SELECT RAISE(ABORT,'fixture late projection failure'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let (_server, url) = f.server("");
+    assert_eq!(
+        set_as_run(&url, Method::PUT, (&source, &peer), run, &execution, key),
+        500
+    );
+    assert_eq!(view(&url, &source), source_before);
+    assert_eq!(view(&url, &peer), peer_before);
 }
