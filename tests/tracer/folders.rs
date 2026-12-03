@@ -181,7 +181,7 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     let bundle = root.join("bundle");
     let restored = root.join("restored");
     let report = maintenance("create", &[&db, &bundle])?;
-    assert_eq!(report["schema"], 17);
+    assert_eq!(report["schema"], 18);
     assert_eq!(maintenance("verify", &[&bundle])?, report);
     let restored_report = maintenance("restore", &[&bundle, &restored])?;
     assert_eq!(restored_report["schema"], report["schema"]);

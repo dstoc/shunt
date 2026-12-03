@@ -34,6 +34,8 @@ mod shutdown;
 mod transitions;
 #[path = "tracer/usage.rs"]
 mod usage;
+#[path = "tracer/usage_export.rs"]
+mod usage_export;
 
 use std::fs;
 use std::io::{BufRead, BufReader};

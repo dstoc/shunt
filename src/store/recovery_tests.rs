@@ -119,6 +119,33 @@ fn events(s: &Store, kind: &str) -> usize {
     .unwrap()
 }
 
+fn assert_recovery_export(s: &Store, run: Uuid, issue: Uuid, recovery: &str) {
+    let timestamp: i64 =
+        s.db.query_row(
+            "SELECT timestamp FROM activity WHERE kind='run_finished' AND run_id=?",
+            [run.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let page = s
+        .usage_page(
+            USER,
+            Ok(crate::usage_export::ExportUsage {
+                since: timestamp,
+                until: timestamp + 1,
+                cursor: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(page).unwrap(),
+        json!({"items":[{
+        "issue_id":issue,"run_id":run,"settled_at":timestamp,
+        "outcome":null,"recovery":recovery,"usage":null
+    }],"next_cursor":null})
+    );
+}
+
 #[test]
 fn unacknowledged_deadline_and_backoff_are_durable() {
     let f = Fixture::new();
@@ -144,6 +171,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
     assert_eq!(v["strikes"], 0);
     assert!(v["run"]["result"].is_null());
     assert_eq!(events(&s, "run_finished"), 1);
+    assert_recovery_export(&s, a.run_id, id, "launch_timeout");
     drop(s);
     f.at(599);
     let mut s = f.open();
@@ -226,6 +254,7 @@ fn only_exact_live_owner_renews_a_quiet_execution() {
     }
     assert_eq!(events(&s, "run_finished"), 1);
     assert_eq!(events(&s, "local_stop_verified"), 1);
+    assert_recovery_export(&s, a.run_id, first, "interrupted");
     assert_ne!(claim(&mut s).run_id, a.run_id);
 }
 
@@ -378,6 +407,12 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
         params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),legacy_launch.to_string(),
             execution_id.to_string(),serde_json::to_string(&finish).unwrap(),receipt.to_string()]).unwrap();
     db.execute(
+        "INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
+         VALUES(77,'run_finished',?1,?2,?1,'implement')",
+        params![run_id.to_string(), issue_id.to_string()],
+    )
+    .unwrap();
+    db.execute(
         "INSERT INTO run_logs VALUES(?,1,?)",
         params![
             run_id.to_string(),
@@ -394,6 +429,15 @@ fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
     assert_eq!(view["state_entry_version"], 1);
     assert_eq!(view["run"]["logs"][0]["text"], "saved");
     assert_eq!(view["strikes"], 1);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT settlement_timestamp,settlement_sequence FROM runs",
+            [],
+            |row| { Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)) }
+        )
+        .unwrap(),
+        (77, 1)
+    );
     assert_eq!(
         s.finish(run_id, &key, execution_id, finish)
             .unwrap()

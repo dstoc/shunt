@@ -11,13 +11,13 @@ fn workflow(url: &str, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn installed(f: &Fixture) -> (Process, String) {
+pub(super) fn installed(f: &Fixture) -> (Process, String) {
     let file = f.root.path().join("definition.json");
     fs::write(&file, DEFINITION).unwrap();
     f.server_with_workflow("", "127.0.0.1:0", Some(&file))
 }
 
-fn imported(url: &str, task: &str) -> String {
+pub(super) fn imported(url: &str, task: &str) -> String {
     cli(
         url,
         &["create", "--task", task, "--workflow-revision", "13"],

@@ -277,28 +277,30 @@ fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() ->
 
 #[test]
 fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_id() -> Result<()> {
-    let old = crate::store::previous_schema_reference(11)?;
-    let f = Fixture::new()?;
-    let original = f.root.path().join("previous.sqlite");
-    {
-        let mut dest = Connection::open(&original)?;
-        Backup::new(&old, &mut dest)?.run_to_completion(64, std::time::Duration::ZERO, None)?;
+    for version in [11, 16, 17] {
+        let old = crate::store::previous_schema_reference(version)?;
+        let f = Fixture::new()?;
+        let original = f.root.path().join("previous.sqlite");
+        {
+            let mut dest = Connection::open(&original)?;
+            Backup::new(&old, &mut dest)?.run_to_completion(64, std::time::Duration::ZERO, None)?;
+        }
+        let source = fs::read(&original)?;
+        assert_eq!(backup(&original, &f.bundle, &old)?.schema, version);
+        let manifest = fs::read(f.bundle.join(MANIFEST))?;
+        let image = fs::read(f.bundle.join(DATABASE))?;
+        assert_eq!(verify(&f.bundle, &f.reference)?.schema, version);
+        let first = f.restore()?;
+        assert_eq!(first.schema, crate::store::USAGE_SETTLEMENT_SCHEMA);
+        let second = restore(&f.bundle, &f.root.path().join("another"), &f.reference)?;
+        assert_ne!(
+            first.restore.unwrap().restore_id,
+            second.restore.unwrap().restore_id
+        );
+        assert_eq!(fs::read(&original)?, source);
+        assert_eq!(fs::read(f.bundle.join(MANIFEST))?, manifest);
+        assert_eq!(fs::read(f.bundle.join(DATABASE))?, image);
     }
-    let source = fs::read(&original)?;
-    assert_eq!(backup(&original, &f.bundle, &old)?.schema, 11);
-    let manifest = fs::read(f.bundle.join(MANIFEST))?;
-    let image = fs::read(f.bundle.join(DATABASE))?;
-    assert_eq!(verify(&f.bundle, &f.reference)?.schema, 11);
-    let first = f.restore()?;
-    assert_eq!(first.schema, 17);
-    let second = restore(&f.bundle, &f.root.path().join("another"), &f.reference)?;
-    assert_ne!(
-        first.restore.unwrap().restore_id,
-        second.restore.unwrap().restore_id
-    );
-    assert_eq!(fs::read(&original)?, source);
-    assert_eq!(fs::read(f.bundle.join(MANIFEST))?, manifest);
-    assert_eq!(fs::read(f.bundle.join(DATABASE))?, image);
     Ok(())
 }
 

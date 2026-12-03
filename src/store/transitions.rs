@@ -228,6 +228,7 @@ fn change_state(
         && let Some(run) = recovery::cancel_before_start(tx, issue)?
     {
         event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
+        record_settlement(tx, &run, tx.last_insert_rowid())?;
     }
     workflow(tx, issue, role)
 }

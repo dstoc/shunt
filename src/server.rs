@@ -4,6 +4,7 @@ mod folders;
 mod guidance;
 mod health;
 mod issues;
+mod usage_export;
 
 use shunt::workflow::Definition;
 use std::future::IntoFuture;
@@ -149,6 +150,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
+        .route(crate::usage_export::PATH, get(usage_export::page))
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(
             "/v1/issues/{id}/artifacts",
