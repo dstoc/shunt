@@ -111,6 +111,7 @@ fn fence_unstarted(tx: &Transaction<'_>, issue: &str) -> Result<Option<String>> 
 fn record_blocked_reservation(tx: &Transaction<'_>, issue: &str, actor: &str) -> Result<()> {
     if let Some(run) = fence_unstarted(tx, issue)? {
         event(tx, "run_blocked_before_start", actor, issue, Some(&run))?;
+        record_settlement(tx, &run, tx.last_insert_rowid())?;
     }
     Ok(())
 }
@@ -164,6 +165,9 @@ pub(super) fn reopened(
                 run = fence_unstarted(tx, &dependent)?;
             }
             related(tx, sequence, &dependent, "blocker_reopened", run.as_deref())?;
+            if let Some(run) = run {
+                record_settlement(tx, &run, sequence)?;
+            }
         }
     }
     Ok(())
@@ -319,6 +323,9 @@ impl Store {
                 None
             };
             related(&tx, sequence, &peer, ADDED, run.as_deref())?;
+            if let Some(run) = run {
+                record_settlement(&tx, &run, sequence)?;
+            }
         }
         if let Some(target) = duplicate {
             related(&tx, sequence, &target, "duplicate_changed", None)?;
@@ -442,9 +449,15 @@ impl Store {
         let run = fence_unstarted(&tx, &alias)?;
         event(&tx, "duplicate_changed", "user", &alias, run.as_deref())?;
         let sequence = tx.last_insert_rowid();
+        if let Some(run) = run {
+            record_settlement(&tx, &run, sequence)?;
+        }
         for (peer, kind) in changes {
             let run = fence_unstarted(&tx, &peer)?;
             related(&tx, sequence, &peer, kind, run.as_deref())?;
+            if let Some(run) = run {
+                record_settlement(&tx, &run, sequence)?;
+            }
         }
         tx.commit()?;
         self.dispatch_changed |= expired;

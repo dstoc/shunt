@@ -123,6 +123,18 @@ fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion()
     assert_eq!(view["run"]["stop_pending"], false);
     assert_eq!(view["strikes"], 0);
     assert!(view["run"]["result"].is_null());
+    let terminal = issue_activity(&url, &dependent, 0)
+        .into_iter()
+        .find(|event| event["kind"] == "run_blocked_before_start")
+        .unwrap();
+    assert_eq!(
+        usage_export::export(&url, "0", "9223372036854775807", None),
+        json!({
+            "items":[{"issue_id":dependent,"run_id":old["run_id"],"settled_at":terminal["timestamp"],
+                      "outcome":null,"recovery":"blocked_before_start","usage":null}],
+            "next_cursor":null
+        })
+    );
     for key in [RUNNER, EXTERNAL, old["run_key"].as_str().unwrap()] {
         assert_eq!(set(&url, Method::PUT, &dependent, &prerequisite, key), 403);
         assert_eq!(

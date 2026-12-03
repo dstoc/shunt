@@ -2,7 +2,7 @@
 
 use rusqlite::{Transaction, params};
 
-use crate::store::{Error, changed};
+use crate::store::{Error, finished};
 
 pub const GRACE: i64 = 300;
 const LAUNCH_BACKOFF: i64 = 300;
@@ -45,7 +45,7 @@ pub fn expire(tx: &Transaction<'_>, now: i64) -> Result<bool, Error> {
                 "UPDATE runs SET recovery='launch_timeout',retry_after=? WHERE id=?",
                 params![now + LAUNCH_BACKOFF, id],
             )?;
-            changed(tx, "run_finished", "server", issue, id)?;
+            finished(tx, "server", issue, id)?;
         }
     }
     let released = tx.execute(
@@ -57,7 +57,7 @@ pub fn expire(tx: &Transaction<'_>, now: i64) -> Result<bool, Error> {
 
 pub fn interrupt(tx: &Transaction<'_>, id: &str, issue: &str) -> Result<(), Error> {
     tx.execute("UPDATE runs SET recovery='interrupted' WHERE id=?", [id])?;
-    changed(tx, "run_finished", "server", issue, id)
+    finished(tx, "server", issue, id)
 }
 
 /// A terminal transition releases only a reservation that has never admitted a start.

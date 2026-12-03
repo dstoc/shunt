@@ -3,7 +3,7 @@ use super::quarantine::{post, stop};
 use super::*;
 use std::io::Read;
 
-fn restore_copy(f: &Fixture, mut server: Process) -> PathBuf {
+pub(super) fn restore_copy(f: &Fixture, mut server: Process) -> PathBuf {
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&server.0),
         rustix::process::Signal::TERM,

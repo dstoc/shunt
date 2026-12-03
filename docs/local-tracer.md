@@ -353,6 +353,18 @@ Remove `--usage-file` from the runner command line when upgrading. The executor 
 
 Loss of the daemon or host before cleanup, failure to verify local stop, or a filesystem error can leave a private `shunt-usage-<run-id>-<suffix>` directory in the daemon's temporary directory (`$TMPDIR`, or `/tmp` when unset). After you confirm that the original executor and all its descendants have stopped, remove only the directory owned by the runner account that matches the affected run ID. Any server stop hold still requires its ordinary reconciliation.
 
+### Export settled attempts by time
+
+Use the direct user key with `issue usage` to inspect one attempt or `usage export` to extract usage and settlement outcomes for this server's project.
+
+```sh
+"$bin" --server "$url" usage export --since 1767225600 --until 1767312000
+```
+
+The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes the issue ID, run ID, settlement timestamp, outcome or recovery reason, and recorded usage. Attempts without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
+
+The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled attempts. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
+
 ### Updating executors that send run reports
 
 Drain active executions before the upgrade. Use `issue show` to confirm each run has settled and its daemon has reported `stop_pending: false`. Stop the old daemon, upgrade the server, daemon, and executors together, then resume assignments. The new server requires the admitted execution ID and a `report` body for log appends, finish reports, and run-authored workflow completion. Old executors send a flat body and receive HTTP 422.

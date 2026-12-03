@@ -20,6 +20,8 @@ use shunt::protocol::{
 };
 use uuid::Uuid;
 
+mod usage_export;
+
 #[derive(Parser)]
 #[command(version, about = "Self-hosted work orchestration")]
 struct Cli {
@@ -52,6 +54,10 @@ enum Command {
     Backup {
         #[command(subcommand)]
         command: backup::Command,
+    },
+    Usage {
+        #[command(subcommand)]
+        command: usage_export::Command,
     },
     Runner(executor::CommandConfig),
     /// Receive one assignment on stdin and execute it.
@@ -253,6 +259,7 @@ fn main() -> Result<()> {
             };
             print_json(&client::request(req)?)
         }
+        Command::Usage { command } => command.run(&cli.server),
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Executor(config) => executor::execute(&cli.server, config),
         Command::Workflow { command } => {

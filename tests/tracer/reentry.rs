@@ -1,3 +1,4 @@
+use super::usage_export::export;
 use super::*;
 use reqwest::blocking::Response;
 
@@ -440,6 +441,9 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         }
         assert_eq!(version(&url, &unrelated), unrelated_version);
         if admitted {
+            let usage = export(&url, "0", "9223372036854775807", None);
+            assert_eq!(usage["items"].as_array().unwrap().len(), 1);
+            assert_eq!(usage["items"][0]["run_id"], root.id);
             let receipt = attempt.finish(&url);
             assert_eq!(receipt["outcome"], "stalled");
             assert_eq!(attempt.finish(&url), receipt);
@@ -451,6 +455,21 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         } else {
             assert_eq!(attempt.start(&url).status(), 403);
             assert_eq!(current["run"]["recovery"], "blocked_before_start");
+        }
+        let usage = export(&url, "0", "9223372036854775807", None);
+        let rows = usage["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(usage["next_cursor"].is_null());
+        let dependent_usage = rows.iter().find(|row| row["run_id"] == attempt.id).unwrap();
+        assert_eq!(dependent_usage["issue_id"], dependent);
+        assert!(dependent_usage["usage"].is_null());
+        if admitted {
+            assert_eq!(dependent_usage["outcome"], "stalled");
+            assert!(dependent_usage["recovery"].is_null());
+        } else {
+            assert_eq!(dependent_usage["settled_at"], event["event"]["timestamp"]);
+            assert_eq!(dependent_usage["recovery"], "blocked_before_start");
+            assert!(dependent_usage["outcome"].is_null());
         }
         let next = Attempt::new(&frame(&mut stream));
         assert_eq!(show(&url, &issue)["run"]["id"], next.id);

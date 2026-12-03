@@ -10,6 +10,7 @@ mod issues;
 mod proposals;
 pub(crate) mod restore;
 mod transitions;
+pub(crate) mod usage_export;
 
 use std::path::Path;
 
@@ -47,6 +48,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
+pub(crate) const USAGE_SETTLEMENT_SCHEMA: u32 = 18;
 
 enum RunAccess {
     Read,
@@ -81,7 +83,10 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 17, "unsupported Shunt schema version");
+    anyhow::ensure!(
+        version <= USAGE_SETTLEMENT_SCHEMA,
+        "unsupported Shunt schema version"
+    );
     migrate_through_guidance(tx, version)?;
     if version <= 11 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
@@ -108,6 +113,19 @@ pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     if version <= 16 {
         tx.execute_batch(include_str!("workflow-reentry-schema.sql"))?;
     }
+    if version <= 17 {
+        tx.execute_batch(include_str!("usage-settlement-schema.sql"))?;
+        anyhow::ensure!(
+            tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM runs
+                 WHERE (finish IS NOT NULL OR recovery IS NOT NULL) AND settlement_sequence IS NULL)",
+                [],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "settled run is missing an unambiguous terminal activity event"
+        );
+        tx.pragma_update(None, "user_version", USAGE_SETTLEMENT_SCHEMA)?;
+    }
     restore::identity(tx)?;
     Ok(())
 }
@@ -129,8 +147,11 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
     if version >= 15 {
         tx.execute_batch(include_str!("configured-edges-schema.sql"))?;
     }
-    if version == 16 {
+    if version >= 16 {
         tx.execute_batch(include_str!("actor-activity-schema.sql"))?;
+    }
+    if version >= 17 {
+        tx.execute_batch(include_str!("workflow-reentry-schema.sql"))?;
     }
     tx.commit()?;
     Ok(db)
@@ -549,7 +570,7 @@ impl Store {
                     [&run.issue],
                 )?;
             }
-            changed(tx, "run_finished", &run.id, &run.issue, &run.id)?;
+            finished(tx, &run.id, &run.issue, &run.id)?;
             Ok(Settlement {receipt,recorded:true})
         })
     }
@@ -568,10 +589,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
-        let usage = usage
-            .as_deref()
-            .map(serde_json::from_str::<Value>)
-            .transpose()?;
+        let usage = usage_export::decode_usage(usage.as_deref())?;
         Ok(
             json!({"issue_id":issue, "run_id":id, "phase":run_phase(settled, admitted), "usage":usage}),
         )
@@ -909,6 +927,27 @@ pub(crate) fn changed(
 ) -> Result<()> {
     tx.execute("UPDATE issues SET version=version+1 WHERE id=?", [issue])?;
     event(tx, kind, actor, issue, Some(run))
+}
+
+pub(crate) fn finished(tx: &Transaction<'_>, actor: &str, issue: &str, run: &str) -> Result<()> {
+    changed(tx, "run_finished", actor, issue, run)?;
+    record_settlement(tx, run, tx.last_insert_rowid())
+}
+
+fn record_settlement(tx: &Transaction<'_>, run: &str, sequence: i64) -> Result<()> {
+    let updated = tx.execute(
+        "UPDATE runs SET settlement_timestamp=a.timestamp,settlement_sequence=a.sequence
+         FROM activity a WHERE runs.id=?1 AND a.sequence=?2 AND settlement_sequence IS NULL
+         AND (finish IS NOT NULL OR recovery IS NOT NULL)
+         AND ((a.issue_id=runs.issue_id AND a.run_id=runs.id) OR EXISTS(
+             SELECT 1 FROM activity_related p WHERE p.sequence=a.sequence
+             AND p.issue_id=runs.issue_id AND p.run_id=runs.id))",
+        params![run, sequence],
+    )?;
+    if updated != 1 {
+        return Err(Error::InvalidActivity);
+    }
+    Ok(())
 }
 
 fn event(
