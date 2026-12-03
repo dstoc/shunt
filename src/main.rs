@@ -8,6 +8,7 @@ mod recovery;
 mod server;
 mod store;
 mod supervisor;
+mod workflow_watch;
 
 use std::ffi::OsString;
 
@@ -54,7 +55,7 @@ enum Command {
     Runner(executor::CommandConfig),
     /// Receive one assignment on stdin and execute it.
     Executor(executor::CommandConfig),
-    /// Inspect workflow state or take a named action with the external actor key.
+    /// Inspect or follow workflow state, or take an action with the external actor key.
     Workflow {
         #[command(subcommand)]
         command: Workflow,
@@ -82,6 +83,8 @@ enum Restore {
 
 #[derive(Subcommand)]
 enum Workflow {
+    /// Follow one issue as newline-delimited JSON.
+    Watch(workflow_watch::Watch),
     Inspect {
         id: Uuid,
     },
@@ -232,6 +235,7 @@ fn main() -> Result<()> {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_EXTERNAL_KEY")?;
             let bytes = match command {
+                Workflow::Watch(watch) => return watch.run(&api, &key),
                 Workflow::Inspect { id } => {
                     client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
                 }
