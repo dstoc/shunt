@@ -49,6 +49,7 @@ impl Store {
     ) -> Result<WorkflowView> {
         self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
             run.running()?;
+            restore::allow_work(tx)?;
             change_state(tx, &run.issue, Some(&run.id), Action::Complete, body)
         })
     }
