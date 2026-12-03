@@ -268,6 +268,12 @@ fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Res
         ("UPDATE activity SET actor='external:tracer' WHERE sequence=10", ERROR),
         ("UPDATE pending_cancellations SET cancel_base_version=1 WHERE run_id='parked-run'", ERROR),
         ("UPDATE pending_cancellations SET resume_base_version=3 WHERE run_id='parked-run'", ERROR),
+        ("DELETE FROM pending_cancellations WHERE run_id='parked-run'", ERROR),
+        ("DELETE FROM pending_cancellations WHERE run_id='resumed-run'", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,'parked',run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,issue_id,NULL,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
     ])
 }
 

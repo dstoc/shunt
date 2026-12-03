@@ -54,9 +54,9 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn verify_pending_cancellations(db: &Connection) -> Result<()> {
-    // Count owner events in one pass. The receipts store base versions, while
-    // the events store the resulting versions. Sequence orders the events
-    // even when the wall clock moves backward between cancel and resume.
+    // Group all owner events for both checks, including events without a receipt.
+    // Receipts store base versions and events store resulting versions. Sequence
+    // orders cancel and resume even when the wall clock moves backward.
     let consistent: bool = db.query_row(
         "WITH owner_events AS (
             SELECT a.run_id,a.issue_id,
@@ -64,8 +64,8 @@ pub(super) fn verify_pending_cancellations(db: &Connection) -> Result<()> {
                    min(a.sequence) FILTER (WHERE a.kind='run_cancelled_before_start') AS cancel_sequence,
                    count(*) FILTER (WHERE a.kind='issue_resumed') AS resumes,
                    min(a.sequence) FILTER (WHERE a.kind='issue_resumed') AS resume_sequence
-            FROM activity a CROSS JOIN pending_cancellations p
-            WHERE p.run_id=a.run_id AND a.actor='user'
+            FROM activity a
+            WHERE a.actor='user'
               AND a.kind IN ('run_cancelled_before_start','issue_resumed')
             GROUP BY a.run_id,a.issue_id
         )
@@ -86,6 +86,11 @@ pub(super) fn verify_pending_cancellations(db: &Connection) -> Result<()> {
                     OR resume.issue_version IS NOT p.resume_base_version+1
                     OR resume.workflow_state IS NOT cancel.workflow_state
                ))
+        ) AND NOT EXISTS(
+            SELECT 1 FROM owner_events e
+            LEFT JOIN runs r ON r.id=e.run_id AND r.issue_id=e.issue_id
+            LEFT JOIN pending_cancellations p ON p.run_id=r.id
+            WHERE p.run_id IS NULL
         )",
         [],
         |row| row.get(0),
