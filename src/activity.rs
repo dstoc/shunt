@@ -4,6 +4,9 @@
 use crate::workflow::WorkflowStateId;
 use uuid::Uuid;
 
+/// Exact HTTP conflict text for an oversized actor queue snapshot.
+pub const ACTOR_SNAPSHOT_LIMIT_CONFLICT: &str = "actor activity snapshot exceeds 128 issues";
+
 pub struct IssueQuery {
     pub issue_id: Uuid,
     pub state: Option<WorkflowStateId>,
