@@ -26,20 +26,7 @@ pub struct Api {
 
 impl Api {
     pub fn new(endpoint: &str) -> Result<Self> {
-        let url = Url::parse(endpoint)?;
-        ensure!(
-            url.scheme() == "http"
-                && url.host_str().is_some_and(|h| h
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback()))
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "expected a loopback HTTP origin"
-        );
+        let endpoint = canonical_origin(endpoint)?;
         Ok(Self {
             client: Client::builder()
                 .no_proxy()
@@ -47,7 +34,7 @@ impl Api {
                 .timeout(None)
                 .connect_timeout(Duration::from_secs(3))
                 .build()?,
-            endpoint: endpoint.trim_end_matches('/').to_owned(),
+            endpoint,
         })
     }
 
@@ -64,6 +51,24 @@ impl Api {
     pub fn post(&self, path: &str, key: &str, body: &impl Serialize) -> RequestBuilder {
         self.request(reqwest::Method::POST, path, key).json(body)
     }
+}
+
+pub(crate) fn canonical_origin(endpoint: &str) -> Result<String> {
+    let url = Url::parse(endpoint)?;
+    ensure!(
+        url.scheme() == "http"
+            && url.host_str().is_some_and(|h| h
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "expected a loopback HTTP origin"
+    );
+    Ok(url.origin().ascii_serialization())
 }
 
 /// CLI calls have a finite retry budget so the caller can recover interactively.

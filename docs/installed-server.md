@@ -98,6 +98,12 @@ Expect process exit code 0 and the log `checkout-ok`. The workflow outcome is `s
 
 For a server you start in the foreground, use its printed URL as `--server` for client commands. HTTP 200 from `/readyz` confirms a read from the live store at that instant. See [probe behavior](local-tracer.md#check-the-server). Press Ctrl-C and wait for the server to exit before backing up its database.
 
+## Inspect client settings
+
+Run `shunt config` to see the API origin the CLI will use. `--server` takes precedence over `SHUNT_SERVER`, which takes precedence over the default. Use `shunt config --json` for machine-readable output.
+
+The report shows which client key variables are set. It prints only key names and presence. An invalid origin produces an error without printing the supplied value. This command reads local settings and makes no server request.
+
 ## Back up the stopped server
 
 After a successful exit, create and verify an offline backup at a fresh path. Verify a backup before upgrading.

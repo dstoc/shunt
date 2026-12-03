@@ -1,6 +1,7 @@
 mod artifacts;
 mod auth;
 mod backup;
+mod cli_config;
 mod client;
 mod executor;
 mod issue_comments;
@@ -18,7 +19,7 @@ mod workflow_watch;
 use std::ffi::OsString;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
     ChangeDuplicate, ConfirmHandoff, CreateIssue, ProposeChild, Review, ReviewDecision, TakeAction,
@@ -34,6 +35,7 @@ struct Cli {
     #[arg(
         long,
         env = "SHUNT_SERVER",
+        hide_env_values = true,
         default_value = "http://127.0.0.1:3000",
         global = true
     )]
@@ -45,6 +47,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve(server::Options),
+    /// Show the effective API origin and which client keys are set.
+    Config(cli_config::Options),
     /// Inspect or release the restored copy's dispatch hold.
     Restore {
         #[command(subcommand)]
@@ -268,8 +272,11 @@ fn path() -> OsString {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut matches = Cli::command().get_matches();
+    let server_source = matches.value_source("server");
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
     match cli.command {
+        Command::Config(options) => options.run(&cli.server, server_source),
         Command::Artifact { command } => command.run(&cli.server),
         Command::Backup { command } => command.run(),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
