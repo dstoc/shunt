@@ -66,11 +66,28 @@ impl Store {
         })
     }
 
-    pub fn current_artifact(&self, key: &str, issue: Uuid, name: String) -> Result<Receipt> {
+    pub fn find_artifact_version(
+        &self,
+        key: &str,
+        issue: Uuid,
+        name: &str,
+        version: Option<Uuid>,
+    ) -> Result<Receipt> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        self.latest_artifact(&issue.to_string(), &name)
+        let issue = issue.to_string();
+        let Some(version) = version else {
+            return self.latest_artifact(&issue, name);
+        };
+        self.db
+            .query_row(
+                "SELECT id,base_version+1 FROM artifact_versions WHERE id=? AND issue=? AND name=?",
+                params![version.to_string(), issue, name],
+                version_receipt,
+            )
+            .optional()?
+            .ok_or(Error::MissingArtifact)
     }
 
     fn latest_artifact(&self, issue: &str, name: &str) -> Result<Receipt> {

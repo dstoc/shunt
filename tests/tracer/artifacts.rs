@@ -397,6 +397,61 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         );
         assert_eq!(fs::read(&dest)?, expected);
     }
+
+    let number = run(&url, &["issue", "show", issue])?["number"].to_string();
+    let latest_path = root.path().join("current-by-name");
+    let latest = [
+        "artifact",
+        "get",
+        &number,
+        "log",
+        "--out",
+        latest_path.to_str().unwrap(),
+    ];
+    run(&url, &latest)?;
+    assert_eq!(fs::read(&latest_path)?, b"<html>second version</html>");
+
+    let historical_path = root.path().join("historical-by-name");
+    let historical = [
+        "artifact",
+        "get",
+        issue,
+        "log",
+        "--version",
+        id1,
+        "--out",
+        historical_path.to_str().unwrap(),
+    ];
+    run(&url, &historical)?;
+    assert_eq!(fs::read(&historical_path)?, first);
+
+    let rejected_path = root.path().join("rejected");
+    for (scope, name) in [
+        (issue, "copy"),
+        (other["issue_id"].as_str().unwrap(), "log"),
+    ] {
+        let output = owner_cli(&url)
+            .args(["artifact", "get", scope, name, "--version", id1, "--out"])
+            .arg(&rejected_path)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
+        assert!(!rejected_path.exists());
+    }
+
+    let denied = owner_cli(&url)
+        .env("SHUNT_USER_KEY", "synthetic-test-runner")
+        .args(["artifact", "get", issue, "log", "--version", id1, "--out"])
+        .arg(&rejected_path)
+        .output()?;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 403"));
+    assert!(!rejected_path.exists());
+
+    fs::write(&latest_path, b"local report")?;
+    assert!(run(&url, &latest).is_err());
+    assert_eq!(fs::read(&latest_path)?, b"local report");
+    assert_eq!(run(&url, &["issue", "show", issue])?["version"], 4);
     Ok(())
 }
 
