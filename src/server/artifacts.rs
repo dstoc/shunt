@@ -1,5 +1,5 @@
 use super::*;
-use crate::artifacts::{ListNames, Receipt, ShowVersions, Upload};
+use crate::artifacts::{FindVersion, ListNames, Receipt, ShowVersions, Upload};
 use axum::extract::rejection::QueryRejection;
 
 pub(super) async fn upload(
@@ -17,20 +17,15 @@ pub(super) async fn upload(
     ))
 }
 
-#[derive(serde::Deserialize)]
-pub(super) struct Name {
-    name: String,
-}
-
-pub(super) async fn current(
+pub(super) async fn find_version(
     State(app): State<App>,
     Path(issue): Path<Uuid>,
-    Query(name): Query<Name>,
+    Query(query): Query<FindVersion>,
     headers: HeaderMap,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.current_artifact(&key, issue, name.name))
+        app.db(move |db| db.find_artifact_version(&key, issue, &query.name, query.version))
             .await?,
     ))
 }

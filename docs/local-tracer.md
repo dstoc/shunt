@@ -455,6 +455,17 @@ Both commands accept the issue UUID or its number in the configured project. Use
 
 The owner-only HTTP endpoints are `GET /v1/issues/{id}/artifacts/names` with optional `after` and `GET /v1/issues/{id}/artifacts/versions` with `name` and optional `before`. They return file metadata.
 
+### Download a file by name
+
+```bash
+"$bin" --server "$url" artifact get "$id" test-output --out ./saved-result.txt
+"$bin" --server "$url" artifact get "$id" test-output --version "$version_id" --out ./earlier-result.txt
+```
+
+`artifact get` accepts an issue UUID or its number in the configured project. It resolves the current version of the exact name before downloading. With `--version`, the version UUID must belong to that issue and name. Use a fresh destination path. The command creates the file after receiving all the bytes and leaves an existing destination intact.
+
+The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current version receipt. Add `version` to look up an exact version UUID for that name. Download the returned version from `GET /v1/issues/{id}/artifacts/{version_id}`.
+
 ## Publish a folder snapshot
 
 Use the direct-user key to send a single JSON body to `POST /v1/issues/{issue_id}/folders`. Supply `name`, `base_version` and `request_id` as query parameters. The body contains a `files` array. Each file has an `entry` object with `path`, `bytes` and lowercase `sha256`, and a `content_base64` string with standard padded Base64. The server sorts paths and validates the entire payload before publishing it. Paths are case-sensitive relative names with ASCII letters, digits, underscores, hyphens and periods in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB decoded content and 512 KiB on the wire.
