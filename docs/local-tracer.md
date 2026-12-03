@@ -117,6 +117,16 @@ Search matches a literal substring of the task with ASCII case folding. Supply 1
 
 Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass `next_cursor` as `--cursor` with the same filters to continue, even when `items` is empty. A null cursor ends the scan. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
 
+## Edit an issue's task
+
+Read the current issue version with `issue show`. Use the direct user key to replace the task at that version.
+
+```sh
+"$bin" --server "$url" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
+```
+
+The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current task and version before deciding whether to edit again. An existing assignment keeps its frozen task.
+
 ## Complete an issue
 
 Start the server again with the same database and external key. The actor can inspect an issue's workflow and take `complete` from `implement` to `done`. Use the version from the inspection that informed the decision.
