@@ -1,5 +1,5 @@
 //! Offline maintenance for the single SQLite store. Callers supply an empty
-//! reference database built with the current Store migrations.
+//! reference database built from the current Store schema.
 mod record_activity;
 
 use std::{
@@ -89,35 +89,16 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         )?,
         "missing routing policy"
     );
-    if schema >= 15 {
-        crate::store::definitions::verify(db)?;
-    } else {
-        crate::store::definitions::verify_legacy(db)?;
-    }
-    if schema >= 12 {
-        crate::store::restore::identity(db)?;
-    }
+    crate::store::definitions::verify(db)?;
+    crate::store::definitions::verify_heads(db)?;
+    crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;
-    if schema >= 13 {
-        crate::store::folders::verify_manifests(db)?;
-    }
-    if schema >= 15 {
-        verify_configured_evidence(db)?;
-    } else if schema == 14 {
-        verify_action_evidence(db)?;
-    }
-    if schema >= crate::store::USAGE_SETTLEMENT_SCHEMA {
-        record_activity::verify_settlements(db)?;
-    }
-    if schema >= crate::store::COMMENT_SCHEMA {
-        record_activity::verify_comments(db)?;
-    }
-    if schema >= crate::store::PENDING_CANCELLATION_SCHEMA {
-        record_activity::verify_pending_cancellations(db)?;
-    }
-    if schema >= crate::store::WORKFLOW_EVENT_SCHEMA {
-        crate::store::actor_activity::verify_provenance(db)?;
-    }
+    crate::store::folders::verify_manifests(db)?;
+    verify_configured_evidence(db)?;
+    record_activity::verify_settlements(db)?;
+    record_activity::verify_comments(db)?;
+    record_activity::verify_pending_cancellations(db)?;
+    crate::store::actor_activity::verify_provenance(db)?;
     Ok(Report {
         restore: None,
         schema,
@@ -130,25 +111,6 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
             r.get(0)
         })?,
     })
-}
-
-// Walk transition history only during offline verification.
-fn verify_action_evidence(db: &Connection) -> anyhow::Result<()> {
-    let consistent: bool = db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM action_requirements q JOIN workflow_states s
-           ON (s.revision,s.id)=(q.revision,q.source) WHERE s.kind<>'external_wait')
-         AND NOT EXISTS(SELECT 1 FROM activity a
-           LEFT JOIN action_requirements q ON (q.revision,q.source,q.action)=(a.workflow_revision,a.from_state,a.action)
-           LEFT JOIN transition_evidence e USING(sequence)
-           LEFT JOIN artifact_versions f ON f.id=e.file_id LEFT JOIN artifact_folders d ON d.id=e.folder_id
-           WHERE (q.revision IS NOT NULL OR e.sequence IS NOT NULL) AND
-             (a.kind<>'issue_transitioned' OR q.revision IS NULL OR e.issue IS NOT a.issue_id
-              OR a.actor IS NOT 'external:tracer' OR a.run_id IS NOT NULL
-              OR q.kind IS NOT (CASE WHEN f.id IS NOT NULL THEN 'file' ELSE 'folder' END)
-              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT q.name))",
-        [], |r| r.get(0))?;
-    ensure!(consistent, "inconsistent action evidence");
-    Ok(())
 }
 
 fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
@@ -361,14 +323,7 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         fingerprint(regular(dest)?)? == (m.bytes, m.sha256),
         "database fingerprint mismatch"
     );
-    let previous;
-    let expected = if matches!(m.schema, 11..=crate::store::PENDING_CANCELLATION_SCHEMA) {
-        previous = crate::store::previous_schema_reference(m.schema)?;
-        &previous
-    } else {
-        reference
-    };
-    let report = validate(&readonly(dest)?, expected)?;
+    let report = validate(&readonly(dest)?, reference)?;
     ensure!(report.schema == m.schema, "manifest schema mismatch");
     output.sync_all()?;
     Ok(report)
@@ -394,11 +349,8 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
     let restore_id = uuid::Uuid::new_v4();
     {
         let mut db = Connection::open(&image)?;
-        // The private staged copy uses the same table-rebuild procedure as startup.
-        // Validate its references before publishing it.
-        db.execute_batch("PRAGMA foreign_keys=OFF")?;
+        db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction()?;
-        crate::store::migrate_schema(&tx)?;
         ensure!(
             tx.execute(
                 "UPDATE restore_control SET restore_id=? WHERE singleton=1",
@@ -409,7 +361,6 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
         tx.commit()?;
     }
     let staged = readonly(&image)?;
-    report.schema = staged.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
         validate(&staged, reference)? == report
             && crate::store::restore::identity(&staged)? == Some(restore_id.to_string()),

@@ -258,29 +258,38 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         validate_task(&request.task)?;
-        // Preserve the encoded identity of creates from the direct-blocker schema.
-        let intention = match request.duplicate_of {
-            Some(target) => serde_json::to_string(&(&request.blocked_by, &request.blocks, target))?,
-            None => serde_json::to_string(&(&request.blocked_by, &request.blocks))?,
-        };
+        let intention =
+            serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
         let tx = self.db.transaction()?;
-        let revision = request.workflow_revision.unwrap_or(WORKFLOW_REVISION);
+        // Resolve the existing revision selector to an identity. Exact create
+        // retries compare the identity without rereading the initial state.
+        let workflow = match request.workflow_revision {
+            Some(revision) => tx
+                .query_row(
+                    "SELECT workflow_id FROM workflow_definitions WHERE revision=?",
+                    [revision],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .ok_or(Error::Invalid("unknown workflow revision"))?,
+            None => "default".into(),
+        };
         let existing = tx
             .query_row(
-                "SELECT id,task,initial_links,workflow_revision FROM issues WHERE request_id=?",
+                "SELECT id,task,initial_links,workflow_id FROM issues WHERE request_id=?",
                 [request.request_id.to_string()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, u32>(3)?,
+                        r.get::<_, String>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((id, task, links, original_revision)) = existing {
-            if revision != original_revision || task != request.task || intention != links {
+        if let Some((id, task, links, original_workflow)) = existing {
+            if workflow != original_workflow || task != request.task || intention != links {
                 return Err(Error::Conflict(
                     "request ID already used for a different create",
                 ));
@@ -298,20 +307,21 @@ impl Store {
         }
         let initial: String = tx
             .query_row(
-                "SELECT initial FROM workflow_definitions WHERE revision=?",
-                [revision],
+                "SELECT d.initial FROM workflow_heads h JOIN workflow_definitions d ON d.revision=h.revision
+                 WHERE h.id=? AND (?2 IS NULL OR h.revision=?2)",
+                params![workflow, request.workflow_revision],
                 |r| r.get(0),
             )
             .optional()?
-            .ok_or(Error::Invalid("unknown workflow revision"))?;
+            .ok_or(Error::Invalid("unknown current workflow revision"))?;
         tx.execute(
-            "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of,workflow_revision,workflow_state) VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state) VALUES (?,?,?,?,?,?,?)",
             params![
                 issue,
                 request.request_id.to_string(),
                 request.task,
                 intention,
-                duplicate, revision, initial
+                duplicate, workflow, initial
             ],
         )?;
         for prerequisite in &request.blocked_by {

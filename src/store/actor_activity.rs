@@ -54,18 +54,16 @@ const TARGETS: &str = "
     )";
 
 pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
-    // In schema 21 an issue has never changed definitions, so its pin is
-    // also the expected provenance for each historical projection of it.
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS(
-             SELECT 1 FROM activity a LEFT JOIN issues i ON i.id=a.issue_id
-             LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
-             WHERE d.revision IS NULL OR a.definition_revision IS NOT d.revision
+             SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
+             LEFT JOIN workflow_definitions d ON d.revision=a.definition_revision
+             WHERE d.workflow_id IS NOT i.workflow_id
                  OR (a.workflow_revision IS NOT NULL AND a.workflow_revision IS NOT d.revision))
          AND NOT EXISTS(
-             SELECT 1 FROM activity_related a LEFT JOIN issues i ON i.id=a.issue_id
-             LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
-             WHERE d.revision IS NULL OR a.definition_revision IS NOT d.revision)",
+             SELECT 1 FROM activity_related a JOIN issues i ON i.id=a.issue_id
+             LEFT JOIN workflow_definitions d ON d.revision=a.definition_revision
+             WHERE d.workflow_id IS NOT i.workflow_id)",
         [],
         |row| row.get(0),
     )?;
@@ -93,9 +91,10 @@ impl Store {
         if snapshot {
             let mut query = tx.prepare(&format!(
                 "WITH targets AS ({TARGETS})
-                 SELECT i.id,i.workflow_revision,i.workflow_state,i.state_entry_version,i.version
-                 FROM targets t CROSS JOIN issues i INDEXED BY actor_activity_issues
-                 WHERE (i.workflow_revision,i.workflow_state)=(t.revision,t.source)
+                 SELECT i.id,h.revision,i.workflow_state,i.state_entry_version,i.version
+                 FROM targets t JOIN workflow_heads h ON h.revision=t.revision
+                 CROSS JOIN issues i INDEXED BY actor_activity_issues
+                 WHERE (i.workflow_id,i.workflow_state)=(h.id,t.source)
                    AND (?1 IS NULL OR t.source=?1)
                  LIMIT ?2"
             ))?;

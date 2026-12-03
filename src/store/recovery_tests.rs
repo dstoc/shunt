@@ -359,99 +359,6 @@ fn stopped_owner_is_required_even_after_success_and_restart() {
 }
 
 #[test]
-fn migration_preserves_finished_receipt_logs_and_foreign_keys() {
-    let f = Fixture::new();
-    let db = Connection::open(f.dir.path().join("db")).unwrap();
-    db.execute_batch(include_str!("../schema.sql")).unwrap();
-    let issue_id = Uuid::new_v4();
-    let run_id = Uuid::new_v4();
-    let keys = Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap();
-    let key = keys.issue(run_id);
-    let requested = finish();
-    let launch = Launch {
-        issue_id,
-        task: "v1".into(),
-        repository: Repository {
-            path: "/tmp/repo".into(),
-            revision: "main".into(),
-            commit: "old".into(),
-        },
-        workflow_state: WorkflowStateId::IMPLEMENT,
-        state_entry_version: 1,
-        workflow_revision: 1,
-        policy_revision: None,
-        prompt_versions: None,
-        journal_revision: None,
-        guidance: String::new(),
-        model: FIXED_CHOICE.model.into(),
-        effort: FIXED_CHOICE.effort.into(),
-    };
-    let mut legacy_launch = serde_json::to_value(launch).unwrap();
-    legacy_launch
-        .as_object_mut()
-        .unwrap()
-        .remove("state_entry_version");
-    let receipt =
-        json!({"run_id":run_id,"process":requested.process,"outcome":"stalled","usage":null});
-    let finish = Finish {
-        usage: None,
-        ..requested
-    };
-    db.execute(
-        "INSERT INTO issues(id,request_id,task) VALUES(?,?,?)",
-        params![issue_id.to_string(), Uuid::new_v4().to_string(), "v1"],
-    )
-    .unwrap();
-    let execution_id = Uuid::new_v4();
-    db.execute("INSERT INTO runs(id,issue_id,runner,seed_id,launch,execution_id,finish,receipt) VALUES(?,?,?,?,?,?,?,?)",
-        params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),legacy_launch.to_string(),
-            execution_id.to_string(),serde_json::to_string(&finish).unwrap(),receipt.to_string()]).unwrap();
-    db.execute(
-        "INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
-         VALUES(77,'run_finished',?1,?2,?1,'implement')",
-        params![run_id.to_string(), issue_id.to_string()],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO run_logs VALUES(?,1,?)",
-        params![
-            run_id.to_string(),
-            r#"{"sequence":1,"stream":"stdout","text":"saved","truncated":false}"#
-        ],
-    )
-    .unwrap();
-    drop(db);
-    let mut s = f.open();
-    let view = s.show(USER, issue_id).unwrap();
-    assert_eq!(view["run"]["result"], receipt);
-    assert_eq!(view["run"]["launch"]["state_entry_version"], 1);
-    assert_eq!(view["run"]["launch"]["workflow_revision"], 1);
-    assert_eq!(view["state_entry_version"], 1);
-    assert_eq!(view["run"]["logs"][0]["text"], "saved");
-    assert_eq!(view["strikes"], 1);
-    assert_eq!(
-        s.db.query_row(
-            "SELECT settlement_timestamp,settlement_sequence FROM runs",
-            [],
-            |row| { Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)) }
-        )
-        .unwrap(),
-        (77, 1)
-    );
-    assert_eq!(
-        s.finish(run_id, &key, execution_id, finish)
-            .unwrap()
-            .receipt
-            .outcome,
-        "stalled"
-    );
-    let fk: bool =
-        s.db.pragma_query_value(None, "foreign_keys", |r| r.get(0))
-            .unwrap();
-    assert!(fk);
-}
-
-#[test]
 fn failed_stop_acknowledgement_rolls_back_settlement_and_reservation_release() {
     let f = Fixture::new();
     let mut s = f.open();
@@ -521,107 +428,6 @@ fn stop_before_delayed_start_is_acknowledged_only_after_admission_or_expiry() {
         .is_err()
     );
     assert_eq!(events(&s, "local_stop_verified"), 1);
-}
-
-#[test]
-fn admitted_v2_run_retains_recovery_but_cannot_act_on_another_revision() {
-    let f = Fixture::new();
-    let db = Connection::open(f.dir.path().join("db")).unwrap();
-    db.execute_batch(include_str!("../schema.sql")).unwrap();
-    db.execute_batch(include_str!("../recovery-schema.sql"))
-        .unwrap();
-    let issue_id = Uuid::new_v4();
-    let run_id = Uuid::new_v4();
-    let execution_id = Uuid::new_v4();
-    let keys = Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap();
-    let launch = json!({"issue_id":issue_id, "task":"migration", "repository":{
-        "path":"/fixture","revision":"main","commit":"frozen"}, "workflow_state":"implement",
-        "workflow_revision":1,"guidance":"old guidance","model":"local-command","effort":"fixed"});
-    db.execute(
-        "INSERT INTO issues(id,request_id,task,version,strikes) VALUES(?,?,?,5,2)",
-        params![
-            issue_id.to_string(),
-            Uuid::new_v4().to_string(),
-            "migration"
-        ],
-    )
-    .unwrap();
-    db.execute("INSERT INTO runs(id,issue_id,runner,seed_id,launch,execution_id,assignment_deadline,owner_deadline,stop_pending)
-        VALUES(?,?,?,?,?,?,1300,1300,1)", params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),
-        launch.to_string(),execution_id.to_string()]).unwrap();
-    drop(db);
-    let mut s = f.open();
-    let key = keys.issue(run_id);
-    assert!(matches!(s.launch(run_id, &key), Err(Error::Conflict(_))));
-    let frozen: Launch =
-        serde_json::from_value(s.show(USER, issue_id).unwrap()["run"]["launch"].clone()).unwrap();
-    assert_eq!(
-        (
-            frozen.workflow_revision,
-            frozen.state_entry_version,
-            frozen.guidance.as_str()
-        ),
-        (1, 1, "old guidance")
-    );
-    assert_eq!(frozen.policy_revision, None);
-    assert_eq!(s.policy(USER).unwrap().revision, 1);
-    let current = s.run_workflow(run_id, &key).unwrap();
-    assert_eq!(
-        (
-            current.workflow_revision,
-            current.entry.as_ref().unwrap().entry_version,
-            current.version
-        ),
-        (2, 1, 5)
-    );
-    assert!(current.available_actions.is_empty());
-    let completion = s.run_action(
-        run_id,
-        &key,
-        execution_id,
-        "complete",
-        TakeAction {
-            evidence_version: None,
-            base_version: 5,
-        },
-    );
-    assert!(matches!(completion, Err(Error::Conflict(_))));
-    assert_eq!(
-        s.finish(run_id, &key, execution_id, finish())
-            .unwrap()
-            .receipt
-            .outcome,
-        "stalled"
-    );
-    let view = s.show(USER, issue_id).unwrap();
-    assert_eq!(view["strikes"], 3);
-    assert_eq!(view["run"]["stop_pending"], true);
-    assert_eq!(view["run"]["launch"]["workflow_revision"], 1);
-    assert!(assignment(&mut s).is_none());
-    drop(s);
-    let mut s = f.open();
-    assert_eq!(
-        s.finish(run_id, &key, execution_id, finish())
-            .unwrap()
-            .receipt
-            .outcome,
-        "stalled"
-    );
-    let stop = s
-        .ownership(
-            run_id,
-            RUNNER,
-            OwnershipReport {
-                execution_id,
-                observation: Ownership::Stopped,
-            },
-        )
-        .unwrap();
-    assert!(stop.0 == Directive::Stop);
-    assert_eq!(
-        s.show(USER, issue_id).unwrap()["run"]["stop_pending"],
-        false
-    );
 }
 
 #[test]
@@ -1219,63 +1025,6 @@ fn withdrawn_claim_expires_at_original_deadline_and_replacement_fences_evaluatio
 }
 
 #[test]
-fn v7_pending_run_keeps_its_local_group_key_and_launch_after_migration() {
-    let f = Fixture::new();
-    let keys = Keys::new(&"ab".repeat(32), USER, RUNNER, None).unwrap();
-    let issue_id = Uuid::new_v4();
-    let run_id = Uuid::new_v4();
-    let expected = json!({"issue_id":issue_id,"task":"original","repository":{
-        "path":"/fixture","revision":"main","commit":"frozen"},"workflow_state":"implement",
-        "state_entry_version":1,"workflow_revision":2,"policy_revision":1,"guidance":"old guidance",
-        "model":"local-command","effort":"fixed"});
-    let mut db = Connection::open(f.dir.path().join("db")).unwrap();
-    let tx = db.transaction().unwrap();
-    migrate_through_quarantine(&tx, 0).unwrap();
-    tx.execute(
-        "INSERT INTO issues(id,request_id,task,version) VALUES(?,?,'original',2)",
-        params![issue_id.to_string(), Uuid::new_v4().to_string()],
-    )
-    .unwrap();
-    tx.execute("INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES(?,?,?,?,?,1300)",
-        params![run_id.to_string(),issue_id.to_string(),RUNNER_ID,keys.fingerprint(),expected.to_string()]).unwrap();
-    tx.commit().unwrap();
-    drop(db);
-    let mut s = f.open();
-    let replay = assignment(&mut s).unwrap();
-    assert!(replay.run_id == run_id && replay.run_key == keys.issue(run_id));
-    assert_eq!(s.show(USER, issue_id).unwrap()["run"]["launch"], expected);
-    let group: String =
-        s.db.query_row(
-            "SELECT capacity_group FROM runs WHERE id=?",
-            [run_id.to_string()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(group, "local");
-    let execution_id = start(&mut s, &replay);
-    assert_eq!(
-        serde_json::to_value(s.launch(run_id, &replay.run_key).unwrap()).unwrap(),
-        expected
-    );
-    assert!(matches!(
-        s.frozen_journal(run_id, &replay.run_key, execution_id, 0),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
-        s.append_journal(
-            run_id,
-            &replay.run_key,
-            JournalAppend {
-                execution_id,
-                request_id: Uuid::new_v4(),
-                body: "late capability".into(),
-            }
-        ),
-        Err(Error::Unauthorized)
-    ));
-}
-
-#[test]
 fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     use shunt::workflow::Definition;
     fn install(store: &mut Store, definition: &Definition) -> anyhow::Result<()> {
@@ -1457,4 +1206,121 @@ fn restore_hold_invalidates_policy_work_before_the_claim_commits() {
     ));
     assert!(assignment(&mut s).is_none());
     assert_eq!(events(&s, "run_assigned"), 0);
+}
+
+fn advance_starter_head(store: &mut Store) {
+    let tx = store.db.transaction().unwrap();
+    // Exercise read paths without exposing a workflow-edit operation.
+    tx.execute_batch(
+        "INSERT INTO workflow_states SELECT 13,id,kind FROM workflow_states WHERE revision=2;
+         INSERT INTO workflow_definitions VALUES(13,'implement','default');
+         INSERT INTO workflow_edges SELECT 13,source,action,destination,run,external,evidence_kind,evidence_name
+             FROM workflow_edges WHERE revision=2;
+         UPDATE workflow_heads SET revision=13 WHERE id='default';",
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn workflow_head_change_invalidates_held_and_in_flight_routing() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = issue(&mut s).to_string();
+    s.declare(
+        RUNNER,
+        None,
+        shunt::runner_declaration::Declaration::local_command(),
+    )
+    .unwrap();
+    let old = s.next_work().unwrap().unwrap();
+    let evaluated = s.next_work().unwrap().unwrap();
+    assert!(matches!(
+        s.apply(evaluated, dispatch::Outcome::Invalid).unwrap(),
+        dispatch::Applied::Held
+    ));
+    assert_eq!(
+        s.routing_hold(&id).unwrap().as_deref(),
+        Some("routing_error")
+    );
+    assert!(s.next_work().unwrap().is_none());
+    advance_starter_head(&mut s);
+    assert!(s.routing_hold(&id).unwrap().is_none());
+    assert!(matches!(
+        s.apply(old, dispatch::Outcome::Invalid).unwrap(),
+        dispatch::Applied::Stale
+    ));
+    assert!(s.next_work().unwrap().is_some());
+}
+
+#[test]
+fn workflow_head_keeps_guidance_scope_and_frozen_run_entry() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let first = issue(&mut s);
+    let second = issue(&mut s);
+    let item = Uuid::new_v4();
+    s.edit_prompt(
+        USER,
+        item,
+        EditPrompt {
+            workflow_revision: Some(2),
+            base_revision: 0,
+            state: Some(WorkflowStateId::IMPLEMENT),
+            name: "fixture guidance".into(),
+            body: Some("retained instructions".into()),
+        },
+    )
+    .unwrap();
+    let a = claim(&mut s);
+    let execution_id = start(&mut s, &a);
+    let original = serde_json::to_value(s.launch(a.run_id, &a.run_key).unwrap()).unwrap();
+    assert_eq!(original["issue_id"], first.to_string());
+    assert_eq!(original["workflow_revision"], 2);
+    assert_eq!(original["journal_revision"], 0);
+    advance_starter_head(&mut s);
+    assert_eq!(s.show(USER, first).unwrap()["workflow_revision"], 13);
+    assert_eq!(
+        serde_json::to_value(s.launch(a.run_id, &a.run_key).unwrap()).unwrap(),
+        original
+    );
+    let receipt = s
+        .append_journal(
+            a.run_id,
+            &a.run_key,
+            JournalAppend {
+                execution_id,
+                request_id: Uuid::new_v4(),
+                body: "learned on the original entry".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(receipt["workflow_revision"], 2);
+    assert_eq!(receipt["revision"], 1);
+    let frozen = s
+        .frozen_journal(a.run_id, &a.run_key, execution_id, 0)
+        .unwrap();
+    assert_eq!(frozen["through"], 0);
+    assert_eq!(frozen["entries"], json!([]));
+    let current = s
+        .owner_journal(USER, 13, WorkflowStateId::IMPLEMENT, 0)
+        .unwrap();
+    assert_eq!(
+        current["entries"][0]["body"],
+        "learned on the original entry"
+    );
+    s.finish(a.run_id, &a.run_key, execution_id, finish())
+        .unwrap();
+    report(&mut s, &a, Uuid::new_v4(), Ownership::Stopped);
+    assert!(assignment(&mut s).is_none());
+    report(&mut s, &a, execution_id, Ownership::Stopped);
+    let b = claim(&mut s);
+    start(&mut s, &b);
+    let next = s.launch(b.run_id, &b.run_key).unwrap();
+    assert_eq!(next.issue_id, second);
+    assert_eq!(next.workflow_revision, 13);
+    assert_eq!(next.guidance, "retained instructions");
+    assert_eq!(next.prompt_versions.unwrap()[0].item, item);
+    assert_eq!(next.journal_revision, Some(1));
+    assert_eq!(s.show(USER, first).unwrap()["run"]["launch"], original);
 }

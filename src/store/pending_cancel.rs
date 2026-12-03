@@ -35,7 +35,7 @@ impl Store {
                     r.assignment_deadline,r.id=(SELECT id FROM runs WHERE issue_id=i.id ORDER BY rowid DESC LIMIT 1),
                     s.kind IS 'work',i.version,c.cancel_base_version,c.resume_base_version
              FROM runs r JOIN issues i ON i.id=r.issue_id
-             LEFT JOIN workflow_states s ON (s.revision,s.id)=(i.workflow_revision,i.workflow_state)
+             LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
              LEFT JOIN pending_cancellations c ON c.run_id=r.id
              WHERE r.id=? AND r.issue_id=?",
             params![run, issue],

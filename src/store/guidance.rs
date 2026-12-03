@@ -5,35 +5,43 @@ const BODY_LIMIT: usize = 8192;
 const PAGE_SIZE: usize = 8;
 const PROMPT_PAGE_SIZE: usize = 32;
 
-fn validate_state(db: &Connection, revision: u32, state: &WorkflowStateId) -> Result<()> {
-    let known: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workflow_states WHERE revision=? AND id=?)",
+fn current_scope(db: &Connection, revision: u32, state: &WorkflowStateId) -> Result<String> {
+    db.query_row(
+        "SELECT workflow_id FROM current_workflow_states WHERE revision=? AND id=?",
         params![revision, state.as_str()],
         |row| row.get(0),
-    )?;
-    if !known {
-        return Err(Error::Invalid("unknown workflow state"));
-    }
-    Ok(())
+    )
+    .optional()?
+    .ok_or(Error::Invalid("unknown current workflow state"))
+}
+
+fn launch_scope(db: &Connection, launch: &Launch) -> Result<String> {
+    db.query_row(
+        "SELECT workflow_id FROM workflow_definitions WHERE revision=?",
+        [launch.workflow_revision],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(Error::Invalid("unknown launch workflow"))
 }
 
 pub(super) fn resolve(
     db: &Connection,
     base: &str,
-    workflow_revision: u32,
+    workflow_id: &str,
     state: &WorkflowStateId,
 ) -> Result<Option<(String, Vec<PromptVersion>)>> {
     let mut query = db.prepare(
         "SELECT v.item,v.revision,v.body FROM prompt_versions first
          JOIN prompt_versions v ON first.item=v.item AND v.revision=(
             SELECT max(revision) FROM prompt_versions WHERE item=first.item)
-         WHERE first.revision=1 AND v.body IS NOT NULL AND v.state IS ? AND v.workflow_revision IS ?
+         WHERE first.revision=1 AND v.body IS NOT NULL AND v.state IS ? AND v.workflow_id IS ?
          ORDER BY first.sequence",
     )?;
     let mut text = base.to_owned();
     let mut versions = Vec::new();
     for scope in [None, Some(state.as_str())] {
-        let mut rows = query.query(params![scope, scope.map(|_| workflow_revision)])?;
+        let mut rows = query.query(params![scope, scope.map(|_| workflow_id)])?;
         while let Some(row) = rows.next()? {
             let body: String = row.get(2)?;
             let separator = if text.is_empty() { "" } else { "\n\n" };
@@ -53,18 +61,19 @@ pub(super) fn resolve(
 
 pub(super) fn journal_head(
     db: &Connection,
-    workflow_revision: u32,
+    workflow_id: &str,
     state: &WorkflowStateId,
 ) -> Result<i64> {
     Ok(db.query_row(
-        "SELECT coalesce(max(revision),0) FROM journal_entries WHERE workflow_revision=? AND state=?",
-        params![workflow_revision,state.as_str()],
+        "SELECT coalesce(max(revision),0) FROM journal_entries WHERE workflow_id=? AND state=?",
+        params![workflow_id, state.as_str()],
         |r| r.get(0),
     )?)
 }
 
 fn page(
     db: &Connection,
+    workflow_id: &str,
     workflow_revision: u32,
     state: &WorkflowStateId,
     through: i64,
@@ -75,11 +84,11 @@ fn page(
     }
     let mut stmt = db.prepare(
         "SELECT revision,run_id,request_id,body FROM journal_entries
-        WHERE workflow_revision=? AND state=? AND revision>? AND revision<=? ORDER BY revision LIMIT ?",
+        WHERE workflow_id=? AND state=? AND revision>? AND revision<=? ORDER BY revision LIMIT ?",
     )?;
     let entries = stmt
         .query_map(
-            params![workflow_revision, state.as_str(), after, through, PAGE_SIZE],
+            params![workflow_id, state.as_str(), after, through, PAGE_SIZE],
             |r| {
                 Ok(json!({
                     "revision":r.get::<_,i64>(0)?, "run_id":r.get::<_,String>(1)?,
@@ -103,15 +112,16 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        match (edit.workflow_revision, &edit.state) {
-            (Some(revision), Some(state)) => validate_state(&self.db, revision, state)?,
-            (None, None) => (),
+        let tx = self.db.transaction()?;
+        let workflow_id = match (edit.workflow_revision, &edit.state) {
+            (Some(revision), Some(state)) => Some(current_scope(&tx, revision, state)?),
+            (None, None) => None,
             _ => {
                 return Err(Error::Invalid(
                     "state scope requires a workflow revision and state ID",
                 ));
             }
-        }
+        };
         if edit.name.trim().is_empty()
             || edit.name.len() > 128
             || edit
@@ -121,7 +131,6 @@ impl Store {
         {
             return Err(Error::Invalid("invalid prompt name or body length"));
         }
-        let tx = self.db.transaction()?;
         let id = item.to_string();
         let current: i64 = tx.query_row(
             "SELECT coalesce(max(revision),0) FROM prompt_versions WHERE item=?",
@@ -138,11 +147,11 @@ impl Store {
             .checked_add(1)
             .ok_or(Error::Conflict("prompt revision exhausted"))?;
         tx.execute(
-            "INSERT INTO prompt_versions(item,revision,workflow_revision,state,name,body) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO prompt_versions(item,revision,workflow_id,state,name,body) VALUES(?,?,?,?,?,?)",
             params![
                 id,
                 revision,
-                edit.workflow_revision,
+                workflow_id,
                 edit.state.as_ref().map(WorkflowStateId::as_str),
                 edit.name,
                 edit.body
@@ -193,12 +202,13 @@ impl Store {
             ),
         };
         let mut stmt = self.db.prepare(
-            "SELECT first.sequence,v.item,v.revision,v.workflow_revision,v.state,v.name,v.body IS NULL
+            "SELECT first.sequence,v.item,v.revision,h.revision,v.state,v.name,v.body IS NULL
              FROM prompt_versions first
              JOIN prompt_versions v ON v.item=first.item AND v.revision=(
                  SELECT revision FROM prompt_versions
                  WHERE item=first.item AND sequence<=?2 ORDER BY revision DESC LIMIT 1
              )
+             LEFT JOIN workflow_heads h ON h.id=v.workflow_id
              WHERE first.revision=1 AND first.sequence>?1 AND first.sequence<=?2
              ORDER BY first.sequence LIMIT ?3",
         )?;
@@ -226,8 +236,9 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        self.db.query_row("SELECT revision,state,name,body,workflow_revision FROM prompt_versions WHERE item=?1 AND
-            (?2 IS NULL OR revision=?2) ORDER BY revision DESC LIMIT 1",params![item.to_string(),revision],|r| Ok(json!({
+        self.db.query_row("SELECT v.revision,v.state,v.name,v.body,h.revision FROM prompt_versions v
+            LEFT JOIN workflow_heads h ON h.id=v.workflow_id WHERE v.item=?1 AND
+            (?2 IS NULL OR v.revision=?2) ORDER BY v.revision DESC LIMIT 1",params![item.to_string(),revision],|r| Ok(json!({
                 "item":item,"revision":r.get::<_,i64>(0)?,"state":r.get::<_,Option<String>>(1)?,
                 "workflow_revision":r.get::<_,Option<u32>>(4)?, "name":r.get::<_,String>(2)?,"body":r.get::<_,Option<String>>(3)?
             }))).optional()?.ok_or(Error::Invalid("unknown prompt revision"))
@@ -243,12 +254,13 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        validate_state(&self.db, workflow_revision, &state)?;
+        let workflow_id = current_scope(&self.db, workflow_revision, &state)?;
         page(
             &self.db,
+            &workflow_id,
             workflow_revision,
             &state,
-            journal_head(&self.db, workflow_revision, &state)?,
+            journal_head(&self.db, &workflow_id, &state)?,
             after,
         )
     }
@@ -265,6 +277,7 @@ impl Store {
             let launch: Launch = serde_json::from_str(&run.launch)?;
             page(
                 tx,
+                &launch_scope(tx, &launch)?,
                 launch.workflow_revision,
                 &launch.workflow_state,
                 launch.journal_revision.ok_or(Error::Unauthorized)?,
@@ -279,6 +292,7 @@ impl Store {
             let request = req.request_id.to_string();
             let launch: Launch = serde_json::from_str(&run.launch)?;
             launch.journal_revision.ok_or(Error::Unauthorized)?;
+            let workflow_id = launch_scope(tx, &launch)?;
             let state = launch.workflow_state;
             let existing = tx
                 .query_row(
@@ -301,13 +315,13 @@ impl Store {
                         "expected nonblank journal text of at most 8192 bytes",
                     ));
                 }
-                let revision = journal_head(tx, launch.workflow_revision, &state)?
+                let revision = journal_head(tx, &workflow_id, &state)?
                     .checked_add(1)
                     .ok_or(Error::Conflict("journal revision exhausted"))?;
                 tx.execute(
-                    "INSERT INTO journal_entries(workflow_revision,state,revision,run_id,request_id,body)
+                    "INSERT INTO journal_entries(workflow_id,state,revision,run_id,request_id,body)
                      VALUES(?,?,?,?,?,?)",
-                    params![launch.workflow_revision,state.as_str(), revision, run.id, request, req.body],
+                    params![workflow_id,state.as_str(), revision, run.id, request, req.body],
                 )?;
                 revision
             };

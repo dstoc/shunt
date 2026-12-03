@@ -115,7 +115,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     } else {
         None
     };
-    // Reserve the address before SQLite commits migrations, imports or recovery.
+    // Reserve the address before SQLite commits setup, imports or recovery.
     let listener = tokio::net::TcpListener::bind(o.listen)
         .await
         .context("bind Shunt server")?;

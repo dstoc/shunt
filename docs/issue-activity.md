@@ -40,7 +40,7 @@ Each CLI line or SSE data frame contains a JSON object with a `type` field.
 - For a time-filtered replay, also save the original opening high water. On reconnect, pass that value as `history_through` with the original time bounds. This keeps their upper sequence boundary fixed while the instance accumulates newer activity. After that boundary, the time filter expires. A new connection labels any catch-up through its own opening high water as replay. If the first page was interrupted, reuse the original `after`, or zero for a timestamp-only request.
 - The tracer retains the full activity log. Negative sequence bounds and empty or reversed time ranges return HTTP 422. A sequence ahead of this instance's log returns HTTP 409. Check the instance and request a fresh snapshot if resynchronization is appropriate. An unknown issue returns HTTP 404 with an authorized credential. Supply the resume position explicitly in the query string.
 
-The stream reports issue-scoped change metadata, including sequence, timestamp, kind, workflow state and issue version when recorded. Transition metadata includes both states and the action. Earlier migrated events can have a null issue version. The global sequence and checkpoints can reveal gaps from other activity. The stream omits unrelated issue IDs, task descriptions, log text, launch material, receipts and bearer credentials.
+The stream reports issue-scoped change metadata, including sequence, timestamp, kind, workflow state and issue version when recorded. Transition metadata includes both states and the action. The global sequence and checkpoints can reveal gaps from other activity. The stream omits unrelated issue IDs, task descriptions, log text, launch material, receipts and bearer credentials.
 
 The `actor` field identifies the source of the change. The tracer records `user` for the direct user, `runner` for the runner, `external:tracer` for the external actor, and the run UUID for actions taken with a run key. Recovery events use `server`. If the server restarts with a different external key, events from both keys carry the same `external:tracer` label. Acting-key record IDs and separate attribution for the workflow state’s assigned actor are outside this tracer slice.
 
@@ -52,7 +52,7 @@ A proposed child has no workflow state until approval. Its stream records `issue
 
 ## Follow the external actor's queue
 
-Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. Queue membership depends on each issue's pinned workflow. A state belongs to the queue when its kind is `external_wait` and an outgoing action names `external:tracer`. An evidence requirement still applies when the actor takes that action.
+Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. The snapshot uses each issue's current workflow definition. Replay uses the definition recorded for each primary or related activity row. A state belongs to the queue when its kind is `external_wait` and an outgoing action names `external:tracer`. An evidence requirement still applies when the actor takes that action.
 
 The snapshot contains an `issues` array and the opening `high_water`. It holds at most 128 issues. If it exceeds that limit, Shunt returns HTTP 409. Use `--state` if you need a subset small enough for a snapshot. The same state name can belong to different actors in different workflow revisions.
 
