@@ -393,6 +393,24 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     assert_eq!(cli(&url, &["show", &parent, "--run", run]), history);
     assert_eq!(cli(&url, &["show", &parent])["run"], fenced["run"]);
     assert!(set(&url, Method::DELETE, &parent, &wait, USER).is_success());
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
+    let restore_id = manifest["restore"]["restore_id"].as_str().unwrap();
+    assert!(
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server",
+                &url,
+                "restore",
+                "activate",
+                restore_id,
+                "--original-fenced"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
     let (_fresh_stream, fresh) = assignment(&url);
     let key = fresh["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{}", fresh["run_id"].as_str().unwrap());

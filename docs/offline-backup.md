@@ -4,13 +4,11 @@ Stop the server before taking a backup. Use directories owned by the operator fo
 
 The bundle contains `manifest.json` and `shunt.sqlite`. The database can contain sensitive issue text, logs, routing policy, and execution history. Restrict access to the bundle. Back up the server seed, credentials, and Git repositories separately. The SHA-256 digest detects changes relative to the manifest. The operator must establish the provenance of the manifest.
 
-Verification requires temporary space for a database copy. Restore requires space in the destination parent for a staged database. Both operations check the manifest, schema, SQLite integrity, and foreign keys. Restore leaves a database named `shunt.sqlite` in the destination directory. It leaves scheduling and dispatch stopped.
+Verification checks the manifest, schema, SQLite integrity, foreign keys and artifact content hashes on a temporary copy. Schema 12 verifies bundles from schemas 11 and 12. Restore upgrades schema 11 in the private destination staging directory. It sets a fresh dispatch hold in the staged database, validates it, then publishes the directory. The original database, bundle image and bundle manifest retain their original bytes. The destination contains `shunt.sqlite` and `restore-manifest.json`. The latter records the verified snapshot digest, restored database digest at publication, restored schema, restore ID, live claim count and outstanding stop hold count.
 
-For a backup from an earlier schema, use the matching Shunt build to verify and restore the bundle. When you are ready to reactivate the instance, start the newer Shunt build with the restored database. Normal server startup applies the schema upgrade.
+A restored server accepts connections and exact recovery reports. It withholds new claims, assignment replay, start admission and execution launch. Recovery deadlines continue to apply. An outstanding process stop hold requires exact stop evidence. Moving the database or restarting the server preserves the dispatch hold. Ordinary in-place upgrades and restarts preserve the existing dispatch posture.
 
-If publication succeeds but syncing the destination parent fails, the command exits with an error and the destination may already be visible. Its durability after a crash is unknown. Preserve it and verify the bundle or compare the restored database with a verified bundle before use. Choose a fresh destination for another attempt.
-
-Inspect live claims and outstanding local stop holds separately. Fence the old deployment and reconcile outstanding executions and credentials before any decision to reactivate a restored instance.
+If publication succeeds but syncing the destination parent fails, the command exits with an error and the destination may already be visible. Its durability after a crash is unknown. Verify the source bundle and check the destination database against the restored digest before starting it.
 
 Run these commands with your database and two unused directory names.
 
@@ -20,4 +18,11 @@ shunt backup verify /srv/backups/shunt-001
 shunt backup restore /srv/backups/shunt-001 /srv/restore/shunt-001
 ```
 
-Each command writes a JSON object with the schema version, live claim count, and stop hold count.
+After starting the restored server, inspect the hold with the direct user key. Fence the original deployment and reconcile its reservations and outstanding local stops. Set `restore_id` to the ID in the status response. Only then confirm fencing and release that hold.
+
+```sh
+shunt restore status
+shunt restore activate "$restore_id" --original-fenced
+```
+
+Activation checks for unresolved live claims and stop holds in the same transaction as release. A stale restore ID fails. Scheduling and manual triggers are outside the current tracer.

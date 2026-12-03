@@ -114,7 +114,15 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
         serde_json::json!({"schema":schema,"live_claims":1,"stop_holds":1})
     );
     assert_eq!(report, maintenance("verify", &[&bundle])?);
-    assert_eq!(report, maintenance("restore", &[&bundle, &destination])?);
+    let restored_report = maintenance("restore", &[&bundle, &destination])?;
+    assert_eq!(
+        restored_report,
+        serde_json::from_slice::<Value>(&std::fs::read(
+            destination.join("restore-manifest.json")
+        )?)?
+    );
+    assert_eq!(restored_report["live_claims"], report["live_claims"]);
+    assert_eq!(restored_report["stop_holds"], report["stop_holds"]);
     let restored = Connection::open(destination.join("shunt.sqlite"))?;
     let task: String =
         restored.query_row("SELECT task FROM issues WHERE id='i'", [], |r| r.get(0))?;
@@ -124,7 +132,7 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
             r.get(0)
         })?;
     assert_eq!(history, "run_assigned");
-    assert_eq!(
+    assert_ne!(
         std::fs::read(destination.join("shunt.sqlite"))?,
         std::fs::read(bundle.join("shunt.sqlite"))?
     );
@@ -156,7 +164,7 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
     assert_eq!(report["live_claims"], 0);
     assert_eq!(report["stop_holds"], 0);
     assert_eq!(maintenance("verify", &[&bundle])?, report);
-    assert_eq!(maintenance("restore", &[&bundle, &destination])?, report);
+    assert!(maintenance("restore", &[&bundle, &destination])?["restore"]["restore_id"].is_string());
     let restored = Connection::open_with_flags(
         destination.join("shunt.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

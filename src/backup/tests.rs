@@ -50,12 +50,20 @@ fn snapshot_round_trip_preserves_claims_and_original_bytes() -> Result<()> {
     let report = f.backup()?;
     assert_eq!((report.live_claims, report.stop_holds), (1, 1));
     assert_eq!(verify(&f.bundle, &f.reference)?, report);
-    assert_eq!(f.restore()?, report);
-    assert_eq!(fs::read(&f.source)?, original);
+    let mut restored = f.restore()?;
+    let info = restored.restore.take().unwrap();
+    assert_eq!(restored, report);
     assert_eq!(
-        fs::read(f.bundle.join(DATABASE))?,
-        fs::read(f.restored.join(DATABASE))?
+        fingerprint(regular(&f.bundle.join(DATABASE))?)?.1,
+        info.snapshot_sha256
     );
+    assert_eq!(
+        fingerprint(regular(&f.restored.join(DATABASE))?)?.1,
+        info.restored_sha256
+    );
+    assert_ne!(info.restored_sha256, info.snapshot_sha256);
+    assert_eq!(fs::read(&f.source)?, original);
+
     for (p, mode) in [
         (&f.bundle, 0o700),
         (&f.restored, 0o700),
@@ -263,6 +271,49 @@ fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() ->
     for result in [verify(&f.bundle, &f.reference), f.restore()] {
         assert!(result.unwrap_err().to_string().contains("artifact SHA-256"));
     }
+    assert!(!f.restored.exists());
+    Ok(())
+}
+
+#[test]
+fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_id() -> Result<()> {
+    let old = crate::store::previous_schema_reference()?;
+    let f = Fixture::new()?;
+    let original = f.root.path().join("previous.sqlite");
+    {
+        let mut dest = Connection::open(&original)?;
+        Backup::new(&old, &mut dest)?.run_to_completion(64, std::time::Duration::ZERO, None)?;
+    }
+    let source = fs::read(&original)?;
+    assert_eq!(backup(&original, &f.bundle, &old)?.schema, 11);
+    let manifest = fs::read(f.bundle.join(MANIFEST))?;
+    let image = fs::read(f.bundle.join(DATABASE))?;
+    assert_eq!(verify(&f.bundle, &f.reference)?.schema, 11);
+    let first = f.restore()?;
+    assert_eq!(first.schema, 12);
+    let second = restore(&f.bundle, &f.root.path().join("another"), &f.reference)?;
+    assert_ne!(
+        first.restore.unwrap().restore_id,
+        second.restore.unwrap().restore_id
+    );
+    assert_eq!(fs::read(&original)?, source);
+    assert_eq!(fs::read(f.bundle.join(MANIFEST))?, manifest);
+    assert_eq!(fs::read(f.bundle.join(DATABASE))?, image);
+    Ok(())
+}
+
+#[test]
+fn missing_dispatch_control_never_publishes_a_restored_directory() -> Result<()> {
+    let f = Fixture::new()?;
+    f.backup()?;
+    let image = f.bundle.join(DATABASE);
+    Connection::open(&image)?.execute("DELETE FROM restore_control", [])?;
+    let path = f.bundle.join(MANIFEST);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+    (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
+    fs::write(path, serde_json::to_vec(&manifest)?)?;
+    assert!(verify(&f.bundle, &f.reference).is_err());
+    assert!(f.restore().is_err());
     assert!(!f.restored.exists());
     Ok(())
 }
