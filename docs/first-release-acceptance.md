@@ -11,7 +11,7 @@ SHUNT_ACCEPTANCE_BIN="$prefix/bin/shunt" cargo test --locked --test tracer \
   installed_acceptance::installed_command_acceptance -- --ignored --exact --nocapture
 ```
 
-Expect one passing test and an `Installed command executor:` summary covering the queue and evidence, comment replay, cancel and resume, usage window, verified stop, and held restore. Child processes and temporary data are cleaned up by the fixture. To check failure reporting, repeat with `SHUNT_ACCEPTANCE_EXPECTED_FIXTURE="deliberate mismatch"` and require a nonzero exit with `installed checkout fixture failed before it reached the ready gate`. This check covers the command executor. The real Codex edit is a separate acceptance check.
+Expect one passing test and an `Installed command executor:` summary covering the queue and evidence, comment replay, cancel and resume, usage window, verified stop, and held restore. Child processes and temporary data are cleaned up by the fixture. To check failure reporting, repeat with `SHUNT_ACCEPTANCE_EXPECTED_FIXTURE="deliberate mismatch"` and require a nonzero exit with `installed checkout fixture failed before it reached the ready gate`. The checked-in selector uses a deterministic local command. See the [linked App Server rehearsal](#linked-app-server-rehearsal) for the Codex evidence.
 
 ## Verified installed Shunt flow
 
@@ -66,13 +66,33 @@ Use `SHUNT_RUN_KEY` for the two run commands and `SHUNT_EXTERNAL_KEY` for workfl
 3. On the restored copy, connect the fixture runner and check `restore status`. Verify the pinned evidence bytes and require activation to fail while the stop hold is unresolved. Submit the retained matching stop proof to the restored instance. Check that the stop hold clears and the dependent remains unassigned while dispatch is held.
 4. Use `restore activate "$restore_id" --original-fenced` and verify that the dependent receives and settles a fresh assignment. For an independent clean-stop control, use the [local tracer](local-tracer.md#recover-a-local-attempt).
 
-## Pending real Codex edit
+## Linked App Server rehearsal
 
-For the first release, run Codex through Shunt to make one small, specified edit in a fresh checkout of a disposable repository. Use a runner setup supported for the installed Codex version. A supported runner with independent isolation can supply this proof. Keep the runner's sandbox and approval requirements in force. [Codex sandbox and approvals](https://developers.openai.com/codex/agent-approvals-security)
+The [first-release proposal](proposal.md#first-release-acceptance) calls for a small repository change through an installed Shunt binary, scoped acceptance with exact evidence, and settlement and held restore. One linked rehearsal passed on Shunt commit `e2e31aa78c8666d9d42e9908ba45d1e7abda8ff6` with Shunt `0.1.0` and Codex `0.172.0-alpha.2`. It used the workflow and restore sequence above in one disposable project.
 
-Record the Codex version, Shunt run ID, frozen launch inputs, base revision, logs, exact process result, and any supplied usage. Compare the full resulting diff with the expected fixture edit and verify that it changes only the intended file.
+### Fixture recipe
 
-The synthetic app-server fixture exercises transport only. The real Codex edit and provider behavior remain unverified until a separately authorized run.
+1. Install Shunt from the candidate with `cargo install --locked --path . --root "$prefix"`. Commit a file named `fixture.txt` containing `before` and a trailing newline in the disposable source repository. Use the installed command executor, workflow revision 13 above, and a routing revision that returns `local-command` with effort `fixed`.
+2. In the fresh executor checkout, have a trusted client launch the real Codex binary with the invocation below. Use a temporary credential-free Codex home configured for a fake model and a Responses endpoint bound to loopback. Keep the runner's sandbox and approval requirements in force.
+
+   ```sh
+   "$codex_bin" app-server --listen stdio:// --strict-config
+   ```
+
+3. Initialize the private stdio session. Start an ephemeral thread with `environments: []` and one dynamic tool, `shunt_fixture_edit`, whose schema takes an empty object. Start one turn. Script the first Responses stream to request that tool with a fixed call ID. Have the trusted client correlate `item/tool/call` to the active thread and turn, check the arguments and the file's starting bytes, and change only `fixture.txt` to `after` with a trailing newline. Return success once. Script the second stream to send a terminal message only after receiving output for the matching call ID. Require `turn/completed` with status `completed`. Reject unexpected calls, provider or model values, and requests carrying credentials.
+4. Before checkout cleanup, compare the full Git diff with the expected one-line replacement and reject any other tracked or untracked change. Keep the command waiting at the bounded gate above while the admitted run takes `submit`. Upload the captured diff as `verification` for the actor to pin with `accept`. Reconnect the assignment stream before admission and the actor queue from its observed cursor. Run the stop and restore sequence above and check the pin and diff bytes after replacement and restore.
+
+The linked run used a local extension of the installed tracer, including an App Server launcher and two-response stub. The checked-in selector does not include that extension. The recipe describes the fixture for a repeat rehearsal.
+
+### Recorded outcome
+
+- Parent run `83c131a5-fe94-4a02-bb9d-cee1554e4467` received the same assignment after reconnecting. Codex completed one turn with two credential-free localhost Responses requests and one trusted-client edit. The captured diff replaced `before` with `after` in `fixture.txt` and had SHA-256 `78eadb6c52f7a1f3115795ea34cde2f0d9237888154493b9cc13e41e04a34505`. The source repository stayed unchanged. Shunt removed the checkout and settled the run with exit 0 and outcome `progress`. The usage figures came from a fixture.
+- The actor accepted at version 7. A stale action returned HTTP 409 and two cross-role actions returned HTTP 403. Reconnecting the queue after sequence 5 replayed the exit and checkpoint at sequence 8. The original pin and diff bytes survived replacement and restore.
+- Schema 20 backup, verification, and restore reported one stop hold and zero live claims. A mismatched stop ID left the dependent unassigned. On the restored copy, matching stop proof cleared the hold while dispatch stayed paused. Only owner activation released dispatch. After a cancel and resume control, dependent run `1e6f794e-fb80-44ae-b87a-d271125cbb3b` settled with exit 0 and verified stop.
+
+`scripts/all-checks.sh` passed independently on a clean checkout of the same candidate. It covered discarded completion and finish responses in `execution_identity::restart_after_discarded_completion_and_finish_replies` and two restored boots with dispatch held in `restore::connected_runner_waits_through_two_restored_boots_until_fenced_owner_activation`. The linked run covered assignment reconnect and a restore with a stop hold. Lost finish acknowledgements and a restore with live claims were outside that linked run.
+
+The trusted client performed the edit requested by real Codex App Server. Built-in Codex shell and filesystem tools, live provider behavior, and provider usage remain unverified.
 
 ## Record the outcome
 
