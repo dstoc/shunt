@@ -95,6 +95,99 @@ pub(super) fn run_executor(
 }
 
 #[test]
+fn owner_issue_detail_reads_both_directions_of_a_direct_link() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let prerequisite = new_issue(&url, "prerequisite");
+    let dependent = new_issue(&url, "dependent");
+    let indirect = new_issue(&url, "indirect dependent");
+    assert_eq!(set(&url, Method::PUT, &dependent, &prerequisite, USER), 204);
+    assert_eq!(set(&url, Method::PUT, &indirect, &dependent, USER), 204);
+
+    let blocker = cli(&url, &["show", "1"]);
+    assert_eq!(blocker["blocks"], json!([dependent]));
+    assert_eq!(blocker["blocks_truncated"], false);
+    assert_eq!(blocker["blockers"], json!([]));
+    let blocked = cli(&url, &["show", &dependent]);
+    assert_eq!(
+        blocked["blockers"],
+        json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":false}])
+    );
+    assert_eq!(blocked["blocks"], json!([indirect]));
+
+    let (_stream, offer) = assignment(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    assert_eq!(cli(&url, &["show", "1"])["run"]["id"], run);
+    let key = offer["run_key"].as_str().unwrap();
+    quarantine::post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap();
+    for key in [EXTERNAL, RUNNER, key] {
+        let response = http()
+            .get(format!("{url}/v1/issues/{prerequisite}"))
+            .bearer_auth(key)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert!(!response.text().unwrap().contains(&dependent));
+    }
+
+    assert_eq!(
+        set(&url, Method::DELETE, &dependent, &prerequisite, USER),
+        204
+    );
+    let blocker = cli(&url, &["show", "1"]);
+    assert_eq!(blocker["blocks"], json!([]));
+    assert_eq!(blocker["blocks_truncated"], false);
+    let blocked = cli(&url, &["show", &dependent]);
+    assert_eq!(blocked["blockers"], json!([]));
+    assert_eq!(blocked["blocks"], json!([indirect]));
+}
+
+#[test]
+fn owner_issue_detail_bounds_dependents_in_uuid_order() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let prerequisite = new_issue(&url, "prerequisite");
+    let client = http();
+    let mut dependents: Vec<_> = (0..33)
+        .map(|_| {
+            let created: Value = client
+                .post(format!("{url}/v1/issues"))
+                .bearer_auth(USER)
+                .json(&json!({
+                    "request_id":Uuid::new_v4(),
+                    "task":"dependent",
+                    "blocked_by":[prerequisite],
+                }))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            created["issue_id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    dependents.sort_unstable();
+    let truncated = cli(&url, &["show", "1"]);
+    assert_eq!(truncated["blocks"], json!(dependents[..32]));
+    assert_eq!(truncated["blocks_truncated"], true);
+
+    assert_eq!(
+        set(&url, Method::DELETE, &dependents[0], &prerequisite, USER),
+        204
+    );
+    let complete = cli(&url, &["show", &prerequisite]);
+    assert_eq!(complete["blocks"], json!(dependents[1..]));
+    assert_eq!(complete["blocks_truncated"], false);
+}
+
+#[test]
 fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");

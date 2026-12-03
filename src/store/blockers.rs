@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 const ADDED: &str = "blocking_relations_added";
 const REMOVED: &str = "blocking_relations_removed";
+const DIRECT_DEPENDENT_LIMIT: usize = 32;
 
 #[derive(serde::Serialize, PartialEq, Eq)]
 pub(super) struct Blocker {
@@ -34,6 +35,19 @@ pub(super) fn direct(db: &Connection, issue: &str) -> Result<Vec<Blocker>> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn direct_dependents(db: &Connection, issue: &str) -> Result<(Vec<String>, bool)> {
+    let mut stmt = db.prepare(
+        "SELECT dependent FROM issue_blockers INDEXED BY issue_dependents
+         WHERE prerequisite=? ORDER BY dependent LIMIT ?",
+    )?;
+    let mut dependents = stmt
+        .query_map(params![issue, DIRECT_DEPENDENT_LIMIT + 1], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let truncated = dependents.len() > DIRECT_DEPENDENT_LIMIT;
+    dependents.truncate(DIRECT_DEPENDENT_LIMIT);
+    Ok((dependents, truncated))
 }
 
 pub(super) fn validate_task(task: &str) -> Result<()> {
