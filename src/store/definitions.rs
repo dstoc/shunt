@@ -7,14 +7,32 @@ use shunt::workflow::{
 
 pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Result<()> {
     definition.validate()?;
-    if let Some(existing) = read(tx, definition.revision)? {
+    let revision = definition.revision;
+    let workflow_id = if revision == WORKFLOW_REVISION {
+        "default".into()
+    } else {
+        format!("workflow-{revision}")
+    };
+    let installed_id: Option<String> = tx
+        .query_row(
+            "SELECT workflow_id FROM workflow_definitions WHERE revision=?",
+            [revision],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(installed_id) = installed_id {
+        anyhow::ensure!(
+            installed_id == workflow_id,
+            "workflow revision belongs to a different workflow"
+        );
+        let existing = read(tx, revision)?.ok_or(rusqlite::Error::InvalidQuery)?;
         anyhow::ensure!(
             same_definition(&existing, definition),
             "workflow revision already has a different definition"
         );
         return Ok(());
     }
-    insert_workflow(tx, &format!("workflow-{}", definition.revision), definition)?;
+    insert_workflow(tx, &workflow_id, definition)?;
     Ok(())
 }
 
@@ -153,14 +171,20 @@ fn head(db: &Connection, workflow_id: &str) -> Result<Option<u32>> {
 }
 
 fn next_revision(db: &Connection) -> Result<u32> {
-    let current: u32 = db.query_row(
-        "SELECT max(revision) FROM workflow_definitions",
-        [],
+    // The starter revision anchors the search. Stop at the first occupied
+    // revision whose successor is free, using the revision primary key.
+    db.query_row(
+        "SELECT occupied.revision+1 FROM workflow_definitions occupied
+         WHERE occupied.revision>=?1 AND occupied.revision<?2
+           AND NOT EXISTS(
+               SELECT 1 FROM workflow_definitions next WHERE next.revision=occupied.revision+1
+           )
+         ORDER BY occupied.revision LIMIT 1",
+        params![WORKFLOW_REVISION, u32::MAX],
         |row| row.get(0),
-    )?;
-    current
-        .checked_add(1)
-        .ok_or(Error::Conflict("workflow revision exhausted"))
+    )
+    .optional()?
+    .ok_or(Error::Conflict("workflow revision exhausted"))
 }
 
 fn record_publication(tx: &Transaction<'_>, revision: u32) -> Result<()> {

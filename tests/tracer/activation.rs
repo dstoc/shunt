@@ -440,7 +440,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     assert_eq!(terminal["workflow_state"], "shipped");
 }
 
-fn refused_start(f: &Fixture, listen: &str, definition: &Path) -> String {
+pub(super) fn refused_start(f: &Fixture, listen: &str, definition: &Path) -> String {
     let mut failed = Process(
         command()
             .env("SHUNT_SERVER_SEED", SEED)

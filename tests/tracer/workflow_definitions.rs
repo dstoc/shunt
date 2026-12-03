@@ -20,6 +20,83 @@ fn owner_read(url: &str, workflow: &str) -> reqwest::blocking::Response {
 }
 
 #[test]
+fn startup_rejects_an_api_revision_even_with_the_same_definition() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let created: Value = post(&format!("{url}/v1/workflows/review"), USER, definition())
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    stop_activity_server(server);
+    let before = fs::read(&f.db).unwrap();
+    let file = f.root.path().join("definition.json");
+    fs::write(&file, created["definition"].to_string()).unwrap();
+    let reason = activation::refused_start(&f, "127.0.0.1:0", &file);
+    assert!(
+        reason.contains("workflow revision belongs to a different workflow"),
+        "{reason}"
+    );
+    assert_eq!(fs::read(&f.db).unwrap(), before);
+    let (_server, url) = f.server("");
+    assert_eq!(owner_read(&url, "review").json::<Value>().unwrap(), created);
+    assert_eq!(owner_read(&url, "workflow-3").status(), 404);
+}
+
+#[test]
+fn startup_reimports_its_own_definition_and_api_allocates_the_first_gap() {
+    let f = Fixture::new();
+    let file = f.root.path().join("definition.json");
+    let mut imported = definition();
+    for revision in [2, 4, u32::MAX] {
+        if revision == 2 {
+            let starter = json!({"revision":2,"initial":"implement","states":{"implement":"work","done":"terminal"},
+                "actions":[{"id":"complete","from":"implement","to":"done","actors":["run","external:tracer"]}]});
+            fs::write(&file, starter.to_string()).unwrap();
+        } else {
+            imported["revision"] = json!(revision);
+            fs::write(&file, imported.to_string()).unwrap();
+        }
+        let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&file));
+        let id = if revision == 2 {
+            "default".into()
+        } else {
+            format!("workflow-{revision}")
+        };
+        assert_eq!(
+            owner_read(&url, &id).json::<Value>().unwrap()["definition"]["revision"],
+            revision
+        );
+        stop_activity_server(server);
+    }
+    let before = fs::read(&f.db).unwrap();
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&file));
+    let highest = format!("workflow-{}", u32::MAX);
+    assert_eq!(
+        owner_read(&url, &highest).json::<Value>().unwrap()["definition"]["revision"],
+        u32::MAX
+    );
+    stop_activity_server(server);
+    assert_eq!(fs::read(&f.db).unwrap(), before);
+
+    let (_server, url) = f.server("");
+    for (id, revision) in [("review", 3), ("triage", 5)] {
+        let route = format!("{url}/v1/workflows/{id}");
+        let created: Value = post(&route, USER, definition())
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(created["definition"]["revision"], revision);
+        assert_eq!(owner_read(&url, id).json::<Value>().unwrap(), created);
+        assert_eq!(
+            post(&route, USER, definition()).json::<Value>().unwrap(),
+            created
+        );
+    }
+}
+
+#[test]
 fn owner_create_is_bounded_and_replays_the_same_published_revision() {
     let f = Fixture::new();
     let (server, url) = f.server("");
