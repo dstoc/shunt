@@ -2,6 +2,17 @@
 
 Use one owner, one configured project, disposable data, and a local fixture repository. Run the [locked checks](verification.md#executable-checks), then [install the release binary](installed-server.md) from the commit under test. Record the Shunt commit and the fixture repository commit.
 
+## Run the installed command check
+
+From the source checkout used to install Shunt, run this opt-in tracer test. It uses the installed executable for all Shunt processes, a temporary Git repository and database, and synthetic keys.
+
+```sh
+SHUNT_ACCEPTANCE_BIN="$prefix/bin/shunt" cargo test --locked --test tracer \
+  installed_acceptance::installed_command_acceptance -- --ignored --exact --nocapture
+```
+
+Expect one passing test and an `Installed command executor:` summary covering the queue and evidence, comment replay, cancel and resume, usage window, verified stop, and held restore. Child processes and temporary data are cleaned up by the fixture. To check failure reporting, repeat with `SHUNT_ACCEPTANCE_EXPECTED_FIXTURE="deliberate mismatch"` and require a nonzero exit with `installed checkout fixture failed before it reached the ready gate`. This check covers the command executor. The real Codex edit is a separate acceptance check.
+
 ## Verified installed Shunt flow
 
 The installed-binary smoke exercised the commands below with a deterministic local command, an admitted client that submitted the run action, and a supervising fixture that reported exact stop. Use the [tracer fixture and disposable keys](local-tracer.md#build-and-prepare-the-fixture). In the installed-server command, set the disposable `SHUNT_EXTERNAL_KEY` and pass `--workflow-definition PATH` with this definition for a fresh database.
@@ -55,19 +66,13 @@ Use `SHUNT_RUN_KEY` for the two run commands and `SHUNT_EXTERNAL_KEY` for workfl
 3. On the restored copy, connect the fixture runner and check `restore status`. Verify the pinned evidence bytes and require activation to fail while the stop hold is unresolved. Submit the retained matching stop proof to the restored instance. Check that the stop hold clears and the dependent remains unassigned while dispatch is held.
 4. Use `restore activate "$restore_id" --original-fenced` and verify that the dependent receives and settles a fresh assignment. For an independent clean-stop control, use the [local tracer](local-tracer.md#recover-a-local-attempt).
 
-## Pending Codex workspace-write preflight
+## Pending real Codex edit
 
-Use a compatible normal Linux host with a supported Codex sandbox and the operator's managed permissions. Record `codex --version`. Check that release's sandbox help and use the documented local Linux sandbox test with its workspace-write policy. The subcommand and profile flags vary by release. If the active release does not document the required invocation, record the blocker and stop. [Codex sandbox and approvals](https://developers.openai.com/codex/agent-approvals-security)
+For the first release, run Codex through Shunt to make one small, specified edit in a fresh checkout of a disposable repository. Use a runner setup supported for the installed Codex version. A supported runner with independent isolation can supply this proof. Keep the runner's sandbox and approval requirements in force. [Codex sandbox and approvals](https://developers.openai.com/codex/agent-approvals-security)
 
-In a separate disposable Git checkout with a committed fixture file, run the following command **inside** that sandbox as the fixed edit payload. Keep network disabled and use an environment without provider or Shunt credentials.
+Record the Codex version, Shunt run ID, frozen launch inputs, base revision, logs, exact process result, and any supplied usage. Compare the full resulting diff with the expected fixture edit and verify that it changes only the intended file.
 
-```sh
-/bin/sh -c 'printf "%s\n" "offline workspace edit" > fixture.txt'
-```
-
-Run `git diff -- fixture.txt` from the operator shell after the sandbox command returns. Record the exact sandbox invocation, exit status, diagnostics, and the expected one-file diff. A sandbox startup error blocks this preflight. Keep the sandbox and approval requirements in force.
-
-The offline edit checks workspace writes without a model call. The synthetic app-server fixture exercises transport only. Running Codex through a Shunt adapter and observing real provider behavior remain pending until a separately authorized test.
+The synthetic app-server fixture exercises transport only. The real Codex edit and provider behavior remain unverified until a separately authorized run.
 
 ## Record the outcome
 

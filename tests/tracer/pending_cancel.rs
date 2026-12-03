@@ -17,7 +17,7 @@ fn change(
     )
 }
 
-fn owner_cli(url: &str, issue: &str, run: &str, action: &str, base: i64) {
+pub(super) fn owner_cli(url: &str, issue: &str, run: &str, action: &str, base: i64) {
     let output = command()
         .env("SHUNT_USER_KEY", USER)
         .args([
@@ -50,7 +50,7 @@ fn start(url: &str, offer: &Value, execution: &str) -> reqwest::blocking::Respon
     )
 }
 
-fn quiet(url: &str) {
+pub(super) fn quiet(url: &str) {
     let declaration = declarations::declaration(1, "local", &[("local-command", "fixed")]);
     let response =
         declarations::connect_with_deadline(url, RUNNER, &declaration, Duration::from_millis(450))

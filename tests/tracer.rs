@@ -18,6 +18,8 @@ mod execution_identity;
 mod guidance;
 #[path = "tracer/health.rs"]
 mod health;
+#[path = "tracer/installed_acceptance.rs"]
+mod installed_acceptance;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
 #[path = "tracer/pending_cancel.rs"]
@@ -98,8 +100,17 @@ impl Drop for Process {
     }
 }
 
+thread_local! {
+    // Only the ignored operator rehearsal chooses an installed executable.
+    static INSTALLED_BINARY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn command() -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = INSTALLED_BINARY.with(|path| {
+        path.borrow()
+            .as_ref()
+            .map_or_else(|| Command::new(BIN), Command::new)
+    });
     cmd.env_clear().env("PATH", "/usr/bin:/bin");
     cmd
 }
