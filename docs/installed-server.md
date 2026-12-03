@@ -1,6 +1,27 @@
 # Run an installed server
 
-From the Shunt checkout, install a release-profile binary into a disposable directory.
+## Install the released Linux binary
+
+On x86-64 Linux with glibc, download the asset whose name ends in `x86_64-unknown-linux-gnu.tar.gz` from the [latest Shunt release](https://github.com/dstoc/shunt/releases/latest). Set `archive` to the path of the downloaded file. Check its SHA-256 against the digest for that named asset in the [GitHub release metadata](https://api.github.com/repos/dstoc/shunt/releases/latest). Check that the archive contains only `shunt`.
+
+```bash
+sha256sum "$archive"
+tar -tzf "$archive"
+```
+
+After those checks pass, extract the binary into a disposable directory. Confirm that its version matches the release you downloaded.
+
+```bash
+example=$(mktemp -d)
+prefix="$example/install"
+mkdir -p "$prefix/bin"
+tar -xzf "$archive" -C "$prefix/bin" shunt
+"$prefix/bin/shunt" --version
+```
+
+## Build from source
+
+Use a source build to install from a specific commit or on a host without a compatible release archive. Run these commands from the Shunt checkout.
 
 ```bash
 example=$(mktemp -d)
@@ -8,7 +29,11 @@ prefix="$example/install"
 cargo install --locked --path . --root "$prefix"
 ```
 
-Cargo uses the release profile. The build uses the pinned native Rust toolchain. The installed binary includes the routing evaluator. At runtime, keep Git on the server's `PATH` to resolve a named branch. The example assumes the work repository has a committed `main` branch. The runner also needs Git and access to that repository.
+Cargo uses the release profile and the pinned native Rust toolchain.
+
+## Start the server
+
+The installed binary includes the routing evaluator. At runtime, keep Git on the server's `PATH` to resolve a named branch. The example assumes the work repository has a committed `main` branch. The runner also needs Git and access to that repository.
 
 Set `repo` to the absolute path of a local test repository. Use the [local tracer fixture](local-tracer.md#build-and-prepare-the-fixture) to create a repository or generate disposable values for `seed`, `user_key`, and `runner_key`. Retain those values across restarts. Create the database's parent directory before starting the server.
 
