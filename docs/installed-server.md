@@ -43,6 +43,7 @@ runner_key=$(openssl rand -hex 32)
     set -euo pipefail
     set -m
     umask 077
+    unset SHUNT_EXTERNAL_KEY
     server_pid= runner_pid=
     cleanup() {
         for pid in "$runner_pid" "$server_pid"; do
