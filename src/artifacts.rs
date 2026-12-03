@@ -49,7 +49,7 @@ impl Upload {
 }
 
 fn check_name(name: &str) -> std::result::Result<(), Error> {
-    if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+    if !shunt::workflow::valid_artifact_name(name) {
         return Err(Error::Invalid(
             "artifact name must contain 1 to 128 bytes without control characters",
         ));

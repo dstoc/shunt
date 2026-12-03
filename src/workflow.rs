@@ -30,6 +30,9 @@ impl WorkflowStateId {
 pub enum Action {
     Activate,
     Complete,
+    SubmitForReview,
+    Accept,
+    Reopen,
 }
 
 impl Action {
@@ -37,12 +40,17 @@ impl Action {
         match self {
             Self::Activate => "activate",
             Self::Complete => "complete",
+            Self::SubmitForReview => "submit_for_review",
+            Self::Accept => "accept",
+            Self::Reopen => "reopen",
         }
     }
     pub fn destination_kind(self) -> &'static str {
         match self {
             Self::Activate => "work",
-            Self::Complete => "terminal",
+            Self::Complete | Self::Accept => "terminal",
+            Self::SubmitForReview => "review",
+            Self::Reopen => "work",
         }
     }
 }
@@ -51,10 +59,20 @@ impl Action {
 pub enum Actor {
     External,
     Run,
+    Reviewer,
+    Owner,
 }
 
-pub fn available_actions(revision: u32, kind: &str, actor: Actor) -> &'static [Action] {
+pub fn available_actions(
+    revision: u32,
+    kind: &str,
+    actor: Actor,
+    review: bool,
+) -> &'static [Action] {
     match (kind, actor) {
+        ("work", Actor::Run) if review => &[Action::SubmitForReview],
+        ("review", Actor::Reviewer) if review => &[Action::Accept],
+        ("terminal", Actor::Owner) if review => &[Action::Reopen],
         ("external_wait", Actor::External) if revision > WORKFLOW_REVISION => &[Action::Activate],
         ("work", Actor::Run) => &[Action::Complete],
         ("work", Actor::External) if revision == WORKFLOW_REVISION => &[Action::Complete],
@@ -62,7 +80,7 @@ pub fn available_actions(revision: u32, kind: &str, actor: Actor) -> &'static [A
     }
 }
 
-/// The file declares one linear path. The action fields determine the edges.
+/// A pinned activation path can opt into a fixed review loop.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
@@ -70,6 +88,7 @@ pub struct Definition {
     pub initial_external_wait: String,
     pub activate: Activation,
     pub complete: Completion,
+    pub review: Option<Review>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,13 +107,55 @@ pub struct Completion {
     pub to_terminal: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub state: String,
+    #[serde(rename = "reviewer")]
+    _reviewer: ReviewActor,
+    pub evidence: EvidenceRequirement,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceRequirement {
+    pub kind: EvidenceKind,
+    pub name: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    File,
+    Folder,
+}
+impl EvidenceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub enum ReviewActor {
+    #[serde(rename = "external:reviewer")]
+    Reviewer,
+}
+
 impl Definition {
-    pub fn states(&self) -> [(&str, &str); 3] {
+    pub fn states(&self) -> impl Iterator<Item = (&str, &str)> {
         [
-            ("external_wait", &self.initial_external_wait),
-            ("work", &self.activate.to_work),
-            ("terminal", &self.complete.to_terminal),
+            ("external_wait", self.initial_external_wait.as_str()),
+            ("work", self.activate.to_work.as_str()),
+            ("terminal", self.complete.to_terminal.as_str()),
         ]
+        .into_iter()
+        .chain(
+            self.review
+                .iter()
+                .map(|review| ("review", review.state.as_str())),
+        )
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -102,6 +163,13 @@ impl Definition {
             self.revision > WORKFLOW_REVISION,
             "revision must exceed the built-in revision"
         );
+        if let Some(name) = self
+            .review
+            .as_ref()
+            .map(|review| review.evidence.name.as_str())
+        {
+            anyhow::ensure!(valid_artifact_name(name), "invalid Review evidence name");
+        }
         let mut seen = std::collections::BTreeSet::new();
         for (_, id) in self.states() {
             anyhow::ensure!(
@@ -116,6 +184,10 @@ impl Definition {
         }
         Ok(())
     }
+}
+
+pub fn valid_artifact_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
 /// The entry version stays fixed for the duration of this visit to the state.
@@ -169,7 +241,7 @@ mod tests {
     fn complete_uses_the_issue_version_observed_by_the_actor() {
         // Assignment and start advanced the issue version during the same state entry.
         assert_eq!(
-            available_actions(WORKFLOW_REVISION, "work", Actor::External),
+            available_actions(WORKFLOW_REVISION, "work", Actor::External, false),
             &[Action::Complete]
         );
         assert_eq!(
@@ -189,7 +261,7 @@ mod tests {
         let done = INITIAL
             .transition(Some(WorkflowStateId::DONE), 1, 1)
             .unwrap();
-        assert!(available_actions(WORKFLOW_REVISION, "terminal", Actor::Run).is_empty());
+        assert!(available_actions(WORKFLOW_REVISION, "terminal", Actor::Run, false).is_empty());
         assert_eq!(
             done.transition(None, 2, 1),
             Err(TransitionError::StaleVersion)

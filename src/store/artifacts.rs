@@ -54,6 +54,7 @@ impl Store {
             "UPDATE issues SET version=? WHERE id=?",
             params![issue_version, issue],
         )?;
+        review_evidence::on_upload(&tx, &issue, "file", &meta.name, &version_id, issue_version)?;
         event(&tx, "artifact_published", "user", &issue, None)?;
         tx.commit()?;
         Ok(Receipt {
@@ -86,14 +87,17 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        self.db
-            .query_row(
-                "SELECT b.content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
-            WHERE v.issue=? AND v.id=?",
-                params![issue.to_string(), version.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(Error::MissingArtifact)
+        file_content(&self.db, issue, version)
     }
+}
+
+pub(super) fn file_content(db: &Connection, issue: Uuid, version: Uuid) -> Result<Vec<u8>> {
+    db.query_row(
+        "SELECT b.content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
+         WHERE v.issue=? AND v.id=?",
+        params![issue.to_string(), version.to_string()],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or(Error::MissingArtifact)
 }

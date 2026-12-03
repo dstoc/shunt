@@ -302,6 +302,19 @@ issue "$decision" "$child" --base-version "$child_version"
 
 Approval enters the requested state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field continues to describe the canonical workflow. Review records the local direct owner as `user`. The tracer operates in one never-shared instance. Review does not change execution consent.
 
+### Submit work for review and accept evidence
+
+A workflow definition can opt in with `"review":{"state":"review","reviewer":"external:reviewer","evidence":{"kind":"file","name":"proof"}}`. Configure `SHUNT_REVIEWER_KEY` separately from the activation key. Use a fresh workflow revision. The field `complete.to_terminal` names the Accepted state in this workflow.
+
+An admitted executor posts to `/v1/runs/{run}/workflow/submit_for_review` with its run key and the same execution report envelope as Complete. The reviewer uses `POST /v1/issues/{issue}/workflow/accept` with the reviewer key. The direct owner uses `POST /v1/issues/{issue}/workflow/reopen` to return an Accepted issue to Work. Each action takes the observed `base_version`. Inspect available issue actions with `GET /v1/issues/{issue}/workflow` using the acting credential.
+
+Review waits for the reviewer. Reopen starts a new Work visit and restores the issue's blocking effect on dependent issues. The local daemon must still prove any outstanding stop before its slot becomes available.
+
+Pin one evidence kind (`file` or `folder`) and name in each Review workflow. A matching new upload in Review selects its immutable version for the current visit. Upload and submission share one commit. A new Review visit starts without a submission. The direct owner can reaffirm a retained version with `POST /v1/issues/{issue}/review-evidence`. Send `base_version`, `state_entry_version`, `version_id` and `request_id`.
+
+The reviewer reads `review_evidence.selected` from the issue's workflow resource. Download that submission as an attachment with `GET /v1/issues/{issue}/review-evidence/submissions/{submission_version}/{version_id}` while Accept is available for that visit. Use the same `submission` and observed `base_version` in the Accept request. The direct owner can inspect the accepted reference at `GET /v1/issues/{issue}/review-evidence/acceptances/{entry}` and retrieve the recorded version through the owner artifact APIs. For folder evidence, the reviewer download returns the exact JSON manifest as an attachment. Add `?path=relative/name` to download one selected member as opaque bytes. Same-named file and folder uploads qualify only for their pinned kind.
+
+
 To hand work off, inspect the current parent version and its effective blockers through `run inspect`. Confirm before finish.
 
 ```bash

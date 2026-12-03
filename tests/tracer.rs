@@ -22,6 +22,8 @@ mod proxy;
 mod quarantine;
 #[path = "tracer/restore.rs"]
 mod restore;
+#[path = "tracer/review_loop.rs"]
+mod review_loop;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
 #[path = "tracer/transitions.rs"]
@@ -152,8 +154,21 @@ impl Fixture {
         listen: &str,
         definition: Option<&Path>,
     ) -> (Process, String) {
+        self.server_with_roles(guidance, listen, definition, None)
+    }
+
+    fn server_with_roles(
+        &self,
+        guidance: &str,
+        listen: &str,
+        definition: Option<&Path>,
+        reviewer: Option<&str>,
+    ) -> (Process, String) {
         let mut cmd = command();
         cmd.arg("serve");
+        if let Some(key) = reviewer {
+            cmd.env("SHUNT_REVIEWER_KEY", key);
+        }
         if let Some(path) = definition {
             cmd.arg("--workflow-definition").arg(path);
         }

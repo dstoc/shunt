@@ -46,6 +46,33 @@ pub(super) async fn download(
     Ok(attachment(bytes))
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct MemberQuery {
+    path: Option<String>,
+}
+pub(super) async fn review_download(
+    State(app): State<App>,
+    Query(member): Query<MemberQuery>,
+    Path((issue, submission_version, version_id)): Path<(Uuid, i64, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let key = bearer(&headers)?;
+    let bytes = app
+        .db(move |db| {
+            db.review_submission_content(
+                &key,
+                issue,
+                SubmittedEvidence {
+                    version_id,
+                    submission_version,
+                },
+                member.path,
+            )
+        })
+        .await?;
+    Ok(attachment(bytes))
+}
+
 pub(super) fn attachment(bytes: Vec<u8>) -> Response {
     (
         [

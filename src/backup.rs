@@ -301,7 +301,7 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         "database fingerprint mismatch"
     );
     let previous;
-    let expected = if matches!(m.schema, 11 | 12) {
+    let expected = if matches!(m.schema, 11..=13) {
         previous = crate::store::previous_schema_reference(m.schema)?;
         &previous
     } else {
@@ -333,6 +333,7 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
     let restore_id = uuid::Uuid::new_v4();
     {
         let mut db = Connection::open(&image)?;
+        db.execute_batch("PRAGMA foreign_keys=OFF")?;
         let tx = db.transaction()?;
         crate::store::migrate_schema(&tx)?;
         ensure!(
