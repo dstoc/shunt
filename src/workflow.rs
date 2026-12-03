@@ -128,8 +128,9 @@ impl Definition {
         for edge in &self.actions {
             let source = self.states.get(&edge.from);
             anyhow::ensure!(
-                source.is_some_and(|kind| *kind != StateKind::Terminal)
+                source.is_some()
                     && self.states.contains_key(&edge.to)
+                    && (source != Some(&StateKind::Terminal) || self.returns_to_work(edge))
                     && valid_id(&edge.id)
                     && ids.insert((&edge.from, &edge.id)),
                 "invalid or duplicate workflow action"
@@ -148,23 +149,30 @@ impl Definition {
                 );
             }
         }
-        // Peel sinks to reject cycles in any part of the pinned definition.
+        // All cycles must pass through an external return to the single work state.
         let mut remaining: BTreeSet<_> = self.states.keys().collect();
         while !remaining.is_empty() {
             let before = remaining.len();
             let sources: BTreeSet<_> = self
                 .actions
                 .iter()
-                .filter(|edge| remaining.contains(&edge.to))
+                .filter(|edge| !self.returns_to_work(edge) && remaining.contains(&edge.to))
                 .map(|edge| &edge.from)
                 .collect();
             remaining.retain(|state| sources.contains(state));
             anyhow::ensure!(
                 remaining.len() < before,
-                "workflow actions must be forward-only"
+                "workflow cycle must return to work through an external action"
             );
         }
         Ok(())
+    }
+    fn returns_to_work(&self, edge: &Edge) -> bool {
+        matches!(
+            self.states.get(&edge.from),
+            Some(StateKind::ExternalWait | StateKind::Terminal)
+        ) && self.states.get(&edge.to) == Some(&StateKind::Work)
+            && edge.actors == [Actor::External]
     }
 }
 
@@ -211,7 +219,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_work_revisit_is_rejected_during_definition_validation() {
+    fn cycles_require_an_external_return_to_the_single_work_state() {
         let mut definition: Definition = serde_json::from_str(
             r#"{
             "revision": 13, "initial": "build",
@@ -225,13 +233,9 @@ mod tests {
         .unwrap();
         assert!(definition.validate().is_ok());
         definition.actions[1].to = "build".into();
-        assert!(
-            definition
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("forward-only")
-        );
+        assert!(definition.validate().is_ok());
+        definition.actions[1].from = "build".into();
+        assert!(definition.validate().is_err());
     }
 
     const INITIAL: StateEntry = StateEntry {
