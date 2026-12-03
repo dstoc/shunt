@@ -134,7 +134,40 @@ pub struct WorkflowView {
     pub status: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
+pub struct PromptVersion {
+    pub item: Uuid,
+    pub revision: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditPrompt {
+    pub workflow_revision: Option<u32>,
+    pub base_revision: i64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub state: Option<WorkflowStateId>,
+    pub name: String,
+    /// A null body retires the item. Require callers to send the field explicitly.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub body: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalAppend {
+    pub execution_id: Uuid,
+    pub request_id: Uuid,
+    pub body: String,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Launch {
+    /// Scoped prompt revisions in the order used to build guidance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_versions: Option<Vec<PromptVersion>>,
+    /// Journal bodies through this revision are available on the run journal route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_revision: Option<i64>,
     pub issue_id: Uuid,
     pub task: String,
     pub repository: Repository,

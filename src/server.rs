@@ -1,5 +1,6 @@
 mod activity;
 mod artifacts;
+mod guidance;
 mod health;
 
 use shunt::workflow::{Action, Definition};
@@ -131,6 +132,15 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let routes = Router::new()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
+        .route(
+            "/v1/prompts/{item}",
+            get(guidance::prompt).put(guidance::edit),
+        )
+        .route("/v1/journals/{revision}/{state}", get(guidance::owner))
+        .route(
+            "/v1/runs/{id}/journal",
+            get(guidance::frozen).post(guidance::append),
+        )
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", post(create))
         .route("/v1/issues/{id}", get(show))

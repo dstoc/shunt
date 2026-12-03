@@ -230,6 +230,15 @@ impl ValidatedPolicy {
     }
 }
 
+fn hold(tx: Transaction<'_>, work: &Work, reason: &str) -> Result<Applied> {
+    tx.execute("INSERT INTO routing_holds VALUES(?,?,?,?,?)
+                    ON CONFLICT(issue) DO UPDATE SET version=excluded.version, revision=excluded.revision,
+                    capacity=excluded.capacity, reason=excluded.reason",
+                   params![work.issue,work.version,work.policy.revision,work.capacity.stamp(),reason])?;
+    tx.commit()?;
+    Ok(Applied::Held)
+}
+
 impl Store {
     pub fn policy(&self, user: &str) -> Result<Policy> {
         if !self.keys.user(user) {
@@ -339,7 +348,20 @@ impl Store {
                     .connection
                     .claim_group(choice, &[])
                     .ok_or(Error::Conflict("runner capability changed"))?;
+                let state = &work.state;
+                let Some((guidance, prompt_versions)) =
+                    guidance::resolve(&tx, &self.guidance, work.workflow_revision, state)?
+                else {
+                    return hold(tx, &work, "guidance_too_large");
+                };
                 let launch = Launch {
+                    guidance,
+                    prompt_versions: Some(prompt_versions),
+                    journal_revision: Some(guidance::journal_head(
+                        &tx,
+                        work.workflow_revision,
+                        state,
+                    )?),
                     issue_id: parse_id(&work.issue)?,
                     task: work.task,
                     repository: repository.clone(),
@@ -347,7 +369,6 @@ impl Store {
                     state_entry_version: work.entry,
                     workflow_revision: work.workflow_revision,
                     policy_revision: Some(work.policy.revision),
-                    guidance: self.guidance.clone(),
                     model: choice.model.into(),
                     effort: choice.effort.into(),
                 };
@@ -373,12 +394,7 @@ impl Store {
                 return Ok(Applied::Assigned);
             }
         };
-        tx.execute("INSERT INTO routing_holds VALUES(?,?,?,?,?)
-                    ON CONFLICT(issue) DO UPDATE SET version=excluded.version, revision=excluded.revision,
-                    capacity=excluded.capacity, reason=excluded.reason",
-                   params![work.issue,work.version,work.policy.revision,work.capacity.stamp(),reason])?;
-        tx.commit()?;
-        Ok(Applied::Held)
+        hold(tx, &work, reason)
     }
 
     pub(super) fn routing_hold(&self, issue: &str) -> Result<Option<String>> {

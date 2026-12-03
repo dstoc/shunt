@@ -165,7 +165,7 @@ fn forward(
     if status.is_success() {
         let operation = path.rsplit('/').next().unwrap();
         let mut t = traffic.lock().unwrap();
-        if matches!(operation, "start" | "logs" | "finish") {
+        if matches!(operation, "start" | "logs" | "finish" | "journal") {
             let reports = t.writes.entry(operation.to_owned()).or_default();
             reports.push(serde_json::from_slice(&body)?);
             if reports.len() == 1 {
