@@ -1,36 +1,51 @@
 //! Install workflow identities and verify their immutable definitions.
 use super::*;
-use shunt::workflow::{Actor, Edge, EvidenceKind, EvidenceRequirement, StateKind};
+use shunt::workflow::{
+    Actor, DefinitionInput, Edge, EvidenceKind, EvidenceRequirement, NamedDefinition, StateKind,
+    valid_id,
+};
 
 pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Result<()> {
     definition.validate()?;
     if let Some(existing) = read(tx, definition.revision)? {
         anyhow::ensure!(
-            existing.initial == definition.initial
-                && existing.states == definition.states
-                && existing.actions.len() == definition.actions.len()
-                && existing
-                    .actions
-                    .iter()
-                    .all(|stored| definition.actions.iter().any(|requested| stored.id
-                        == requested.id
-                        && stored.from == requested.from
-                        && stored.to == requested.to
-                        && stored.evidence == requested.evidence
-                        && stored.actors.len() == requested.actors.len()
-                        && stored
-                            .actors
-                            .iter()
-                            .all(|actor| requested.actors.contains(actor)))),
+            same_definition(&existing, definition),
             "workflow revision already has a different definition"
         );
         return Ok(());
     }
-    let workflow_id = format!("workflow-{}", definition.revision);
+    insert_workflow(tx, &format!("workflow-{}", definition.revision), definition)?;
+    Ok(())
+}
+
+fn same_definition(left: &Definition, right: &Definition) -> bool {
+    left.initial == right.initial
+        && left.states == right.states
+        && left.actions.len() == right.actions.len()
+        && left.actions.iter().all(|stored| {
+            right.actions.iter().any(|requested| {
+                stored.id == requested.id
+                    && stored.from == requested.from
+                    && stored.to == requested.to
+                    && stored.evidence == requested.evidence
+                    && stored.actors.len() == requested.actors.len()
+                    && stored
+                        .actors
+                        .iter()
+                        .all(|actor| requested.actors.contains(actor))
+            })
+        })
+}
+
+fn insert_workflow(tx: &Transaction, workflow_id: &str, definition: &Definition) -> Result<()> {
     tx.execute(
         "INSERT INTO workflow_heads(id,revision) VALUES(?,?)",
         params![workflow_id, definition.revision],
     )?;
+    insert_definition(tx, workflow_id, definition)
+}
+
+fn insert_definition(tx: &Transaction, workflow_id: &str, definition: &Definition) -> Result<()> {
     for (id, kind) in &definition.states {
         tx.execute(
             "INSERT INTO workflow_states VALUES(?,?,?)",
@@ -62,7 +77,7 @@ pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Resu
     Ok(())
 }
 
-fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<Definition>> {
+fn read(db: &Connection, revision: u32) -> Result<Option<Definition>> {
     let Some(initial) = db
         .query_row(
             "SELECT initial FROM workflow_definitions WHERE revision=?",
@@ -81,7 +96,7 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<Definition>> {
             "external_wait" => StateKind::ExternalWait,
             "work" => StateKind::Work,
             "terminal" => StateKind::Terminal,
-            _ => anyhow::bail!("invalid stored workflow state kind"),
+            _ => return Err(rusqlite::Error::InvalidQuery.into()),
         };
         states.insert(row.get(0)?, kind);
     }
@@ -109,7 +124,7 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<Definition>> {
                 name: row.get(6)?,
             }),
             None => None,
-            _ => anyhow::bail!("invalid stored workflow evidence kind"),
+            _ => return Err(rusqlite::Error::InvalidQuery.into()),
         };
         actions.push(Edge {
             from: row.get(0)?,
@@ -125,6 +140,103 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<Definition>> {
         states,
         actions,
     }))
+}
+
+fn head(db: &Connection, workflow_id: &str) -> Result<Option<u32>> {
+    Ok(db
+        .query_row(
+            "SELECT revision FROM workflow_heads WHERE id=?",
+            [workflow_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn next_revision(db: &Connection) -> Result<u32> {
+    let current: u32 = db.query_row(
+        "SELECT max(revision) FROM workflow_definitions",
+        [],
+        |row| row.get(0),
+    )?;
+    current
+        .checked_add(1)
+        .ok_or(Error::Conflict("workflow revision exhausted"))
+}
+
+fn record_publication(tx: &Transaction<'_>, revision: u32) -> Result<()> {
+    tx.execute(
+        "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',?)",
+        [revision],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    pub fn owner_definition(&self, key: &str, workflow_id: String) -> Result<NamedDefinition> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let revision = head(&self.db, &workflow_id)?.ok_or(Error::Missing)?;
+        let definition = read(&self.db, revision)?.ok_or(rusqlite::Error::InvalidQuery)?;
+        Ok(NamedDefinition {
+            workflow_id,
+            definition,
+        })
+    }
+
+    pub fn create_definition(
+        &mut self,
+        key: &str,
+        workflow_id: String,
+        input: DefinitionInput,
+    ) -> Result<NamedDefinition> {
+        let tx = self.db.transaction()?;
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        if !valid_id(&workflow_id)
+            || workflow_id.strip_prefix("workflow-").is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return Err(Error::Invalid("invalid or reserved workflow ID"));
+        }
+        if head(&tx, &workflow_id)?.is_some() {
+            // The earliest revision is the create receipt only if the owner API
+            // published it. Startup definitions have no owner create receipt.
+            let original: Option<u32> = tx.query_row(
+                "SELECT a.definition_revision FROM activity a WHERE a.kind='workflow_definition_published'
+                 AND a.definition_revision=(SELECT min(revision) FROM workflow_definitions WHERE workflow_id=?)",
+                [&workflow_id], |row| row.get(0),
+            ).optional()?;
+            if let Some(revision) = original {
+                let existing = read(&tx, revision)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                let requested = input.at_revision(revision);
+                requested
+                    .validate()
+                    .map_err(|_| Error::Invalid("invalid workflow definition"))?;
+                if same_definition(&existing, &requested) {
+                    return Ok(NamedDefinition {
+                        workflow_id,
+                        definition: existing,
+                    });
+                }
+            }
+            return Err(Error::Conflict("workflow ID already exists"));
+        }
+        let definition = input.at_revision(next_revision(&tx)?);
+        definition
+            .validate()
+            .map_err(|_| Error::Invalid("invalid workflow definition"))?;
+        insert_workflow(&tx, &workflow_id, &definition)?;
+        record_publication(&tx, definition.revision)?;
+        let definition = read(&tx, definition.revision)?.ok_or(rusqlite::Error::InvalidQuery)?;
+        tx.commit()?;
+        Ok(NamedDefinition {
+            workflow_id,
+            definition,
+        })
+    }
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {

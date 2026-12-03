@@ -335,6 +335,12 @@ A configured return to work starts a new state entry. From a terminal state it a
 
 An external actor can also observe workflow changes and resume from a saved activity sequence. [Follow one issue's activity](issue-activity.md)
 
+## Create a named workflow through the API
+
+Use the direct user key to send `POST /v1/workflows/{id}`. Supply the same `initial`, `states`, and `actions` fields as the startup file. Shunt assigns the definition revision. The JSON body is limited to 8,192 bytes. The ID follows the state ID syntax, with numeric `workflow-N` names reserved for startup definitions.
+
+The response contains `workflow_id` and `definition`. Read the current definition with `GET /v1/workflows/{id}`. Use `definition.revision` to select the workflow when creating an issue. Retrying an identical creation returns the original definition and revision. A different definition for the same ID returns HTTP 409.
+
 ## Direct blockers
 
 Use the direct user key to create and edit blocking relations. Pass the blocker first and the blocked issue second. In the existing shell, set `p` to the prerequisite and `d` to the issue it blocks. Each can be a project-local issue number or a UUID.

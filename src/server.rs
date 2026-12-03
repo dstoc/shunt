@@ -6,8 +6,9 @@ mod guidance;
 mod health;
 mod issues;
 mod usage_export;
+mod workflows;
 
-use shunt::workflow::Definition;
+use shunt::workflow::{DEFINITION_LIMIT, Definition};
 use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -103,10 +104,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         );
         let mut bytes = Vec::new();
         std::fs::File::open(file)?
-            .take(8193)
+            .take(DEFINITION_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() <= 8192,
+            bytes.len() <= DEFINITION_LIMIT,
             "workflow definition exceeds 8192 bytes"
         );
         let definition: Definition = serde_json::from_slice(&bytes)?;
@@ -148,6 +149,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
+        .route(
+            "/v1/workflows/{id}",
+            get(workflows::read)
+                .post(workflows::create)
+                .layer(DefaultBodyLimit::max(DEFINITION_LIMIT)),
+        )
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))

@@ -30,12 +30,13 @@ const ACTIVITY_SQL: &str = "
     WITH primary_rows AS (
         SELECT sequence,0 AS related,issue_id,timestamp,kind,workflow_state,from_state,issue_version,
                definition_revision
-        FROM activity WHERE sequence>?1 AND sequence<=?4 ORDER BY sequence LIMIT ?5
+        FROM activity WHERE sequence>?1 AND sequence<=?4 AND issue_id IS NOT NULL
+        ORDER BY sequence LIMIT ?5
     ), related_rows AS (
         SELECT r.sequence,1 AS related,r.issue_id,a.timestamp,r.kind,r.workflow_state,
                NULL AS from_state,r.issue_version,r.definition_revision
         FROM activity_related r INDEXED BY actor_activity_sequence
-        JOIN activity a ON a.sequence=r.sequence
+        JOIN activity a ON a.sequence=r.sequence AND a.issue_id IS NOT NULL
         WHERE (r.sequence,r.issue_id)>(?2,?3) AND r.sequence<=?4
         ORDER BY r.sequence,r.issue_id LIMIT ?5
     ), page AS (
@@ -46,7 +47,7 @@ const ACTIVITY_SQL: &str = "
 
 // Queue membership requires an assigned wait state. External authority on an
 // ordinary Work action alone does not assign that state to the actor.
-const TARGETS: &str = "
+pub(super) const TARGETS: &str = "
     SELECT s.revision,s.id AS source FROM workflow_states s
     WHERE s.kind='external_wait' AND EXISTS (
         SELECT 1 FROM workflow_edges e
@@ -63,7 +64,11 @@ pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
          AND NOT EXISTS(
              SELECT 1 FROM activity_related a JOIN issues i ON i.id=a.issue_id
              LEFT JOIN workflow_definitions d ON d.revision=a.definition_revision
-             WHERE d.workflow_id IS NOT i.workflow_id)",
+             WHERE d.workflow_id IS NOT i.workflow_id)
+         AND NOT EXISTS (
+             SELECT 1 FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+             WHERE a.issue_id IS NULL
+         )",
         [],
         |row| row.get(0),
     )?;
