@@ -1,5 +1,6 @@
 mod activity;
 mod artifacts;
+mod folders;
 mod guidance;
 mod health;
 
@@ -157,6 +158,17 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route(
             "/v1/issues/{id}/artifacts/{version}",
             get(artifacts::download),
+        )
+        .route(
+            "/v1/issues/{id}/folders",
+            get(folders::current)
+                .post(folders::upload)
+                .layer(DefaultBodyLimit::max(crate::artifacts::folder::MAX_PAYLOAD)),
+        )
+        .route("/v1/issues/{id}/folders/{version}", get(folders::manifest))
+        .route(
+            "/v1/issues/{id}/folders/{version}/member",
+            get(folders::member),
         )
         .route(
             "/v1/issues/{id}/blockers/{prerequisite}",

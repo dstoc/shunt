@@ -3,6 +3,7 @@ mod artifacts;
 mod blockers;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
+pub(crate) mod folders;
 mod guidance;
 mod proposals;
 pub(crate) mod restore;
@@ -78,20 +79,26 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 12, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 13, "unsupported Shunt schema version");
     migrate_through_guidance(tx, version)?;
     if version <= 11 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
+    }
+    if version <= 12 {
+        tx.execute_batch(include_str!("folder-schema.sql"))?;
     }
     restore::identity(tx)?;
     Ok(())
 }
 
-pub(crate) fn previous_schema_reference() -> anyhow::Result<Connection> {
+pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connection> {
     let mut db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=OFF")?;
     let tx = db.transaction()?;
     migrate_through_guidance(&tx, 0)?;
+    if version == 12 {
+        tx.execute_batch(include_str!("restore-schema.sql"))?;
+    }
     tx.commit()?;
     Ok(db)
 }

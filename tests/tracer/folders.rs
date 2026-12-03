@@ -1,0 +1,296 @@
+use super::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ring::digest::{SHA256, digest};
+use serde_json::json;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use uuid::Uuid;
+
+const USER: &str = "synthetic-test-user";
+const RUNNER: &str = "synthetic-test-runner";
+
+fn issue(url: &str, task: &str) -> Result<String> {
+    let response = cli()
+        .env("SHUNT_USER_KEY", USER)
+        .args(["--server", url, "issue", "create", "--task", task])
+        .output()?;
+    ensure!(response.status.success(), "create failed");
+    let value: Value = serde_json::from_slice(&response.stdout)?;
+    Ok(value["issue_id"].as_str().unwrap().into())
+}
+
+fn file(path: &str, bytes: &[u8]) -> Value {
+    json!({
+        "entry":{"path":path,"bytes":bytes.len(),"sha256":hex::encode(digest(&SHA256, bytes))},
+        "content_base64":STANDARD.encode(bytes)
+    })
+}
+
+fn snapshot(db: &Path, id: &str) -> Result<(u64, u64, u64, u64, u64)> {
+    Ok(Connection::open(db)?.query_row(
+        "SELECT version,
+            (SELECT count(*) FROM artifact_folders),
+            (SELECT count(*) FROM artifact_folder_members),
+            (SELECT count(*) FROM artifact_blobs),
+            (SELECT count(*) FROM activity WHERE kind='artifact_published')
+         FROM issues WHERE id=?",
+        [id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?)
+}
+
+#[test]
+fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let db = root.join("fixture.sqlite");
+    let web = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let (server, url) = start_server(&db, root)?;
+    let id = issue(&url, "folder evidence")?;
+    let other = issue(&url, "separate issue")?;
+    let route = format!("/v1/issues/{id}/folders");
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let html = b"<html>fixture</html>\x00\xff";
+    let a = json!({"files":[file("out/page.html", html),file("data/copy", html)]});
+    let b = json!({"files":[file("out/page.html", b"revised version")]});
+    let post = |url: &str, base: u32, request: Uuid, body: &Value, key: &str| {
+        web.post(format!("{url}{route}"))
+            .query(&[
+                ("name", "proof"),
+                ("base_version", &base.to_string()),
+                ("request_id", &request.to_string()),
+            ])
+            .bearer_auth(key)
+            .json(body)
+            .send()
+    };
+    let current = |url: &str| {
+        web.get(format!("{url}{route}"))
+            .query(&[("name", "proof")])
+            .bearer_auth(USER)
+            .send()?
+            .error_for_status()?
+            .json::<Value>()
+    };
+    assert_eq!(post(&url, 1, first, &a, RUNNER)?.status(), 403);
+    let a_receipt = post(&url, 1, first, &a, USER)?
+        .error_for_status()?
+        .json::<Value>()?;
+    let a_id = a_receipt["version_id"].as_str().unwrap();
+    assert_eq!(a_receipt["issue_version"], 2);
+    let a_manifest = web
+        .get(format!("{url}{route}/{a_id}"))
+        .bearer_auth(USER)
+        .send()?
+        .error_for_status()?
+        .json::<Value>()?;
+    assert_eq!(
+        a_manifest,
+        json!([a["files"][1]["entry"], a["files"][0]["entry"]])
+    );
+    let a_member = |url: &str, key: &str| {
+        web.get(format!("{url}{route}/{a_id}/member"))
+            .query(&[("path", "out/page.html")])
+            .bearer_auth(key)
+            .send()
+    };
+    let served = a_member(&url, USER)?.error_for_status()?;
+    assert_eq!(served.headers()["content-disposition"], "attachment");
+    assert_eq!(served.headers()["content-type"], "application/octet-stream");
+    assert_eq!(served.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(served.bytes()?.as_ref(), html);
+    assert_eq!(a_member(&url, RUNNER)?.status(), 403);
+    assert_eq!(
+        web.get(format!("{url}/v1/issues/{other}/folders/{a_id}/member"))
+            .query(&[("path", "out/page.html")])
+            .bearer_auth(USER)
+            .send()?
+            .status(),
+        404
+    );
+    let mut socket = TcpStream::connect(url.trim_start_matches("http://"))?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    write!(
+        socket,
+        "POST {route}?name=proof&base_version=2&request_id={second} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {USER}\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n{{\"files\":[{}",
+        b["files"][0]
+    )?;
+    socket.shutdown(Shutdown::Write)?;
+    let mut partial = String::new();
+    socket.read_to_string(&mut partial)?;
+    assert!(!partial.starts_with("HTTP/1.1 2"));
+    let mut bad = b.clone();
+    bad["files"][0]["entry"]["sha256"] = json!("0".repeat(64));
+    assert_eq!(post(&url, 2, second, &bad, USER)?.status(), 422);
+    assert_eq!(
+        web.post(format!(
+            "{url}{route}?name=proof&base_version=2&request_id={second}"
+        ))
+        .bearer_auth(USER)
+        .body(vec![b' '; 512 * 1024 + 1])
+        .send()?
+        .status(),
+        413
+    );
+    assert_eq!(post(&url, 1, second, &b, USER)?.status(), 409);
+    assert_eq!(current(&url)?, a_receipt);
+    server.stop()?;
+    assert_eq!(snapshot(&db, &id)?, (2, 1, 2, 1, 1));
+
+    Connection::open(&db)?.execute_batch(
+        "CREATE TRIGGER reject_publication BEFORE INSERT ON activity WHEN NEW.kind='artifact_published'
+         BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    )?;
+    let (server, url) = start_server(&db, root)?;
+    assert_eq!(post(&url, 2, second, &b, USER)?.status(), 500);
+    assert_eq!(current(&url)?, a_receipt);
+    server.stop()?;
+    assert_eq!(snapshot(&db, &id)?, (2, 1, 2, 1, 1));
+    Connection::open(&db)?.execute_batch("DROP TRIGGER reject_publication")?;
+
+    let (server, url) = start_server(&db, root)?;
+    let b_receipt = post(&url, 2, second, &b, USER)?
+        .error_for_status()?
+        .json::<Value>()?;
+    assert_eq!(b_receipt["issue_version"], 3);
+    assert_eq!(post(&url, 2, second, &a, USER)?.status(), 409);
+    let reordered = json!({"files":[a["files"][1],a["files"][0]]});
+    assert_eq!(
+        post(&url, 1, first, &reordered, USER)?
+            .error_for_status()?
+            .json::<Value>()?,
+        a_receipt
+    );
+    assert_eq!(current(&url)?, b_receipt);
+    server.stop()?;
+    assert_eq!(snapshot(&db, &id)?, (3, 2, 3, 2, 2));
+
+    let bundle = root.join("bundle");
+    let restored = root.join("restored");
+    let report = maintenance("create", &[&db, &bundle])?;
+    assert_eq!(report["schema"], 13);
+    assert_eq!(maintenance("verify", &[&bundle])?, report);
+    let restored_report = maintenance("restore", &[&bundle, &restored])?;
+    assert_eq!(restored_report["schema"], report["schema"]);
+    assert!(restored_report["restore"]["restore_id"].is_string());
+    let (server, url) = start_server(&restored.join("shunt.sqlite"), root)?;
+    assert_eq!(current(&url)?, b_receipt);
+    assert_eq!(
+        a_member(&url, USER)?.error_for_status()?.bytes()?.as_ref(),
+        html
+    );
+    let b_id = b_receipt["version_id"].as_str().unwrap();
+    assert_eq!(
+        web.get(format!("{url}{route}/{b_id}/member"))
+            .query(&[("path", "out/page.html")])
+            .bearer_auth(USER)
+            .send()?
+            .error_for_status()?
+            .bytes()?
+            .as_ref(),
+        b"revised version"
+    );
+    assert_eq!(
+        post(&url, 1, first, &a, USER)?
+            .error_for_status()?
+            .json::<Value>()?,
+        a_receipt
+    );
+    server.stop()?;
+
+    // Make an internally inconsistent copy and recalculate its outer checksum.
+    let bundled_db = bundle.join("shunt.sqlite");
+    let damaged = Connection::open(&bundled_db)?;
+    damaged.execute(
+        "DELETE FROM artifact_folder_members WHERE folder=? AND path='data/copy'",
+        [a_id],
+    )?;
+    drop(damaged);
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let bytes = fs::read(&bundled_db)?;
+    manifest["bytes"] = json!(bytes.len());
+    manifest["sha256"] = json!(hex::encode(digest(&SHA256, &bytes)));
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    let discarded = root.join("discarded");
+    for error in [
+        maintenance("create", &[&bundled_db, &discarded]).unwrap_err(),
+        maintenance("verify", &[&bundle]).unwrap_err(),
+        maintenance("restore", &[&bundle, &discarded]).unwrap_err(),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains("folder manifest SHA-256 mismatch"),
+            "{error}"
+        );
+    }
+    assert!(!discarded.exists());
+    Ok(())
+}
+
+#[test]
+fn file_and_folder_publishers_share_the_issue_version() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("fixture.sqlite");
+    let (server, url) = start_server(&db, root.path())?;
+    let id = issue(&url, "concurrent publications")?;
+    let web = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let barrier = std::sync::Barrier::new(2);
+    let mut statuses = thread::scope(|scope| -> Result<[u16; 2]> {
+        let single = scope.spawn(|| -> Result<u16> {
+            let query = json!({
+                "name":"proof", "base_version":1,"request_id":Uuid::new_v4(),
+                "sha256":hex::encode(digest(&SHA256, b"file"))
+            });
+            barrier.wait();
+            Ok(web
+                .post(format!("{url}/v1/issues/{id}/artifacts"))
+                .query(&query)
+                .bearer_auth(USER)
+                .body("file")
+                .send()?
+                .status()
+                .as_u16())
+        });
+        let query = json!({"name":"proof","base_version":1,"request_id":Uuid::new_v4()});
+        barrier.wait();
+        let folder = web
+            .post(format!("{url}/v1/issues/{id}/folders"))
+            .query(&query)
+            .bearer_auth(USER)
+            .json(&json!({"files":[file("proof", b"folder")]}))
+            .send()?
+            .status()
+            .as_u16();
+        Ok([single.join().unwrap()?, folder])
+    })?;
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409]);
+    server.stop()?;
+    let (issue_version, folders, members, blobs, events) = snapshot(&db, &id)?;
+    assert_eq!((issue_version, blobs, events), (2, 1, 1));
+    let files: u64 =
+        Connection::open(&db)?.query_row("SELECT count(*) FROM artifact_versions", [], |row| {
+            row.get(0)
+        })?;
+    assert_eq!(folders + files, 1);
+    assert_eq!(members, folders);
+    Ok(())
+}

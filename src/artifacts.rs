@@ -1,4 +1,6 @@
 //! Single-file evidence. Names are labels and are never used as filesystem paths.
+pub(crate) mod folder;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,14 +32,7 @@ pub struct Checked {
 
 impl Upload {
     pub fn check(self, bytes: Bytes) -> std::result::Result<Checked, Error> {
-        if self.name.trim().is_empty()
-            || self.name.len() > 128
-            || self.name.chars().any(char::is_control)
-        {
-            return Err(Error::Invalid(
-                "artifact name must contain 1 to 128 bytes without control characters",
-            ));
-        }
+        check_name(&self.name)?;
         if bytes.len() > LIMIT || self.base_version < 1 {
             return Err(Error::Invalid("invalid artifact size or base version"));
         }
@@ -51,6 +46,15 @@ impl Upload {
             bytes,
         })
     }
+}
+
+fn check_name(name: &str) -> std::result::Result<(), Error> {
+    if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "artifact name must contain 1 to 128 bytes without control characters",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
