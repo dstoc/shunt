@@ -80,7 +80,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 14, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 15, "unsupported Shunt schema version");
     migrate_through_guidance(tx, version)?;
     if version <= 11 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
@@ -90,6 +90,16 @@ pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     }
     if version <= 13 {
         tx.execute_batch(include_str!("action-evidence-schema.sql"))?;
+    }
+    if version <= 14 {
+        tx.execute_batch(include_str!("configured-edges-schema.sql"))?;
+        anyhow::ensure!(
+            tx.prepare("PRAGMA foreign_key_check")?
+                .query([])?
+                .next()?
+                .is_none(),
+            "invalid reference after workflow edge migration"
+        );
     }
     restore::identity(tx)?;
     Ok(())
@@ -103,8 +113,11 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
     if version >= 12 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
     }
-    if version == 13 {
+    if version >= 13 {
         tx.execute_batch(include_str!("folder-schema.sql"))?;
+    }
+    if version == 14 {
+        tx.execute_batch(include_str!("action-evidence-schema.sql"))?;
     }
     tx.commit()?;
     Ok(db)
@@ -703,6 +716,7 @@ impl Store {
                 }));
             }
             status = match run.phase() {
+                "settled" if kind.as_deref() == Some("external_wait") => "external_wait",
                 "settled" if !done && retryable && repository_hold.is_some() => {
                     "repository_unavailable"
                 }

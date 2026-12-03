@@ -126,7 +126,7 @@ Start the server again with the same database and external key. The actor can in
 start_server 127.0.0.1:0
 workflow() { SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
 version=$(workflow inspect "$id" | jq -er .version)
-workflow complete "$id" --base-version "$version" |
+workflow take "$id" complete --base-version "$version" |
     jq -e '.workflow_state == "done" and .state_entry_version == .version and .available_actions == []'
 issue show "$id" | jq -e '.status == "idle" and .run.result.outcome == "stalled"'
 kill "$server_pid"
@@ -162,7 +162,7 @@ Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon
 
 Shunt upgrades tracer database versions 1 through 10 when it opens them. Schema version 4 added the current routing policy. Schema version 5 adds direct blockers and retains existing launches and create request IDs. Schema version 6 adds declared duplicate targets. Schema version 7 adds run-created proposals, unentered workflow states and per-run handoff receipts. Schema version 8 records the capacity group charged to each run. Earlier runs keep their frozen launch and use the original `local` group. Issues created before schema version 6 start with an empty duplicate target. The version 7 upgrade preserves existing duplicate targets and create receipts. Creates before version 5 have empty initial blocker sets. Older issues and launches started in the first `implement` entry. Migrated launch snapshots retain their original workflow revision. Schema version 9 pins existing issues to built-in workflow revision 2 and stores imported workflow revisions. Each new assignment freezes the workflow revision pinned to its issue. Finish live work and stop the old runner before upgrading. Historical receipts and logs remain available. An admitted attempt whose frozen revision differs from the pinned issue revision can still report logs and settle. Fresh launches and work mutations require the exact pinned entry. A migrated admitted attempt requires local stop evidence.
 
-Schema version 10 adds immutable file versions and their content hashes. Schema version 11 adds [guidance and state journals](guidance-and-journals.md). Existing attempts keep their original launch and stop status. Schema version 12 adds a persistent dispatch hold for restored copies. Schema version 13 adds folder snapshots. Schema version 14 pins exact evidence on configured actions and reads backup bundles from schemas 11 through 14. See [offline database maintenance](offline-backup.md).
+Schema version 10 adds immutable file versions and their content hashes. Schema version 11 adds [guidance and state journals](guidance-and-journals.md). Existing attempts keep their original launch and stop status. Schema version 12 adds a persistent dispatch hold for restored copies. Schema version 13 adds folder snapshots. Schema version 14 pins exact evidence on configured actions. Schema version 15 stores the initial state and action edges of each pinned definition. See [offline database maintenance](offline-backup.md).
 
 ## Declare the runner’s slot
 
@@ -229,16 +229,19 @@ With the external tracer key configured, pass `--workflow-definition path.json` 
 ```json
 {
   "revision": 13,
-  "initial_external_wait": "intake",
-  "activate": {"actor": "external:tracer", "to_work": "build"},
-  "complete": {"to_terminal": "shipped"}
+  "initial": "intake",
+  "states": {"intake": "external_wait", "build": "work", "shipped": "terminal"},
+  "actions": [
+    {"id": "activate", "from": "intake", "to": "build", "actors": ["external:tracer"]},
+    {"id": "complete", "from": "build", "to": "shipped", "actors": ["run"]}
+  ]
 }
 ```
 
 Choose a revision from 3 through 4294967295. State IDs must be distinct and
 contain 1 through 64 lowercase ASCII letters, digits, hyphens or underscores.
-SQLite retains the definition across restart and restore. Run-created proposals use the built-in revision, including proposals created by a run in an imported workflow. A rejected proposal retains its requested destination without entering a state. Reimporting the
-same revision requires identical state IDs and edges. Use a fresh revision
+Before restarting after a schema-15 upgrade, translate any old `--workflow-definition` JSON to the format above or remove the option. Installed definitions and their history are retained in SQLite across restart and restore. Run-created proposals use the built-in revision, including proposals created by a run in an imported workflow. A rejected proposal retains its requested destination without entering a state. Reimporting the
+same revision requires the same initial state, state kinds, actions, actors and evidence requirements. Each definition supports one work state and forward-only actions. A run can take an action only from its admitted work entry. An external actor can take an action explicitly assigned to it. Use a fresh revision
 for a different definition.
 
 The direct user selects the revision when creating the issue. Omission selects
@@ -248,7 +251,7 @@ the built-in revision 2. Retrying a create requires the original revision.
 id=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue create \
   --task "Assess the fixture" --workflow-revision 13 | jq -er .issue_id)
 version=$(workflow inspect "$id" | jq -er .version)
-workflow activate "$id" --base-version "$version"
+workflow take "$id" activate --base-version "$version"
 ```
 
 The issue begins in `intake` with effective status `external_wait` when it has
@@ -260,7 +263,7 @@ consent and earns no run progress. In `build`, an admitted run can take
 prerequisite for dependent issues. A command that simply exits can still
 settle as stalled in the work state.
 
-An imported workflow revision can require one immutable file or folder on activation. Add `"evidence":{"kind":"file","name":"assessment"}` to its `activate` object. The direct owner supplies the version ID to the external actor. Run `workflow activate "$id" --base-version "$version" --evidence-version "$artifact_version"`. Each request explicitly submits that version for this visit. Uploading a replacement advances the issue version, so inspect again before submitting an earlier version. Owner `issue show` reports the committed action, actor, source entry, and exact artifact in `transition_evidence`. The external key retains its existing inspection scope.
+An imported workflow revision can require one immutable file or folder on a named action. Add `"evidence":{"kind":"file","name":"assessment"}` to that entry in `actions`. This example adds the requirement to `activate`. The direct owner supplies the version ID to the external actor. Run `workflow take "$id" activate --base-version "$version" --evidence-version "$artifact_version"`. Each request explicitly submits that version for this visit. Uploading a replacement advances the issue version, so inspect again before submitting an earlier version. Owner `issue show` displays the latest evidence pin in `transition_evidence`, including the action, actor, source entry, and exact artifact. Earlier pins remain recorded with their transitions. The external key retains its existing inspection scope.
 
 An external actor can also observe workflow changes and resume from a saved activity sequence. [Follow one issue's activity](issue-activity.md)
 

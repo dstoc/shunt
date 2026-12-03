@@ -262,15 +262,8 @@ impl Store {
         }
         let initial: String = tx
             .query_row(
-                "SELECT id FROM workflow_states WHERE revision=? AND kind=?",
-                params![
-                    revision,
-                    if revision == WORKFLOW_REVISION {
-                        "work"
-                    } else {
-                        "external_wait"
-                    }
-                ],
+                "SELECT initial FROM workflow_definitions WHERE revision=?",
+                [revision],
                 |r| r.get(0),
             )
             .optional()?

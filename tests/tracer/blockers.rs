@@ -58,8 +58,9 @@ pub(super) fn complete(url: &str, issue: &str) {
             "--server",
             url,
             "workflow",
-            "complete",
+            "take",
             issue,
+            "complete",
             "--base-version",
             &version,
         ])

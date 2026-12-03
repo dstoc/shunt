@@ -87,7 +87,11 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         )?,
         "missing routing policy"
     );
-    crate::store::definitions::verify(db)?;
+    if schema >= 15 {
+        crate::store::definitions::verify(db)?;
+    } else {
+        crate::store::definitions::verify_legacy(db)?;
+    }
     if schema >= 12 {
         crate::store::restore::identity(db)?;
     }
@@ -95,7 +99,9 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     if schema >= 13 {
         crate::store::folders::verify_manifests(db)?;
     }
-    if schema >= 14 {
+    if schema >= 15 {
+        verify_configured_evidence(db)?;
+    } else if schema == 14 {
         verify_action_evidence(db)?;
     }
     Ok(Report {
@@ -128,6 +134,25 @@ fn verify_action_evidence(db: &Connection) -> anyhow::Result<()> {
               OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT q.name))",
         [], |r| r.get(0))?;
     ensure!(consistent, "inconsistent action evidence");
+    Ok(())
+}
+
+fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS(
+           SELECT 1 FROM activity a
+           LEFT JOIN workflow_edges edge ON (edge.revision,edge.source,edge.action)=(a.workflow_revision,a.from_state,a.action)
+           LEFT JOIN transition_evidence e USING(sequence)
+           LEFT JOIN artifact_versions f ON f.id=e.file_id LEFT JOIN artifact_folders d ON d.id=e.folder_id
+           WHERE (edge.evidence_kind IS NOT NULL OR e.sequence IS NOT NULL) AND
+             (a.kind<>'issue_transitioned' OR edge.evidence_kind IS NULL OR e.issue IS NOT a.issue_id
+              OR edge.destination IS NOT a.workflow_state
+              OR CASE WHEN a.run_id IS NULL THEN (NOT edge.external OR a.actor IS NOT 'external:tracer')
+                      ELSE (NOT edge.run OR a.actor IS NOT a.run_id) END
+              OR edge.evidence_kind IS NOT (CASE WHEN f.id IS NOT NULL THEN 'file' ELSE 'folder' END)
+              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT edge.evidence_name))",
+        [], |r| r.get(0))?;
+    ensure!(consistent, "inconsistent configured action evidence");
     Ok(())
 }
 
@@ -323,7 +348,7 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         "database fingerprint mismatch"
     );
     let previous;
-    let expected = if matches!(m.schema, 11..=13) {
+    let expected = if matches!(m.schema, 11..=14) {
         previous = crate::store::previous_schema_reference(m.schema)?;
         &previous
     } else {
@@ -355,6 +380,9 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
     let restore_id = uuid::Uuid::new_v4();
     {
         let mut db = Connection::open(&image)?;
+        // The private staged copy uses the same table-rebuild procedure as startup.
+        // Validate its references before publishing it.
+        db.execute_batch("PRAGMA foreign_keys=OFF")?;
         let tx = db.transaction()?;
         crate::store::migrate_schema(&tx)?;
         ensure!(

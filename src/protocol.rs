@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, path::PathBuf};
 
-use crate::workflow::{Action, StateEntry, WorkflowStateId};
+use crate::workflow::{StateEntry, WorkflowStateId};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -129,7 +129,7 @@ pub struct WorkflowView {
     pub workflow_revision: u32,
     #[serde(flatten)]
     pub entry: Option<StateEntry>,
-    pub available_actions: &'static [Action],
+    pub available_actions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effective_blockers: Vec<HandoffBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]

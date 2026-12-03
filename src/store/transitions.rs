@@ -1,6 +1,6 @@
 //! Both credential domains commit the same versioned workflow operation.
 use super::*;
-use shunt::workflow::{Action, Actor, StateEntry, TransitionError, available_actions};
+use shunt::workflow::{Actor, StateEntry, TransitionError};
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
@@ -16,7 +16,7 @@ impl Store {
         &mut self,
         id: Uuid,
         key: &str,
-        action: Action,
+        action: &str,
         body: TakeAction,
     ) -> Result<WorkflowView> {
         if !self.keys.external(key) {
@@ -38,57 +38,54 @@ impl Store {
             run.running()?;
             let mut view = workflow(tx, &run.issue, Actor::Run)?;
             if !view.available_actions.is_empty() && run.launch_in_current_entry(tx)?.is_none() {
-                view.available_actions = &[];
+                view.available_actions.clear();
             }
             Ok(view)
         })
     }
 
-    pub fn run_complete(
+    pub fn run_action(
         &mut self,
         id: Uuid,
         key: &str,
         execution: Uuid,
+        action: &str,
         body: TakeAction,
     ) -> Result<WorkflowView> {
         self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
             run.running()?;
             restore::allow_work(tx)?;
             run.current_entry(tx)?;
-            change_state(tx, &run.issue, Some(&run.id), Action::Complete, body)
+            change_state(tx, &run.issue, Some(&run.id), action, body)
         })
     }
 }
 
 pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<WorkflowView> {
-    let (state, entry_version, version, revision, kind, status) = db
+    let (state, entry_version, version, revision, status) = db
         .query_row(
-            "SELECT i.workflow_state,i.state_entry_version,i.version,i.workflow_revision,s.kind,
+            "SELECT i.workflow_state,i.state_entry_version,i.version,i.workflow_revision,
               CASE WHEN i.workflow_state IS NULL THEN CASE WHEN p.decision='rejected' THEN 'rejected' ELSE 'quarantined' END END
-             FROM issues i LEFT JOIN proposals p ON p.child=i.id LEFT JOIN workflow_states s
-               ON (s.revision,s.id)=(i.workflow_revision,i.workflow_state) WHERE i.id=?",
+             FROM issues i LEFT JOIN proposals p ON p.child=i.id WHERE i.id=?",
             [issue],
-            |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get(5)?,
-                ))
-            },
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?,
+                r.get(2)?,r.get(3)?,r.get(4)?)),
         )
         .optional()?
         .ok_or(Error::Missing)?;
+    let available_actions = db
+        .prepare(
+            "SELECT action FROM workflow_edges WHERE revision=? AND source=?
+           AND CASE WHEN ? THEN run ELSE external END ORDER BY action",
+        )?
+        .query_map(params![revision, state, actor == Actor::Run], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let state = state.map(WorkflowStateId::from);
     Ok(WorkflowView {
         issue_id: parse_id(issue)?,
         version,
         workflow_revision: revision,
-        available_actions: kind
-            .as_deref()
-            .map_or(&[][..], |k| available_actions(revision, k, actor)),
+        available_actions,
         effective_blockers: if actor == Actor::Run {
             proposals::effective_blockers(db, issue)?
         } else {
@@ -108,7 +105,7 @@ fn change_state(
     tx: &Transaction<'_>,
     issue: &str,
     author_run: Option<&str>,
-    action: Action,
+    action: &str,
     body: TakeAction,
 ) -> Result<WorkflowView> {
     let role = if author_run.is_some() {
@@ -121,18 +118,25 @@ fn change_state(
         .entry
         .as_ref()
         .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
-    let destination = if current.available_actions.contains(&action) {
-        let state: String = tx.query_row(
-            "SELECT id FROM workflow_states WHERE revision=? AND kind=?",
-            params![current.workflow_revision, action.destination_kind()],
-            |r| r.get(0),
-        )?;
-        Some(WorkflowStateId::from(state))
+    let edge = if current.available_actions.iter().any(|id| id == action) {
+        Some(tx.query_row(
+            "SELECT e.destination,s.kind,e.evidence_kind,e.evidence_name
+             FROM workflow_edges e JOIN workflow_states s ON (s.revision,s.id)=(e.revision,e.destination)
+             WHERE e.revision=? AND e.source=? AND e.action=?",
+            params![current.workflow_revision, entry.state.as_str(),action],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+                     r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)),
+        )?)
     } else {
         None
     };
     let next = entry
-        .transition(destination, current.version, body.base_version)
+        .transition(
+            edge.as_ref()
+                .map(|(to, _, _, _)| WorkflowStateId::from(to.clone())),
+            current.version,
+            body.base_version,
+        )
         .map_err(|e| match e {
             TransitionError::StaleVersion => {
                 Error::Conflict("stale base_version; GET the workflow again")
@@ -142,17 +146,8 @@ fn change_state(
             }
             TransitionError::VersionExhausted => Error::Conflict("issue version exhausted"),
         })?;
-    let required: Option<(String, String)> = tx
-        .query_row(
-            "SELECT kind,name FROM action_requirements WHERE revision=? AND source=? AND action=?",
-            params![
-                current.workflow_revision,
-                entry.state.as_str(),
-                action.name()
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let (_, destination_kind, kind, name) = edge.ok_or(Error::Invalid("missing workflow edge"))?;
+    let required = kind.zip(name);
     let evidence = match (required, body.evidence_version) {
         (None, None) => None,
         (Some((kind, name)), Some(id)) => {
@@ -203,7 +198,7 @@ fn change_state(
             author_run,
             next.state.as_str(),
             next.entry_version,
-            action.name(),
+            action,
             entry.state.as_str(),
             entry.entry_version,
             current.workflow_revision
@@ -216,11 +211,13 @@ fn change_state(
             params![sequence, issue, file.then_some(&id), (!file).then_some(&id)],
         )?;
     }
-    if action.destination_kind() == "terminal" {
+    if destination_kind == "terminal" {
         blockers::completed(tx, sequence, issue)?;
-        if let Some(run) = recovery::cancel_before_start(tx, issue)? {
-            event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
-        }
+    }
+    if destination_kind != "work"
+        && let Some(run) = recovery::cancel_before_start(tx, issue)?
+    {
+        event(tx, "run_cancelled_before_start", actor, issue, Some(&run))?;
     }
     workflow(tx, issue, role)
 }
