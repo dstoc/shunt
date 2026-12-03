@@ -6,6 +6,8 @@ mod activity;
 mod blockers;
 #[path = "tracer/declarations.rs"]
 mod declarations;
+#[path = "tracer/discovery.rs"]
+mod discovery;
 #[path = "tracer/duplicates.rs"]
 mod duplicates;
 #[path = "tracer/execution_identity.rs"]
