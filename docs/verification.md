@@ -17,6 +17,8 @@ cargo test --locked --test tracer --test tracer_checkout
 
 These tests exercise CLI creation and readback, real executor processes, replay, transaction rollback, server restart, and fresh Git checkouts. For a manual round trip, follow the [local tracer guide](local-tracer.md). The later delivery gates remain pending. The [proposal](proposal.md#implementation-and-acceptance) defines their scope.
 
+The [first-release runbook](first-release-acceptance.md) covers the installed binary, acceptance evidence, and the pending Codex preflight.
+
 ### Offline verification
 
 While online, run `rustup toolchain install` from the repository root. Cache the locked workspace dependencies in the Cargo home you will use offline.
