@@ -127,6 +127,21 @@ Read the current issue version with `issue show`. Use the direct user key to rep
 
 The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current task and version before deciding whether to edit again. An existing assignment keeps its frozen task.
 
+## Add and read issue comments
+
+Use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
+
+```sh
+"$bin" --server "$url" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the updated checklist.'
+"$bin" --server "$url" issue comments "$id"
+```
+
+Use `--blind` for an observation that does not depend on the issue version you saw. Every successful new append advances the issue version and records `comment_added`. The comment body is available through the owner’s comment read. Activity carries the change and its metadata.
+
+The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`, and either `base_version` or `blind: true`. The body can contain up to 4096 UTF-8 bytes. After a lost response, retry with the same issue, request ID, body, and version or blind mode. An exact retry returns the original version and activity sequence. A stale new write or a changed request with the same ID returns HTTP 409.
+
+`GET /v1/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
+
 ## Complete an issue
 
 Start the server again with the same database and external key. The actor can inspect an issue's workflow and take `complete` from `implement` to `done`. Use the version from the inspection that informed the decision.

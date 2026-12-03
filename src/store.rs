@@ -2,6 +2,7 @@ pub(crate) mod activity;
 pub(crate) mod actor_activity;
 mod artifacts;
 mod blockers;
+mod comments;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
 pub(crate) mod folders;
@@ -49,6 +50,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
 pub(crate) const USAGE_SETTLEMENT_SCHEMA: u32 = 18;
+pub(crate) const COMMENT_SCHEMA: u32 = 19;
 
 enum RunAccess {
     Read,
@@ -84,7 +86,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     anyhow::ensure!(
-        version <= USAGE_SETTLEMENT_SCHEMA,
+        version <= COMMENT_SCHEMA,
         "unsupported Shunt schema version"
     );
     migrate_through_guidance(tx, version)?;
@@ -126,6 +128,10 @@ pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
         );
         tx.pragma_update(None, "user_version", USAGE_SETTLEMENT_SCHEMA)?;
     }
+    if version <= USAGE_SETTLEMENT_SCHEMA {
+        tx.execute_batch(include_str!("issue-comments-schema.sql"))?;
+        tx.pragma_update(None, "user_version", COMMENT_SCHEMA)?;
+    }
     restore::identity(tx)?;
     Ok(())
 }
@@ -152,6 +158,10 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
     }
     if version >= 17 {
         tx.execute_batch(include_str!("workflow-reentry-schema.sql"))?;
+    }
+    if version >= USAGE_SETTLEMENT_SCHEMA {
+        tx.execute_batch(include_str!("usage-settlement-schema.sql"))?;
+        tx.pragma_update(None, "user_version", USAGE_SETTLEMENT_SCHEMA)?;
     }
     tx.commit()?;
     Ok(db)

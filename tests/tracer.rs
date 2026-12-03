@@ -4,6 +4,8 @@ mod activation;
 mod activity;
 #[path = "tracer/blockers.rs"]
 mod blockers;
+#[path = "tracer/comments.rs"]
+mod comments;
 #[path = "tracer/declarations.rs"]
 mod declarations;
 #[path = "tracer/discovery.rs"]

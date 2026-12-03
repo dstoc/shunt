@@ -1,0 +1,360 @@
+use super::activation::{imported, installed};
+use super::blockers::{issue_activity, new_issue};
+use super::quarantine::post;
+use super::restore::restore_copy;
+use super::*;
+use std::io::Write;
+use std::net::TcpStream;
+
+fn comments(url: &str, id: &str) -> String {
+    format!("{url}/v1/issues/{id}/comments")
+}
+
+fn checked(request_id: Uuid, base: i64, text: &str) -> Value {
+    json!({"request_id":request_id,"base_version":base,"body":text})
+}
+
+#[test]
+fn abandoned_response_replays_original_comment_after_later_write_and_restart() {
+    let f = Fixture::new();
+    let (server, url) = installed(&f);
+    let issue = imported(&url, "commented issue");
+    let other = new_issue(&url, "unrelated issue");
+    let request = Uuid::new_v4();
+    let marker = "First note\nwith private text";
+    let body = checked(request, 1, marker).to_string();
+    let address = url.strip_prefix("http://").unwrap();
+    let mut connection = TcpStream::connect(address).unwrap();
+    connection.set_write_timeout(Some(WAIT)).unwrap();
+    write!(connection,
+        "POST /v1/issues/{issue}/comments HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {USER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    ).unwrap();
+    // Observe the commit using another connection. The original caller never reads its response.
+    wait_until(|| {
+        cli(&url, &["comments", &issue])["items"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    });
+    drop(connection);
+    let first = cli(&url, &["comments", &issue])["items"][0].clone();
+    assert_eq!(first["body"], marker);
+    assert_eq!(first["issue_version"], 2);
+    let blind = cli(
+        &url,
+        &["comment", &issue, "--blind", "--body", "Later note"],
+    );
+    assert_eq!(blind["issue_version"], 3);
+    drop(server);
+
+    let (_server, url) = f.server("");
+    let receipt = cli(
+        &url,
+        &[
+            "comment",
+            &issue,
+            "--base-version",
+            "1",
+            "--body",
+            marker,
+            "--request-id",
+            &request.to_string(),
+        ],
+    );
+    assert_eq!(
+        receipt,
+        json!({"issue_version":2,"sequence":first["sequence"]})
+    );
+    let route = comments(&url, &issue);
+    for changed in [
+        checked(request, 1, "different text"),
+        checked(request, 2, marker),
+        json!({"request_id":request,"blind":true,"body":marker}),
+    ] {
+        assert_eq!(post(&route, USER, changed).status(), 409);
+    }
+    assert_eq!(
+        post(&comments(&url, &other), USER, checked(request, 1, marker)).status(),
+        409
+    );
+    assert_eq!(cli(&url, &["show", &issue])["version"], 3);
+    assert_eq!(cli(&url, &["show", &issue])["state_entry_version"], 1);
+    assert_eq!(cli(&url, &["show", &other])["version"], 1);
+    assert_eq!(
+        cli(&url, &["comments", &other]),
+        json!({"items":[],"next_after":null})
+    );
+    let page = cli(&url, &["comments", &issue]);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page["items"][0], first);
+    let events: Vec<_> = issue_activity(&url, &issue, 0)
+        .into_iter()
+        .filter(|e| e["kind"] == "comment_added")
+        .collect();
+    assert_eq!(events.len(), 2);
+    for (event, item) in events.iter().zip(page["items"].as_array().unwrap()) {
+        for field in ["sequence", "issue_version", "timestamp"] {
+            assert_eq!(event[field], item[field]);
+        }
+        assert_eq!(event["actor"], "user");
+        assert_eq!(event["workflow_state"], "intake");
+        assert!(event["run_id"].is_null());
+        assert!(event.get("body").is_none());
+        assert!(!event.to_string().contains("private text"));
+    }
+    let after = first["sequence"].as_i64().unwrap() - 1;
+    let mut queue = sse_stream(
+        &format!("{url}/v1/activity?state=intake&kind=comment_added&after={after}"),
+        EXTERNAL,
+        WAIT,
+    );
+    assert_eq!(frame(&mut queue)["type"], "opened");
+    for item in page["items"].as_array().unwrap() {
+        let frame = frame(&mut queue);
+        assert_eq!(frame["type"], "replay");
+        let event = &frame["event"];
+        assert_eq!(event["sequence"], item["sequence"]);
+        assert_eq!(event["issue_version"], item["issue_version"]);
+        assert_eq!(event["kind"], "comment_added");
+        assert!(event.get("body").is_none());
+        assert!(!event.to_string().contains("private text"));
+    }
+    assert!(cli(&url, &["show", &issue]).get("comments").is_none());
+}
+
+#[test]
+fn checked_comment_race_and_failed_insert_keep_one_write_per_version() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let issue = new_issue(&url, "race fixture");
+    let route = comments(&url, &issue);
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes = thread::scope(|scope| {
+        let write = |body| {
+            barrier.wait();
+            post(&route, USER, checked(Uuid::new_v4(), 1, body))
+        };
+        let a = scope.spawn(move || write("from A"));
+        let b = scope.spawn(move || write("from B"));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let mut statuses = outcomes
+        .iter()
+        .map(|r| r.status().as_u16())
+        .collect::<Vec<_>>();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409]);
+    let stale = outcomes.into_iter().find(|r| r.status() == 409).unwrap();
+    assert!(
+        stale
+            .text()
+            .unwrap()
+            .contains(&format!("GET /v1/issues/{issue}"))
+    );
+    assert_eq!(cli(&url, &["show", &issue])["version"], 2);
+    drop(server);
+
+    Connection::open(&f.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_comment BEFORE INSERT ON issue_comments
+         BEGIN SELECT RAISE(ABORT, 'fixture comment failure'); END;",
+        )
+        .unwrap();
+    let (server, url) = f.server("");
+    let request = checked(Uuid::new_v4(), 2, "atomic attempt");
+    let before = issue_activity(&url, &issue, 0);
+    assert_eq!(
+        post(&comments(&url, &issue), USER, request.clone()).status(),
+        500
+    );
+    assert_eq!(cli(&url, &["show", &issue])["version"], 2);
+    assert_eq!(issue_activity(&url, &issue, 0), before);
+    assert_eq!(
+        cli(&url, &["comments", &issue])["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(server);
+    Connection::open(&f.db)
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_comment")
+        .unwrap();
+    let (_server, url) = f.server("");
+    let receipt: Value = post(&comments(&url, &issue), USER, request)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(receipt["issue_version"], 3);
+    assert_eq!(issue_activity(&url, &issue, 0).len(), before.len() + 1);
+}
+
+#[test]
+fn comment_bounds_and_pagination_use_issue_version_order() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let id = new_issue(&url, "bounded fixture");
+    let route = comments(&url, &id);
+    let number = cli(&url, &["show", &id])["number"].as_i64().unwrap();
+    assert_eq!(
+        http()
+            .get(comments(&url, &number.to_string()))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .status(),
+        400
+    );
+    let request = Uuid::new_v4();
+    for bad in [" ", "NUL\0byte", &"é".repeat(2049)] {
+        assert_eq!(post(&route, USER, checked(request, 1, bad)).status(), 422);
+    }
+    for bad in [
+        json!({"request_id":request,"body":"missing mode"}),
+        json!({"request_id":request,"base_version":1,"blind":true,"body":"two modes"}),
+        checked(request, 0, "zero version"),
+        checked(request, 1, &"x".repeat(32768)),
+    ] {
+        assert_eq!(post(&route, USER, bad).status(), 422);
+    }
+    for args in [&[][..], &["--base-version", "1", "--blind"]] {
+        let output = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server", &url, "issue", "comment", &id, "--body", "fixture",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+    assert_eq!(cli(&url, &["show", &id])["version"], 1);
+    let largest = "é".repeat(2048);
+    assert_eq!(
+        post(&route, USER, checked(request, 1, &largest)).status(),
+        200
+    );
+    for n in 0..32 {
+        assert_eq!(
+            post(
+                &route,
+                USER,
+                json!({"request_id":Uuid::new_v4(),"blind":true,"body":format!("comment {n}")})
+            )
+            .status(),
+            200
+        );
+    }
+    let first = cli(&url, &["comments", &id]);
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 32);
+    assert_eq!(items[0]["body"], largest);
+    assert_eq!(first["next_after"], 33);
+    assert!(
+        items
+            .iter()
+            .enumerate()
+            .all(|(i, row)| row["issue_version"] == i + 2)
+    );
+    let tail = cli(&url, &["comments", &id, "--after", "33"]);
+    assert_eq!(tail["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["items"][0]["body"], "comment 31");
+    assert_eq!(tail["items"][0]["issue_version"], 34);
+    assert!(tail["next_after"].is_null());
+    assert_eq!(
+        http()
+            .get(format!("{route}?after=-1"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .status(),
+        422
+    );
+}
+
+#[test]
+fn comments_are_owner_only_and_remain_available_under_restore_hold() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let issue = new_issue(&url, "restore fixture");
+    let (stream, offer) = assignment(&url);
+    let key = offer["run_key"].as_str().unwrap();
+    let run = offer["run_id"].as_str().unwrap();
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap();
+    let request = json!({"request_id":Uuid::new_v4(),"blind":true,"body":"private restored note"});
+    let route = comments(&url, &issue);
+    let first: Value = post(&route, USER, request.clone())
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    for role in [key, RUNNER, EXTERNAL] {
+        assert_eq!(post(&route, role, request.clone()).status(), 403);
+        assert_eq!(
+            http()
+                .get(&route)
+                .bearer_auth(role)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(http().get(&route).send().unwrap().status(), 403);
+    assert_eq!(
+        http().post(&route).json(&request).send().unwrap().status(),
+        403
+    );
+    let read = http().get(&route).bearer_auth(USER).send().unwrap();
+    assert_eq!(read.headers()["cache-control"], "no-store");
+    let expected: Value = read.json().unwrap();
+    drop(stream);
+
+    f.db = restore_copy(&f, server).join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    let restore = || {
+        http()
+            .get(format!("{url}/v1/restore"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let hold = restore();
+    assert!(hold["restore_id"].is_string());
+    assert_eq!(cli(&url, &["comments", &issue]), expected);
+    let replay: Value = post(&comments(&url, &issue), USER, request)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(replay, first);
+    let next = cli(
+        &url,
+        &[
+            "comment",
+            &issue,
+            "--blind",
+            "--body",
+            "observation while held",
+        ],
+    );
+    assert_eq!(
+        next["issue_version"].as_i64().unwrap(),
+        first["issue_version"].as_i64().unwrap() + 1
+    );
+    assert_eq!(restore(), hold);
+    assert_eq!(cli(&url, &["show", &issue])["run"]["id"], run);
+}
