@@ -80,6 +80,56 @@ fn snapshot_round_trip_preserves_claims_and_original_bytes() -> Result<()> {
 }
 
 #[test]
+fn backup_rejects_missing_workflow_activity_provenance() -> Result<()> {
+    let f = Fixture::new()?;
+    Connection::open(&f.source)?.execute("UPDATE activity SET definition_revision=NULL", [])?;
+    assert!(
+        f.backup()
+            .unwrap_err()
+            .to_string()
+            .contains("workflow activity provenance")
+    );
+    assert!(!f.bundle.exists());
+    Ok(())
+}
+
+#[test]
+fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Result<()> {
+    for corruption in [
+        "UPDATE activity SET definition_revision=13",
+        "UPDATE activity SET workflow_revision=13",
+        "UPDATE activity_related SET definition_revision=2",
+    ] {
+        let f = Fixture::new()?;
+        Connection::open(&f.source)?.execute_batch(
+            "INSERT INTO workflow_states VALUES(13,'implement','work');
+             INSERT INTO workflow_definitions VALUES(13,'implement');
+             INSERT INTO issues(id,task,workflow_revision) VALUES('related','fixture',13);
+             INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+             SELECT sequence,'related','blocker_completed','implement',1 FROM activity;",
+        )?;
+        f.backup()?;
+        let image = f.bundle.join(DATABASE);
+        Connection::open(&image)?.execute_batch(corruption)?;
+        let path = f.bundle.join(MANIFEST);
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+        (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
+        fs::write(path, serde_json::to_vec(&manifest)?)?;
+        for result in [verify(&f.bundle, &f.reference), f.restore()] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("workflow activity provenance"),
+                "{corruption}"
+            );
+        }
+        assert!(!f.restored.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn live_or_missing_source_fails_without_publication() -> Result<()> {
     let f = Fixture::new()?;
     let db = Connection::open(&f.source)?;
@@ -281,8 +331,26 @@ fn inconsistent_artifact_content_fails_even_with_a_matching_bundle_manifest() ->
 
 #[test]
 fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_id() -> Result<()> {
-    for version in [11, 16, 17, 18, 19] {
+    for version in [11, 16, 17, 18, 19, 20] {
         let old = crate::store::previous_schema_reference(version)?;
+        if version == crate::store::PENDING_CANCELLATION_SCHEMA {
+            old.execute_batch(
+                "INSERT INTO workflow_states VALUES(13,'triage','external_wait');
+                 INSERT INTO workflow_definitions VALUES(13,'triage');
+                 INSERT INTO issues(id,task,workflow_state,version,state_entry_version)
+                    VALUES('primary','fixture','done',2,2);
+                 INSERT INTO issues(id,task,workflow_revision,workflow_state)
+                    VALUES('related','fixture',13,'triage');
+                 INSERT INTO activity(sequence,kind,issue_id,actor,workflow_state,issue_version)
+                    VALUES(1,'issue_created','primary','user','implement',1);
+                 INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+                    VALUES(1,'related','blocking_relations_added','triage',1);
+                 INSERT INTO activity(sequence,kind,issue_id,actor,workflow_state,issue_version,
+                     action,from_state,from_entry_version,workflow_revision)
+                    VALUES(2,'issue_transitioned','primary','external:tracer','done',2,
+                           'complete','implement',1,2);",
+            )?;
+        }
         let f = Fixture::new()?;
         let original = f.root.path().join("previous.sqlite");
         {
@@ -295,7 +363,23 @@ fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_i
         let image = fs::read(f.bundle.join(DATABASE))?;
         assert_eq!(verify(&f.bundle, &f.reference)?.schema, version);
         let first = f.restore()?;
-        assert_eq!(first.schema, crate::store::PENDING_CANCELLATION_SCHEMA);
+        assert_eq!(first.schema, crate::store::WORKFLOW_EVENT_SCHEMA);
+        if version == crate::store::PENDING_CANCELLATION_SCHEMA {
+            let restored = readonly(&f.restored.join(DATABASE))?;
+            let revisions: (u32, u32) = restored.query_row(
+                "SELECT a.definition_revision,r.definition_revision
+                 FROM activity a JOIN activity_related r USING(sequence) WHERE sequence=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(revisions, (2, 13));
+            let transition: (u32, u32) = restored.query_row(
+                "SELECT workflow_revision,definition_revision FROM activity WHERE sequence=2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(transition, (2, 2));
+        }
         let second = restore(&f.bundle, &f.root.path().join("another"), &f.reference)?;
         assert_ne!(
             first.restore.unwrap().restore_id,
@@ -305,6 +389,53 @@ fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_i
         assert_eq!(fs::read(f.bundle.join(MANIFEST))?, manifest);
         assert_eq!(fs::read(f.bundle.join(DATABASE))?, image);
     }
+    Ok(())
+}
+
+#[test]
+fn schema20_restore_rejects_mismatched_explicit_revision_and_rolls_back_backfill() -> Result<()> {
+    let f = Fixture::new()?;
+    let version = crate::store::PENDING_CANCELLATION_SCHEMA;
+    let reference = crate::store::previous_schema_reference(version)?;
+    let source = f.root.path().join("previous.sqlite");
+    {
+        let mut db = Connection::open(&source)?;
+        Backup::new(&reference, &mut db)?.run_to_completion(64, std::time::Duration::ZERO, None)?;
+        db.execute_batch(
+            "INSERT INTO workflow_states VALUES(13,'implement','work'),(13,'done','terminal');
+             INSERT INTO workflow_definitions VALUES(13,'implement');
+             INSERT INTO issues(id,task,workflow_state,version,state_entry_version)
+                 VALUES('i','fixture','done',2,2);
+             INSERT INTO activity(sequence,kind,issue_id,actor,workflow_state,issue_version,
+                 action,from_state,from_entry_version,workflow_revision)
+                VALUES(1,'issue_transitioned','i','external:tracer','done',2,
+                       'complete','implement',1,13);",
+        )?;
+        assert_eq!(backup(&source, &f.bundle, &reference)?.schema, version);
+        let tx = db.transaction()?;
+        let error = crate::store::migrate_schema(&tx).unwrap_err();
+        assert!(error.to_string().contains("workflow activity provenance"));
+        drop(tx);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+            version
+        );
+        assert!(
+            db.prepare("SELECT definition_revision FROM activity")
+                .is_err()
+        );
+        let explicit: u32 = db.query_row(
+            "SELECT workflow_revision FROM activity WHERE sequence=1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(explicit, 13);
+    }
+    let original = fs::read(f.bundle.join(DATABASE))?;
+    let error = f.restore().unwrap_err();
+    assert!(error.to_string().contains("workflow activity provenance"));
+    assert!(!f.restored.exists());
+    assert_eq!(fs::read(f.bundle.join(DATABASE))?, original);
     Ok(())
 }
 

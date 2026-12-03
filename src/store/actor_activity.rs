@@ -28,11 +28,12 @@ pub(crate) struct ActorPage {
 // using the last projected issue rather than rescanning a large fanout.
 const ACTIVITY_SQL: &str = "
     WITH primary_rows AS (
-        SELECT sequence,0 AS related,issue_id,timestamp,kind,workflow_state,from_state,issue_version
+        SELECT sequence,0 AS related,issue_id,timestamp,kind,workflow_state,from_state,issue_version,
+               definition_revision
         FROM activity WHERE sequence>?1 AND sequence<=?4 ORDER BY sequence LIMIT ?5
     ), related_rows AS (
         SELECT r.sequence,1 AS related,r.issue_id,a.timestamp,r.kind,r.workflow_state,
-               NULL AS from_state,r.issue_version
+               NULL AS from_state,r.issue_version,r.definition_revision
         FROM activity_related r INDEXED BY actor_activity_sequence
         JOIN activity a ON a.sequence=r.sequence
         WHERE (r.sequence,r.issue_id)>(?2,?3) AND r.sequence<=?4
@@ -41,8 +42,7 @@ const ACTIVITY_SQL: &str = "
         SELECT * FROM primary_rows UNION ALL SELECT * FROM related_rows
         ORDER BY sequence,related,issue_id LIMIT ?5
     )
-    SELECT p.*,i.workflow_revision FROM page p JOIN issues i ON i.id=p.issue_id
-    ORDER BY p.sequence,p.related,p.issue_id";
+    SELECT * FROM page ORDER BY sequence,related,issue_id";
 
 // Queue membership requires an assigned wait state. External authority on an
 // ordinary Work action alone does not assign that state to the actor.
@@ -52,6 +52,29 @@ const TARGETS: &str = "
         SELECT 1 FROM workflow_edges e
         WHERE e.revision=s.revision AND e.source=s.id AND e.external=1
     )";
+
+pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
+    // In schema 21 an issue has never changed definitions, so its pin is
+    // also the expected provenance for each historical projection of it.
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS(
+             SELECT 1 FROM activity a LEFT JOIN issues i ON i.id=a.issue_id
+             LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
+             WHERE d.revision IS NULL OR a.definition_revision IS NOT d.revision
+                 OR (a.workflow_revision IS NOT NULL AND a.workflow_revision IS NOT d.revision))
+         AND NOT EXISTS(
+             SELECT 1 FROM activity_related a LEFT JOIN issues i ON i.id=a.issue_id
+             LEFT JOIN workflow_definitions d ON d.revision=i.workflow_revision
+             WHERE d.revision IS NULL OR a.definition_revision IS NOT d.revision)",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        consistent,
+        "missing or inconsistent workflow activity provenance"
+    );
+    Ok(())
+}
 
 impl Store {
     pub(crate) fn open_actor_activity(
