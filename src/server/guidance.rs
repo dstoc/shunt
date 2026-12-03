@@ -9,6 +9,24 @@ fn private_json_error(error: JsonRejection) -> (StatusCode, &'static str) {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PromptPage {
+    cursor: Option<String>,
+}
+
+pub(super) async fn prompts(
+    State(app): State<App>,
+    h: HeaderMap,
+    Query(q): Query<PromptPage>,
+) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.db(move |db| db.prompts(&key, q.cursor.as_deref()))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
 pub(super) struct PromptRead {
     revision: Option<i64>,
 }

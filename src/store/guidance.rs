@@ -3,6 +3,7 @@ use super::*;
 
 const BODY_LIMIT: usize = 8192;
 const PAGE_SIZE: usize = 8;
+const PROMPT_PAGE_SIZE: usize = 32;
 
 fn validate_state(db: &Connection, revision: u32, state: &WorkflowStateId) -> Result<()> {
     let known: bool = db.query_row(
@@ -153,6 +154,72 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(PromptVersion { item, revision })
+    }
+
+    pub fn prompts(&self, key: &str, cursor: Option<&str>) -> Result<Value> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let (after, through) = match cursor {
+            Some(cursor) => {
+                let (after, through) = cursor
+                    .split_once('.')
+                    .filter(|(after, through)| {
+                        [after, through].iter().all(|part| {
+                            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    })
+                    .and_then(|(after, through)| {
+                        Some((after.parse::<i64>().ok()?, through.parse::<i64>().ok()?))
+                    })
+                    .ok_or(Error::Invalid("invalid prompt cursor"))?;
+                let valid = after > 0 && after < through && self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM prompt_versions WHERE sequence=?1 AND revision=1)
+                        AND EXISTS(SELECT 1 FROM prompt_versions WHERE sequence=?2)",
+                    params![after, through], |row| row.get::<_, bool>(0),
+                )?;
+                if !valid {
+                    return Err(Error::Invalid("cursor outside prompt snapshot"));
+                }
+                (after, through)
+            }
+            None => (
+                0,
+                self.db.query_row(
+                    "SELECT coalesce(max(sequence),0) FROM prompt_versions",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+            ),
+        };
+        let mut stmt = self.db.prepare(
+            "SELECT first.sequence,v.item,v.revision,v.workflow_revision,v.state,v.name,v.body IS NULL
+             FROM prompt_versions first
+             JOIN prompt_versions v ON v.item=first.item AND v.revision=(
+                 SELECT revision FROM prompt_versions
+                 WHERE item=first.item AND sequence<=?2 ORDER BY revision DESC LIMIT 1
+             )
+             WHERE first.revision=1 AND first.sequence>?1 AND first.sequence<=?2
+             ORDER BY first.sequence LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![after, through, PROMPT_PAGE_SIZE + 1])?;
+        let mut items = Vec::new();
+        let mut last = after;
+        let mut next_cursor = None;
+        while let Some(row) = rows.next()? {
+            if items.len() == PROMPT_PAGE_SIZE {
+                next_cursor = Some(format!("{last}.{through}"));
+                break;
+            }
+            last = row.get(0)?;
+            items.push(json!({
+                "item":row.get::<_, String>(1)?,"revision":row.get::<_, i64>(2)?,
+                "workflow_revision":row.get::<_, Option<u32>>(3)?,
+                "state":row.get::<_, Option<String>>(4)?,"name":row.get::<_, String>(5)?,
+                "retired":row.get::<_, bool>(6)?
+            }));
+        }
+        Ok(json!({"next_cursor": next_cursor, "items": items}))
     }
 
     pub fn prompt(&self, key: &str, item: Uuid, revision: Option<i64>) -> Result<Value> {

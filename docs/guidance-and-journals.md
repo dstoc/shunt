@@ -16,6 +16,10 @@ Use the direct user key with `PUT /v1/prompts/{item}`. Choose a UUID for the ite
 
 Read the current version with `GET /v1/prompts/{item}`. Add `?revision=N` to inspect a retained version. A stale edit returns HTTP 409.
 
+Use `GET /v1/prompts` with the direct user key to find item IDs. Each row gives the name, latest revision at the start of the listing, workflow revision and state, and retirement status. Project scope has null workflow revision and state. The list omits prompt bodies.
+
+The response contains up to 32 `items` in item creation order. Pass `next_cursor` back as `cursor` to read the next page of the same snapshot. Continue until `next_cursor` is null. Begin a new listing to see edits and new items.
+
 Required guidance starts with the server's `--guidance`, then project prompts, then matching state prompts. Within each group, items keep their creation order across edits. Two newline characters separate nonempty parts. A state prompt matches both the state ID and its workflow revision. When the total exceeds 8,192 bytes, the server holds the issue. Use `shunt issue show ISSUE_ID` to see the reason. Shorten or retire a prompt to retry. An edit affects future claims. The stored launch records the resolved text and ordered prompt revisions for each attempt.
 
 ## Append and read evidence
