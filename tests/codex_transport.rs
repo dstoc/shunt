@@ -18,7 +18,7 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-async fn drive(case: &str, report: &Path) -> Result<u8> {
+async fn drive(case: &str, ready: &Path) -> Result<u8> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(64 * 1024 + 1)
@@ -37,7 +37,7 @@ async fn drive(case: &str, report: &Path) -> Result<u8> {
     let mut peer = tokio::process::Command::new("/usr/bin/python3");
     peer.env_clear().arg("-I").arg(fixture("peer.py")).arg(case);
     if case == "early-assertion" {
-        peer.arg(report.with_extension("ready"));
+        peer.arg(ready);
     }
     let (send, interrupt) = oneshot::channel();
     if case == "interrupted" {
@@ -54,6 +54,9 @@ async fn drive(case: &str, report: &Path) -> Result<u8> {
             diagnostic,
         } => {
             if let Some(usage) = usage {
+                let report = PathBuf::from(
+                    std::env::var_os("SHUNT_USAGE_FILE").context("usage capture path")?,
+                );
                 let mut tmp =
                     tempfile::NamedTempFile::new_in(report.parent().context("usage directory")?)?;
                 tmp.write_all(&serde_json::to_vec(&usage)?)?;

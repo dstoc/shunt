@@ -58,7 +58,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     );
     let dependent = dependent["issue_id"].as_str().unwrap();
     let before = cli(&url, &["show", dependent]);
-    let runner = run_runner(&url, "cat >/dev/null", &[], None);
+    let runner = run_runner(&url, "cat >/dev/null", &[]);
     // A younger, eligible issue traverses the runner while the older wait is skipped.
     let control = cli(&url, &["create", "--task", "prove runner capacity"]);
     let control = control["issue_id"].as_str().unwrap();

@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind, PipeWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,11 +13,10 @@ use uuid::Uuid;
 
 use crate::client::{Api, until_acknowledged};
 
+pub(crate) const USAGE_PARENT: &str = "SHUNT_EXECUTOR_USAGE_PARENT";
+
 #[derive(clap::Args)]
 pub struct CommandConfig {
-    /// Optional synthetic JSON report from the executor deployment.
-    #[arg(long)]
-    pub usage_file: Option<PathBuf>,
     /// Trusted local command and arguments. The harness receives the launch JSON on stdin.
     #[arg(last = true, required = true, num_args = 1..)]
     pub command: Vec<OsString>,
@@ -68,21 +67,15 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
         revision = Some(checkout.revision.clone());
         run_command(&config, &checkout, &launch)
     })();
-    let (process, logs) = execution.unwrap_or_else(|error| {
+    let (process, logs, usage) = execution.unwrap_or_else(|error| {
         (
             ProcessResult::LaunchFailed {
                 error: error.to_string(),
                 revision,
             },
             Vec::new(),
+            None,
         )
-    });
-    // A malformed or unreadable optional fixture cannot suppress the process result.
-    let usage = config.usage_file.as_ref().and_then(|file| {
-        File::open(file)
-            .ok()
-            .and_then(|f| read_bounded(f, USAGE_LIMIT).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
     });
     let report = ExecutionReport {
         execution_id: start.execution_id,
@@ -114,7 +107,15 @@ fn run_command(
     config: &CommandConfig,
     checkout: &Checkout,
     launch: &Launch,
-) -> Result<(ProcessResult, Vec<LogChunk>)> {
+) -> Result<(ProcessResult, Vec<LogChunk>, Option<Value>)> {
+    // The daemon can remove its private parent directory after verified
+    // stop, including when this executor cannot run its own cleanup.
+    let capture_dir = match std::env::var_os(USAGE_PARENT) {
+        Some(parent) => tempfile::tempdir_in(parent),
+        None => tempfile::tempdir(),
+    }
+    .context("create usage capture directory")?;
+    let usage_path = capture_dir.path().join("usage.json");
     let input = serde_json::to_vec(launch)?;
     let (stdin_reader, stdin) = io::pipe()?;
     let (stdout, stdout_writer) = std::io::pipe()?;
@@ -130,6 +131,7 @@ fn run_command(
         .current_dir(checkout.path())
         .env_clear()
         .env("PATH", crate::path())
+        .env("SHUNT_USAGE_FILE", &usage_path)
         .stdin(stdin_reader)
         .stdout(stdout_writer)
         .stderr(stderr_writer)
@@ -161,7 +163,21 @@ fn run_command(
         Some(code) => ProcessResult::Exited { code, revision },
         None => ProcessResult::Interrupted { revision },
     };
-    Ok((result, chunks))
+    Ok((result, chunks, read_usage(&usage_path)))
+}
+
+fn read_usage(path: &Path) -> Option<Value> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+    let file = File::from(open(path, flags, Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = read_bounded(file, USAGE_LIMIT).ok()?;
+    let report: Value = serde_json::from_slice(&bytes).ok()?;
+    // The server bounds the serialized value, which can grow during parsing.
+    (report.is_object() && serde_json::to_vec(&report).ok()?.len() <= USAGE_LIMIT).then_some(report)
 }
 
 // Drop the writer at EOF or when the direct harness can no longer consume input.

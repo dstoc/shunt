@@ -57,21 +57,8 @@ pub(super) fn run_executor(
     script: &str,
     paths: &[&Path],
 ) -> Process {
-    run_executor_with_usage(url, assignment, script, paths, None)
-}
-
-pub(super) fn run_executor_with_usage(
-    url: &str,
-    assignment: &Value,
-    script: &str,
-    paths: &[&Path],
-    usage: Option<&Path>,
-) -> Process {
     let mut executor = command();
     executor.args(["--server", url, "executor"]);
-    if let Some(file) = usage {
-        executor.arg("--usage-file").arg(file);
-    }
     let mut child = Process(
         executor
             .args(["--", "/bin/sh", "-ec", script, "fixture"])
@@ -132,7 +119,7 @@ fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion()
     assert_eq!(completed["state_entry_version"], 1);
     let (_stream, fresh) = assignment(&url);
     assert_ne!(fresh["run_id"], old["run_id"]);
-    let _runner = run_runner(&url, "cat >/dev/null; echo fresh", &[], None);
+    let _runner = run_runner(&url, "cat >/dev/null; echo fresh", &[]);
     wait_until(|| {
         let d = cli(&url, &["show", &dependent]);
         d["run"]["id"] == fresh["run_id"]

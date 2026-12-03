@@ -25,7 +25,6 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
         fi
         "#,
         &[&marker],
-        None,
     );
     let next_id = next["issue_id"].as_str().unwrap();
     wait_until(|| cli(&url, &["show", next_id])["run"]["phase"] == "settled");
@@ -93,7 +92,6 @@ fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
         fi
         "#,
         &[&marker],
-        None,
     );
     let next_id = next["issue_id"].as_str().unwrap();
     wait_until(|| cli(&url, &["show", next_id])["run"]["phase"] == "settled");

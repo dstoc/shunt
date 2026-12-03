@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc::sync_channel};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use reqwest::{
 use serde::Serialize;
 use shunt::protocol::*;
 
-use crate::executor::CommandConfig;
+use crate::executor::{CommandConfig, USAGE_PARENT};
 
 #[derive(Clone)]
 pub struct Api {
@@ -142,8 +143,8 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     });
     for assignment in assignments {
         crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
-        let child = match spawn_executor(&api, &config) {
-            Ok(child) => child,
+        let (child, capture) = match spawn_executor(&api, &config, assignment.run_id) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 // No child exists. Accept the next eligible offer for this same run.
                 offered
@@ -154,9 +155,15 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
                 continue;
             }
         };
-        if let Err(e) = handoff(child, &api, &key, &assignment) {
+        // A handoff can fail before stop is proved. Do not let a destructor
+        // remove files that a descendant may still be writing.
+        let capture = capture.keep();
+        if let Err(e) = handoff(child, &api, &key, &assignment, &capture) {
             // After spawn, an ambiguous handoff must retain the run ID.
             eprintln!("executor handoff failed: {e}");
+            if capture.exists() {
+                eprintln!("usage capture retained at {}", capture.display());
+            }
         }
     }
     listener
@@ -228,25 +235,40 @@ fn receive(
     }
 }
 
-fn spawn_executor(api: &Api, config: &CommandConfig) -> Result<Child> {
+fn spawn_executor(
+    api: &Api,
+    config: &CommandConfig,
+    run: Uuid,
+) -> Result<(Child, tempfile::TempDir)> {
+    let temp =
+        std::path::absolute(std::env::temp_dir()).context("resolve runner temp directory")?;
+    let capture = tempfile::Builder::new()
+        .prefix(&format!("shunt-usage-{run}-"))
+        .tempdir_in(temp)
+        .context("create runner usage directory")?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .env_clear()
         .env("PATH", crate::path())
+        .env(USAGE_PARENT, capture.path())
         .args(["--server", &api.endpoint, "executor"]);
-    if let Some(file) = &config.usage_file {
-        command.arg("--usage-file").arg(file);
-    }
-    command
+    let child = command
         .arg("--")
         .args(&config.command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .context("start executor process")
+        .context("start executor process")?;
+    Ok((child, capture))
 }
 
-fn handoff(mut child: Child, api: &Api, runner_key: &str, assignment: &Assignment) -> Result<()> {
+fn handoff(
+    mut child: Child,
+    api: &Api,
+    runner_key: &str,
+    assignment: &Assignment,
+    capture: &Path,
+) -> Result<()> {
     let mut input = child.stdin.take().context("open executor handoff")?;
     let sent = serde_json::to_writer(&mut input, assignment)
         .and_then(|()| input.flush().map_err(serde_json::Error::io));
@@ -306,6 +328,14 @@ fn handoff(mut child: Child, api: &Api, runner_key: &str, assignment: &Assignmen
             .send();
     }
     crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
+    if let Err(error) = std::fs::remove_dir_all(capture)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "could not remove usage capture at {}: {error}",
+            capture.display()
+        );
+    }
     if let Some(id) = execution {
         // Stopped also carries the exit evidence if the preceding report
         // was lost. Hold this slot until the exact report is acknowledged.

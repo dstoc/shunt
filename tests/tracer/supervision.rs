@@ -15,7 +15,6 @@ fn runner_reaps_the_executor_tree_after_executor_death() {
         wait
     "#,
         &[&markers],
-        None,
     );
     cli(&url, &["create", "--task", "observe local stop"]);
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
@@ -57,7 +56,6 @@ fn next_command_starts_after_orphan_from_successful_command_is_reaped() {
         fi
     "#,
         &[&marker],
-        None,
     );
     let first = cli(&url, &["create", "--task", "background child"]);
     let second = cli(&url, &["create", "--task", "next command"]);
@@ -77,6 +75,9 @@ fn verified_stop_releases_capacity_after_interruption() {
     let f = Fixture::new();
     let (server, url) = f.server("");
     let markers = f.root.path().join("first-execution");
+    let first_capture = f.root.path().join("first-capture");
+    let untouched = f.root.path().join("other-usage.json");
+    fs::write(&untouched, r#"{"input_tokens":123}"#).unwrap();
     let issue = cli(&url, &["create", "--task", "interrupt this command"]);
     let first_id = issue["issue_id"].as_str().unwrap();
     let (_stream, assigned) = assignment(&url);
@@ -86,6 +87,9 @@ fn verified_stop_releases_capacity_after_interruption() {
         &url,
         r#"
         if test ! -e "$1"; then
+            printf '%s' '{"input_tokens":81}' > "$SHUNT_USAGE_FILE"
+            printf '%s
+' "$SHUNT_USAGE_FILE" > "$2"
             sleep 60 &
             printf '%s %s %s\n' "$PPID" "$$" "$!" > "$1"
             wait
@@ -94,11 +98,17 @@ fn verified_stop_releases_capacity_after_interruption() {
                 test ! -e "/proc/$harness"
                 test ! -e "/proc/$child"
             done < "$1"
+            prior=$(cat "$2")
+            prior_dir=$(dirname -- "$prior")
+            test ! -e "$prior_dir"
+            test ! -e "$(dirname -- "$prior_dir")"
+            test "$SHUNT_USAGE_FILE" != "$prior"
+            test ! -e "$SHUNT_USAGE_FILE"
+            test -s "$3"
             echo recovered-slot
         fi
     "#,
-        &[&markers],
-        None,
+        &[&markers, &first_capture, &untouched],
     );
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
     let ids: Vec<i32> = fs::read_to_string(&markers)
@@ -106,6 +116,11 @@ fn verified_stop_releases_capacity_after_interruption() {
         .split_whitespace()
         .map(|s| s.parse().unwrap())
         .collect();
+    let capture_path = PathBuf::from(fs::read_to_string(&first_capture).unwrap().trim());
+    assert_eq!(
+        fs::read_to_string(&capture_path).unwrap(),
+        r#"{"input_tokens":81}"#
+    );
     let executor = Pid::from_raw(ids[0]).unwrap();
     let handle = pidfd_open(executor, PidfdFlags::empty()).unwrap();
     assert!(
@@ -116,15 +131,40 @@ fn verified_stop_releases_capacity_after_interruption() {
     );
     pidfd_send_signal(handle, Signal::KILL).unwrap();
 
-    wait_until(|| cli(&url, &["show", next_id])["run"]["phase"] == "settled");
+    wait_until(|| {
+        let view = cli(&url, &["show", next_id]);
+        view["run"]["phase"] == "settled" && view["run"]["stop_pending"] == false
+    });
     let first = cli(&url, &["show", first_id]);
+    assert_eq!(first["run"]["id"], assigned["run_id"]);
     assert_eq!(first["run"]["phase"], "settled");
     assert_eq!(first["run"]["recovery"], "interrupted");
     assert_eq!(first["run"]["stop_pending"], false);
     assert!(first["run"]["result"].is_null());
+    assert!(
+        !capture_path.parent().unwrap().exists(),
+        "retained capture at {capture_path:?}"
+    );
+    let runner_capture = capture_path.parent().unwrap().parent().unwrap();
+    assert!(
+        runner_capture
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!(
+                "shunt-usage-{}-",
+                assigned["run_id"].as_str().unwrap()
+            ))
+    );
+    assert!(!runner_capture.exists());
+    assert_eq!(
+        fs::read_to_string(untouched).unwrap(),
+        r#"{"input_tokens":123}"#
+    );
     let second = cli(&url, &["show", next_id]);
     assert_eq!(second["run"]["logs"][0]["text"], "recovered-slot\n");
     assert_eq!(second["run"]["result"]["process"]["code"], 0);
+    assert!(second["run"]["result"]["usage"].is_null());
     let route = format!(
         "{url}/v1/runs/{}/launch",
         assigned["run_id"].as_str().unwrap()
@@ -169,7 +209,6 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
         fi
     "#,
         &[&marker, &gate],
-        None,
     );
     let first = cli(&url, &["create", "--task", "pause supervisor"]);
     let first_id = first["issue_id"].as_str().unwrap();
@@ -220,7 +259,6 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
         echo retained-finish
     "#,
         &[&active, &release],
-        None,
     );
     let first = cli(&url, &["create", "--task", "lose daemon"]);
     let id = first["issue_id"].as_str().unwrap();

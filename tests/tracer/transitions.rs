@@ -163,7 +163,7 @@ fn admitted_commands_keep_their_process_result_and_only_the_authoring_run_makes_
             if test -e "$2"; then exit {code}; fi; sleep 0.05; done; exit 98"#
         );
         let proxy = proxy::Proxy::start(url.clone());
-        let runner = run_runner(&proxy.url, &shell, &[&started, &release], None);
+        let runner = run_runner(&proxy.url, &shell, &[&started, &release]);
         wait_until(|| started.exists());
         assert_eq!(
             complete(
