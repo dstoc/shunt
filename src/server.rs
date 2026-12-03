@@ -132,6 +132,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let routes = Router::new()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
+        .route("/v1/prompts", get(guidance::prompts))
         .route(
             "/v1/prompts/{item}",
             get(guidance::prompt).put(guidance::edit),

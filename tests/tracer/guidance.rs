@@ -179,6 +179,7 @@ fn frozen_guidance_and_journal_survive_transition_retries_and_offline_restore() 
             .status(),
         403
     );
+    let prompts = ok(get(&format!("{url}/v1/prompts"), USER));
 
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&server.0),
@@ -208,6 +209,7 @@ fn frozen_guidance_and_journal_survive_transition_retries_and_offline_restore() 
     }
     f.db = restored.join("shunt.sqlite");
     let (_server, url) = f.server("base");
+    assert_eq!(ok(get(&format!("{url}/v1/prompts"), USER)), prompts);
     let route = format!("{url}/v1/runs/{run}");
     let journal = format!("{route}/journal");
     assert_eq!(
@@ -716,4 +718,120 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
     ] {
         assert!(!visible.contains(private));
     }
+}
+
+#[test]
+fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let index = format!("{url}/v1/prompts");
+    assert_eq!(
+        ok(get(&index, USER)),
+        json!({"next_cursor":null,"items":[]})
+    );
+
+    let ids: Vec<_> = (0..34).map(|_| Uuid::new_v4()).collect();
+    let path = |item: Uuid| format!("{index}/{item}");
+    for (i, item) in ids.iter().enumerate() {
+        let state = (i >= 32).then_some("implement");
+        prompt(&path(*item), USER, 0, state, Some("private prompt text"))
+            .error_for_status()
+            .unwrap();
+    }
+    prompt(&path(ids[33]), USER, 1, Some("implement"), None)
+        .error_for_status()
+        .unwrap();
+    let issue = new_issue(&url, "prompt discovery");
+    let (_stream, assignment) = assignment(&url);
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let route = format!("{url}/v1/runs/{run}");
+    post(
+        &format!("{route}/start"),
+        key,
+        &json!({"execution_id":execution}),
+    )
+    .send()
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let launch = ok(get(&format!("{route}/launch"), key));
+    assert_eq!(launch["issue_id"], issue);
+
+    assert_eq!(http().get(&index).send().unwrap().status(), 403);
+    for actor in [RUNNER, EXTERNAL, key] {
+        assert_eq!(get(&index, actor).send().unwrap().status(), 403);
+    }
+    let first = ok(get(&index, USER));
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|entry| entry["item"].clone())
+            .collect::<Vec<_>>(),
+        ids[..32].iter().map(|item| json!(item)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        items[0],
+        json!({"item":ids[0],"revision":1,"workflow_revision":null,
+        "state":null,"name":"same","retired":false})
+    );
+
+    let added = Uuid::new_v4();
+    prompt(&path(ids[32]), USER, 1, None, Some("new project scope"))
+        .error_for_status()
+        .unwrap();
+    prompt(&path(added), USER, 0, None, Some("new item"))
+        .error_for_status()
+        .unwrap();
+
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let next = format!("{index}?cursor={cursor}");
+    let second = ok(get(&next, USER));
+    assert_eq!(
+        second,
+        json!({"next_cursor":null,"items":[
+            {"item":ids[32],"revision":1,"workflow_revision":2,"state":"implement","name":"same","retired":false},
+            {"item":ids[33],"revision":2,"workflow_revision":2,"state":"implement","name":"same","retired":true}
+        ]})
+    );
+    let fresh = ok(get(&index, USER));
+    let fresh_cursor = fresh["next_cursor"].as_str().unwrap();
+    assert_ne!(cursor, fresh_cursor);
+    let next = format!("{index}?cursor={fresh_cursor}");
+    let second = ok(get(&next, USER));
+    assert_eq!(
+        second,
+        json!({"next_cursor":null,"items":[
+            {"item":ids[32],"revision":2,"workflow_revision":null,"state":null,"name":"same","retired":false},
+            {"item":ids[33],"revision":2,"workflow_revision":2,"state":"implement","name":"same","retired":true},
+            {"item":added,"revision":1,"workflow_revision":null,"state":null,"name":"same","retired":false}
+        ]})
+    );
+    for suffix in [
+        "cursor=",
+        "cursor=1",
+        "cursor=1.2.3",
+        "cursor=-1.35",
+        "cursor=1.999999999999999999999",
+        "cursor=35.32",
+        "cursor=35.35",
+        "cursor=35.37",
+        "cursor=1.100",
+    ] {
+        assert_eq!(
+            get(&format!("{index}?{suffix}"), USER)
+                .send()
+                .unwrap()
+                .status(),
+            422
+        );
+    }
+    assert_eq!(ok(get(&path(ids[32]), USER))["body"], "new project scope");
+    assert_eq!(
+        ok(get(&format!("{}?revision=1", path(ids[32])), USER))["body"],
+        "private prompt text"
+    );
+    assert_eq!(ok(get(&format!("{route}/launch"), key)), launch);
 }
