@@ -169,7 +169,7 @@ If completion wins before start admission, the same commit records `cancelled_be
 
 Send an unauthenticated `GET /healthz` on the loopback listener to check that the HTTP process responds. Send `GET /readyz` to check that the server can immediately read its required policy row through the application's SQLite connection. Both probes return an empty body and disable caching.
 
-The listener opens after database startup. A ready response is HTTP 200. A busy store or failed read returns 503. Retry a transient 503 before declaring the service unavailable. During shutdown a readiness check can receive 503 or a closed connection. Use a short client timeout for each probe.
+Shunt binds the TCP listener before opening the database and prints the loopback URL after initialization. A TCP connection can succeed before Shunt serves HTTP. Use HTTP 200 from `GET /readyz` as the readiness signal. A busy store or failed read returns 503. Retry a transient 503 before declaring the service unavailable. During shutdown a readiness check can receive 503 or a closed connection. Use a short client timeout for each probe.
 
 Readiness covers the local API. A server can still accept issues and show history while a repository is unavailable or all runner slots are occupied. Inspect the issue's hold reason for dispatch status. A successful probe certifies a read at that instant. Each write still needs its own successful commit.
 
