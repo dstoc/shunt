@@ -22,7 +22,7 @@ Shunt currently supports one Linux runner with one slot, model `local-command`, 
 - [Manifesto](manifesto.md)
 - [Contributor guidelines](AGENTS.md)
 
-From the repository root, use rustup to install the pinned toolchain, including rustfmt, Clippy, and the `wasm32-unknown-unknown` policy guest target. Then run the same checks as GitHub Actions.
+From the repository root, use rustup to install the pinned toolchain, including rustfmt and Clippy. Then run the same checks as GitHub Actions.
 
 ```sh
 rustup toolchain install

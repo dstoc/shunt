@@ -206,7 +206,9 @@ jq -n --slurpfile current "$work/current-policy.json" --rawfile source "$work/ro
     policy --request PUT --header 'Content-Type: application/json' --data-binary @-
 ```
 
-A successful replacement returns the new revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Invalid syntax, restricted constructs, and compile-budget failures return HTTP 422 and preserve the installed source. HTTP 503 indicates temporary evaluator contention. After an interrupted response, read the installed revision and source before retrying. The [language reference](../policy/README.md) lists the supported Rego subset and limits.
+A successful replacement returns the new revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Rejected source returns HTTP 422 and preserves the installed policy. HTTP 503 indicates temporary evaluator contention. After an interrupted response, read the installed revision and source before retrying. The [language reference](../policy/README.md) lists the supported Rego subset and limits.
+
+Supply policy source that you wrote or reviewed and authorized. Shunt evaluates it in the server process outside the Store lock. A costly policy can delay routing or shutdown.
 
 Dispatch evaluates the oldest ready issue whose inputs have changed. The input object has two fields.
 

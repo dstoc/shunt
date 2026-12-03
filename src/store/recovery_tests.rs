@@ -56,8 +56,8 @@ fn issue(s: &mut Store) -> Uuid {
     .issue_id
 }
 // Each fixture models an independent server. Unit tests share one host
-// evaluator, so serialize their guest calls even on high-core test machines.
-fn guest<T>(operation: impl FnOnce() -> T) -> T {
+// evaluator, so serialize their policy calls even on high-core test machines.
+fn policy_call<T>(operation: impl FnOnce() -> T) -> T {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap();
     operation()
@@ -74,7 +74,7 @@ fn assignment(s: &mut Store) -> Option<Assignment> {
         .unwrap();
     }
     while let Some(work) = s.next_work().unwrap() {
-        let result = guest(|| work.evaluate());
+        let result = policy_call(|| work.evaluate());
         s.apply(work, result).unwrap();
     }
     match s.delivery(s.connection.revision().unwrap().0).unwrap() {
@@ -581,11 +581,11 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
     )
     .unwrap();
     let snapshot = s.next_work().unwrap().unwrap();
-    let choices = guest(|| snapshot.evaluate());
+    let choices = policy_call(|| snapshot.evaluate());
     // Stop between evaluation and the claim transaction and commit a newer source.
     s.replace_policy(
         USER,
-        guest(|| {
+        policy_call(|| {
             dispatch::ValidatedPolicy::new(ReplacePolicy {
                 base_revision: 1,
                 source: dispatch::DEFAULT_SOURCE.into(),
@@ -600,7 +600,7 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
     ));
 
     let snapshot = s.next_work().unwrap().unwrap();
-    let choices = guest(|| snapshot.evaluate());
+    let choices = policy_call(|| snapshot.evaluate());
     s.stream_closed(s.connection.revision().unwrap().0);
     assert!(matches!(
         s.apply(snapshot, choices).unwrap(),
@@ -622,8 +622,8 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
 
     let first = s.next_work().unwrap().unwrap();
     let competing = s.next_work().unwrap().unwrap();
-    let first_choices = guest(|| first.evaluate());
-    let second_choices = guest(|| competing.evaluate());
+    let first_choices = policy_call(|| first.evaluate());
+    let second_choices = policy_call(|| competing.evaluate());
     assert!(matches!(
         s.apply(first, first_choices).unwrap(),
         Applied::Assigned
@@ -636,8 +636,8 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
 
     let other = issue(&mut s);
     let snapshot = s.next_work().unwrap().unwrap();
-    let choices = guest(|| snapshot.evaluate());
-    // A legitimate workflow write changes this same issue while the guest is idle.
+    let choices = policy_call(|| snapshot.evaluate());
+    // A legitimate workflow write changes this same issue between policy evaluation and commit.
     s.external_action(
         other,
         "ext_test",
@@ -660,7 +660,7 @@ choices := [{"model":"local-command","effort":"high"}]"#;
     let mut s = f.open();
     let id = issue(&mut s);
     let policy = |base_revision, source: &str| {
-        guest(|| {
+        policy_call(|| {
             dispatch::ValidatedPolicy::new(ReplacePolicy {
                 base_revision,
                 source: source.into(),
@@ -697,7 +697,7 @@ fn blocker_committed_after_policy_evaluation_rejects_the_stale_claim() {
         )
         .unwrap();
     let work = store.next_work().unwrap().unwrap();
-    let outcome = guest(|| work.evaluate());
+    let outcome = policy_call(|| work.evaluate());
     store
         .set_blocker(USER, dependent, prerequisite, true)
         .unwrap();
@@ -738,7 +738,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
         )
         .unwrap();
     let work = store.next_work().unwrap().unwrap();
-    let choices = guest(|| work.evaluate());
+    let choices = policy_call(|| work.evaluate());
     store
         .change_duplicate(USER, first, ChangeDuplicate::Add { target: root })
         .unwrap();
@@ -748,7 +748,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     ));
     store.set_blocker(USER, dependent, first, true).unwrap();
     let work = store.next_work().unwrap().unwrap();
-    let choices = guest(|| work.evaluate());
+    let choices = policy_call(|| work.evaluate());
     store
         .change_duplicate(USER, first, ChangeDuplicate::Remove { target: root })
         .unwrap();
@@ -1380,7 +1380,7 @@ fn restore_hold_invalidates_policy_work_before_the_claim_commits() {
     )
     .unwrap();
     let work = s.next_work().unwrap().unwrap();
-    let outcome = guest(|| work.evaluate());
+    let outcome = policy_call(|| work.evaluate());
     s.db.execute(
         "UPDATE restore_control SET restore_id=?",
         [Uuid::new_v4().to_string()],
