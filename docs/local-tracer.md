@@ -251,7 +251,7 @@ With the external tracer key configured, pass `--workflow-definition path.json` 
 Choose a revision from 3 through 4294967295. State IDs must be distinct and
 contain 1 through 64 lowercase ASCII letters, digits, hyphens or underscores.
 Before restarting after a schema-15 upgrade, translate any old `--workflow-definition` JSON to the format above or remove the option. Installed definitions and their history are retained in SQLite across restart and restore. Run-created proposals use the built-in revision, including proposals created by a run in an imported workflow. A rejected proposal retains its requested destination without entering a state. Reimporting the
-same revision requires the same initial state, state kinds, actions, actors and evidence requirements. Each definition supports one work state and forward-only actions. A run can take an action only from its admitted work entry. An external actor can take an action explicitly assigned to it. Use a fresh revision
+same revision requires the same initial state, state kinds, actions, actors and evidence requirements. Each definition supports one work state. Only an external actor can take a configured action from an external wait or terminal state back to work. The remaining actions must be acyclic. A run can take an action only from its admitted work entry. An external actor can take an action explicitly assigned to it. Use a fresh revision
 for a different definition.
 
 The direct user selects the revision when creating the issue. Omission selects
@@ -274,6 +274,8 @@ prerequisite for dependent issues. A command that simply exits can still
 settle as stalled in the work state.
 
 An imported workflow revision can require one immutable file or folder on a named action. Add `"evidence":{"kind":"file","name":"assessment"}` to that entry in `actions`. This example adds the requirement to `activate`. The direct owner supplies the version ID to the external actor. Run `workflow take "$id" activate --base-version "$version" --evidence-version "$artifact_version"`. Each request explicitly submits that version for this visit. Uploading a replacement advances the issue version, so inspect again before submitting an earlier version. Owner `issue show` displays the latest evidence pin in `transition_evidence`, including the action, actor, source entry, and exact artifact. Earlier pins remain recorded with their transitions. The external key retains its existing inspection scope.
+
+A configured return to work starts a new state entry. From a terminal state it also reblocks affected dependents, including those that name a duplicate alias. An admitted run can still report its result after the issue moves. New work waits for verified stop and existing dispatch holds. Use the current issue version and supply exact evidence again when the named action requires it.
 
 An external actor can also observe workflow changes and resume from a saved activity sequence. [Follow one issue's activity](issue-activity.md)
 

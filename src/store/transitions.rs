@@ -120,12 +120,13 @@ fn change_state(
         .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
     let edge = if current.available_actions.iter().any(|id| id == action) {
         Some(tx.query_row(
-            "SELECT e.destination,s.kind,e.evidence_kind,e.evidence_name
+            "SELECT e.destination,s.kind,e.evidence_kind,e.evidence_name,source.kind
              FROM workflow_edges e JOIN workflow_states s ON (s.revision,s.id)=(e.revision,e.destination)
+             JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
              WHERE e.revision=? AND e.source=? AND e.action=?",
             params![current.workflow_revision, entry.state.as_str(),action],
             |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
-                     r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)),
+                     r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?)),
         )?)
     } else {
         None
@@ -133,7 +134,7 @@ fn change_state(
     let next = entry
         .transition(
             edge.as_ref()
-                .map(|(to, _, _, _)| WorkflowStateId::from(to.clone())),
+                .map(|(to, _, _, _, _)| WorkflowStateId::from(to.clone())),
             current.version,
             body.base_version,
         )
@@ -146,7 +147,8 @@ fn change_state(
             }
             TransitionError::VersionExhausted => Error::Conflict("issue version exhausted"),
         })?;
-    let (_, destination_kind, kind, name) = edge.ok_or(Error::Invalid("missing workflow edge"))?;
+    let (_, destination_kind, kind, name, source_kind) =
+        edge.ok_or(Error::Invalid("missing workflow edge"))?;
     let required = kind.zip(name);
     let evidence = match (required, body.evidence_version) {
         (None, None) => None,
@@ -170,6 +172,11 @@ fn change_state(
                 "action evidence does not match its requirement",
             ));
         }
+    };
+    let dependents = if source_kind == "terminal" {
+        Some(blockers::affected_rows(tx, issue)?)
+    } else {
+        None
     };
     let actor = author_run.unwrap_or(EXTERNAL_ACTOR);
     let changed = tx.execute(
@@ -210,6 +217,9 @@ fn change_state(
             "INSERT INTO transition_evidence(sequence,issue,file_id,folder_id) VALUES(?,?,?,?)",
             params![sequence, issue, file.then_some(&id), (!file).then_some(&id)],
         )?;
+    }
+    if let Some(before) = dependents {
+        blockers::reopened(tx, sequence, before)?;
     }
     if destination_kind == "terminal" {
         blockers::completed(tx, sequence, issue)?;

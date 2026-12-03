@@ -81,7 +81,7 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     let version: u32 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    anyhow::ensure!(version <= 16, "unsupported Shunt schema version");
+    anyhow::ensure!(version <= 17, "unsupported Shunt schema version");
     migrate_through_guidance(tx, version)?;
     if version <= 11 {
         tx.execute_batch(include_str!("restore-schema.sql"))?;
@@ -105,6 +105,9 @@ pub(crate) fn migrate_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     if version <= 15 {
         tx.execute_batch(include_str!("actor-activity-schema.sql"))?;
     }
+    if version <= 16 {
+        tx.execute_batch(include_str!("workflow-reentry-schema.sql"))?;
+    }
     restore::identity(tx)?;
     Ok(())
 }
@@ -125,6 +128,9 @@ pub(crate) fn previous_schema_reference(version: u32) -> anyhow::Result<Connecti
     }
     if version >= 15 {
         tx.execute_batch(include_str!("configured-edges-schema.sql"))?;
+    }
+    if version == 16 {
+        tx.execute_batch(include_str!("actor-activity-schema.sql"))?;
     }
     tx.commit()?;
     Ok(db)

@@ -24,6 +24,8 @@ mod policy;
 mod proxy;
 #[path = "tracer/quarantine.rs"]
 mod quarantine;
+#[path = "tracer/reentry.rs"]
+mod reentry;
 #[path = "tracer/restore.rs"]
 mod restore;
 #[path = "tracer/shutdown.rs"]
