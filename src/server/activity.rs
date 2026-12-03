@@ -23,13 +23,54 @@ pub(super) async fn subscribe(
     Query(options): Query<Options>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    let query = IssueQuery {
-        issue_id: id,
-        state: options.state,
-        kind: options.kind,
+    subscribe_feed(app, key, options, Some(id)).await
+}
+
+pub(super) async fn subscribe_actor(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(options): Query<Options>,
+) -> Result<Response, ApiError> {
+    let key = bearer(&headers)?;
+    subscribe_feed(app, key, options, None).await
+}
+
+enum Feed {
+    Issue(crate::store::activity::Subscription),
+    Actor(crate::store::actor_activity::ActorActivity),
+}
+
+async fn subscribe_feed(
+    app: App,
+    key: String,
+    mut options: Options,
+    id: Option<Uuid>,
+) -> Result<Response, ApiError> {
+    let state = options.state.take();
+    let kind = options.kind.take();
+    let snapshot = options.snapshot;
+    let subscription = Arc::new(
+        app.db(move |db| match id {
+            Some(issue_id) => db
+                .open_activity(
+                    &key,
+                    IssueQuery {
+                        issue_id,
+                        state,
+                        kind,
+                    },
+                )
+                .map(Feed::Issue),
+            None => db
+                .open_actor_activity(&key, snapshot, state, kind)
+                .map(Feed::Actor),
+        })
+        .await?,
+    );
+    let high_water = match subscription.as_ref() {
+        Feed::Issue(subscription) => subscription.high_water,
+        Feed::Actor(subscription) => subscription.high_water,
     };
-    let subscription = Arc::new(app.db(move |db| db.open_activity(&key, query)).await?);
-    let high_water = subscription.high_water;
     let history_end = options.history_through.unwrap_or(high_water);
     let history_requested = options.after.is_some()
         || options.since.is_some()
@@ -56,11 +97,15 @@ pub(super) async fn subscribe(
     let stopped = app.stopped.clone();
     let stream = async_stream::stream! {
         let opened = if options.snapshot {
-            json!({"type":"snapshot","high_water":high_water,"issue":subscription.issue})
+            match subscription.as_ref() {
+                Feed::Issue(s) => json!({"type":"snapshot","high_water":high_water,"issue":s.issue}),
+                Feed::Actor(s) => json!({"type":"snapshot","high_water":high_water,"issues":s.issues}),
+            }
         } else {
             json!({"type":"opened","high_water":high_water})
         };
         yield Event::default().json_data(opened).map_err(std::io::Error::other);
+        let mut partial=None;
         loop {
             // The connection's replay ends at its opening high water. The original
             // historical timestamp bounds apply only through their original cut.
@@ -73,18 +118,39 @@ pub(super) async fn subscribe(
             };
             let (since, until) = if filtered_history { (options.since, options.until) } else { (None, None) };
             let sub = Arc::clone(&subscription);
-            let result = app.db(move |db| db.activity_page(&sub, cursor, ceiling, since, until)).await;
-            let Ok(page) = result else {
+            let continuation=partial.take();
+            let result = app.db(move |db| -> Result<_,Error> {
+                match sub.as_ref() {
+                    Feed::Issue(s)=>{
+                        let page=db.activity_page(s,cursor,ceiling,since,until)?;
+                        let events=page.events.into_iter().map(serde_json::to_value).collect::<serde_json::Result<Vec<_>>>()?;
+                        Ok((events,page.through,None))
+                    }
+                    Feed::Actor(s)=>{
+                        let (window,position)=match continuation {
+                            Some((window,pos))=>(window,Some(pos)),
+                            None=>(db.activity_page_end(cursor,ceiling)?,None)
+                        };
+                        let page=db.actor_activity_page(s,cursor,window,position,since,until)?;
+                        Ok((page.events,page.through,page.more.map(|position|(window,position))))
+                    }
+                }
+            }).await;
+            let Ok((events,through,more)) = result else {
                 yield Err(std::io::Error::other("activity read failed"));
                 break;
             };
             let phase = if replay { "replay" } else { "tail" };
-            for activity in page.events {
+            for activity in events {
                 let message = json!({"type": phase, "event": activity});
                 yield Event::default().json_data(message).map_err(std::io::Error::other);
             }
-            if page.through > cursor {
-                cursor = page.through;
+            if let Some(more)=more {
+                partial=Some(more);
+                continue;
+            }
+            if through > cursor {
+                cursor = through;
                 let checkpoint = json!({"type": "checkpoint", "phase": phase, "through": cursor});
                 yield Event::default().json_data(checkpoint).map_err(std::io::Error::other);
             } else {

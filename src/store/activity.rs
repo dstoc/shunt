@@ -15,7 +15,7 @@ pub struct Page {
     pub events: Vec<IssueActivity>,
 }
 
-fn high_water(db: &Connection) -> Result<i64> {
+pub(super) fn high_water(db: &Connection) -> Result<i64> {
     Ok(
         db.query_row("SELECT coalesce(max(sequence),0) FROM activity", [], |r| {
             r.get(0)
@@ -46,6 +46,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn activity_page_end(&self, after: i64, ceiling: Option<i64>) -> Result<i64> {
+        let upper = match ceiling {
+            Some(sequence) => sequence,
+            None => high_water(&self.db)?,
+        };
+        Ok(self
+            .db
+            .query_row(
+                "SELECT sequence FROM activity WHERE sequence>? AND sequence<=?
+             ORDER BY sequence LIMIT 1 OFFSET ?",
+                params![after, upper, PAGE_ROWS - 1],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(upper))
+    }
+
     pub fn activity_page(
         &self,
         subscription: &Subscription,
@@ -55,28 +72,13 @@ impl Store {
         until: Option<i64>,
     ) -> Result<Page> {
         let query = &subscription.query;
-        let upper = match ceiling {
-            Some(sequence) => sequence,
-            None => high_water(&self.db)?,
-        };
-        if upper == after {
+        let through = self.activity_page_end(after, ceiling)?;
+        if through == after {
             return Ok(Page {
-                through: after,
+                through,
                 events: Vec::new(),
             });
         }
-        // Read a bounded primary-key range before applying issue, time or kind filters.
-        // Sequence gaps are valid. A filtered or empty range can still be acknowledged.
-        let through = self
-            .db
-            .query_row(
-                "SELECT sequence FROM activity WHERE sequence>? AND sequence<=?
-             ORDER BY sequence LIMIT 1 OFFSET ?",
-                params![after, upper, PAGE_ROWS - 1],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(upper);
         let mut stmt = self.db.prepare(
             "SELECT a.sequence,a.timestamp,a.kind,a.issue_id,
                     CASE WHEN a.kind='issue_proposed' OR peer_run.id IS NOT NULL THEN 'run' ELSE a.actor END,

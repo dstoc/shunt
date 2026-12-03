@@ -17,7 +17,12 @@ const MAX_LINE: u64 = 64 * 1024;
 pub(crate) struct Watch {
     /// Issue UUID to follow.
     #[serde(skip)]
-    issue: Uuid,
+    #[arg(required_unless_present = "queue", conflicts_with = "queue")]
+    issue: Option<Uuid>,
+    /// Follow the external actor’s assigned states in the configured project.
+    #[arg(long)]
+    #[serde(skip)]
+    queue: bool,
     /// Print the current snapshot at the opening high water.
     #[arg(long)]
     snapshot: bool,
@@ -43,8 +48,12 @@ pub(crate) struct Watch {
 
 impl Watch {
     pub(crate) fn run(&self, api: &Api, key: &str) -> Result<()> {
+        let path = self.issue.map_or_else(
+            || "/v1/activity".to_owned(),
+            |issue| format!("/v1/issues/{issue}/activity"),
+        );
         let response = api
-            .get(&format!("/v1/issues/{}/activity", self.issue), key)
+            .get(&path, key)
             .query(self)
             .header(ACCEPT, "text/event-stream")
             .send()
