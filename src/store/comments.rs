@@ -1,0 +1,128 @@
+use super::*;
+use crate::issue_comments::{
+    AppendComment, Comment, CommentPage, CommentReceipt, ListComments, MAX_COMMENT_BYTES,
+};
+
+const PAGE_ROWS: usize = 32;
+
+impl Store {
+    pub(crate) fn append_comment(
+        &mut self,
+        key: &str,
+        id: Uuid,
+        request: Result<AppendComment>,
+    ) -> Result<CommentReceipt> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let request = request?;
+        let issue = id.to_string();
+        let request_id = request.request_id.to_string();
+        let tx = self.db.transaction()?;
+        let previous = tx.query_row(
+            "SELECT issue_id=?2 AND base_version IS ?3 AND body=?4 AND (base_version IS NULL)=?5,
+                    issue_version,sequence FROM issue_comments WHERE request_id=?1",
+            params![request_id, issue, request.base_version, request.body, request.blind],
+            |row| Ok((row.get::<_, bool>(0)?, CommentReceipt {
+                issue_version: row.get(1)?, sequence: row.get(2)?,
+            })),
+        ).optional()?;
+        if let Some((matches, receipt)) = previous {
+            if !matches {
+                return Err(Error::Conflict(
+                    "request ID already used for a different comment",
+                ));
+            }
+            return Ok(receipt);
+        }
+        if request.blind == request.base_version.is_some()
+            || request.base_version.is_some_and(|version| version < 1)
+        {
+            return Err(Error::Invalid(
+                "provide a positive base version or explicit blind mode",
+            ));
+        }
+        if request.body.len() > MAX_COMMENT_BYTES
+            || request.body.contains('\0')
+            || request.body.trim().is_empty()
+        {
+            return Err(Error::Invalid(
+                "expected nonblank comment text of at most 4096 bytes without NUL",
+            ));
+        }
+        let version = issue_version(&tx, &issue)?;
+        if request.base_version.is_some_and(|base| base != version) {
+            return Err(Error::Conflict("stale issue version"));
+        }
+        let issue_version = version
+            .checked_add(1)
+            .ok_or(Error::Conflict("issue version exhausted"))?;
+        tx.execute(
+            "UPDATE issues SET version=? WHERE id=?",
+            params![issue_version, issue],
+        )?;
+        event(&tx, "comment_added", "user", &issue, None)?;
+        let sequence = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
+             VALUES(?,?,?,?,?,?)",
+            params![issue,issue_version,sequence,request_id,request.base_version,request.body],
+        )?;
+        tx.commit()?;
+        Ok(CommentReceipt {
+            issue_version,
+            sequence,
+        })
+    }
+
+    pub(crate) fn list_comments(
+        &self,
+        key: &str,
+        id: Uuid,
+        query: Result<ListComments>,
+    ) -> Result<CommentPage> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let after = query?.after.unwrap_or(0);
+        if after < 0 {
+            return Err(Error::Invalid(
+                "comment cursor must be a nonnegative issue version",
+            ));
+        }
+        let issue = id.to_string();
+        issue_version(&self.db, &issue)?;
+        let mut stmt = self.db.prepare(
+            "SELECT c.issue_version,c.sequence,a.timestamp,c.body
+             FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
+             WHERE c.issue_id=? AND c.issue_version>? ORDER BY c.issue_version LIMIT ?",
+        )?;
+        let mut rows = stmt.query(params![issue, after, PAGE_ROWS + 1])?;
+        let mut items = Vec::with_capacity(PAGE_ROWS);
+        while items.len() < PAGE_ROWS {
+            let Some(row) = rows.next()? else { break };
+            items.push(Comment {
+                receipt: CommentReceipt {
+                    issue_version: row.get(0)?,
+                    sequence: row.get(1)?,
+                },
+                timestamp: row.get(2)?,
+                body: row.get(3)?,
+            });
+        }
+        let next_after = if rows.next()?.is_some() {
+            items.last().map(|comment| comment.receipt.issue_version)
+        } else {
+            None
+        };
+        Ok(CommentPage { items, next_after })
+    }
+}
+
+fn issue_version(db: &Connection, issue: &str) -> Result<i64> {
+    db.query_row("SELECT version FROM issues WHERE id=?", [issue], |row| {
+        row.get(0)
+    })
+    .optional()?
+    .ok_or(Error::Missing)
+}

@@ -1,5 +1,6 @@
 mod activity;
 mod artifacts;
+mod comments;
 mod folders;
 mod guidance;
 mod health;
@@ -151,6 +152,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
         .route(crate::usage_export::PATH, get(usage_export::page))
+        .route(
+            "/v1/issues/{id}/comments",
+            get(comments::list)
+                .post(comments::append)
+                .layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(
             "/v1/issues/{id}/artifacts",

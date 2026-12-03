@@ -3,6 +3,7 @@ mod auth;
 mod backup;
 mod client;
 mod executor;
+mod issue_comments;
 mod issue_edit;
 mod issue_list;
 mod recovery;
@@ -147,6 +148,18 @@ enum RunCommand {
 enum Issue {
     /// List or search issues as the direct owner.
     List(issue_list::IssueList),
+    /// Append a comment as the direct owner.
+    Comment {
+        id: Uuid,
+        #[command(flatten)]
+        comment: issue_comments::AppendComment,
+    },
+    /// Read one page of comments as the direct owner.
+    Comments {
+        id: Uuid,
+        #[command(flatten)]
+        page: issue_comments::ListComments,
+    },
     /// Replace the task at an observed version as the direct owner.
     Edit {
         id: Uuid,
@@ -364,6 +377,16 @@ fn main() -> Result<()> {
             })?;
             let bytes = match command {
                 Issue::List(query) => client::request(api.get("/v1/issues", &key).query(&query))?,
+                Issue::Comment { id, comment } => {
+                    client::request(api.post(&format!("/v1/issues/{id}/comments"), &key, &comment))
+                        .with_context(|| {
+                            format!("comment failed. Inspect with `shunt issue show {id}`")
+                        })?
+                }
+                Issue::Comments { id, page } => client::request(
+                    api.get(&format!("/v1/issues/{id}/comments"), &key)
+                        .query(&page),
+                )?,
                 Issue::Edit { id, edit } => {
                     client::request(
                         api.request(reqwest::Method::PATCH, &format!("/v1/issues/{id}"), &key)
