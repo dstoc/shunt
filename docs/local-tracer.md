@@ -334,17 +334,17 @@ An external actor can also observe workflow changes and resume from a saved acti
 
 ## Direct blockers
 
-Use the direct user key to create and edit blocking relations. In the existing shell, let `p` and `d` be issue IDs. The first argument to a blocker command is the dependent. The second is the prerequisite.
+Use the direct user key to create and edit blocking relations. Pass the blocker first and the blocked issue second. In the existing shell, set `p` to the prerequisite and `d` to the issue it blocks. Each can be a project-local issue number or a UUID.
 
 ```bash
-issue blocker add "$d" "$p"
+issue block "$p" "$d"
 issue show "$d"
-issue blocker remove "$d" "$p"
+issue unblock "$p" "$d"
 ```
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-An admitted execution can add or remove a relation if either declared endpoint is its assigned issue or an issue created by that exact run. Use `SHUNT_RUN_KEY` with `issue blocker add` or `issue blocker remove` and pass both `--run-id` and `--execution-id`. For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. Supply `run_id` and `execution_id` in the query and the run key in the authorization header. The server checks authority even for repeated additions or absent removals. The execution must still be in its assigned workflow entry, and the instance must be free of a restore hold.
+An admitted execution can add or remove a relation if either declared endpoint is its assigned issue or an issue created by that exact run. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and both `--run-id` and `--execution-id`. For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. Supply `run_id` and `execution_id` in the query and the run key in the authorization header. The server checks authority even for repeated additions or absent removals. The execution must still be in its assigned workflow entry, and the instance must be free of a restore hold.
 
 `issue show` lists each declared prerequisite, its current canonical issue and its effective completion in prerequisite-ID order. A prerequisite clears its hold when the canonical issue reaches its terminal state. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
 

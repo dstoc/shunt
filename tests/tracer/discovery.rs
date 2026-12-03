@@ -111,7 +111,14 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     );
     assert_eq!(cli(&url, &["show", "2"])["blockers"][0]["issue_id"], linked);
 
-    let removed = issue_command(&url, &["blocker", "remove", "3", "1"]);
+    for verb in ["block", "unblock"] {
+        let help = issue_command(&url, &[verb, "--help"]);
+        assert!(help.status.success());
+        let help = String::from_utf8_lossy(&help.stdout);
+        assert!(help.contains(&format!("shunt issue {verb} [OPTIONS] <BLOCKER> <BLOCKED>")));
+        assert!(help.contains("Prerequisite issue") && help.contains("Dependent issue"));
+    }
+    let removed = issue_command(&url, &["unblock", "1", "3"]);
     assert!(
         removed.status.success() && removed.stdout.is_empty(),
         "{:?}",
@@ -120,8 +127,30 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     assert_eq!(
         String::from_utf8_lossy(&removed.stderr),
         format!(
-            "Resolved dependent issue number 3 to {linked}\nResolved prerequisite issue number 1 to {prerequisite}\n"
+            "Resolved blocker issue number 1 to {prerequisite}\nResolved blocked issue number 3 to {linked}\n"
         )
+    );
+    assert_eq!(cli(&url, &["show", "3"])["blockers"], json!([]));
+
+    let added = issue_command(&url, &["block", "1", linked]);
+    assert!(
+        added.status.success() && added.stdout.is_empty(),
+        "{added:?}"
+    );
+    let blocked = cli(&url, &["show", "3"]);
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["blockers"][0]["issue_id"], prerequisite);
+    assert_eq!(cli(&url, &["show", "1"])["blockers"], json!([]));
+    let retried = issue_command(&url, &["block", &prerequisite, "3"]);
+    assert!(
+        retried.status.success() && retried.stdout.is_empty(),
+        "{retried:?}"
+    );
+    assert_eq!(cli(&url, &["show", "3"]), blocked);
+    let removed = issue_command(&url, &["unblock", &prerequisite, linked]);
+    assert!(
+        removed.status.success() && removed.stdout.is_empty(),
+        "{removed:?}"
     );
     assert_eq!(cli(&url, &["show", "3"])["blockers"], json!([]));
 
@@ -145,10 +174,9 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
             "--server",
             &url,
             "issue",
-            "blocker",
-            "add",
-            "3",
+            "block",
             &prerequisite,
+            "3",
             "--run-id",
             &Uuid::new_v4().to_string(),
             "--execution-id",

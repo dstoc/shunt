@@ -179,7 +179,19 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     wait_until(|| started.exists());
     let prerequisite = new_issue(&url, "prerequisite");
     let queued = new_issue(&url, "eligible after stop");
-    assert_eq!(set(&url, Method::PUT, &dependent, &prerequisite, USER), 204);
+    let output = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server",
+            &url,
+            "issue",
+            "block",
+            &prerequisite,
+            &dependent,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
     assert_eq!(
         set(
             &url,
@@ -359,10 +371,10 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert!(issue_activity(&url, &d, cursor).is_empty());
     assert_eq!(cli(&url, &["show", &upper])["version"], 1);
     assert_eq!(cli(&url, &["show", &untouched])["version"], 1);
-    for op in ["remove", "add", "remove"] {
+    for op in ["unblock", "block", "unblock"] {
         let out = command()
             .env("SHUNT_USER_KEY", USER)
-            .args(["--server", &url, "issue", "blocker", op, &d, &q])
+            .args(["--server", &url, "issue", op, &q, &d])
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -622,24 +634,29 @@ fn admitted_run_edits_declared_endpoints_and_keeps_activity_scoped() {
             );
         }
     };
-    let requested = command()
-        .env("SHUNT_RUN_KEY", key)
-        .args([
-            "--server",
-            &url,
-            "issue",
-            "blocker",
-            "add",
-            &source,
-            &peer,
-            "--run-id",
-            run,
-            "--execution-id",
-            &owner,
-        ])
-        .output()
-        .unwrap();
-    assert!(requested.status.success(), "{:?}", requested.stderr);
+    let run_command = |verb: &str| {
+        let requested = command()
+            .env("SHUNT_RUN_KEY", key)
+            .args([
+                "--server",
+                &url,
+                "issue",
+                verb,
+                &peer,
+                &source,
+                "--run-id",
+                run,
+                "--execution-id",
+                &owner,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            requested.status.success() && requested.stdout.is_empty(),
+            "{requested:?}"
+        );
+    };
+    run_command("block");
     assert_pair(&source, &peer, run, "run");
     let blocked = cli(&url, &["show", &source]);
     let before_events = issue_activity(&url, &source, 0);
@@ -649,7 +666,8 @@ fn admitted_run_edits_declared_endpoints_and_keeps_activity_scoped() {
     assert_eq!(edit(Method::PUT, &peer, &source), 422);
     assert_eq!(cli(&url, &["show", &source]), blocked);
     assert_eq!(issue_activity(&url, &source, 0), before_events);
-    assert_eq!(edit(Method::DELETE, &source, &peer), 204);
+    run_command("unblock");
+    assert_eq!(cli(&url, &["show", &source])["blockers"], json!([]));
     let after_removal = issue_activity(&url, &source, 0);
     assert_eq!(edit(Method::DELETE, &source, &peer), 204);
     assert_eq!(issue_activity(&url, &source, 0), after_removal);
