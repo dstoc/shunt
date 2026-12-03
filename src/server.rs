@@ -179,6 +179,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}/review", post(review_proposal))
         .route("/v1/runs/{id}/proposals", post(propose_child))
         .route("/v1/runs/{id}/handoff", post(confirm_handoff))
+        .route("/v1/activity", get(activity::subscribe_actor))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/{action}", post(external_action))

@@ -290,7 +290,7 @@ fn previous_snapshot_upgrades_only_the_staged_copy_and_each_restore_gets_a_new_i
     let image = fs::read(f.bundle.join(DATABASE))?;
     assert_eq!(verify(&f.bundle, &f.reference)?.schema, 11);
     let first = f.restore()?;
-    assert_eq!(first.schema, 15);
+    assert_eq!(first.schema, 16);
     let second = restore(&f.bundle, &f.root.path().join("another"), &f.reference)?;
     assert_ne!(
         first.restore.unwrap().restore_id,

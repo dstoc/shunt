@@ -45,25 +45,32 @@ impl IssueQuery {
             return Ok(None);
         }
         let is_member = self.matches_state(state);
-        let was_member = match kind {
-            "issue_created" | "issue_proposed" => false,
-            "proposal_approved" => self.matches_state(None),
-            "issue_transitioned" => {
-                self.matches_state(Some(from_state.ok_or(MissingTransitionSource)?))
-            }
-            _ => is_member,
+        let was_member = if kind == "issue_transitioned" {
+            self.matches_state(Some(from_state.ok_or(MissingTransitionSource)?))
+        } else if kind == "proposal_approved" {
+            self.matches_state(None)
+        } else {
+            is_member
         };
-        let membership = match (was_member, is_member) {
-            (false, true) => Membership::Entered,
-            (true, true) => Membership::Updated,
-            (true, false) => Membership::Exited,
-            (false, false) => return Ok(None),
+        let Some(membership) = project_membership(kind, was_member, is_member) else {
+            return Ok(None);
         };
         // A state subscriber needs its membership edges even when it selects
         // only certain updates. A kind-only subscriber requests exact kinds.
         let state_edge = self.state.is_some() && membership != Membership::Updated;
         let kind_matches = self.kind.as_deref().is_none_or(|wanted| wanted == kind);
         Ok((state_edge || kind_matches).then_some(membership))
+    }
+}
+
+/// Project a mutation after evaluating the query against its before and after states.
+pub fn project_membership(kind: &str, before: bool, after: bool) -> Option<Membership> {
+    let before = before && !matches!(kind, "issue_created" | "issue_proposed");
+    match (before, after) {
+        (false, true) => Some(Membership::Entered),
+        (true, true) => Some(Membership::Updated),
+        (true, false) => Some(Membership::Exited),
+        (false, false) => None,
     }
 }
 

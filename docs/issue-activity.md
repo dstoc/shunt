@@ -49,3 +49,11 @@ For a direct blocker edit, both endpoint streams report `blocking_relations_adde
 A related projection omits the other issue’s transition details and run ID. If a run completed the prerequisite, the dependent receives the actor label `run`. For a run-authored blocker edit, each endpoint outside the assigned issue receives the actor label `run` and a null run ID. Use the direct user's `issue show` to inspect its current blocker list.
 
 A proposed child has no workflow state until approval. Its stream records `issue_proposed` with actor `run` and omits the parent run ID. If the child blocks its parent, the parent stream records the new link at the same sequence and attributes it to the parent run. Approval emits `proposal_approved` and enters the requested state. Rejection emits `proposal_rejected` and leaves the child outside the workflow. A dependent whose blocker projection changes receives `blocker_resolution_changed` at the review sequence.
+
+## Follow the external actor's queue
+
+Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. Queue membership depends on each issue's pinned workflow. A state belongs to the queue when an outgoing action names `external:tracer`. An evidence requirement still applies when the actor takes that action.
+
+The snapshot contains an `issues` array and the opening `high_water`. It holds at most 128 issues. If it exceeds that limit, Shunt returns HTTP 409. Use `--state` to narrow the snapshot or follow events alone. The same state name can belong to different actors in different workflow revisions.
+
+An exit carries only the issue UUID, sequence and membership. Later changes appear when the issue returns to an eligible state. A blocker change can produce several issue projections at one sequence. Save the checkpoint only after processing those frames, and deduplicate replays by sequence and issue UUID within the instance. The queue follows the same historical bounds and resume rules as the exact-issue stream.
