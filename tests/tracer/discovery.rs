@@ -94,6 +94,16 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     assert_eq!(tail["items"][0]["workflow_state"], "build");
     assert_eq!(tail["items"][0]["version"], 2);
     assert!(tail["next_cursor"].is_null());
+    assert_eq!(
+        cli(&url, &["list", "--number", "3", "--cursor", cursor]),
+        tail
+    );
+    for number in ["1", "2", "4"] {
+        assert_eq!(
+            cli(&url, &["list", "--number", number, "--cursor", cursor]),
+            empty
+        );
+    }
     assert_eq!(cli(&url, &["list"])["items"][3]["issue_id"], later);
     assert_eq!(cli(&url, &["show", &second]), detail);
 }

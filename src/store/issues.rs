@@ -4,6 +4,13 @@ use crate::issue_list::{IssueList, IssuePage, IssueSummary};
 const PAGE_LIMIT: usize = 32;
 const SCAN_LIMIT: usize = 128;
 
+const ISSUE_LIST_SQL: &str = "SELECT number,id,task,version,workflow_revision,workflow_state,
+            (?3 IS NULL OR instr(lower(task),lower(?3))>0)
+            AND (?4 IS NULL OR workflow_state IS ?4)
+            AND (?5 IS NULL OR workflow_revision=?5)
+     FROM issues WHERE number BETWEEN ?1 AND ?2
+     ORDER BY number LIMIT ?6";
+
 impl Store {
     pub(crate) fn list_issues(&self, key: &str, query: Result<IssueList>) -> Result<IssuePage> {
         if !self.keys.user(key) {
@@ -39,21 +46,16 @@ impl Store {
         }
 
         let (after, through) = self.issue_list_window(query.cursor.as_deref())?;
-        let mut statement = self.db.prepare(
-            "SELECT number,id,task,version,workflow_revision,workflow_state,
-                    (?5 IS NULL OR instr(lower(task),lower(?5))>0)
-                    AND (?6 IS NULL OR workflow_state IS ?6)
-                    AND (?7 IS NULL OR workflow_revision=?7)
-             FROM issues WHERE number>?1 AND number<=?2 AND number BETWEEN ?3 AND ?4
-             ORDER BY number LIMIT ?8",
-        )?;
+        // Intersect the cursor and number filter before SQLite chooses its seek bounds.
+        let start = after + 1;
+        let lower = query.number.unwrap_or(start).max(start);
+        let upper = query.number.unwrap_or(through).min(through);
+        let mut statement = self.db.prepare(ISSUE_LIST_SQL)?;
         // Apply matches inside the bounded number window. A page that scans the
         // entire window may need to return a cursor even if nothing matched.
         let mut rows = statement.query(params![
-            after,
-            through,
-            query.number.unwrap_or(1),
-            query.number.unwrap_or(through),
+            lower,
+            upper,
             query.search,
             query.state,
             query.workflow_revision,
@@ -118,5 +120,56 @@ impl Store {
             return Err(Error::Invalid("issue list cursor outside this project"));
         }
         Ok((after, through))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus;
+
+    #[test]
+    fn sparse_page_vm_work_stays_bounded_at_distant_cursors() {
+        let db = schema_reference().unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE numbers(n) AS (
+                 SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100000
+             )
+             INSERT INTO issues(number,id,task)
+             SELECT n,printf('fixture-%d',n),'routine task' FROM numbers",
+        )
+        .unwrap();
+
+        let mut steps = Vec::new();
+        for after in [0, 49_000, 98_000] {
+            let mut statement = db.prepare(ISSUE_LIST_SQL).unwrap();
+            let mut rows = statement
+                .query(params![
+                    after + 1,
+                    100_000,
+                    "rare",
+                    "implement",
+                    2,
+                    SCAN_LIMIT + 1
+                ])
+                .unwrap();
+            for number in (after + 1)..=(after + SCAN_LIMIT as i64 + 1) {
+                let row = rows.next().unwrap().unwrap();
+                assert_eq!(row.get::<_, i64>(0).unwrap(), number);
+                assert!(!row.get::<_, bool>(6).unwrap());
+            }
+            assert!(rows.next().unwrap().is_none());
+            drop(rows);
+            steps.push(statement.get_status(StatementStatus::VmStep));
+        }
+        eprintln!(
+            "SQLite {} VM steps for cursors 0, 49000, 98000: {steps:?}",
+            rusqlite::version()
+        );
+        assert!(steps.iter().all(|&steps| steps < 8_192), "{steps:?}");
+        assert!(
+            steps.iter().max().unwrap() - steps.iter().min().unwrap() <= 32,
+            "{steps:?}"
+        );
     }
 }
