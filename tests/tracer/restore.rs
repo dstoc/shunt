@@ -1,11 +1,9 @@
+use super::blockers::{issue_activity, new_issue};
+use super::quarantine::{post, stop};
 use super::*;
 use std::io::Read;
 
-#[test]
-fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activation() {
-    let mut f = Fixture::new();
-    let (mut server, url) = f.server("");
-    let issue = blockers::new_issue(&url, "record one fixture invocation");
+fn restore_copy(f: &Fixture, mut server: Process) -> PathBuf {
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&server.0),
         rustix::process::Signal::TERM,
@@ -27,6 +25,15 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
                 .success()
         );
     }
+    restored
+}
+
+#[test]
+fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activation() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let issue = new_issue(&url, "record one fixture invocation");
+    let restored = restore_copy(&f, server);
     let receipt: Value =
         serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
     let id = receipt["restore"]["restore_id"].as_str().unwrap();
@@ -80,4 +87,110 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
             assert_eq!(fs::read_to_string(&calls).unwrap(), "invoked\n");
         }
     }
+}
+
+#[test]
+fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let issue = new_issue(&url, "prerequisite");
+    let dependent = cli(
+        &url,
+        &["create", "--task", "dependent", "--blocked-by", &issue],
+    );
+    let dependent = dependent["issue_id"].as_str().unwrap();
+    let (stream, assignment) = assignment(&url);
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    let owner = Uuid::new_v4().to_string();
+    let other = Uuid::new_v4().to_string();
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":owner}),
+    )
+    .error_for_status()
+    .unwrap();
+    drop(stream);
+
+    f.db = restore_copy(&f, server).join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    let route = format!("{url}/v1/runs/{run}");
+    let restore = format!("{url}/v1/restore");
+    let hold: Value = http()
+        .get(&restore)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(hold["restore_id"].is_string());
+    let workflow: Value = http()
+        .get(format!("{route}/workflow"))
+        .bearer_auth(key)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(workflow["available_actions"], json!(["complete"]));
+    let prerequisite_before = cli(&url, &["show", &issue]);
+    let dependent_before = cli(&url, &["show", dependent]);
+    assert_eq!(prerequisite_before["run"]["phase"], "running");
+    assert_eq!(dependent_before["status"], "blocked");
+    assert_eq!(dependent_before["blockers"][0]["complete"], false);
+    let issue_events = issue_activity(&url, &issue, 0);
+    let dependent_events = issue_activity(&url, dependent, 0);
+
+    let complete = |execution: &str| {
+        post(
+            &format!("{route}/workflow/complete"),
+            key,
+            json!({"execution_id":execution,"report":{"base_version":workflow["version"]}}),
+        )
+    };
+    assert_eq!(complete(&other).status(), 403);
+    let denied = complete(&owner);
+    assert_eq!(denied.status(), 409);
+    assert_eq!(denied.text().unwrap(), "dispatch held after restore");
+    assert_eq!(cli(&url, &["show", &issue]), prerequisite_before);
+    assert_eq!(cli(&url, &["show", dependent]), dependent_before);
+    assert_eq!(issue_activity(&url, &issue, 0), issue_events);
+    assert_eq!(issue_activity(&url, dependent, 0), dependent_events);
+
+    let finish = |execution: &str| {
+        post(
+            &format!("{route}/finish"),
+            key,
+            json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":f.revision}}}),
+        )
+    };
+    assert_eq!(finish(&other).status(), 403);
+    let first: Value = finish(&owner).error_for_status().unwrap().json().unwrap();
+    assert_eq!(first["outcome"], "stalled");
+    assert_eq!(
+        finish(&owner)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        first
+    );
+    let activate = || {
+        post(
+            &restore,
+            USER,
+            json!({"restore_id":hold["restore_id"],"original_fenced":true}),
+        )
+        .status()
+    };
+    stop(&url, run, &other);
+    assert_eq!(cli(&url, &["show", &issue])["run"]["stop_pending"], true);
+    assert_eq!(activate(), 409);
+    stop(&url, run, &owner);
+    assert_eq!(cli(&url, &["show", &issue])["run"]["stop_pending"], false);
+    assert_eq!(activate(), 200);
 }

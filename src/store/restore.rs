@@ -8,7 +8,7 @@ pub(crate) fn identity(db: &Connection) -> rusqlite::Result<Option<String>> {
     )
 }
 
-// Admission and launch both check the persisted hold before authorizing execution.
+// Check the persisted hold before admitting, launching, or completing work.
 pub(crate) fn allow_work(db: &Connection) -> Result<()> {
     if identity(db)?.is_some() {
         return Err(Error::Conflict("dispatch held after restore"));
