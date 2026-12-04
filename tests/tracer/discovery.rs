@@ -195,6 +195,8 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
             &Uuid::new_v4().to_string(),
             "--execution-id",
             &Uuid::new_v4().to_string(),
+            "--claim-id",
+            &Uuid::new_v4().to_string(),
         ])
         .output()
         .unwrap();
