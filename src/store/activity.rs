@@ -15,7 +15,7 @@ pub struct Page {
     pub events: Vec<IssueActivity>,
 }
 
-pub(super) fn high_water(db: &Connection) -> Result<i64> {
+pub(crate) fn high_water(db: &Connection) -> Result<i64> {
     Ok(
         db.query_row("SELECT coalesce(max(sequence),0) FROM activity", [], |r| {
             r.get(0)
@@ -23,7 +23,6 @@ pub(super) fn high_water(db: &Connection) -> Result<i64> {
     )
 }
 
-#[allow(dead_code)]
 pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &str) -> Result<i64> {
     tx.execute(
         "INSERT INTO activity(kind, actor) VALUES(?1, ?2)",
@@ -92,16 +91,19 @@ impl Store {
             "SELECT a.sequence,a.timestamp,a.kind,a.issue_id,
                     CASE WHEN a.kind='issue_proposed' OR peer_run.id IS NOT NULL THEN 'run' ELSE a.actor END,
                     CASE WHEN a.kind='issue_proposed' OR peer_run.id IS NOT NULL THEN NULL ELSE a.run_id END,
-                    a.workflow_state,a.issue_version,a.action,a.from_state,a.from_entry_version,a.workflow_revision
-             FROM activity a LEFT JOIN runs peer_run
+                    a.workflow_state,a.issue_version,a.action,a.from_state,a.from_entry_version,a.workflow_revision,
+                    CASE WHEN a.kind<>'issue_proposed' AND peer_run.id IS NULL
+                              AND claimed.issue_id=a.issue_id AND claimed.run_id=a.run_id THEN a.claim_id END
+             FROM activity a LEFT JOIN claims claimed ON claimed.id=a.claim_id
+             LEFT JOIN runs peer_run
              ON a.kind IN ('blocking_relations_added','blocking_relations_removed')
-                AND a.actor=a.run_id AND peer_run.id=a.run_id AND peer_run.issue_id<>a.issue_id
+                AND a.actor=a.run_id AND peer_run.id=a.run_id AND coalesce(peer_run.issue_id,claimed.issue_id)<>a.issue_id
              WHERE a.sequence>?1 AND a.sequence<=?2 AND a.issue_id=?3
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              UNION ALL
              SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
                     CASE WHEN a.run_id=a.actor AND r.run_id IS NOT a.run_id THEN 'run' ELSE a.actor END,
-                    r.run_id,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL
+                    r.run_id,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL,NULL
              FROM activity_related r JOIN activity a ON a.sequence=r.sequence AND a.issue_id IS NOT NULL
              WHERE r.sequence>?1 AND r.sequence<=?2 AND r.issue_id=?3
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
@@ -133,6 +135,11 @@ impl Store {
                     actor: row.get(4)?,
                     run_id: row
                         .get::<_, Option<String>>(5)?
+                        .as_deref()
+                        .map(parse_id)
+                        .transpose()?,
+                    claim_id: row
+                        .get::<_, Option<String>>(12)?
                         .as_deref()
                         .map(parse_id)
                         .transpose()?,

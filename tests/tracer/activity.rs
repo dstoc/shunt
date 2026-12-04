@@ -1,5 +1,6 @@
 use super::*;
 use reqwest::blocking::Response;
+use shunt::workflow::WorkflowStateId;
 
 fn read(url: &str, key: &str) -> Response {
     http().get(url).bearer_auth(key).send().unwrap()
@@ -45,143 +46,146 @@ fn event(
     data.clone()
 }
 
-#[test]
-fn scoped_subscriber_resumes_after_restart_and_completes_the_version_it_inspects() {
-    let f = Fixture::new();
-    let (server, url) = f.server("private launch guidance");
-    let a = create(&url, "private task A");
-    let route = format!("{url}/v1/issues/{a}/activity");
-    let mut sub = stream(&format!("{route}?state=implement&snapshot=true"));
-    let snapshot = frame(&mut sub);
-    assert_eq!(snapshot["type"], "snapshot");
-    assert_eq!(snapshot["issue"]["version"], 1);
-    assert_eq!(snapshot["high_water"], 1);
-    let (_stream, assignment) = assignment(&url);
-    let assigned = event(&mut sub, "tail", 2, "run_assigned", "updated");
-    assert_eq!(assigned["issue_version"], 2);
-    assert_eq!(frame(&mut sub), checkpoint("tail", 2));
-    drop(sub);
-    let b = create(&url, "private unrelated task B");
-    let run = assignment["run_id"].as_str().unwrap();
-    let key = assignment["run_key"].as_str().unwrap();
-    let execution = Uuid::new_v4();
-    let run_url = format!("{url}/v1/runs/{run}");
-    write(
-        &format!("{run_url}/start"),
-        key,
-        json!({"execution_id":execution}),
-    )
-    .error_for_status()
-    .unwrap();
-    write(
-        &format!("{run_url}/logs"),
-        key,
-        json!({"execution_id":execution,"report":{"sequence":1,"stream":"stdout","text":"private log text","truncated":false}}),
-    )
-    .error_for_status()
-    .unwrap();
-    write(
-        &format!("{url}/v1/issues/{b}/workflow/complete"),
-        EXTERNAL,
-        json!({"base_version":1}),
-    )
-    .error_for_status()
-    .unwrap();
-    for rejected in [USER, RUNNER, key] {
-        assert_eq!(read(&route, rejected).status(), 403);
-    }
-    let stale = write(
-        &format!("{url}/v1/issues/{a}/workflow/complete"),
-        EXTERNAL,
-        json!({"base_version":assigned["issue_version"]}),
+const ALL_ACTOR: &str = r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#;
+
+pub(super) fn install_policy(url: &str, source: &str) {
+    let path = format!("{url}/v1/policy");
+    let current: Value = read(&path, USER)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    http()
+        .put(path)
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":current["revision"],"source":source}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+fn action_body(view: &Value) -> Value {
+    json!({"base_version":view["version"],"workflow_revision":view["workflow_revision"],
+        "route_decision":view["route_decision"]})
+}
+
+fn workflow_view(url: &str, issue: &str) -> Value {
+    read(&format!("{url}/v1/issues/{issue}/workflow"), EXTERNAL)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
+pub(super) fn take(url: &str, issue: &str, action: &str) {
+    wait_until(|| workflow_view(url, issue)["route_decision"].is_string());
+    let view = workflow_view(url, issue);
+    let result = command()
+        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+        .args([
+            "--server",
+            url,
+            "workflow",
+            "take",
+            issue,
+            action,
+            "--base-version",
+            &view["version"].to_string(),
+            "--workflow-revision",
+            &view["workflow_revision"].to_string(),
+            "--route-decision",
+            view["route_decision"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(stale.status(), 409);
-    drop(server);
+}
+
+#[test]
+fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    install_policy(&url, ALL_ACTOR);
+    let blocker = create(&url, "private prerequisite");
+    let dependent = cli(
+        &url,
+        &["create", "--task", "dependent", "--blocked-by", &blocker],
+    )["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let route = format!("{url}/v1/issues/{dependent}/activity");
+    let mut follower = stream(&format!("{route}?snapshot=true"));
+    let snapshot = frame(&mut follower);
+    assert_eq!(snapshot["issue"]["version"], 1);
+    let high_water = snapshot["high_water"].as_i64().unwrap();
+    assert_eq!(read(&route, USER).status(), 403);
+    assert_eq!(read(&route, RUNNER).status(), 403);
+    take(&url, &blocker, "complete");
+    wait_until(|| workflow_view(&url, &dependent)["route_decision"].is_string());
+    let related = loop {
+        let packet = frame(&mut follower);
+        if packet["event"]["kind"] == "blocker_completed" {
+            break packet["event"].clone();
+        }
+    };
+    assert_eq!(related["issue_id"], dependent);
+    assert_eq!(related["actor"], "external:tracer");
+    assert_eq!(related["issue_version"], 2);
+    assert!(!related.to_string().contains(&blocker));
+    drop(follower);
+    stop_activity_server(server);
 
     let (_server, url) = f.server("");
-    let workflow = format!("{url}/v1/issues/{a}/workflow");
-    let route = format!("{url}/v1/issues/{a}/activity");
-    let resume = format!("{route}?snapshot=true&state=implement&after=2");
-    let mut sub = stream(&resume);
-    let snapshot = frame(&mut sub);
-    assert_eq!(snapshot["high_water"], 6);
-    assert_eq!(snapshot["issue"]["version"], 3);
-    let first = event(&mut sub, "replay", 4, "run_started", "updated");
-    drop(sub); // loss before acknowledging a page may redeliver the first event
-    let mut sub = stream(&resume);
-    assert_eq!(frame(&mut sub), snapshot);
-    assert_eq!(
-        event(&mut sub, "replay", 4, "run_started", "updated"),
-        first
-    );
-    let logged = event(&mut sub, "replay", 5, "log_appended", "updated");
-    assert_eq!(first["issue_version"], logged["issue_version"]);
-    assert_eq!(frame(&mut sub), checkpoint("replay", 6));
-    let view: Value = read(&workflow, EXTERNAL).json().unwrap();
-    let result: Value = write(
-        &format!("{workflow}/complete"),
-        EXTERNAL,
-        json!({"base_version":view["version"]}),
-    )
-    .error_for_status()
-    .unwrap()
-    .json()
-    .unwrap();
-    let exit = event(&mut sub, "tail", 7, "issue_transitioned", "exited");
-    assert_eq!(exit["actor"], "external:tracer");
-    assert!(exit["run_id"].is_null());
-    assert_eq!(exit["action"], "complete");
-    assert_eq!(exit["from_state"], "implement");
-    assert_eq!(exit["workflow_state"], "done");
-    assert_eq!(exit["issue_version"], result["version"]);
-    assert_eq!(frame(&mut sub), checkpoint("tail", 7));
-    for packet in [&snapshot, &assigned, &first, &logged, &exit] {
-        let text = packet.to_string();
-        for private in [
-            b.as_str(),
-            key,
-            USER,
-            RUNNER,
-            EXTERNAL,
-            SEED,
-            "private task",
-            "private launch",
-            "private log",
-        ] {
-            assert!(!text.contains(private), "out-of-scope value in activity");
-        }
-    }
-    let mut filtered = stream(&format!(
-        "{route}?snapshot=true&after=0&state=implement&kind=run_assigned"
+    let mut history = stream(&format!(
+        "{url}/v1/issues/{dependent}/activity?after={high_water}"
     ));
-    assert_eq!(
-        frame(&mut filtered),
-        json!({"type":"snapshot","high_water":7,"issue":null})
-    );
-    event(&mut filtered, "replay", 1, "issue_created", "entered");
-    event(&mut filtered, "replay", 2, "run_assigned", "updated");
-    event(&mut filtered, "replay", 7, "issue_transitioned", "exited");
-    assert_eq!(frame(&mut filtered), checkpoint("replay", 7));
-
-    assert_eq!(read(&format!("{route}?after=8"), EXTERNAL).status(), 409);
-    assert_eq!(read(&format!("{route}?after=-1"), EXTERNAL).status(), 422);
-    assert_eq!(
-        read(&format!("{route}?history_through=8"), EXTERNAL).status(),
-        409
-    );
-    assert_eq!(read(&format!("{route}?scope=all"), EXTERNAL).status(), 400);
-    assert_eq!(
-        read(&format!("{route}?since=20&until=20"), EXTERNAL).status(),
-        422
-    );
+    assert_eq!(frame(&mut history)["type"], "opened");
+    let replay = frame(&mut history);
+    assert_eq!(replay["type"], "replay");
+    assert_eq!(replay["event"], related);
+    let high_water = queue_high_water(&url);
     assert_eq!(
         read(
-            &format!("{url}/v1/issues/{}/activity", Uuid::new_v4()),
+            &format!(
+                "{url}/v1/issues/{dependent}/activity?after={}",
+                high_water + 1
+            ),
             EXTERNAL
         )
         .status(),
-        404
+        409
     );
+    for (query, status) in [
+        ("after=-1", 422),
+        ("scope=all", 400),
+        ("since=20&until=20", 422),
+    ] {
+        assert_eq!(
+            read(
+                &format!("{url}/v1/issues/{dependent}/activity?{query}"),
+                EXTERNAL
+            )
+            .status(),
+            status
+        );
+    }
+    let seq = related["sequence"].as_i64().unwrap();
+    let mut parent = stream(&format!(
+        "{url}/v1/issues/{blocker}/activity?after={}",
+        seq - 1
+    ));
+    assert_eq!(frame(&mut parent)["type"], "opened");
+    let causal = frame(&mut parent);
+    assert_eq!(causal["event"]["sequence"], seq);
+    assert_eq!(causal["event"]["kind"], "issue_transitioned");
 }
 
 #[test]
@@ -198,8 +202,8 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     for id in std::iter::repeat_n(&b, 64).chain([&a, &a]) {
         db.execute(
             "INSERT INTO activity(timestamp,kind,actor,issue_id,workflow_state)
-            VALUES(20,'log_appended','fixture',?,'implement')",
-            [id],
+            VALUES(20,'log_appended','fixture',?,?)",
+            rusqlite::params![id, WorkflowStateId::IMPLEMENT.as_str()],
         )
         .unwrap();
     }
@@ -228,14 +232,25 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
         historical
     );
     assert_eq!(frame(&mut sub), checkpoint("replay", 68));
-    write(
-        &format!("{url}/v1/issues/{a}/workflow/complete"),
-        EXTERNAL,
-        json!({"base_version":1}),
-    )
-    .error_for_status()
-    .unwrap();
-    event(&mut sub, "tail", 69, "issue_transitioned", "updated");
+    assert!(
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server",
+                &url,
+                "issue",
+                "edit",
+                &a,
+                "--task",
+                "edited activity fixture",
+                "--base-version",
+                "1"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    event(&mut sub, "tail", 69, "issue_edited", "updated");
     assert_eq!(frame(&mut sub), checkpoint("tail", 69));
     drop(sub);
     let mut resume = stream(&format!(
@@ -244,7 +259,7 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     assert_eq!(frame(&mut resume)["high_water"], 69);
     event(&mut resume, "replay", 68, "log_appended", "updated");
     assert_eq!(frame(&mut resume), checkpoint("replay", 68));
-    event(&mut resume, "replay", 69, "issue_transitioned", "updated");
+    event(&mut resume, "replay", 69, "issue_edited", "updated");
     assert_eq!(frame(&mut resume), checkpoint("replay", 69));
 }
 
@@ -285,6 +300,12 @@ fn watch(url: &str, id: &str, options: &[&str]) -> (Process, mpsc::Receiver<Valu
 fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
     let f = Fixture::new();
     let (mut server, url) = f.server("");
+    install_policy(
+        &url,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task != "after resuming"
+"#,
+    );
     let issue = create(&url, "watch fixture");
     let other = create(&url, "unrelated fixture");
     let next = |frames: &mpsc::Receiver<Value>| {
@@ -317,33 +338,22 @@ fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
         assert!(!stderr.contains(wrong));
     }
 
-    let (mut follower, frames) = watch(&url, &issue, &["--snapshot", "--state", "implement"]);
+    wait_until(|| {
+        workflow_view(&url, &issue)["route_decision"].is_string()
+            && workflow_view(&url, &other)["route_decision"].is_string()
+    });
+    let (mut follower, frames) = watch(
+        &url,
+        &issue,
+        &["--snapshot", "--state", WorkflowStateId::IMPLEMENT.as_str()],
+    );
     let first = next(&frames);
     assert_eq!(first["type"], "snapshot");
     assert_eq!(first["issue"]["issue_id"], issue);
-    assert_eq!(first["high_water"], 2);
-
-    let complete = |url: &str, issue: &str| {
-        let mut cli = command();
-        let result = cli
-            .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-            .args([
-                "--server",
-                url,
-                "workflow",
-                "take",
-                issue,
-                "complete",
-                "--base-version",
-                "1",
-            ])
-            .output()
-            .unwrap();
-        assert!(result.status.success());
-    };
-    complete(&url, &other);
+    let starting = first["high_water"].as_i64().unwrap();
+    take(&url, &other, "complete");
     let before_restart = next(&frames);
-    assert_eq!(before_restart, checkpoint("tail", 3));
+    assert_eq!(before_restart, checkpoint("tail", starting + 2));
 
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&server.0),
@@ -354,7 +364,8 @@ fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
     assert!(follower.wait_for_exit().success());
 
     let (_server, url) = f.server("");
-    complete(&url, &issue);
+    take(&url, &issue, "complete");
+    let exit_sequence = starting + 4;
     let resume = before_restart["through"].as_i64().unwrap().to_string();
     let (_client, frames) = watch(
         &url,
@@ -362,7 +373,7 @@ fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
         &[
             "--snapshot",
             "--state",
-            "implement",
+            WorkflowStateId::IMPLEMENT.as_str(),
             "--kind",
             "run_assigned",
             "--after",
@@ -377,34 +388,37 @@ fn workflow_watch_streams_cli_frames_and_resumes_after_server_restart() {
     );
     assert_eq!(
         next(&frames),
-        json!({"type":"snapshot","high_water":4,"issue":null})
+        json!({"type":"snapshot","high_water":exit_sequence,"issue":null})
     );
     let replay = next(&frames);
     assert_eq!(replay["type"], "replay");
     assert_eq!(replay["event"]["membership"], "exited");
     assert_eq!(replay["event"]["issue_id"], issue);
-    assert_eq!(replay["event"]["sequence"], 4);
-    assert_eq!(next(&frames), checkpoint("replay", 4));
+    assert_eq!(replay["event"]["sequence"], exit_sequence);
+    assert_eq!(next(&frames), checkpoint("replay", exit_sequence));
     create(&url, "after resuming");
-    assert_eq!(next(&frames), checkpoint("tail", 5));
+    assert_eq!(next(&frames), checkpoint("tail", exit_sequence + 1));
 
     let (_client, frames) = watch(
         &url,
         &issue,
         &[
             "--after",
-            "3",
+            &resume,
             "--since",
             "-2",
             "--until",
             "0",
             "--history-through",
-            "4",
+            &exit_sequence.to_string(),
         ],
     );
-    assert_eq!(next(&frames), json!({"type":"opened","high_water":5}));
-    assert_eq!(next(&frames), checkpoint("replay", 4));
-    assert_eq!(next(&frames), checkpoint("replay", 5));
+    assert_eq!(
+        next(&frames),
+        json!({"type":"opened","high_water":exit_sequence + 1})
+    );
+    assert_eq!(next(&frames), checkpoint("replay", exit_sequence));
+    assert_eq!(next(&frames), checkpoint("replay", exit_sequence + 1));
 }
 
 pub(super) fn actor_queue(url: &str, options: &[&str]) -> (Process, mpsc::Receiver<Value>) {
@@ -424,339 +438,273 @@ pub(super) fn stop_activity_server(mut process: Process) {
     assert!(process.wait_for_exit().success());
 }
 
-#[test]
-fn actor_queue_replay_uses_the_definition_recorded_for_each_issue_event() {
-    let f = Fixture::new();
-    let definition = f.root.path().join("workflow.json");
-    let install = |revision, actions| {
-        fs::write(
-            &definition,
-            json!({
-                "revision":revision, "initial":"triage",
-                "states":{"triage":"external_wait","done":"terminal"},
-                "actions":actions
-            })
-            .to_string(),
-        )
-        .unwrap();
-        f.server_with_workflow("", "127.0.0.1:0", Some(&definition))
-    };
-    let (server, url) = install(
-        13,
-        json!([
-            {"id":"accept","from":"triage","to":"done","actors":["external:tracer"]}
-        ]),
-    );
-    let visible = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "original member",
-            "--workflow-revision",
-            "13",
-        ],
-    )["issue_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    stop_activity_server(server);
-    let (server, url) = install(14, json!([]));
-    let hidden = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "originally outside queue",
-            "--workflow-revision",
-            "14",
-            "--blocked-by",
-            &visible,
-        ],
-    )["issue_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    stop_activity_server(server);
-
-    // Advance the heads directly in the fixture. The historical targets differ
-    // from both current targets even though the issue identities never change.
-    Connection::open(&f.db).unwrap().execute_batch(
-        "BEGIN;
-         INSERT INTO workflow_states SELECT revision+2,id,kind FROM workflow_states WHERE revision IN(13,14);
-         INSERT INTO workflow_definitions VALUES(15,'triage','workflow-13'),(16,'triage','workflow-14');
-         INSERT INTO workflow_edges SELECT 16,source,action,destination,run,external,evidence_kind,evidence_name
-             FROM workflow_edges WHERE revision=13;
-         UPDATE workflow_heads SET revision=revision+2 WHERE revision IN(13,14);
-         COMMIT;",
-    )
-    .unwrap();
-    // Re-read the original file to check that startup import cannot reset a head.
-    let (server, url) = install(
-        13,
-        json!([{"id":"accept","from":"triage","to":"done","actors":["external:tracer"]}]),
-    );
-    let (client, frames) = actor_queue(&url, &["--snapshot", "--after", "0"]);
-    let snapshot = queue_frame(&frames);
-    assert_eq!(snapshot["issues"].as_array().unwrap().len(), 1);
-    assert_eq!(snapshot["issues"][0]["issue_id"], hidden);
-    assert_eq!(snapshot["issues"][0]["workflow_revision"], 16);
-    for (sequence, membership, kind) in [
-        (1, "entered", "issue_created"),
-        (2, "updated", "blocking_relations_added"),
-    ] {
-        let packet = queue_frame(&frames);
-        assert_eq!(packet["type"], "replay");
-        let event = &packet["event"];
-        assert_eq!(event["sequence"], sequence);
-        assert_eq!(event["membership"], membership);
-        assert_eq!(event["kind"], kind);
-        assert_eq!(event["issue_id"], visible);
-        assert_eq!(event["workflow_revision"], 13);
+fn read_queue_page(frames: &mpsc::Receiver<Value>, phase: &str, through: i64) -> Vec<Value> {
+    let mut events = Vec::new();
+    loop {
+        let packet = queue_frame(frames);
+        if packet["type"] == "checkpoint" {
+            assert_eq!(packet["phase"], phase);
+            if packet["through"].as_i64().unwrap() >= through {
+                return events;
+            }
+        } else {
+            assert_eq!(packet["type"], phase);
+            events.push(packet["event"].clone());
+        }
     }
-    assert_eq!(queue_frame(&frames), checkpoint("replay", 2));
-    write(
-        &format!("{url}/v1/issues/{hidden}/workflow/accept"),
-        EXTERNAL,
-        json!({"base_version":snapshot["issues"][0]["version"]}),
-    )
-    .error_for_status()
-    .unwrap();
-    let exit = queue_frame(&frames);
-    assert_eq!(exit["event"]["issue_id"], hidden);
-    assert_eq!(exit["event"]["membership"], "exited");
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 3));
-    drop(client);
-    stop_activity_server(server);
-    let output = command()
-        .args(["backup", "create"])
-        .arg(&f.db)
-        .arg(f.root.path().join("heads-backup"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+}
+
+fn queue_high_water(url: &str) -> i64 {
+    let mut input = stream(&format!("{url}/v1/activity"));
+    frame(&mut input)["high_water"].as_i64().unwrap()
 }
 
 #[test]
-fn actor_queue_projects_current_targets_and_resumes_without_exit_payloads() {
+fn comment_replays_at_its_causal_sequence_without_changing_queue_membership() {
     let f = Fixture::new();
-    let def = f.root.path().join("workflow.json");
-    let target = json!({"revision":13,"initial":"queue",
-        "states":{"queue":"external_wait","review":"external_wait","work":"work","done":"terminal"},
-        "actions":[{"id":"screen","from":"queue","to":"review","actors":["external:tracer"]},
-                   {"id":"approve","from":"review","to":"work","actors":["external:tracer"]},
-                   {"id":"complete","from":"work","to":"done","actors":["run"]}]});
-    fs::write(&def, target.to_string()).unwrap();
-    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&def));
-    let create_in = |url: &str, revision: &str| {
-        cli(
-            url,
-            &[
-                "create",
+    let (server, url) = f.server("");
+    install_policy(
+        &url,
+        r#"package shunt.routing
+
+destination := {"kind":"external_actor","actor":"tracer"} if {
+    input.issue.task == "commented queue issue"
+}
+
+destination := {"kind":"external_actor","actor":"other"} if {
+    input.issue.task != "commented queue issue"
+}
+"#,
+    );
+    let issue = create(&url, "commented queue issue");
+    wait_until(|| workflow_view(&url, &issue)["route_decision"].is_string());
+    let before = workflow_view(&url, &issue);
+    let (_client, frames) = actor_queue(&url, &["--snapshot"]);
+    let snapshot = queue_frame(&frames);
+    assert_eq!(snapshot["issues"][0]["issue_id"], issue);
+    let after = snapshot["high_water"].as_i64().unwrap();
+
+    let body = json!({"request_id":Uuid::new_v4(),"base_version":before["version"],
+                      "body":"comment body stays private"});
+    let append = |url: &str| -> Value {
+        write(
+            &format!("{url}/v1/issues/{issue}/comments"),
+            USER,
+            body.clone(),
+        )
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+    };
+    let receipt = append(&url);
+    assert_eq!(append(&url), receipt);
+    wait_until(|| workflow_view(&url, &issue)["route_decision"].is_string());
+    let through = queue_high_water(&url);
+    let events = read_queue_page(&frames, "tail", through);
+    assert_eq!(
+        events.len(),
+        1,
+        "expected only the comment, observed {events:?}"
+    );
+    let updated = &events[0];
+    assert_eq!(updated["sequence"], receipt["sequence"]);
+    assert_eq!(updated["issue_version"], receipt["issue_version"]);
+    assert_eq!(updated["issue_id"], issue);
+    assert_eq!(updated["kind"], "comment_added");
+    assert_eq!(updated["membership"], "updated");
+    assert!(!updated.to_string().contains("comment body stays private"));
+    let current = workflow_view(&url, &issue);
+    assert_eq!(current["route_decision"], before["route_decision"]);
+    assert_eq!(current["version"], receipt["issue_version"]);
+    assert_eq!(
+        write(
+            &format!("{url}/v1/issues/{issue}/workflow/complete"),
+            EXTERNAL,
+            action_body(&before)
+        )
+        .status(),
+        409
+    );
+    stop_activity_server(server);
+
+    let (_server, url) = f.server("");
+    let (_client, frames) = actor_queue(&url, &["--after", &after.to_string()]);
+    assert_eq!(queue_frame(&frames)["high_water"], through);
+    assert_eq!(read_queue_page(&frames, "replay", through), events);
+
+    // A task edit changes a Rego input and must still invalidate the route.
+    assert!(
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server",
+                &url,
+                "issue",
+                "edit",
+                &issue,
                 "--task",
-                "queue fixture",
-                "--workflow-revision",
-                revision,
-            ],
-        )["issue_id"]
+                "retargeted",
+                "--base-version",
+                &receipt["issue_version"].to_string()
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_until(|| {
+        let owner = cli(&url, &["show", &issue]);
+        owner["version"] == 3 && owner["hold_reason"].is_null()
+    });
+    let end = queue_high_water(&url);
+    let tail = read_queue_page(&frames, "tail", end);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0]["membership"], "exited");
+    assert_eq!(tail[0]["issue_id"], issue);
+    assert!(workflow_view(&url, &issue)["route_decision"].is_null());
+}
+
+#[test]
+fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    install_policy(&url, ALL_ACTOR);
+    let issue = create(&url, "previous route");
+    wait_until(|| workflow_view(&url, &issue)["route_decision"].is_string());
+    let view = workflow_view(&url, &issue);
+    let (_client, frames) = actor_queue(&url, &["--snapshot"]);
+    let snapshot = queue_frame(&frames);
+    assert_eq!(snapshot["issues"][0]["issue_id"], issue);
+    install_policy(&url, "");
+    let end = queue_high_water(&url);
+    let exit = json!({"sequence":end,"issue_id":issue,"membership":"exited"});
+    assert_eq!(
+        read_queue_page(&frames, "tail", end).as_slice(),
+        std::slice::from_ref(&exit)
+    );
+    assert_eq!(workflow_view(&url, &issue)["version"], view["version"]);
+    assert_eq!(
+        write(
+            &format!("{url}/v1/issues/{issue}/workflow/complete"),
+            EXTERNAL,
+            action_body(&view)
+        )
+        .status(),
+        409
+    );
+    stop_activity_server(server);
+
+    // Advance the workflow in the offline fixture. The entry must retain
+    // revision 2 even when both the policy and workflow head have changed.
+    let db = Connection::open(&f.db).unwrap();
+    db.execute_batch(
+        "BEGIN;
+         INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT 13,id,kind,name,position FROM workflow_states WHERE revision=2;
+         INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
+             SELECT 13,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
+         INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
+                                    run,external,user_action,evidence_kind,evidence_name)
+             SELECT 13,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
+             FROM workflow_edges WHERE revision=2;
+         UPDATE workflow_heads SET revision=13 WHERE revision=2;
+         COMMIT;",
+    ).unwrap();
+    drop(db);
+
+    let (_server, url) = f.server("");
+    assert_eq!(workflow_view(&url, &issue)["workflow_revision"], 13);
+    let (_client, frames) = actor_queue(&url, &["--snapshot", "--after", "0"]);
+    assert_eq!(queue_frame(&frames)["issues"], json!([]));
+    let events = read_queue_page(&frames, "replay", end);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["kind"], "route_entered");
+    assert_eq!(events[0]["workflow_revision"], 2);
+    assert_eq!(events[0]["issue_id"], issue);
+    assert_eq!(events[1], exit);
+}
+
+#[test]
+fn actor_queue_only_refreshes_the_matching_dependent_after_blocker_clearance() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    install_policy(
+        &url,
+        r#"package shunt.routing
+
+destination := {"kind":"external_actor","actor":"tracer"} if {
+    input.issue.task != "unrelated actor"
+}
+
+destination := {"kind":"external_actor","actor":"other"} if {
+    input.issue.task == "unrelated actor"
+}
+"#,
+    );
+    let blocker = create(&url, "shared blocker");
+    let child = |task| {
+        cli(&url, &["create", "--task", task, "--blocked-by", &blocker])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
     };
-    let starter = create(&url, "starter work with external complete");
-    let first = create_in(&url, "13");
-    let second = create_in(&url, "13");
-    stop_activity_server(server);
-
-    let other = json!({"revision":14,"initial":"queue",
-        "states":{"queue":"work","review":"external_wait","done":"terminal"},
-        "actions":[{"id":"send","from":"queue","to":"review","actors":["run","external:tracer"]},
-                   {"id":"approve","from":"review","to":"done","actors":["external:tracer"]}]});
-    fs::write(&def, other.to_string()).unwrap();
-    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&def));
-    let hidden = create_in(&url, "14");
-    stop_activity_server(server);
-
-    let mut another = target;
-    another["revision"] = json!(15);
-    fs::write(&def, another.to_string()).unwrap();
-    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&def));
-    let third = create_in(&url, "15");
-    for (id, action) in [(&starter, "complete"), (&hidden, "send")] {
-        let view: Value = read(&format!("{url}/v1/issues/{id}/workflow"), EXTERNAL)
-            .error_for_status()
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(view["available_actions"], json!([action]));
-    }
-    for wrong in [USER, RUNNER, "ext_wrong"] {
-        assert_eq!(
-            read(&format!("{url}/v1/activity?snapshot=true"), wrong).status(),
-            403
-        );
-    }
+    let visible = child("actor dependent");
+    let hidden = child("unrelated actor");
+    wait_until(|| workflow_view(&url, &blocker)["route_decision"].is_string());
+    assert!(workflow_view(&url, &visible)["route_decision"].is_null());
+    let (_client, frames) = actor_queue(&url, &["--snapshot"]);
+    assert_eq!(queue_frame(&frames)["issues"].as_array().unwrap().len(), 1);
+    take(&url, &blocker, "complete");
+    wait_until(|| {
+        [&visible, &hidden].into_iter().all(|issue| {
+            let view = cli(&url, &["show", issue]);
+            view["version"] == 2
+                && view["hold_reason"].is_null()
+                && view["blockers"][0]["complete"] == true
+        })
+    });
+    let end = queue_high_water(&url);
+    let events = read_queue_page(&frames, "tail", end);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["issue_id"], blocker);
+    assert_eq!(events[0]["membership"], "exited");
+    assert_eq!(events[1]["issue_id"], visible);
+    assert_eq!(events[1]["kind"], "route_entered");
+    assert_eq!(events[1]["issue_version"], 2);
+    assert!(!json!(events).to_string().contains(&hidden));
+    assert!(workflow_view(&url, &hidden)["route_decision"].is_null());
     assert_eq!(
-        read(&format!("{url}/v1/activity?actor=external:other"), EXTERNAL).status(),
-        400
+        read(&format!("{url}/v1/activity?snapshot=true"), USER).status(),
+        403
     );
-    assert_eq!(read(&format!("{url}/v1/issues"), EXTERNAL).status(), 403);
-    let mut denied = Process(watch_command(&url, "--queue", USER).spawn().unwrap());
-    assert!(!denied.wait_for_exit().success());
-    use std::io::Read;
-    let mut error = String::new();
-    denied
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut error)
-        .unwrap();
-    assert!(error.contains("HTTP 403"));
-
-    let (mut follower, frames) = actor_queue(&url, &["--snapshot"]);
-    let opening = queue_frame(&frames);
-    assert_eq!(opening["type"], "snapshot");
-    assert_eq!(opening["high_water"], 5);
-    let visible = opening["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|issue| issue["issue_id"].as_str().unwrap())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        visible,
-        [first.as_str(), second.as_str(), third.as_str()].into()
-    );
-    let fourth = create_in(&url, "15");
-    let entry = queue_frame(&frames);
-    assert_eq!(entry["event"]["issue_id"], fourth);
-    assert_eq!(entry["event"]["membership"], "entered");
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 6));
-
-    // The blocked issue is outside the query. Its prerequisite still appears.
-    let relation = |blocker: &str, blocked: &str| {
-        let output = command()
-            .env("SHUNT_USER_KEY", USER)
-            .args(["--server", &url, "issue", "block", blocker, blocked])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-    };
-    relation(&first, &hidden);
-    let projected = queue_frame(&frames);
-    assert_eq!(projected["event"]["issue_id"], first);
-    assert!(!projected.to_string().contains(&hidden));
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 7));
-
-    relation(&second, &first);
-    let pair = [queue_frame(&frames), queue_frame(&frames)];
-    assert_eq!(pair[0]["event"]["sequence"], 8);
-    assert_eq!(pair[1]["event"]["sequence"], 8);
-    assert_eq!(pair[0]["event"]["issue_id"], first);
-    assert_eq!(pair[1]["event"]["issue_id"], second);
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 8));
-
-    let transition = |action: &str, base: i64| {
-        write(
-            &format!("{url}/v1/issues/{first}/workflow/{action}"),
-            EXTERNAL,
-            json!({"base_version":base}),
-        )
-        .error_for_status()
-        .unwrap();
-    };
-    transition("screen", 3);
-    let update = queue_frame(&frames);
-    assert_eq!(update["event"]["membership"], "updated");
-    assert_eq!(update["event"]["workflow_state"], "review");
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 9));
-    transition("approve", 4);
-    let exit = json!({"sequence":10,"issue_id":first,"membership":"exited"});
-    assert_eq!(queue_frame(&frames), json!({"type":"tail","event":exit}));
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 10));
-    let file = f.root.path().join("fixture.txt");
-    fs::write(&file, b"ordinary post-exit fixture").unwrap();
-    let result = command()
-        .env("SHUNT_USER_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "artifact",
-            "upload",
-            &first,
-            "fixture",
-            file.to_str().unwrap(),
-            "--base-version",
-            "5",
-        ])
-        .output()
-        .unwrap();
-    assert!(result.status.success());
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 11));
-
-    stop_activity_server(server);
-    assert!(follower.wait_for_exit().success());
-    let (_server, url) = f.server("");
-    let (_follower, frames) = actor_queue(&url, &["--snapshot", "--after", "8"]);
-    let snapshot = queue_frame(&frames);
-    assert_eq!(snapshot["high_water"], 11);
-    assert!(!snapshot.to_string().contains(&first));
-    assert!(!snapshot.to_string().contains(&hidden));
-    assert!(!snapshot.to_string().contains(&starter));
-    assert_eq!(
-        queue_frame(&frames),
-        json!({"type":"replay","event":update["event"]})
-    );
-    assert_eq!(queue_frame(&frames), json!({"type":"replay","event":exit}));
-    assert_eq!(queue_frame(&frames), checkpoint("replay", 11));
-
-    let (_history_client, history) = actor_queue(&url, &["--after", "0"]);
-    assert_eq!(
-        queue_frame(&history),
-        json!({"type":"opened","high_water":11})
-    );
-    let mut replayed = Vec::new();
-    for _ in 0..9 {
-        let packet = queue_frame(&history);
-        assert_eq!(packet["type"], "replay");
-        let event = &packet["event"];
-        assert_ne!(event["issue_id"], starter);
-        assert_ne!(event["issue_id"], hidden);
-        replayed.push(event["sequence"].as_i64().unwrap());
-    }
-    assert_eq!(replayed, [2, 3, 5, 6, 7, 8, 8, 9, 10]);
-    assert_eq!(queue_frame(&history), checkpoint("replay", 11));
-
-    // Exact-ID authority to leave ordinary work is unaffected. Entering a
-    // targeted wait from such work produces an entry, rather than an update.
-    let take = |id: &str, action: &str, base| {
-        write(
-            &format!("{url}/v1/issues/{id}/workflow/{action}"),
-            EXTERNAL,
-            json!({"base_version":base}),
-        )
-        .error_for_status()
-        .unwrap();
-    };
-    take(&starter, "complete", 1);
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 12));
-    take(&hidden, "send", 2);
-    let entered = queue_frame(&frames);
-    assert_eq!(entered["event"]["issue_id"], hidden);
-    assert_eq!(entered["event"]["membership"], "entered");
-    assert_eq!(entered["event"]["workflow_state"], "review");
-    assert_eq!(queue_frame(&frames), checkpoint("tail", 13));
 }
 
-fn queue_workflow(f: &Fixture) -> PathBuf {
+pub(super) const QUEUE_INITIAL: &str = "013fb7dd-9618-4ddd-90d2-1d66e8dd37a1";
+pub(super) const QUEUE_BUILD: &str = "3b9c46dd-26ec-47b5-9bdb-a980d13a2d6e";
+
+pub(super) fn queue_workflow(f: &Fixture) -> PathBuf {
     let definition = f.root.path().join("target.json");
+    let terminal = "44934cfd-f589-4a68-bc3b-e586ddb742d2";
     fs::write(
         &definition,
-        r#"{"revision":13,"initial":"queue",
-        "states":{"queue":"external_wait","work":"work","done":"terminal"},
-        "actions":[{"id":"activate","from":"queue","to":"work","actors":["external:tracer"]},
-                   {"id":"complete","from":"work","to":"done","actors":["run"]}]}"#,
+        json!({
+            "id":"771d1df4-3589-4c62-8cee-5eb68f0ca3e4",
+            "name":"Queue fixture","revision":13,"initial_state_id":QUEUE_INITIAL,
+            "states":[
+                {"id":QUEUE_INITIAL,"name":"Done","position":0,"category":"active"},
+                {"id":QUEUE_BUILD,"name":"Build","position":1,"category":"active"},
+                {"id":terminal,"name":"Shipped","position":2,"category":"terminal"}
+            ],
+            "transitions":[
+                {"id":"8af2dc68-d387-4bd6-867f-6ff796c940b8","action":"activate",
+                 "source_state_id":QUEUE_INITIAL,"destination_state_id":QUEUE_BUILD,
+                 "actors":[{"kind":"external","name":"tracer"}]},
+                {"id":"29eff6dd-a410-464c-a9cf-8bb4e77fd071","action":"complete",
+                 "source_state_id":QUEUE_BUILD,"destination_state_id":terminal,
+                 "actors":[{"kind":"agent"}]}
+            ]
+        })
+        .to_string(),
     )
     .unwrap();
     definition
@@ -767,6 +715,14 @@ fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
     let f = Fixture::new();
     let definition = queue_workflow(&f);
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_policy(
+        &url,
+        &format!(
+            r#"package shunt.routing
+destination := {{"kind":"any_actor"}} if input.state.id == "{QUEUE_INITIAL}"
+"#
+        ),
+    );
     create(&url, "ordinary work outside the queue");
     let api = http();
     let mut expected: std::collections::BTreeSet<String> = (0..130)
@@ -785,13 +741,8 @@ fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
         })
         .collect();
     let exited = expected.pop_first().unwrap();
-    write(
-        &format!("{url}/v1/issues/{exited}/workflow/activate"),
-        EXTERNAL,
-        json!({"base_version":1}),
-    )
-    .error_for_status()
-    .unwrap();
+    take(&url, &exited, "activate");
+    wait_until(|| read(&format!("{url}/v1/activity?snapshot=true"), EXTERNAL).status() == 409);
     assert_eq!(expected.len(), 129);
 
     let reject = |options: &[&str]| {
@@ -814,7 +765,14 @@ fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
     assert!(!limit.contains("actor activity snapshot exceeds 128 issues"));
     assert!(!limit.contains(EXTERNAL));
     assert_eq!(
-        reject(&["--snapshot", "--state", "done", "--after", "9999"]).trim(),
+        reject(&[
+            "--snapshot",
+            "--state",
+            WorkflowStateId::DONE.as_str(),
+            "--after",
+            "9999"
+        ])
+        .trim(),
         "Error: Shunt activity request rejected (HTTP 409)"
     );
 
@@ -840,7 +798,7 @@ fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
             assert!(members.remove(issue));
         } else {
             assert_eq!(event["membership"], "entered");
-            assert_eq!(event["workflow_state"], "queue");
+            assert_eq!(event["workflow_state"], QUEUE_INITIAL);
             assert!(members.insert(issue.to_owned()));
         }
     }
@@ -867,24 +825,47 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
         .to_owned();
     stop_activity_server(server);
     let db = Connection::open(&f.db).unwrap();
-    // Populate a large single-sequence fanout without injecting state into an
-    // active service. All of these issues are in the actor’s external-wait state.
-    db.execute_batch(
+    // Store many related issues in the same canonical actor-routed state.
+    db.execute(
         "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<130)
-         INSERT INTO issues(id,task,workflow_id,workflow_state)
-         SELECT printf('00000000-0000-4000-8000-%012d',n), 'fanout fixture','workflow-13','queue' FROM ids;",
+         INSERT INTO issues(id,task,workflow_id,workflow_state,project_id)
+         SELECT printf('00000000-0000-4000-8000-%012d',n),'fanout fixture',
+                seed.workflow_id,seed.workflow_state,seed.project_id
+         FROM ids CROSS JOIN issues seed WHERE seed.id=?",
+        [&issue],
+    )
+    .unwrap();
+    db.execute_batch(
+        "UPDATE routing_policy SET source='package shunt.routing
+         destination := {\"kind\":\"any_actor\"}';
+         INSERT INTO agent_routes
+         SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,h.revision,
+                p.revision,i.id,'any_actor',NULL FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+         CROSS JOIN routing_policy p;",
+    )
+    .unwrap();
+    let hidden = "00000000-0000-4000-8000-000000000130";
+    db.execute(
+        "UPDATE agent_routes SET outcome='external_actor',target='other' WHERE issue_id=?",
+        [hidden],
     )
     .unwrap();
     db.execute(
         "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version)
-         VALUES('blocking_relations_added','user',?,'queue',2)",
-        [&issue],
+         VALUES('blocking_relations_added','user',?,?,1)",
+        rusqlite::params![issue, QUEUE_INITIAL],
     )
     .unwrap();
     db.execute(
         "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-         SELECT 2,id,'blocking_relations_added','queue',2 FROM issues WHERE id<>?",
+         SELECT 2,id,'blocking_relations_added',workflow_state,version FROM issues WHERE id<>?",
         [&issue],
+    )
+    .unwrap();
+    // Replay uses the attribution at sequence 2 even after this route changes.
+    db.execute(
+        "UPDATE agent_routes SET outcome='any_actor',target=NULL WHERE issue_id=?",
+        [hidden],
     )
     .unwrap();
     drop(db);
@@ -899,7 +880,7 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
         json!({"type":"opened","high_water":2})
     );
     let mut received = std::collections::BTreeSet::new();
-    for _ in 0..131 {
+    for _ in 0..130 {
         let frame = queue_frame(&frames);
         assert_eq!(frame["type"], "replay");
         assert_eq!(frame["event"]["sequence"], 2);
@@ -907,5 +888,147 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
         assert!(received.insert(frame["event"]["issue_id"].as_str().unwrap().to_owned()));
     }
     assert!(received.contains(&issue));
+    assert!(!received.contains(hidden));
     assert_eq!(queue_frame(&frames), checkpoint("replay", 2));
+}
+
+#[test]
+fn canonical_actor_queue_captures_active_primary_and_related_activity() {
+    let f = Fixture::new();
+    let definition = f.root.path().join("backlog-workflow.json");
+    let backlog_state = Uuid::new_v4();
+    fs::write(
+        &definition,
+        json!({
+            "id":Uuid::new_v4(),"name":"Backlog fixture","revision":31,
+            "initial_state_id":backlog_state,
+            "states":[{"id":backlog_state,"name":"Inbox","position":0,"category":"backlog"}],
+            "transitions":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_policy(
+        &url,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"other"} if input.issue.task == "foreign actor"
+destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task != "foreign actor"
+"#,
+    );
+    let primary = create(&url, "canonical primary");
+    let related = create(&url, "canonical peer");
+    let foreign = create(&url, "foreign actor");
+    let terminal = create(&url, "terminal fixture");
+    let backlog = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "backlog fixture",
+            "--workflow-revision",
+            "31",
+        ],
+    )["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    take(&url, &terminal, "complete");
+    wait_until(|| {
+        workflow_view(&url, &primary)["route_decision"].is_string()
+            && workflow_view(&url, &related)["route_decision"].is_string()
+            && cli(&url, &["show", &foreign])["hold_reason"].is_null()
+    });
+    let active = workflow_view(&url, &primary)["workflow_state"].clone();
+    assert!(Uuid::parse_str(active.as_str().unwrap()).is_ok());
+    assert_eq!(
+        workflow_view(&url, &backlog)["workflow_state"],
+        json!(backlog_state)
+    );
+    assert_eq!(
+        workflow_view(&url, &terminal)["workflow_state"],
+        shunt::workflow::WorkflowStateId::DONE.as_str()
+    );
+    stop_activity_server(server);
+
+    // Emit related facts in the live comment transaction without bumping the
+    // peers' versions. This exercises the real SQLite attribution trigger.
+    let db = Connection::open(&f.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER canonical_related_fixture AFTER INSERT ON activity
+         WHEN NEW.kind='comment_added'
+         BEGIN
+             INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+             SELECT NEW.sequence,id,'blocker_resolution_changed',workflow_state,version
+             FROM issues WHERE task IN ('canonical peer','foreign actor','backlog fixture','terminal fixture');
+         END;",
+    ).unwrap();
+    drop(db);
+
+    let (server, url) = f.server("");
+    let (client, frames) = actor_queue(&url, &["--snapshot"]);
+    let snapshot = queue_frame(&frames);
+    let after = snapshot["high_water"].as_i64().unwrap();
+    let ids: Vec<_> = snapshot["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            assert_eq!(item["workflow_state"], active);
+            item["issue_id"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(ids, [primary.as_str(), related.as_str()]);
+    let receipt: Value = write(
+        &format!("{url}/v1/issues/{primary}/comments"),
+        USER,
+        json!({"request_id":Uuid::new_v4(),"base_version":1,"body":"private fixture comment"}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let updates = read_queue_page(&frames, "tail", receipt["sequence"].as_i64().unwrap());
+    assert_eq!(updates.len(), 2);
+    for (event, issue, kind) in [
+        (&updates[0], &primary, "comment_added"),
+        (&updates[1], &related, "blocker_resolution_changed"),
+    ] {
+        assert_eq!(event["issue_id"], *issue);
+        assert_eq!(event["kind"], kind);
+        assert_eq!(event["sequence"], receipt["sequence"]);
+        assert_eq!(event["membership"], "updated");
+        assert_eq!(event["workflow_state"], active);
+    }
+
+    install_policy(&url, "");
+    let end = queue_high_water(&url);
+    let exits = read_queue_page(&frames, "tail", end);
+    assert_eq!(exits.len(), 2);
+    let mut exited = std::collections::BTreeSet::new();
+    for event in &exits {
+        let id = event["issue_id"].as_str().unwrap();
+        assert_eq!(
+            *event,
+            json!({"issue_id":id,"sequence":event["sequence"],"membership":"exited"})
+        );
+        exited.insert(id);
+    }
+    assert_eq!(
+        exited,
+        [primary.as_str(), related.as_str()].into_iter().collect()
+    );
+    for id in [&foreign, &backlog, &terminal] {
+        assert!(!json!([&updates, &exits]).to_string().contains(id));
+    }
+    drop(client);
+    stop_activity_server(server);
+
+    let (_server, url) = f.server("");
+    let (_client, frames) = actor_queue(&url, &["--snapshot", "--after", &after.to_string()]);
+    assert_eq!(queue_frame(&frames)["issues"], json!([]));
+    assert_eq!(
+        read_queue_page(&frames, "replay", end),
+        [updates, exits].concat()
+    );
 }

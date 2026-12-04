@@ -11,8 +11,9 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
             LEFT JOIN activity_related p ON p.issue_id=r.issue_id AND p.sequence=a.sequence
             WHERE (r.finish IS NOT NULL OR r.recovery IS NOT NULL)
               AND (a.sequence IS NULL OR r.settlement_timestamp IS NOT a.timestamp OR (
-                (a.run_id=r.id AND a.issue_id=r.issue_id AND (
+                (a.run_id=r.id AND a.issue_id IS r.issue_id AND (
                     (a.kind='run_finished' AND (r.finish IS NOT NULL OR r.recovery IN ('launch_timeout','interrupted')))
+                    OR (a.kind='agent_cancelled' AND a.actor='user' AND r.recovery='cancelled' AND r.issue_id IS NULL)
                     OR (a.kind='run_cancelled_before_start' AND r.recovery='cancelled_before_start')
                     OR (a.kind IN ('run_blocked_before_start','duplicate_changed')
                         AND r.recovery IN ('blocked_before_start','duplicate_before_start'))
@@ -22,13 +23,14 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
                      AND ((a.kind='duplicate_changed' AND p.kind IN ('duplicate_changed','blocker_resolution_changed'))
                           OR (a.kind='issue_created' AND p.kind='blocking_relations_added')))
                     OR (p.kind='blocker_reopened' AND r.recovery='blocked_before_start'
-                        AND a.kind='issue_transitioned' AND a.actor='external:tracer' AND a.run_id IS NULL
+                        AND a.kind='issue_transitioned' AND a.actor='user' AND a.run_id IS NULL AND a.claim_id IS NULL
                         AND a.issue_id<>p.issue_id AND EXISTS (
-                            SELECT 1 FROM workflow_edges e JOIN workflow_states s
-                              ON (s.revision,s.id)=(e.revision,e.source)
+                            SELECT 1 FROM workflow_edges e
+                            JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
+                            JOIN workflow_states target ON (target.revision,target.id)=(e.revision,e.destination)
                             WHERE (e.revision,e.source,e.action,e.destination)=
                                   (a.workflow_revision,a.from_state,a.action,a.workflow_state)
-                              AND s.kind='terminal' AND e.external))
+                              AND source.kind='terminal' AND target.kind='active' AND e.user_action))
                 ))
               ) IS NOT TRUE)
         )",
@@ -36,6 +38,148 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent run settlement activity");
+    Ok(())
+}
+
+pub(super) fn verify_claims(db: &Connection) -> Result<()> {
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM claims c LEFT JOIN runs r ON r.id=c.run_id
+            WHERE r.id IS NULL OR r.issue_id IS NOT NULL OR r.execution_id IS NULL
+               OR (c.outcome IS NULL AND (r.finish IS NOT NULL OR r.recovery IS NOT NULL))
+        ) AND NOT EXISTS (
+            SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
+            WHERE (a.kind IN ('issue_claimed','claim_revoked','claim_expired','claim_stalled',
+                              'claim_handoff_confirmed','issue_proposed') AND a.claim_id IS NULL)
+               OR (a.claim_id IS NOT NULL AND (
+                      c.id IS NULL OR a.run_id IS NOT c.run_id
+                      OR (a.issue_id IS NOT c.issue_id AND a.kind NOT IN
+                          ('blocking_relations_added','blocking_relations_removed','issue_proposed'))
+                      OR (a.kind='issue_proposed' AND (a.actor IS NOT c.run_id OR NOT EXISTS (
+                          SELECT 1 FROM proposals p WHERE p.child=a.issue_id
+                          AND p.creator_run=a.run_id AND p.creator_claim=a.claim_id)))
+                      OR (a.kind='claim_revoked' AND c.outcome IS NOT 'revoked')
+                      OR (a.kind='claim_expired' AND c.outcome IS NOT 'expired')
+                      OR (a.kind='claim_stalled' AND c.outcome IS NOT 'stalled')
+                      OR (a.kind='claim_handoff_confirmed' AND (
+                          a.actor IS NOT c.run_id OR c.outcome IS NOT 'handed_off' OR NOT EXISTS (
+                              SELECT 1 FROM claim_handoffs h
+                              WHERE h.claim_id=c.id AND h.base_version+1=a.issue_version)))))
+        ) AND NOT EXISTS (
+            SELECT 1 FROM claims c LEFT JOIN claim_handoffs h ON h.claim_id=c.id
+            LEFT JOIN (
+                SELECT claim_id,count(*) AS n FROM activity
+                WHERE kind='claim_handoff_confirmed' GROUP BY claim_id
+            ) a ON a.claim_id=c.id
+            WHERE (c.outcome IS 'handed_off') IS NOT (h.claim_id IS NOT NULL)
+               OR (h.claim_id IS NOT NULL AND a.n IS NOT 1)
+        ) AND NOT EXISTS (
+            SELECT 1 FROM proposals p
+            LEFT JOIN claims c ON c.id=p.creator_claim
+            JOIN issues child ON child.id=p.child
+            LEFT JOIN issues parent ON parent.id=c.issue_id
+            LEFT JOIN (
+                SELECT issue_id,count(*) AS n FROM activity
+                WHERE kind='issue_proposed' GROUP BY issue_id
+            ) a ON a.issue_id=p.child
+            WHERE c.run_id IS NOT p.creator_run OR child.workflow_id IS NOT parent.workflow_id
+               OR p.child IS c.issue_id OR a.n IS NOT 1
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent claim activity");
+    verify_handoff_blockers(db)?;
+    verify_agent_launch_scopes(db)
+}
+
+fn verify_handoff_blockers(db: &Connection) -> Result<()> {
+    use anyhow::Context;
+    use shunt::{context::parse_canonical_uuid, protocol::HandoffBlocker};
+
+    // The writer stores one compact JSON entry per distinct direct blocker.
+    // Bound each read by the largest snapshot this database could contain.
+    const ENTRY_BYTES: i64 =
+        br#"{"issue_id":"","canonical_issue_id":""}"#.len() as i64 + 2 * 36 + 1;
+    let issues: i64 = db.query_row("SELECT count(*) FROM issues", [], |row| row.get(0))?;
+    let limit = issues.saturating_mul(ENTRY_BYTES).saturating_add(1);
+    let mut snapshots = db.prepare(
+        "SELECT c.issue_id, CASE WHEN octet_length(h.blockers)<=? THEN h.blockers END
+         FROM claim_handoffs h JOIN claims c ON c.id=h.claim_id",
+    )?;
+    let mut references = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?1)
+            AND EXISTS(SELECT 1 FROM issues WHERE id=?2)",
+    )?;
+    let mut rows = snapshots.query([limit])?;
+    const ERROR: &str = "invalid claim handoff blockers";
+    while let Some(row) = rows.next()? {
+        let issue: String = row.get(0)?;
+        let snapshot: String = row.get::<_, Option<String>>(1)?.context(ERROR)?;
+        let blockers: Vec<HandoffBlocker> =
+            serde_json::from_str(&snapshot).map_err(|_| anyhow::anyhow!(ERROR))?;
+        ensure!(
+            !blockers.is_empty()
+                && blockers.windows(2).all(|b| b[0].issue_id < b[1].issue_id)
+                && serde_json::to_string(&blockers)? == snapshot,
+            ERROR
+        );
+        // Historical aliases and blocker relationships can change after release.
+        for blocker in blockers {
+            ensure!(
+                blocker.issue_id != issue
+                    && blocker.canonical_issue_id != issue
+                    && parse_canonical_uuid(&blocker.issue_id).is_some()
+                    && parse_canonical_uuid(&blocker.canonical_issue_id).is_some()
+                    && references.query_row(
+                        [&blocker.issue_id, &blocker.canonical_issue_id],
+                        |row| row.get::<_, bool>(0)
+                    )?,
+                ERROR
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
+    use crate::store::agents::AgentLaunch;
+    use shunt::context::parse_canonical_uuid;
+
+    let mut runs = db.prepare(
+        "SELECT agent_project,agent_workflow,agent_state,launch,execution_id IS NOT NULL
+         FROM runs WHERE issue_id IS NULL",
+    )?;
+    // The workflow head can advance after registration or admission. Resolve
+    // the scope against the archived definition identified by the launch.
+    let mut scope = db.prepare(
+        "SELECT EXISTS(
+            SELECT 1 FROM configured_project p CROSS JOIN workflow_definitions d
+            JOIN workflow_states s ON s.revision=d.revision
+            WHERE p.id=?1 AND d.workflow_id=?2 AND s.id=?3 AND d.revision=?4 AND s.kind='active'
+         )",
+    )?;
+    let mut rows = runs.query([])?;
+    while let Some(row) = rows.next()? {
+        let project: String = row.get(0)?;
+        let workflow: String = row.get(1)?;
+        let state: String = row.get(2)?;
+        let launch: String = row.get(3)?;
+        let admitted: bool = row.get(4)?;
+        let launch: AgentLaunch = serde_json::from_str(&launch)
+            .map_err(|_| anyhow::anyhow!("invalid stored agent launch"))?;
+        let matches_graph: bool = scope.query_row(
+            rusqlite::params![project, workflow, state, launch.workflow_revision],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            matches_graph
+                && parse_canonical_uuid(&workflow).is_some()
+                && parse_canonical_uuid(&state).is_some()
+                && launch.admitted_at.is_some() == admitted,
+            "inconsistent frozen agent launch scope"
+        );
+    }
     Ok(())
 }
 

@@ -1,96 +1,143 @@
+use super::declarations::{agent_history, launch_fixture};
+use super::transitions::Agent;
 use super::*;
+use shunt::workflow::WorkflowStateId;
 
-const BY_TASK: &str = include_str!("../fixtures/routing/dispatch-by-task.rego");
+const ROUTES: &str = r#"package shunt.routing
+destination := {"kind":"unrecognized"} if input.issue.task == "invalid result"
+destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "ready for actor"
+destination := {"kind":"agent"} if input.issue.task == "eligible"
+"#;
 
 #[test]
 fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restart() {
     let f = Fixture::new();
     let (server, url) = f.server("frozen guidance");
     let api = http();
-    let route = format!("{url}/v1/policy");
-    let get = |key| api.get(&route).bearer_auth(key).send().unwrap();
-    let put = |key, revision, source| {
-        api.put(&route)
+    let get = |url: &str, key: &str| {
+        api.get(format!("{url}/v1/policy"))
             .bearer_auth(key)
-            .json(&json!({"base_revision":revision, "source":source}))
             .send()
             .unwrap()
     };
-    let original: Value = get(USER).error_for_status().unwrap().json().unwrap();
+    let put = |key, revision, source| {
+        api.put(format!("{url}/v1/policy"))
+            .bearer_auth(key)
+            .json(&json!({"base_revision":revision,"source":source}))
+            .send()
+            .unwrap()
+    };
+    let original: Value = get(&url, USER).error_for_status().unwrap().json().unwrap();
     assert_eq!(original["revision"], 1);
+    assert_eq!(original["source"], "");
     for key in [RUNNER, EXTERNAL] {
-        assert_eq!(get(key).status(), 403);
-        assert_eq!(put(key, 1, BY_TASK).status(), 403);
+        assert_eq!(get(&url, key).status(), 403);
+        assert_eq!(put(key, 1, ROUTES).status(), 403);
     }
-    for rejected in [
-        "not rego",
-        "package route\nchoices := time.now_ns() if { false }",
-    ] {
+    let oversized = " ".repeat(16 * 1024 + 1);
+    for rejected in ["package shunt.routing\ndestination :=", &oversized] {
         assert_eq!(put(USER, 1, rejected).status(), 422);
-        assert_eq!(get(USER).json::<Value>().unwrap(), original);
+        assert_eq!(get(&url, USER).json::<Value>().unwrap(), original);
     }
-    let installed = put(USER, 1, BY_TASK)
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .unwrap();
-    assert_eq!(installed, json!({"revision":2, "source":BY_TASK}));
-    assert_eq!(put(USER, 1, BY_TASK).status(), 409);
     let create = |task| {
         cli(&url, &["create", "--task", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
     };
-    let error = create("empty result");
-    let waiting = create("wait for capacity");
+    let error = create("invalid result");
+    let waiting = create("ready for actor");
     let eligible = create("eligible");
-    // No runner has connected. An invalid result is observable independently of demand.
-    wait_until(|| cli(&url, &["show", &error])["status"] == "routing_error");
-    wait_until(|| cli(&url, &["show", &waiting])["hold_reason"] == "no eligible runner capacity");
-    let (_stream, frozen) = assignment(&url);
-    assert_eq!(get(frozen["run_key"].as_str().unwrap()).status(), 403);
     assert_eq!(
-        put(frozen["run_key"].as_str().unwrap(), 2, BY_TASK).status(),
-        403
+        cli(&url, &["show", &eligible])["hold_reason"],
+        "missing_policy"
     );
-    let launch = cli(&url, &["show", &eligible])["run"]["launch"].clone();
-    assert_eq!(launch["policy_revision"], 2);
-    assert_eq!(launch["task"], "eligible");
-    assert_eq!(launch["model"], frozen["model"]);
-    assert_eq!(launch["effort"], frozen["effort"]);
-
-    // Pause after claim and before start. A valid source can return invalid rows at runtime.
-    let malformed = "package route\nchoices := [{\"model\":\"local-command\"}]";
-    let replacement = put(USER, 2, malformed)
+    assert!(cli(&url, &["show", &eligible])["claim"].is_null());
+    let installed: Value = put(USER, 1, ROUTES)
         .error_for_status()
         .unwrap()
-        .json::<Value>()
+        .json()
         .unwrap();
-    wait_until(|| cli(&url, &["show", &waiting])["status"] == "routing_error");
-    assert_eq!(cli(&url, &["show", &eligible])["run"]["launch"], launch);
-    drop(server);
-    let (server, url) = f.server("changed guidance");
-    assert_eq!(
-        api.get(format!("{url}/v1/policy"))
-            .bearer_auth(USER)
+    assert_eq!(installed, json!({"revision":2,"source":ROUTES}));
+    assert_eq!(put(USER, 1, ROUTES).status(), 409);
+    wait_until(|| cli(&url, &["show", &error])["hold_reason"] == "route_invalid");
+    wait_until(|| super::transitions::inspect(&url, &waiting)["route_decision"].is_string());
+    assert!(cli(&url, &["show", &eligible])["claim"].is_null());
+
+    let (stream, registration) = launch_fixture(&url);
+    let agent = Agent::registered(&registration);
+    assert_eq!(get(&url, &agent.key).status(), 403);
+    assert_eq!(put(&agent.key, 2, ROUTES).status(), 403);
+    assert_eq!(agent.start(&url).status(), 204);
+    let launch = |url: &str| -> Value {
+        api.get(agent.path(url, "launch"))
+            .bearer_auth(&agent.key)
+            .query(&[("execution_id", agent.execution)])
             .send()
             .unwrap()
-            .json::<Value>()
-            .unwrap(),
-        replacement
-    );
-    let (_replay_stream, replay) = assignment(&url);
-    assert!(replay == frozen);
-    let runner = run_runner(&url, "cat >/dev/null; echo policy-frozen", &[]);
-    wait_until(|| cli(&url, &["show", &eligible])["run"]["phase"] == "settled");
-    let view = cli(&url, &["show", &eligible]);
-    assert_eq!(view["run"]["launch"], launch);
-    assert_eq!(view["run"]["logs"][0]["text"], "policy-frozen\n");
-    drop(runner);
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let frozen = launch(&url);
+    assert_eq!(frozen["launch"]["guidance"], "frozen guidance");
+    assert_eq!(frozen["launch"]["model"], registration["model"]);
+    assert_eq!(frozen["launch"]["effort"], registration["effort"]);
+    let queue: Vec<Value> = agent
+        .queue(&url, &agent.key)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["issue"], eligible);
+    let claim = agent.claim(&url, &queue[0]);
+    let original_claim = cli(&url, &["show", &eligible])["claim"].clone();
+
+    let malformed =
+        "package shunt.routing\ndestination := {\"kind\":\"agent\",\"model\":\"local-command\"}";
+    let replacement: Value = put(USER, 2, malformed)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    wait_until(|| cli(&url, &["show", &waiting])["hold_reason"] == "route_invalid");
+    assert_eq!(cli(&url, &["show", &eligible])["claim"], original_claim);
+    assert_eq!(launch(&url), frozen);
+    drop(stream);
+    drop(server);
+
+    let (server, url) = f.server("changed guidance");
+    assert_eq!(get(&url, USER).json::<Value>().unwrap(), replacement);
+    assert_eq!(cli(&url, &["show", &eligible])["claim"], original_claim);
+    assert_eq!(launch(&url), frozen);
+    let receipt: Value = agent
+        .action(
+            &url,
+            &claim,
+            "complete",
+            queue[0]["version"].as_i64().unwrap(),
+        )
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(receipt["state"], WorkflowStateId::DONE.as_str());
+    let report = json!({"process":{"status":"exited","code":0,"revision":f.revision},"usage":null});
+    assert_eq!(agent.finish(&url, &report)["outcome"], "progress");
+    agent.stop(&url, agent.execution);
+    assert_eq!(agent_history(&url, &agent.id)["claims"][0]["id"], claim);
     drop(server);
     let db = Connection::open(&f.db).unwrap();
-    let unrelated: i64 = db.query_row("SELECT count(*) FROM activity WHERE kind NOT IN
-        ('issue_created','run_assigned','run_started','log_appended','run_finished','local_stop_verified')",[],|r|r.get(0)).unwrap();
-    assert_eq!(unrelated, 0);
+    for unrelated in [error, waiting] {
+        let affected: i64 = db
+            .query_row(
+                "SELECT count(*) FROM claims WHERE issue_id=?",
+                [&unrelated],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(affected, 0);
+    }
 }

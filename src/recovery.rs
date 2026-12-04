@@ -25,8 +25,9 @@ pub fn expire(tx: &Transaction<'_>, now: i64) -> Result<bool, Error> {
     tx.execute("UPDATE recovery_clock SET observed=? WHERE singleton=1 AND observed<?
         AND EXISTS(SELECT 1 FROM runs WHERE (finish IS NULL AND recovery IS NULL) OR retry_after IS NOT NULL)",
         params![now, now])?;
+    let agent_changes = crate::store::agents::expire(tx, now)?;
     let mut stmt = tx.prepare("SELECT id, issue_id, execution_id IS NOT NULL FROM runs
-        WHERE finish IS NULL AND recovery IS NULL AND
+        WHERE issue_id IS NOT NULL AND finish IS NULL AND recovery IS NULL AND
         CASE WHEN execution_id IS NULL THEN assignment_deadline ELSE COALESCE(reconcile_deadline,owner_deadline) END <= ?")?;
     let due = stmt
         .query_map([now], |r| {
@@ -52,7 +53,7 @@ pub fn expire(tx: &Transaction<'_>, now: i64) -> Result<bool, Error> {
         "UPDATE runs SET retry_after=NULL WHERE retry_after<=?",
         [now],
     )?;
-    Ok(!due.is_empty() || released != 0)
+    Ok(agent_changes || !due.is_empty() || released != 0)
 }
 
 pub fn interrupt(tx: &Transaction<'_>, id: &str, issue: &str) -> Result<(), Error> {

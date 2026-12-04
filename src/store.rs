@@ -1,5 +1,11 @@
+// Agent Store entry points are wired by the local integration cutover.
 pub(crate) mod activity;
 pub(crate) mod actor_activity;
+mod agent_controls;
+mod agent_routes;
+pub(crate) mod agent_work;
+#[allow(dead_code)]
+pub(crate) mod agents;
 mod artifacts;
 mod blockers;
 mod comments;
@@ -20,9 +26,11 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use shunt::claim_lifecycle::{IssueStatus, IssueStatusInput, STALL_LIMIT};
 use shunt::protocol::*;
 use shunt::runner_declaration::RunnerConnection;
-use shunt::workflow::{Definition, WORKFLOW_REVISION, WorkflowStateId};
+use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
+use shunt::workflow_graph::{StateCategory, WorkflowDefinition};
 use uuid::Uuid;
 
 use crate::{auth::Keys, recovery};
@@ -52,10 +60,12 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 23;
+pub(crate) const SCHEMA_VERSION: u32 = 32;
 
+#[cfg(test)]
 enum RunAccess {
     Read,
+    #[cfg(test)]
     Start(Uuid),
     Report(Uuid),
 }
@@ -87,10 +97,18 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn bootstrap_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
+    definitions::install(tx, &definitions::starter())?;
     tx.execute(
-        "INSERT INTO routing_policy VALUES (1,1,?)",
-        [dispatch::DEFAULT_SOURCE],
+        "INSERT INTO configured_project VALUES (?,?)",
+        params![
+            agent_work::PROJECT,
+            definitions::STARTER_WORKFLOW.to_string()
+        ],
     )?;
+    tx.execute_batch(include_str!("store/claim_handoffs.sql"))?;
+    tx.execute_batch(include_str!("store/agent_routes.sql"))?;
+    tx.execute_batch(include_str!("store/route_activity.sql"))?;
+    tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -116,7 +134,7 @@ impl Store {
         keys: Keys,
         repository: std::result::Result<Repository, String>,
         guidance: String,
-        definition: Option<&Definition>,
+        definition: Option<&WorkflowDefinition>,
     ) -> anyhow::Result<Self> {
         let origin = Instant::now();
         let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -135,7 +153,7 @@ impl Store {
         keys: Keys,
         repository: std::result::Result<Repository, String>,
         guidance: String,
-        definition: Option<&Definition>,
+        definition: Option<&WorkflowDefinition>,
         clock: Box<dyn Fn() -> i64 + Send>,
     ) -> anyhow::Result<Self> {
         let fresh = path == Path::new(":memory:") || !path.try_exists()?;
@@ -224,27 +242,39 @@ impl Store {
         self.runner(bearer)?;
         let tx = self.db.transaction()?;
         let now = (self.clock)();
-        // Before admission the daemon can ask about a possibly delayed start.
-        // After admission only this execution's outstanding stop hold can be reconciled.
-        let load = || {
-            tx.query_row(
-                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs
-                 WHERE id=? AND runner=? AND ((execution_id IS NULL AND recovery IS NULL)
-                 OR (execution_id=? AND stop_pending=1))",
-                params![id.to_string(), RUNNER_ID, report.execution_id.to_string()],
-                Run::from_row,
-            ).optional()
-        };
-        let Some(run) = load()? else {
-            return Ok((Directive::Stop, false));
-        };
-        let expired = run.finish.is_none() && run.recovery.is_none() && recovery::expire(&tx, now)?;
-        let current = if expired { load()? } else { Some(run) };
-        let (directive, changed) = Self::observe(&tx, current, report.observation, now)?;
-        tx.commit()?;
-        Ok((directive, expired || changed))
+        if let Some(result) = agents::observe(&tx, id, &report, now)? {
+            tx.commit()?;
+            return Ok(result);
+        }
+        #[cfg(not(test))]
+        return Ok((Directive::Stop, false));
+
+        #[cfg(test)]
+        {
+            // Before admission the daemon can ask about a possibly delayed start.
+            // After admission only this execution's outstanding stop hold can be reconciled.
+            let load = || {
+                tx.query_row(
+                    "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs
+                     WHERE id=? AND runner=? AND ((execution_id IS NULL AND recovery IS NULL)
+                     OR (execution_id=? AND stop_pending=1))",
+                    params![id.to_string(), RUNNER_ID, report.execution_id.to_string()],
+                    Run::from_row,
+                ).optional()
+            };
+            let Some(run) = load()? else {
+                return Ok((Directive::Stop, false));
+            };
+            let expired =
+                run.finish.is_none() && run.recovery.is_none() && recovery::expire(&tx, now)?;
+            let current = if expired { load()? } else { Some(run) };
+            let (directive, changed) = Self::observe(&tx, current, report.observation, now)?;
+            tx.commit()?;
+            Ok((directive, expired || changed))
+        }
     }
 
+    #[cfg(test)]
     fn observe(
         tx: &Transaction<'_>,
         run: Option<Run>,
@@ -298,6 +328,7 @@ impl Store {
             .ok_or(Error::Unauthorized)
     }
 
+    #[cfg(test)]
     fn with_run<T>(
         &mut self,
         id: Uuid,
@@ -313,7 +344,7 @@ impl Store {
         let load = || {
             tx.query_row(
                 "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending
-                 FROM runs WHERE id=? AND seed_id=? AND recovery IS NULL",
+                 FROM runs WHERE id=? AND seed_id=? AND recovery IS NULL AND issue_id IS NOT NULL",
                 params![id.to_string(), self.keys.fingerprint()],
                 Run::from_row,
             )
@@ -322,11 +353,14 @@ impl Store {
         let run = load()?.ok_or(Error::Unauthorized)?;
         match access {
             RunAccess::Report(execution) => run.require_execution(execution)?,
+            #[cfg(test)]
             RunAccess::Start(execution) if run.execution.is_some() && run.finish.is_none() => {
                 run.require_execution(execution)
                     .map_err(|_| Error::Conflict("another executor owns this start"))?;
             }
-            RunAccess::Read | RunAccess::Start(_) => (),
+            #[cfg(test)]
+            RunAccess::Start(_) => (),
+            RunAccess::Read => (),
         }
         // Replays of an accepted finish must not settle another claim or advance its clock.
         let expired = run.finish.is_none() && recovery::expire(&tx, now)?;
@@ -341,6 +375,7 @@ impl Store {
         result
     }
 
+    #[cfg(test)]
     pub fn start(&mut self, id: Uuid, key: &str, start: Start) -> Result<()> {
         let connection = self.connection.clone();
         let access = RunAccess::Start(start.execution_id);
@@ -364,6 +399,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn launch(&mut self, id: Uuid, key: &str) -> Result<Launch> {
         self.with_run(id, key, RunAccess::Read, |tx, run, _| {
             run.running()?;
@@ -372,44 +408,22 @@ impl Store {
         })
     }
 
-    pub fn log(&mut self, id: Uuid, key: &str, execution: Uuid, chunk: LogChunk) -> Result<()> {
-        self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
-            run.running()?;
-            if chunk.sequence == 0 || chunk.sequence > 128 || chunk.text.len() > LOG_LIMIT {
-                return Err(Error::Invalid("log chunk exceeds run limits"));
-            }
-            let encoded = serde_json::to_string(&chunk)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT chunk FROM run_logs WHERE run_id=? AND sequence=?",
-                    params![run.id, chunk.sequence],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing {
-                return if encoded == existing {
-                    Ok(())
-                } else {
-                    Err(Error::Conflict("different chunk at this sequence"))
-                };
-            }
-            let next: u32 = tx.query_row(
-                "SELECT COALESCE(MAX(sequence), 0)+1 FROM run_logs WHERE run_id=?",
-                [&run.id],
-                |r| r.get(0),
-            )?;
-            if chunk.sequence != next {
-                return Err(Error::Conflict("missing prior log chunk"));
-            }
-            tx.execute(
-                "INSERT INTO run_logs(run_id,sequence,chunk) VALUES (?,?,?)",
-                params![run.id, chunk.sequence, encoded],
-            )?;
-            event(tx, "log_appended", &run.id, &run.issue, Some(&run.id))
-        })
+    pub fn finish(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        execution: Uuid,
+        report: Finish,
+    ) -> Result<Settlement> {
+        #[cfg(test)]
+        if !agents::is_agent(&self.db, id)? {
+            return self.finish_legacy(id, key, execution, report);
+        }
+        self.finish_agent(id, key, execution, report)
     }
 
-    pub fn finish(
+    #[cfg(test)]
+    fn finish_legacy(
         &mut self,
         id: Uuid,
         key: &str,
@@ -422,7 +436,10 @@ impl Store {
                 if &encoded != finish {
                     return Err(Error::Unauthorized);
                 }
-                return Ok(Settlement {receipt: serde_json::from_str(receipt)?, recorded:false});
+                return Ok(Settlement {
+                    receipt: serde_json::from_str(receipt)?,
+                    recorded: false,
+                });
             }
             run.running()?;
             if let Some(usage) = &report.usage
@@ -433,7 +450,7 @@ impl Store {
             let launch = serde_json::from_str(&run.launch)?;
             let progressed: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM activity WHERE kind='issue_transitioned'
-                    AND issue_id=?1 AND run_id=?2) OR EXISTS(SELECT 1 FROM run_handoffs WHERE run_id=?2)",
+                    AND issue_id=?1 AND run_id=?2)",
                 params![run.issue, run.id],
                 |row| row.get(0),
             )?;
@@ -461,45 +478,47 @@ impl Store {
                 )?;
             }
             finished(tx, &run.id, &run.issue, &run.id)?;
-            Ok(Settlement {receipt,recorded:true})
+            Ok(Settlement {
+                receipt,
+                recorded: true,
+            })
         })
     }
 
     pub fn run_usage(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
-        let (settled, admitted, usage): (bool, bool, Option<String>) = self
-            .db
-            .query_row(
-                "SELECT finish IS NOT NULL OR recovery IS NOT NULL, execution_id IS NOT NULL,
-                    json_extract(receipt, '$.usage') FROM runs WHERE issue_id=? AND id=?",
-                params![issue.to_string(), id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
+        self.require_issue_agent_run(user, issue, id)?;
+        let (settled, admitted, usage): (bool, bool, Option<String>) = self.db.query_row(
+            "SELECT finish IS NOT NULL OR recovery IS NOT NULL, execution_id IS NOT NULL,
+                    json_extract(receipt,'$.usage') FROM runs WHERE id=?",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         let usage = usage_export::decode_usage(usage.as_deref())?;
-        Ok(
-            json!({"issue_id":issue, "run_id":id, "phase":run_phase(settled, admitted), "usage":usage}),
-        )
+        Ok(json!({
+            "issue_id":issue, "run_id":id, "phase":run_phase(settled, admitted),
+            "usage_scope":"agent_run", "usage":usage,
+        }))
     }
 
     pub fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
+        self.require_issue_agent_run(user, issue, id)?;
+        Ok(json!({"issue_id":issue, "run":self.agent_history(user, id)?}))
+    }
+
+    fn require_issue_agent_run(&self, user: &str, issue: Uuid, run: Uuid) -> Result<()> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
-        let run = self
-            .db
-            .query_row(
-                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending
-             FROM runs WHERE issue_id=? AND id=?",
-                params![issue.to_string(), id.to_string()],
-                Run::from_row,
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
-        Ok(json!({"issue_id":run.issue, "run":self.run_view(&run)?}))
+        let claimed: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims c JOIN runs r ON r.id=c.run_id
+                           WHERE c.issue_id=? AND c.run_id=? AND r.issue_id IS NULL)",
+            params![issue.to_string(), run.to_string()],
+            |row| row.get(0),
+        )?;
+        if !claimed {
+            return Err(Error::Missing);
+        }
+        Ok(())
     }
 
     fn run_view(&self, run: &Run) -> Result<Value> {
@@ -517,7 +536,6 @@ impl Store {
             .transpose()?;
         Ok(json!({
             "id": run.id,
-            "handoff": proposals::handoff(&self.db,&run.id)?,
             "runner": RUNNER_ID,
             "phase": run.phase(),
             "launch": serde_json::from_str::<Launch>(&run.launch)?,
@@ -533,11 +551,11 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = id.to_string();
-        let (number, task, version, strikes, state, entry, duplicate, revision, kind) = self
+        let (number, task, version, strikes, state, entry, duplicate, revision, kind, state_name) = self
             .db
             .query_row(
                 "SELECT i.number,i.task,i.version,i.strikes,i.workflow_state,i.state_entry_version,
-                        i.duplicate_of,h.revision,s.kind
+                        i.duplicate_of,h.revision,s.kind,s.name
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=?",
@@ -553,6 +571,7 @@ impl Store {
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, u32>(7)?,
                         r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
                     ))
                 },
             )
@@ -569,7 +588,7 @@ impl Store {
             )
             .optional()?;
         let done = kind.as_deref() == Some("terminal");
-        let work = kind.as_deref() == Some("work");
+        let work = kind.as_deref() == Some("active");
         let proposal = proposals::proposal(&self.db, &issue)?;
         let retryable = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM resumable_issues WHERE id=?)",
@@ -605,7 +624,7 @@ impl Store {
         let mut status = if done {
             "idle"
         } else if !work {
-            "external_wait"
+            "backlog"
         } else if repository_hold.is_some() {
             "repository_unavailable"
         } else {
@@ -633,12 +652,11 @@ impl Store {
                     "id": id,
                     "recovery": recovery,
                     "result": result,
-                    "handoff": proposals::handoff(&self.db, &id)?,
                     "launch": serde_json::from_str::<Launch>(&launch)?,
                 }));
             }
             status = match run.phase() {
-                "settled" if kind.as_deref() == Some("external_wait") => "external_wait",
+                "settled" if kind.as_deref() == Some("backlog") => "backlog",
                 "settled" if !done && retryable && repository_hold.is_some() => {
                     "repository_unavailable"
                 }
@@ -646,51 +664,13 @@ impl Store {
                 "settled" => "idle",
                 phase => phase,
             };
-            if work && pending_cancel::parked(&self.db, &run)? {
-                status = "parked";
-                hold = Some("assignment canceled by owner; resume to allow routing".into());
-            }
             view = self.run_view(&run)?;
         }
-        if work && let Some(reason) = self.routing_hold(&issue)? {
-            status = if reason == "routing_error" {
-                "routing_error"
-            } else {
-                "waiting"
-            };
-            if reason == "routing_error" {
-                hold = Some("policy evaluation failed or returned no valid choices".into());
-            } else if reason == "guidance_too_large" {
-                hold = Some("required guidance exceeds 8192 bytes".into());
-            } else if hold.is_none() {
-                hold = Some("no eligible runner capacity".into());
-            }
-        }
-        if status != "running" && blockers.iter().any(blockers::Blocker::holds) {
-            status = "blocked";
+        if work && let Some(reason) = self.route_hold(&issue)? {
+            status = "ready";
             if hold.is_none() {
-                hold = Some("open direct prerequisite".into());
+                hold = Some(reason.into());
             }
-        }
-        if status != "running"
-            && let Some(target) = &duplicate
-        {
-            status = "duplicate";
-            hold = Some(format!("duplicate of {target}"));
-        }
-        if state.is_none() {
-            let rejected = proposal
-                .as_ref()
-                .is_some_and(|p| p["decision"] == "rejected");
-            status = if rejected { "rejected" } else { "quarantined" };
-            hold = Some(
-                if rejected {
-                    "proposal rejected"
-                } else {
-                    "pending supervisor review"
-                }
-                .into(),
-            );
         }
         let evidence = self.db.query_row(
             "SELECT a.actor,a.action,a.from_entry_version,a.issue_version,a.workflow_revision,
@@ -702,6 +682,61 @@ impl Store {
                 "from_entry_version":r.get::<_,i64>(2)?, "issue_version":r.get::<_,i64>(3)?,
                 "workflow_revision":r.get::<_,u32>(4)?, "version_id":r.get::<_,String>(5)?,
                 "name":r.get::<_,String>(6)?, "kind":r.get::<_,String>(7)?}))).optional()?;
+        let claim = self.db.query_row(
+            "SELECT id,run_id,state_entry FROM claims WHERE issue_id=? AND outcome IS NULL AND state_entry=?",
+            params![issue,entry],
+            |row| Ok(json!({"id":row.get::<_,String>(0)?,"run_id":row.get::<_,String>(1)?,"state_entry":row.get::<_,i64>(2)?})),
+        ).optional()?;
+        let rejected = proposal
+            .as_ref()
+            .is_some_and(|p| p["decision"] == "rejected");
+        let effective = IssueStatusInput {
+            quarantined: state.is_none(),
+            category: match kind.as_deref() {
+                Some("terminal") => StateCategory::Terminal,
+                Some("active") => StateCategory::Active,
+                _ => StateCategory::Backlog,
+            },
+            has_live_claim: claim.is_some(),
+            has_effective_blocker: blockers.iter().any(blockers::Blocker::holds),
+            parked: strikes >= STALL_LIMIT.get(),
+        }
+        .effective_status();
+        match effective {
+            IssueStatus::Quarantined => {
+                (status, hold) = if rejected {
+                    ("rejected", Some("proposal rejected".into()))
+                } else {
+                    ("quarantined", Some("pending supervisor review".into()))
+                };
+            }
+            IssueStatus::Claimed => (status, hold) = ("claimed", None),
+            _ if duplicate.is_some() && status != "running" => {
+                status = "duplicate";
+                hold = duplicate
+                    .as_ref()
+                    .map(|target| format!("duplicate of {target}"));
+            }
+            IssueStatus::Blocked if status != "running" => {
+                status = "blocked";
+                hold = Some("open direct prerequisite".into());
+            }
+            IssueStatus::Parked => (status, hold) = ("parked", Some("retry_parked".into())),
+            _ => {}
+        }
+        let recent_claims = self
+            .db
+            .prepare(
+                "SELECT c.id,c.run_id,c.state_entry,c.outcome
+             FROM claims c WHERE c.issue_id=? ORDER BY c.rowid DESC LIMIT 32",
+            )?
+            .query_map([&issue], |row| {
+                Ok(json!({
+                    "id":row.get::<_,String>(0)?, "run_id":row.get::<_,String>(1)?,
+                    "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut view = json!({
             "proposal":proposal,
             "duplicate_of": duplicate,
@@ -715,10 +750,14 @@ impl Store {
             "strikes": strikes,
             "previous_attempts": previous,
             "workflow_state": state,
+            "workflow_state_name": state_name,
+            "workflow_state_category": kind,
             "state_entry_version": entry,
             "workflow_revision": revision,
             "status": status,
             "hold_reason": hold,
+            "claim": claim,
+            "recent_claims": recent_claims,
             "run": view,
         });
         if let Some(evidence) = evidence {
@@ -730,6 +769,7 @@ impl Store {
 
 struct Run {
     id: String,
+    #[cfg(test)]
     issue: String,
     execution: Option<String>,
     launch: String,
@@ -760,6 +800,7 @@ impl Run {
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
+            #[cfg(test)]
             issue: row.get(1)?,
             execution: row.get(2)?,
             launch: row.get(3)?,
@@ -770,6 +811,7 @@ impl Run {
         })
     }
 
+    #[cfg(test)]
     fn launch_in_current_entry(&self, db: &Connection) -> Result<Option<Launch>> {
         let launch: Launch = serde_json::from_str(&self.launch)?;
         let current: bool = db.query_row(
@@ -788,11 +830,13 @@ impl Run {
         Ok(current.then_some(launch))
     }
 
+    #[cfg(test)]
     fn current_entry(&self, db: &Connection) -> Result<Launch> {
         self.launch_in_current_entry(db)?
             .ok_or(Error::Conflict("run has left its workflow entry"))
     }
 
+    #[cfg(test)]
     fn require_execution(&self, execution: Uuid) -> Result<()> {
         match self.execution.as_deref() {
             None => Err(Error::Conflict("start acknowledgement required")),
@@ -801,6 +845,7 @@ impl Run {
         }
     }
 
+    #[cfg(test)]
     fn running(&self) -> Result<()> {
         if self.finish.is_some() {
             return Err(Error::Unauthorized);
@@ -837,7 +882,7 @@ fn record_settlement(tx: &Transaction<'_>, run: &str, sequence: i64) -> Result<(
         "UPDATE runs SET settlement_timestamp=a.timestamp,settlement_sequence=a.sequence
          FROM activity a WHERE runs.id=?1 AND a.sequence=?2 AND settlement_sequence IS NULL
          AND (finish IS NOT NULL OR recovery IS NOT NULL)
-         AND ((a.issue_id=runs.issue_id AND a.run_id=runs.id) OR EXISTS(
+         AND ((a.issue_id IS runs.issue_id AND a.run_id=runs.id) OR EXISTS(
              SELECT 1 FROM activity_related p WHERE p.sequence=a.sequence
              AND p.issue_id=runs.issue_id AND p.run_id=runs.id))",
         params![run, sequence],
@@ -865,3 +910,6 @@ fn event(
 
 #[cfg(test)]
 mod recovery_tests;
+
+#[cfg(test)]
+mod agent_tests;

@@ -15,6 +15,7 @@ fn current_scope(db: &Connection, revision: u32, state: &WorkflowStateId) -> Res
     .ok_or(Error::Invalid("unknown current workflow state"))
 }
 
+#[cfg(test)]
 fn launch_scope(db: &Connection, launch: &Launch) -> Result<String> {
     db.query_row(
         "SELECT workflow_id FROM workflow_definitions WHERE revision=?",
@@ -25,6 +26,7 @@ fn launch_scope(db: &Connection, launch: &Launch) -> Result<String> {
     .ok_or(Error::Invalid("unknown launch workflow"))
 }
 
+#[cfg(test)]
 pub(super) fn resolve(
     db: &Connection,
     base: &str,
@@ -265,6 +267,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     pub fn frozen_journal(
         &mut self,
         id: Uuid,
@@ -286,6 +289,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn append_journal(&mut self, id: Uuid, key: &str, req: JournalAppend) -> Result<Value> {
         self.with_run(id, key, RunAccess::Report(req.execution_id), |tx, run, _| {
             run.running()?;

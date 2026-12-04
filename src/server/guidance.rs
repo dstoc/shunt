@@ -71,33 +71,78 @@ pub(super) async fn owner(
             .await?,
     ))
 }
+
 #[derive(Deserialize)]
-pub(super) struct RunRead {
+#[serde(deny_unknown_fields)]
+pub(super) struct JournalExecution {
     execution_id: Uuid,
-    #[serde(default)]
-    after: i64,
 }
-pub(super) async fn frozen(
+
+pub(super) async fn agent_journal(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path(run): Path<Uuid>,
     h: HeaderMap,
-    Query(q): Query<RunRead>,
+    Query(query): Query<JournalExecution>,
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
-        app.db(move |db| db.frozen_journal(id, &key, q.execution_id, q.after))
+        app.db(move |db| db.agent_journal(&key, run, query.execution_id))
             .await?,
     ))
 }
-pub(super) async fn append(
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentJournalAppend {
+    execution_id: Uuid,
+    request_id: Uuid,
+    entry: String,
+}
+
+pub(super) async fn agent_append(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path(run): Path<Uuid>,
     h: HeaderMap,
-    body: Result<Json<JournalAppend>, JsonRejection>,
+    body: Result<Json<AgentJournalAppend>, JsonRejection>,
 ) -> Result<Json<Value>, ErrorResponse> {
     let key = bearer(&h)?;
-    let Json(req) = body.map_err(private_json_error)?;
+    let Json(body) = body.map_err(private_json_error)?;
     Ok(Json(
-        app.db(move |db| db.append_journal(id, &key, req)).await?,
+        app.change(move |db| {
+            db.agent_append_journal(&key, run, body.execution_id, body.request_id, body.entry)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentJournalRewrite {
+    execution_id: Uuid,
+    request_id: Uuid,
+    base_version: i64,
+    body: String,
+}
+
+pub(super) async fn agent_rewrite(
+    State(app): State<App>,
+    Path(run): Path<Uuid>,
+    h: HeaderMap,
+    body: Result<Json<AgentJournalRewrite>, JsonRejection>,
+) -> Result<Json<Value>, ErrorResponse> {
+    let key = bearer(&h)?;
+    let Json(body) = body.map_err(private_json_error)?;
+    Ok(Json(
+        app.change(move |db| {
+            db.agent_rewrite_journal(
+                &key,
+                run,
+                body.execution_id,
+                body.request_id,
+                body.base_version,
+                body.body,
+            )
+        })
+        .await?,
     ))
 }

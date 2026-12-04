@@ -1,9 +1,10 @@
 -- Workflow definitions and issue relationships.
 
 CREATE TABLE workflow_states (
-    revision INTEGER NOT NULL CHECK (revision BETWEEN 2 AND 4294967295),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 4294967295),
     id TEXT NOT NULL CHECK (length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9_-]*'),
-    kind TEXT NOT NULL CHECK (kind IN ('external_wait','work','terminal')),
+    kind TEXT NOT NULL CHECK (kind IN ('backlog','active','terminal')),
+    name TEXT NOT NULL, position INTEGER NOT NULL CHECK(position>=0),
     PRIMARY KEY(revision,id)
 ) STRICT;
 
@@ -18,6 +19,7 @@ CREATE TABLE workflow_definitions (
     revision INTEGER PRIMARY KEY,
     initial TEXT NOT NULL,
     workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
+    name TEXT NOT NULL, description TEXT,
     UNIQUE(workflow_id,revision),
     FOREIGN KEY(revision,initial) REFERENCES workflow_states(revision,id)
 ) STRICT;
@@ -27,15 +29,23 @@ CREATE TABLE workflow_edges (
     source TEXT NOT NULL,
     action TEXT NOT NULL CHECK(length(action) BETWEEN 1 AND 64 AND action NOT GLOB '*[^a-z0-9_-]*'),
     destination TEXT NOT NULL,
+    id TEXT NOT NULL,
+    actors_unrestricted INTEGER NOT NULL CHECK(actors_unrestricted IN (0,1)),
     run INTEGER NOT NULL CHECK(run IN (0,1)),
     external INTEGER NOT NULL CHECK(external IN (0,1)),
+    user_action INTEGER NOT NULL CHECK(user_action IN (0,1)),
     evidence_kind TEXT CHECK(evidence_kind IN ('file','folder')),
     evidence_name TEXT,
-    CHECK(run OR external),
+    CHECK(run OR external OR user_action),
     CHECK((evidence_kind IS NULL) = (evidence_name IS NULL)),
-    PRIMARY KEY(revision,source,action),
+    PRIMARY KEY(revision,source,action), UNIQUE(revision,id),
     FOREIGN KEY(revision,source) REFERENCES workflow_states(revision,id),
     FOREIGN KEY(revision,destination) REFERENCES workflow_states(revision,id)
+) STRICT;
+
+CREATE TABLE configured_project (
+    id TEXT PRIMARY KEY CHECK(id='default'),
+    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id)
 ) STRICT;
 
 CREATE TABLE issues (
@@ -45,11 +55,12 @@ CREATE TABLE issues (
     task TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     strikes INTEGER NOT NULL DEFAULT 0,
-    workflow_state TEXT DEFAULT 'implement',
+    workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
     initial_links TEXT NOT NULL DEFAULT '[[],[],null]',
     duplicate_of TEXT REFERENCES issues(id) CHECK(duplicate_of != id),
-    workflow_id TEXT NOT NULL DEFAULT 'default' REFERENCES workflow_heads(id),
+    workflow_id TEXT NOT NULL DEFAULT '66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d' REFERENCES workflow_heads(id),
+    project_id TEXT NOT NULL DEFAULT 'default' REFERENCES configured_project(id),
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
 
@@ -89,7 +100,12 @@ CREATE VIEW direct_blockers AS
 
 CREATE TABLE runs (
     id TEXT PRIMARY KEY,
-    issue_id TEXT NOT NULL REFERENCES issues(id),
+    issue_id TEXT REFERENCES issues(id),
+    agent_launch_request TEXT,
+    agent_workflow TEXT REFERENCES workflow_heads(id),
+    agent_state TEXT,
+    agent_project TEXT REFERENCES configured_project(id),
+    agent_activity_cutoff INTEGER CHECK(agent_activity_cutoff >= 0),
     runner TEXT NOT NULL,
     seed_id TEXT NOT NULL,
     launch TEXT NOT NULL,
@@ -99,12 +115,18 @@ CREATE TABLE runs (
     assignment_deadline INTEGER NOT NULL,
     owner_deadline INTEGER,
     reconcile_deadline INTEGER,
-    recovery TEXT CHECK (recovery IN ('launch_timeout', 'interrupted', 'cancelled_before_start', 'blocked_before_start', 'duplicate_before_start')),
+    recovery TEXT CHECK (recovery IN ('launch_timeout', 'interrupted', 'cancelled', 'cancelled_before_start', 'blocked_before_start', 'duplicate_before_start')),
     stop_pending INTEGER NOT NULL DEFAULT 0 CHECK (stop_pending IN (0,1)),
     retry_after INTEGER,
     capacity_group TEXT NOT NULL DEFAULT 'local',
     settlement_timestamp INTEGER,
     settlement_sequence INTEGER,
+    CHECK ((issue_id IS NULL) = (agent_launch_request IS NOT NULL)),
+    CHECK ((issue_id IS NULL) = (agent_workflow IS NOT NULL)),
+    CHECK ((issue_id IS NULL) = (agent_state IS NOT NULL)),
+    CHECK ((issue_id IS NULL) = (agent_project IS NOT NULL)),
+    UNIQUE(runner,agent_launch_request),
+    CHECK ((agent_activity_cutoff IS NOT NULL) = (agent_launch_request IS NOT NULL AND execution_id IS NOT NULL)),
     CHECK ((settlement_timestamp IS NULL) = (settlement_sequence IS NULL)),
     CHECK (settlement_sequence IS NULL OR (finish IS NOT NULL OR recovery IS NOT NULL)),
     CHECK ((finish IS NULL) = (receipt IS NULL)),
@@ -114,6 +136,7 @@ CREATE TABLE runs (
     CHECK (reconcile_deadline IS NULL OR execution_id IS NOT NULL),
     CHECK (recovery NOT IN ('launch_timeout', 'cancelled_before_start', 'blocked_before_start', 'duplicate_before_start') OR execution_id IS NULL),
     CHECK (recovery != 'interrupted' OR execution_id IS NOT NULL),
+    CHECK (recovery != 'cancelled' OR issue_id IS NULL),
     CHECK (retry_after IS NULL OR recovery IS 'launch_timeout'),
     CHECK (stop_pending = 0 OR execution_id IS NOT NULL)
 ) STRICT;
@@ -124,6 +147,27 @@ CREATE UNIQUE INDEX one_runner_slot ON runs(runner)
     WHERE (finish IS NULL AND recovery IS NULL) OR stop_pending=1;
 
 CREATE INDEX issue_attempts ON runs(issue_id);
+
+CREATE TABLE claims (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    state_entry INTEGER NOT NULL CHECK(state_entry > 0),
+    observed_version INTEGER NOT NULL CHECK(observed_version >= state_entry),
+    request_id TEXT NOT NULL,
+    route_observation TEXT,
+    outcome TEXT CHECK (outcome IN ('transitioned','handed_off','revoked','expired','stalled')),
+    action_intent TEXT,
+    action_receipt TEXT,
+    UNIQUE(run_id,request_id),
+    CHECK ((outcome IS 'transitioned') = (action_intent IS NOT NULL)),
+    CHECK ((action_intent IS NULL) = (action_receipt IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX one_live_claim ON claims(issue_id) WHERE outcome IS NULL;
+CREATE INDEX run_live_claims ON claims(run_id) WHERE outcome IS NULL;
+CREATE INDEX claims_by_issue ON claims(issue_id);
+CREATE INDEX claims_by_run ON claims(run_id,issue_id,state_entry,id);
 
 CREATE TABLE run_logs (
     run_id TEXT NOT NULL REFERENCES runs(id),
@@ -140,7 +184,7 @@ CREATE TABLE recovery_clock (
 CREATE TABLE routing_policy (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     revision INTEGER NOT NULL CHECK (revision>0),
-    source TEXT NOT NULL
+    source TEXT
 ) STRICT;
 
 CREATE TABLE restore_control (
@@ -154,13 +198,11 @@ CREATE TABLE pending_cancellations (
     resume_base_version INTEGER CHECK (resume_base_version > cancel_base_version)
 ) STRICT;
 
-CREATE TABLE run_handoffs (
-    run_id TEXT PRIMARY KEY REFERENCES runs(id), base_version INTEGER NOT NULL, blockers TEXT NOT NULL
-) STRICT;
-
 CREATE TABLE proposals (
     child TEXT PRIMARY KEY REFERENCES issues(id), creator_run TEXT NOT NULL REFERENCES runs(id),
-    request_id TEXT NOT NULL, initial_task TEXT NOT NULL, requested_state TEXT NOT NULL CHECK(requested_state IN ('implement','done')),
+    creator_claim TEXT NOT NULL REFERENCES claims(id),
+    request_id TEXT NOT NULL, initial_task TEXT NOT NULL, requested_state TEXT NOT NULL,
+    requested_state_input TEXT,
     blocks_parent INTEGER NOT NULL CHECK(blocks_parent IN (0,1)),
     decision TEXT CHECK(decision IN ('approved','rejected')), reviewer TEXT,
     CHECK ((decision IS NULL) = (reviewer IS NULL)), UNIQUE(creator_run,request_id)
@@ -168,8 +210,8 @@ CREATE TABLE proposals (
 
 CREATE VIEW resumable_issues AS
     SELECT i.id FROM issues i WHERE COALESCE((
-        SELECT c.resume_base_version IS NOT NULL OR (r.finish IS NOT NULL AND h.run_id IS NOT NULL)
-        FROM runs r LEFT JOIN run_handoffs h ON h.run_id=r.id
+        SELECT c.resume_base_version IS NOT NULL
+        FROM runs r
         LEFT JOIN pending_cancellations c ON c.run_id=r.id
         WHERE r.issue_id=i.id
           AND json_extract(r.launch,'$.state_entry_version')=i.state_entry_version
@@ -183,10 +225,32 @@ CREATE VIEW resumable_issues AS
 CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
     kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
-    run_id TEXT REFERENCES runs(id), workflow_state TEXT, issue_version INTEGER, action TEXT,
+    run_id TEXT REFERENCES runs(id), claim_id TEXT REFERENCES claims(id),
+    route_actor TEXT, workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
-    definition_revision INTEGER REFERENCES workflow_definitions(revision)
+    definition_revision INTEGER REFERENCES workflow_definitions(revision),
+    -- Only registered instance and run events may omit the issue.
+    valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
+            THEN issue_id IS NULL AND run_id IS NULL
+        WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
+            THEN issue_id IS NULL AND run_id IS NOT NULL
+        WHEN kind IN ('run_finished','local_stop_verified','log_appended')
+            THEN issue_id IS NOT NULL OR run_id IS NOT NULL
+        ELSE issue_id IS NOT NULL
+    END) VIRTUAL,
+    CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
 ) STRICT;
+
+CREATE TRIGGER require_activity_subject
+BEFORE INSERT ON activity
+WHEN NOT NEW.valid_subject
+BEGIN
+    SELECT RAISE(ABORT,'invalid activity subject');
+END;
+
+CREATE INDEX owner_claim_revocation ON activity(claim_id)
+    WHERE kind='claim_revoked' AND actor='user';
 
 CREATE INDEX transition_by_run ON activity(issue_id,run_id) WHERE kind='issue_transitioned';
 
@@ -200,8 +264,8 @@ CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
 CREATE INDEX actor_activity_issues ON issues(workflow_id,workflow_state,id);
 
-CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_sequence,id)
-    WHERE settlement_sequence IS NOT NULL;
+CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_sequence,id,issue_id)
+    WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL;
 
 CREATE TRIGGER capture_activity_definition
 AFTER INSERT ON activity
@@ -377,9 +441,5 @@ CREATE TABLE journal_versions (
 ) STRICT;
 
 -- Starter workflow and instance control rows.
-INSERT INTO workflow_states VALUES (2,'implement','work'), (2,'done','terminal');
-INSERT INTO workflow_heads VALUES ('default',2);
-INSERT INTO workflow_definitions VALUES (2,'implement','default');
-INSERT INTO workflow_edges VALUES (2,'implement','complete','done',1,1,NULL,NULL);
 INSERT INTO recovery_clock VALUES (1,0);
 INSERT INTO restore_control VALUES (1,NULL);

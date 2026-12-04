@@ -1,5 +1,7 @@
-use super::activation::{imported, installed};
+use super::activation::imported;
+use super::activity::{QUEUE_INITIAL, queue_workflow};
 use super::blockers::{issue_activity, new_issue};
+use super::declarations::{agent_history, claim_fixture, install_agent_policy, launch_fixture};
 use super::quarantine::post;
 use super::restore::restore_copy;
 use super::*;
@@ -148,9 +150,30 @@ fn stdin_comment_rejects_invalid_input_without_mutating_issue() {
 #[test]
 fn abandoned_response_replays_original_comment_after_later_write_and_restart() {
     let f = Fixture::new();
-    let (server, url) = installed(&f);
+    let definition = queue_workflow(&f);
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     let issue = imported(&url, "commented issue");
     let other = new_issue(&url, "unrelated issue");
+    super::activity::install_policy(
+        &url,
+        &format!(
+            r#"package shunt.routing
+destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{QUEUE_INITIAL}"
+"#
+        ),
+    );
+    wait_until(|| {
+        let view: Value = http()
+            .get(format!("{url}/v1/issues/{issue}/workflow"))
+            .bearer_auth(EXTERNAL)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        view["route_decision"].is_string()
+    });
     let request = Uuid::new_v4();
     let marker = "First note\nwith private text";
     let body = checked(request, 1, marker).to_string();
@@ -230,14 +253,14 @@ fn abandoned_response_replays_original_comment_after_later_write_and_restart() {
             assert_eq!(event[field], item[field]);
         }
         assert_eq!(event["actor"], "user");
-        assert_eq!(event["workflow_state"], "intake");
+        assert_eq!(event["workflow_state"], QUEUE_INITIAL);
         assert!(event["run_id"].is_null());
         assert!(event.get("body").is_none());
         assert!(!event.to_string().contains("private text"));
     }
     let after = first["sequence"].as_i64().unwrap() - 1;
     let mut queue = sse_stream(
-        &format!("{url}/v1/activity?state=intake&kind=comment_added&after={after}"),
+        &format!("{url}/v1/activity?state={QUEUE_INITIAL}&kind=comment_added&after={after}"),
         EXTERNAL,
         WAIT,
     );
@@ -413,16 +436,19 @@ fn comments_are_owner_only_and_remain_available_under_restore_hold() {
     let mut f = Fixture::new();
     let (server, url) = f.server("");
     let issue = new_issue(&url, "restore fixture");
-    let (stream, offer) = assignment(&url);
+    install_agent_policy(&url);
+    let (stream, offer) = launch_fixture(&url);
     let key = offer["run_key"].as_str().unwrap();
     let run = offer["run_id"].as_str().unwrap();
+    let execution = Uuid::new_v4();
     post(
         &format!("{url}/v1/runs/{run}/start"),
         key,
-        json!({"execution_id":Uuid::new_v4()}),
+        json!({"execution_id":execution}),
     )
     .error_for_status()
     .unwrap();
+    let claim = claim_fixture(&url, run, key, execution);
     let request = json!({"request_id":Uuid::new_v4(),"blind":true,"body":"private restored note"});
     let route = comments(&url, &issue);
     let first: Value = post(&route, USER, request.clone())
@@ -487,5 +513,7 @@ fn comments_are_owner_only_and_remain_available_under_restore_hold() {
         first["issue_version"].as_i64().unwrap() + 1
     );
     assert_eq!(restore(), hold);
-    assert_eq!(cli(&url, &["show", &issue])["run"]["id"], run);
+    let historical = agent_history(&url, run);
+    assert_eq!(historical["claims"][0]["issue_id"], issue);
+    assert_eq!(historical["claims"][0]["id"], claim);
 }

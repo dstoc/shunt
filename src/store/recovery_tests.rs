@@ -7,25 +7,33 @@ use std::sync::{
 const USER: &str = "test-user";
 const RUNNER: &str = "test-runner";
 
-struct Fixture {
+pub(super) struct Fixture {
     dir: tempfile::TempDir,
     now: Arc<AtomicI64>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
             now: Arc::new(AtomicI64::new(1000)),
         }
     }
-    fn at(&self, second: i64) {
+    pub(super) fn at(&self, second: i64) {
         self.now.store(1000 + second, Ordering::SeqCst);
     }
-    fn open(&self) -> Store {
+    pub(super) fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("db")
+    }
+
+    pub(super) fn open(&self) -> Store {
+        self.open_path(&self.path())
+    }
+
+    pub(super) fn open_path(&self, path: &Path) -> Store {
         let clock = self.now.clone();
-        Store::open_at(
-            &self.dir.path().join("db"),
+        let store = Store::open_at(
+            path,
             Keys::new(&"ab".repeat(32), USER, RUNNER, Some("ext_test")).unwrap(),
             Ok(Repository {
                 path: "/fixture".into(),
@@ -36,11 +44,20 @@ impl Fixture {
             None,
             Box::new(move || clock.load(Ordering::SeqCst)),
         )
-        .unwrap()
+        .unwrap();
+        // Legacy dispatch is exercised only in these Store fixtures.
+        store
+            .db
+            .execute(
+                "UPDATE routing_policy SET source=? WHERE singleton=1 AND source IS NULL",
+                [dispatch::DEFAULT_SOURCE],
+            )
+            .unwrap();
+        store
     }
 }
 
-fn issue(s: &mut Store) -> Uuid {
+pub(super) fn issue(s: &mut Store) -> Uuid {
     s.create(
         USER,
         CreateIssue {
@@ -78,7 +95,7 @@ fn assignment(s: &mut Store) -> Option<Assignment> {
         s.apply(work, result).unwrap();
     }
     match s.delivery(s.connection.revision().unwrap().0).unwrap() {
-        dispatch::Delivery::Pending(_, assignment) => assignment,
+        dispatch::Delivery::Pending(assignment) => assignment,
         dispatch::Delivery::Superseded => panic!("current generation superseded"),
     }
 }
@@ -119,7 +136,7 @@ fn events(s: &Store, kind: &str) -> usize {
     .unwrap()
 }
 
-fn assert_recovery_export(s: &Store, run: Uuid, issue: Uuid, recovery: &str) {
+fn assert_legacy_recovery_is_excluded_from_agent_export(s: &Store, run: Uuid) {
     let timestamp: i64 =
         s.db.query_row(
             "SELECT timestamp FROM activity WHERE kind='run_finished' AND run_id=?",
@@ -139,10 +156,7 @@ fn assert_recovery_export(s: &Store, run: Uuid, issue: Uuid, recovery: &str) {
         .unwrap();
     assert_eq!(
         serde_json::to_value(page).unwrap(),
-        json!({"items":[{
-        "issue_id":issue,"run_id":run,"settled_at":timestamp,
-        "outcome":null,"recovery":recovery,"usage":null
-    }],"next_cursor":null})
+        json!({"items":[],"next_cursor":null})
     );
 }
 
@@ -171,7 +185,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
     assert_eq!(v["strikes"], 0);
     assert!(v["run"]["result"].is_null());
     assert_eq!(events(&s, "run_finished"), 1);
-    assert_recovery_export(&s, a.run_id, id, "launch_timeout");
+    assert_legacy_recovery_is_excluded_from_agent_export(&s, a.run_id);
     drop(s);
     f.at(599);
     let mut s = f.open();
@@ -254,7 +268,7 @@ fn only_exact_live_owner_renews_a_quiet_execution() {
     }
     assert_eq!(events(&s, "run_finished"), 1);
     assert_eq!(events(&s, "local_stop_verified"), 1);
-    assert_recovery_export(&s, a.run_id, first, "interrupted");
+    assert_legacy_recovery_is_excluded_from_agent_export(&s, a.run_id);
     assert_ne!(claim(&mut s).run_id, a.run_id);
 }
 
@@ -536,8 +550,10 @@ choices := [{"model":"local-command","effort":"high"}]"#;
     s.replace_policy(USER, policy(1, WRONG_EFFORT)).unwrap();
     assert!(assignment(&mut s).is_none());
     let held = s.show(USER, id).unwrap();
-    assert_eq!(held["status"], "waiting");
-    assert_eq!(held["hold_reason"], "no eligible runner capacity");
+    assert_eq!(
+        s.routing_hold(&id.to_string()).unwrap().as_deref(),
+        Some("waiting")
+    );
     assert!(held["run"].is_null());
     s.replace_policy(USER, policy(2, dispatch::DEFAULT_SOURCE))
         .unwrap();
@@ -572,7 +588,7 @@ fn blocker_committed_after_policy_evaluation_rejects_the_stale_claim() {
     ));
     assert!(matches!(
         store.delivery(generation).unwrap(),
-        dispatch::Delivery::Pending(_, None)
+        dispatch::Delivery::Pending(None)
     ));
     let assigned = claim(&mut store);
     let ready = store.show(USER, prerequisite).unwrap();
@@ -626,7 +642,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     ));
     assert!(matches!(
         store.delivery(generation).unwrap(),
-        dispatch::Delivery::Pending(_, None)
+        dispatch::Delivery::Pending(None)
     ));
     let run = claim(&mut store);
     assert_eq!(
@@ -668,17 +684,54 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     );
 }
 
+fn register_proposal_agent(s: &mut Store) -> (Uuid, String) {
+    let run = s
+        .register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::IMPLEMENT.as_str(),
+            "local",
+            |_| Ok(()),
+        )
+        .unwrap();
+    (run, s.keys.issue(run))
+}
+
+fn admit_and_claim(s: &mut Store, parent: Uuid, run: Uuid, key: &str) -> (Uuid, Uuid) {
+    let execution = Uuid::new_v4();
+    s.admit_agent(run, key, execution, |_| Ok(())).unwrap();
+    let view = s.show(USER, parent).unwrap();
+    let claim = s
+        .claim_issue(
+            run,
+            key,
+            execution,
+            agents::ClaimRequest {
+                issue: parent,
+                request: Uuid::new_v4(),
+                route: None,
+                entry: view["state_entry_version"].as_i64().unwrap(),
+                version: view["version"].as_i64().unwrap(),
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    (execution, claim)
+}
+
 #[test]
-fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall() {
+fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
     let fixture = Fixture::new();
     let mut s = fixture.open();
     let parent = issue(&mut s);
-    let first = claim(&mut s);
-    let execution = start(&mut s, &first);
+    let (run, key) = register_proposal_agent(&mut s);
+    let (execution, claim) = admit_and_claim(&mut s, parent, run, &key);
     let child = s
         .propose(
-            first.run_id,
-            &first.run_key,
+            run,
+            &key,
+            claim,
             ProposeChild {
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
@@ -689,13 +742,11 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
         )
         .unwrap()
         .issue_id;
-    let observed = s
-        .run_workflow(first.run_id, &first.run_key)
-        .unwrap()
-        .version;
+    let observed = s.show(USER, parent).unwrap()["version"].as_i64().unwrap();
     s.confirm_handoff(
-        first.run_id,
-        &first.run_key,
+        run,
+        &key,
+        claim,
         ConfirmHandoff {
             execution_id: execution,
             base_version: observed,
@@ -703,15 +754,33 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
     )
     .unwrap();
     assert_eq!(
-        s.finish(first.run_id, &first.run_key, execution, finish())
+        s.finish(run, &key, execution, finish())
             .unwrap()
             .receipt
             .outcome,
         "progress"
     );
-    report(&mut s, &first, execution, Ownership::Stopped);
-    // Verified local stop alone cannot resume a still-blocked parent.
-    assert!(assignment(&mut s).is_none());
+    assert!(
+        s.register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::IMPLEMENT.as_str(),
+            "local",
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    s.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: execution,
+            observation: Ownership::Stopped,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.show(USER, parent).unwrap()["status"], "blocked");
     s.review(
         USER,
         child,
@@ -721,41 +790,38 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
         },
     )
     .unwrap();
-    let second = claim(&mut s);
-    assert_ne!(first.run_id, second.run_id);
+    let (unstarted, _) = register_proposal_agent(&mut s);
     fixture.at(300);
-    assert!(assignment(&mut s).is_none());
-    let view = s.show(USER, parent).unwrap();
-    assert_eq!(view["run"]["recovery"], "launch_timeout");
-    assert_eq!(view["strikes"], 0);
-    drop(s);
-    fixture.at(599);
-    let mut s = fixture.open();
-    assert!(assignment(&mut s).is_none());
-    fixture.at(600);
-    let third = claim(&mut s);
-    assert_ne!(third.run_id, second.run_id);
-    let execution = start(&mut s, &third);
+    s.sweep_at(1300).unwrap();
     assert_eq!(
-        s.finish(third.run_id, &third.run_key, execution, finish())
+        s.agent_history(USER, unstarted).unwrap()["recovery"],
+        "launch_timeout"
+    );
+    assert_eq!(s.show(USER, parent).unwrap()["strikes"], 0);
+
+    drop(s);
+    let mut s = fixture.open();
+    let (later, later_key) = register_proposal_agent(&mut s);
+    let (execution, _) = admit_and_claim(&mut s, parent, later, &later_key);
+    assert_eq!(
+        s.finish(later, &later_key, execution, finish())
             .unwrap()
             .receipt
             .outcome,
         "stalled"
     );
-    report(&mut s, &third, execution, Ownership::Stopped);
-    assert!(assignment(&mut s).is_none());
-    let view = s.show(USER, parent).unwrap();
-    assert_eq!(view["strikes"], 1);
-    assert_eq!(
-        view["previous_attempts"][0]["result"]["outcome"],
-        "progress"
-    );
-    assert_eq!(
-        view["previous_attempts"][0]["handoff"]["base_version"],
-        observed
-    );
-    assert_eq!(view["previous_attempts"][1]["recovery"], "launch_timeout");
+    assert_eq!(s.show(USER, parent).unwrap()["strikes"], 1);
+    let progress = s.agent_history(USER, run).unwrap();
+    assert_eq!(progress["settlement"]["outcome"], "progress");
+    assert_eq!(progress["claims"][0]["outcome"], "handed_off");
+    let receipt: i64 =
+        s.db.query_row(
+            "SELECT base_version FROM claim_handoffs WHERE claim_id=?",
+            [claim.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt, observed);
 }
 
 #[test]
@@ -763,7 +829,7 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     let f = Fixture::new();
     let mut s = f.open();
     let parent = issue(&mut s);
-    let a = claim(&mut s);
+    let (run, key) = register_proposal_agent(&mut s);
     let request = Uuid::new_v4();
     let body = |execution_id| ProposeChild {
         execution_id,
@@ -773,52 +839,52 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
         blocks_parent: true,
     };
     let wrong = Uuid::new_v4();
-    assert!(s.propose(a.run_id, &a.run_key, body(wrong)).is_err());
-    let owner = start(&mut s, &a);
-    assert!(s.propose(a.run_id, &a.run_key, body(wrong)).is_err());
-    for key in [USER, RUNNER, "ext_test"] {
-        assert!(s.propose(a.run_id, key, body(owner)).is_err());
+    assert!(s.propose(run, &key, Uuid::new_v4(), body(wrong)).is_err());
+    let (owner, claim) = admit_and_claim(&mut s, parent, run, &key);
+    assert!(s.propose(run, &key, claim, body(wrong)).is_err());
+    for other_key in [USER, RUNNER, "ext_test"] {
+        assert!(s.propose(run, other_key, claim, body(owner)).is_err());
     }
-    let child = s
-        .propose(a.run_id, &a.run_key, body(owner))
-        .unwrap()
-        .issue_id;
-    let observed = s.run_workflow(a.run_id, &a.run_key).unwrap().version;
-    assert!(
-        s.confirm_handoff(
-            a.run_id,
-            &a.run_key,
-            ConfirmHandoff {
-                execution_id: wrong,
-                base_version: observed
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        s.confirm_handoff(
-            a.run_id,
-            &a.run_key,
-            ConfirmHandoff {
-                execution_id: owner,
-                base_version: observed - 1
-            }
-        )
-        .is_err()
-    );
-    let confirm = || ConfirmHandoff {
-        execution_id: owner,
-        base_version: observed,
+    let child = s.propose(run, &key, claim, body(owner)).unwrap().issue_id;
+    let observed = s.show(USER, parent).unwrap()["version"].as_i64().unwrap();
+    let confirm = |execution_id, base_version| ConfirmHandoff {
+        execution_id,
+        base_version,
     };
-    s.confirm_handoff(a.run_id, &a.run_key, confirm()).unwrap();
+    assert!(
+        s.confirm_handoff(run, &key, claim, confirm(wrong, observed))
+            .is_err()
+    );
+    assert!(
+        s.confirm_handoff(run, &key, claim, confirm(owner, observed - 1))
+            .is_err()
+    );
+    s.confirm_handoff(run, &key, claim, confirm(owner, observed))
+        .unwrap();
+    let released = s.show(USER, parent).unwrap();
+    assert_eq!(
+        s.propose(run, &key, claim, body(owner)).unwrap().issue_id,
+        child
+    );
+    let mut fresh = body(owner);
+    fresh.request_id = Uuid::new_v4();
+    assert!(matches!(
+        s.propose(run, &key, claim, fresh),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(s.show(USER, parent).unwrap(), released);
     f.at(300);
-    assert!(s.propose(a.run_id, &a.run_key, body(owner)).is_err());
-    assert!(s.confirm_handoff(a.run_id, &a.run_key, confirm()).is_err());
-    let stopped = s.show(USER, parent).unwrap();
-    assert_eq!(stopped["run"]["recovery"], "interrupted");
-    assert!(stopped["run"]["result"].is_null());
-    assert_eq!(stopped["run"]["stop_pending"], true);
-    assert_eq!(events(&s, "run_handoff_confirmed"), 1);
+    assert!(s.propose(run, &key, claim, body(owner)).is_err());
+    assert!(
+        s.confirm_handoff(run, &key, claim, confirm(owner, observed))
+            .is_err()
+    );
+    let stopped = s.agent_history(USER, run).unwrap();
+    assert_eq!(stopped["recovery"], "interrupted");
+    assert!(stopped["settlement"].is_null());
+    assert_eq!(stopped["stop_pending"], true);
+    assert_eq!(stopped["claims"][0]["outcome"], "handed_off");
+    assert_eq!(events(&s, "claim_handoff_confirmed"), 1);
     assert_eq!(events(&s, "issue_proposed"), 1);
     s.review(
         USER,
@@ -829,8 +895,100 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
         },
     )
     .unwrap();
-    report(&mut s, &a, owner, Ownership::Stopped);
-    assert!(assignment(&mut s).is_none());
+    s.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: owner,
+            observation: Ownership::Stopped,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.show(USER, parent).unwrap()["strikes"], 0);
+}
+
+#[test]
+fn proposal_replay_retains_original_intent_after_default_change_and_revocation() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let parent = issue(&mut store);
+    let (run, key) = register_proposal_agent(&mut store);
+    let (execution_id, claim) = admit_and_claim(&mut store, parent, run, &key);
+    let request_id = Uuid::new_v4();
+    let request = || ProposeChild {
+        execution_id,
+        request_id,
+        task: "exact original proposal".into(),
+        requested_state: None,
+        blocks_parent: false,
+    };
+    let child = store.propose(run, &key, claim, request()).unwrap().issue_id;
+    assert_eq!(
+        store.show(USER, child).unwrap()["proposal"]["requested_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
+    let mut explicit = request();
+    explicit.requested_state = Some(WorkflowStateId::IMPLEMENT);
+    assert!(matches!(
+        store.propose(run, &key, claim, explicit),
+        Err(Error::Conflict(_))
+    ));
+
+    // Publish a fixture definition through the existing head model. The claim's
+    // issue and state entry stay intact until the real transition below.
+    advance_starter_head(&mut store, Some(INTAKE));
+    assert_eq!(
+        store.propose(run, &key, claim, request()).unwrap().issue_id,
+        child
+    );
+    let mut fresh = request();
+    fresh.request_id = Uuid::new_v4();
+    let current = store.propose(run, &key, claim, fresh).unwrap().issue_id;
+    assert_eq!(
+        store.show(USER, current).unwrap()["proposal"]["requested_state"],
+        INTAKE
+    );
+
+    let version = store.show(USER, parent).unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    store
+        .external_action(
+            parent,
+            "ext_test",
+            "complete",
+            TakeAction {
+                base_version: version,
+                evidence_version: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.agent_history(USER, run).unwrap()["claims"][0]["outcome"],
+        "revoked"
+    );
+    let parent_view = store.show(USER, parent).unwrap();
+    assert_eq!(
+        store.propose(run, &key, claim, request()).unwrap().issue_id,
+        child
+    );
+    let mut fresh = request();
+    fresh.request_id = Uuid::new_v4();
+    assert!(matches!(
+        store.propose(run, &key, claim, fresh),
+        Err(Error::Unauthorized)
+    ));
+    assert!(store.propose(run, &key, Uuid::new_v4(), request()).is_err());
+    assert!(
+        store
+            .propose(run, "wrong-run-key", claim, request())
+            .is_err()
+    );
+    let mut wrong_execution = request();
+    wrong_execution.execution_id = Uuid::new_v4();
+    assert!(store.propose(run, &key, claim, wrong_execution).is_err());
+    assert_eq!(store.show(USER, parent).unwrap(), parent_view);
+    assert_eq!(events(&store, "issue_proposed"), 2);
 }
 
 #[test]
@@ -838,8 +996,8 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     let f = Fixture::new();
     let mut s = f.open();
     let parent = issue(&mut s);
-    let run = claim(&mut s);
-    let owner = start(&mut s, &run);
+    let (run, key) = register_proposal_agent(&mut s);
+    let (owner, claim) = admit_and_claim(&mut s, parent, run, &key);
     let request_id = Uuid::new_v4();
     let body = || ProposeChild {
         execution_id: owner,
@@ -857,7 +1015,7 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     };
     let parent_before = s.show(USER, parent).unwrap();
     inject(&s);
-    assert!(s.propose(run.run_id, &run.run_key, body()).is_err());
+    assert!(s.propose(run, &key, claim, body()).is_err());
     assert_eq!(s.show(USER, parent).unwrap(), parent_before);
     for table in ["proposals", "issue_blockers"] {
         assert_eq!(
@@ -874,10 +1032,7 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     );
     assert_eq!(events(&s, "issue_proposed"), 0);
     s.db.execute_batch("DROP TRIGGER fail_related").unwrap();
-    let child = s
-        .propose(run.run_id, &run.run_key, body())
-        .unwrap()
-        .issue_id;
+    let child = s.propose(run, &key, claim, body()).unwrap().issue_id;
     let parent_before = s.show(USER, parent).unwrap();
     inject(&s);
     assert!(
@@ -989,7 +1144,7 @@ fn withdrawn_claim_expires_at_original_deadline_and_replacement_fences_evaluatio
     .unwrap();
     assert!(matches!(
         s.delivery(g).unwrap(),
-        dispatch::Delivery::Pending(_, None)
+        dispatch::Delivery::Pending(None)
     ));
     f.at(299);
     assert!(matches!(
@@ -1026,8 +1181,10 @@ fn withdrawn_claim_expires_at_original_deadline_and_replacement_fences_evaluatio
 
 #[test]
 fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
-    use shunt::workflow::Definition;
-    fn install(store: &mut Store, definition: &Definition) -> anyhow::Result<()> {
+    use shunt::workflow_graph::{
+        ActionActor, State, StateCategory, Transition, WorkflowDefinition,
+    };
+    fn install(store: &mut Store, definition: &WorkflowDefinition) -> anyhow::Result<()> {
         let tx = store.db.transaction()?;
         definitions::install(&tx, definition)?;
         tx.commit()?;
@@ -1035,13 +1192,44 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     }
     let f = Fixture::new();
     let mut store = f.open();
-    let mut definition:Definition=serde_json::from_str(r#"{"revision": 12, "initial": "intake", "states": {"intake": "external_wait", "work": "work", "retired": "terminal"}, "actions": [{"id": "activate", "from": "intake", "to": "work", "actors": ["external:tracer"]}, {"id": "complete", "from": "work", "to": "retired", "actors": ["run"]}]}"#).unwrap();
+    let intake = Uuid::new_v4();
+    let active = Uuid::new_v4();
+    let mut definition = WorkflowDefinition {
+        revision: 12,
+        id: Uuid::new_v4(),
+        name: "Imported fixture".into(),
+        description: None,
+        initial_state_id: intake,
+        states: vec![
+            State {
+                id: intake,
+                name: "Intake".into(),
+                position: 0,
+                category: StateCategory::Backlog,
+            },
+            State {
+                id: active,
+                name: "Build".into(),
+                position: 1,
+                category: StateCategory::Active,
+            },
+        ],
+        transitions: vec![Transition {
+            id: Uuid::new_v4(),
+            action: "activate".into(),
+            source_state_id: intake,
+            destination_state_id: active,
+            actors: Some(vec![ActionActor::External {
+                name: "tracer".into(),
+            }]),
+            requirements: vec![],
+        }],
+    };
     install(&mut store, &definition).unwrap();
     install(&mut store, &definition).unwrap();
-    definition.actions[1].to = "changed".into();
+    definition.states[1].name = "Changed".into();
     assert!(install(&mut store, &definition).is_err());
     definition.revision = 13;
-    definition.actions[1].to = "work".into();
     assert!(install(&mut store, &definition).is_err());
     let request = Uuid::new_v4();
     let create = |revision| CreateIssue {
@@ -1078,7 +1266,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     let view = store.show(USER, id).unwrap();
     assert_eq!(view["state_entry_version"], 1);
     assert_eq!(view["version"], 1);
-    assert_eq!(view["workflow_state"], "intake");
+    assert_eq!(view["workflow_state"], intake.to_string());
     assert_eq!(events(&store, "issue_transitioned"), 0);
     assert!(store.next_work().unwrap().is_none());
 }
@@ -1208,15 +1396,52 @@ fn restore_hold_invalidates_policy_work_before_the_claim_commits() {
     assert_eq!(events(&s, "run_assigned"), 0);
 }
 
-fn advance_starter_head(store: &mut Store) {
+const INTAKE: &str = "00000000-0000-0000-0000-000000000013";
+
+fn advance_starter_head(store: &mut Store, initial: Option<&str>) {
+    let workflow = definitions::STARTER_WORKFLOW.to_string();
     let tx = store.db.transaction().unwrap();
     // Exercise read paths without exposing a workflow-edit operation.
-    tx.execute_batch(
-        "INSERT INTO workflow_states SELECT 13,id,kind FROM workflow_states WHERE revision=2;
-         INSERT INTO workflow_definitions VALUES(13,'implement','default');
-         INSERT INTO workflow_edges SELECT 13,source,action,destination,run,external,evidence_kind,evidence_name
-             FROM workflow_edges WHERE revision=2;
-         UPDATE workflow_heads SET revision=13 WHERE id='default';",
+    tx.execute(
+        "INSERT INTO workflow_states(revision,id,kind,name,position)
+         SELECT 13,id,kind,name,position FROM workflow_states WHERE revision=2",
+        [],
+    )
+    .unwrap();
+    if let Some(initial) = initial {
+        tx.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             VALUES(13,?,'active','Intake',2)",
+            [initial],
+        )
+        .unwrap();
+    }
+    tx.execute(
+        "INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
+         SELECT 13,coalesce(?1,initial),workflow_id,name,description
+         FROM workflow_definitions WHERE (revision,workflow_id)=(2,?2)",
+        params![initial, workflow],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
+                                    run,external,user_action,evidence_kind,evidence_name)
+         SELECT 13,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
+         FROM workflow_edges WHERE revision=2",
+        [],
+    )
+    .unwrap();
+    if let Some(initial) = initial {
+        tx.execute(
+            "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,user_action)
+             VALUES(13,?,'activate',?,'00000000-0000-0000-0000-000000000014',0,0,1,0)",
+            params![initial, WorkflowStateId::IMPLEMENT.as_str()],
+        )
+        .unwrap();
+    }
+    tx.execute(
+        "UPDATE workflow_heads SET revision=13 WHERE id=?",
+        [&workflow],
     )
     .unwrap();
     tx.commit().unwrap();
@@ -1244,7 +1469,7 @@ fn workflow_head_change_invalidates_held_and_in_flight_routing() {
         Some("routing_error")
     );
     assert!(s.next_work().unwrap().is_none());
-    advance_starter_head(&mut s);
+    advance_starter_head(&mut s, None);
     assert!(s.routing_hold(&id).unwrap().is_none());
     assert!(matches!(
         s.apply(old, dispatch::Outcome::Invalid).unwrap(),
@@ -1278,7 +1503,7 @@ fn workflow_head_keeps_guidance_scope_and_frozen_run_entry() {
     assert_eq!(original["issue_id"], first.to_string());
     assert_eq!(original["workflow_revision"], 2);
     assert_eq!(original["journal_revision"], 0);
-    advance_starter_head(&mut s);
+    advance_starter_head(&mut s, None);
     assert_eq!(s.show(USER, first).unwrap()["workflow_revision"], 13);
     assert_eq!(
         serde_json::to_value(s.launch(a.run_id, &a.run_key).unwrap()).unwrap(),

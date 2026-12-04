@@ -2,34 +2,30 @@
 
 ## Destination routing
 
-`evaluate_destination` evaluates `data.shunt.routing.destination` using the proposed [destination routing contract](../docs/proposal.md#destination-routing). Pass the operator's Rego source and one JSON snapshot. Regorus evaluates the complete rule and the evaluator checks the result against the five destination kinds. The evaluator reports undefined, conflicting, invalid, and failed results separately. Saturated evaluator capacity reports busy so the caller can retry.
-
-Trusted source uses the pinned Regorus build directly. Calls share the size and concurrency limits below. The dispatcher integration owns snapshot creation, policy activation and revision checks, queue publication, and pickup authority.
-
-## Model and effort evaluator v1
-
-The private `shunt-policy` crate accepts Rego source and a JSON snapshot through `evaluate_v1`. It returns a nonempty set of model and effort pairs. The server validates a replacement with `validate_v1` before saving its source. Dispatch supplies the current issue and runner snapshot. See the [operator API and input fields](../docs/local-tracer.md#instance-routing-policy).
-
-Use `package route` and define only `choices`. For example,
+The live server uses `data.shunt.routing.destination` to route ready issues. Use `package shunt.routing` and define one complete `destination` rule. This minimal program is used by the [local tracer](../docs/local-tracer.md#run-one-issue).
 
 ```rego
-package route
-
-choices contains {"model": "reviewer", "effort": "high"} if {
-    input.issue.workflow_state == "implement"
-    input.issue.task == "deep review"
-}
+package shunt.routing
+destination := {"kind":"agent"}
 ```
 
-V1 accepts set rules and complete values, conditions including negation and else, scalar and collection literals, input references, comparisons, membership and the single pure builtin `count(x)`. All allowed expressions are checked in every rule before compilation. Imports, custom functions, comprehensions, variable bindings, other builtins and `with` modifiers are outside this subset. The validator uses Regorus’s pinned typed AST. Review it against upstream AST and semantics before upgrading Regorus.
+The evaluation snapshot contains `input.project.id`, `input.workflow.id`, `input.state.id`, and `input.issue` with `id`, `task`, `labels`, and `metadata`. Workflow and state identifiers are canonical UUIDs. The local tracer supplies an empty label list and an empty metadata object. The evaluator accepts five exact object shapes.
 
-Each result element has exactly two nonblank string fields, `model` and `effort`. Duplicate pairs collapse and order carries no preference. An empty, undefined or malformed result is a routing error. A valid pair with zero current capacity is still a successful policy result.
+| Kind | Additional field |
+| --- | --- |
+| `agent` | None. The agent is scoped to the input's project and state. |
+| `external_actor` | `actor` with an actor name. The local tracer configures `tracer`. |
+| `any_actor` | None. The configured external actor can pick up the route. |
+| `user` | `user_id` with a user identifier. |
+| `any_user` | None. |
+
+The last two shapes are recognized by the evaluator. The local tracer's supported pickup paths are the state-agent and configured external-actor queues. A destination grants neither claim nor action authority on its own. The server checks route freshness and eligibility at pickup. The current local runner and agent launch use `local-command/fixed`. Registration and admission check runner capacity separately from the destination result.
+
+The owner reads or replaces the source at [`/v1/policy`](../docs/local-tracer.md#instance-routing-policy). The server parses nonempty source before updating its revision. It evaluates a snapshot outside the Store lock and checks that the issue version, current state entry, workflow revision, and policy revision still match before publishing a route. Ready issues without a program are held. Undefined, conflicting, invalid, or failed results also hold the issue. A busy evaluator defers the evaluation until capacity becomes available.
 
 ## Trust and limits
 
-The owner supplies or authorizes the source. Regorus compiles and evaluates it in the server process, outside the Store lock. The build uses the pinned Regorus version and its minimal feature set. The v1 language validator limits expressions to its supported subset.
-
-At most four calls can validate or evaluate concurrently. Each call creates a fresh engine. Source is limited to 16 KiB, JSON input to 64 KiB, and serialized output to 16 KiB. The output limit applies after evaluation and serialization. Native evaluation shares the server's CPU and memory. The size and concurrency checks place no hard limits on a call's execution time or allocations.
+The owner supplies trusted source. Destination routing uses pinned Regorus in the server process. Up to four evaluations can run concurrently. Each evaluation uses a fresh engine, with a 16 KiB source limit, a 64 KiB JSON input limit, and a 16 KiB limit on the serialized destination. The destination limit is checked after evaluation. These limits do not impose a hard bound on evaluation time or allocation.
 
 ## Build and verify
 

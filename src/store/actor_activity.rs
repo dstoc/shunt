@@ -1,6 +1,6 @@
 //! Activity discovery for the configured external:tracer actor.
 use super::*;
-use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership, project_membership};
+use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership};
 
 const SNAPSHOT_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 64;
@@ -29,14 +29,15 @@ pub(crate) struct ActorPage {
 const ACTIVITY_SQL: &str = "
     WITH primary_rows AS (
         SELECT sequence,0 AS related,issue_id,timestamp,kind,workflow_state,from_state,issue_version,
-               definition_revision
+               definition_revision,route_actor
         FROM activity WHERE sequence>?1 AND sequence<=?4 AND issue_id IS NOT NULL
         ORDER BY sequence LIMIT ?5
     ), related_rows AS (
         SELECT r.sequence,1 AS related,r.issue_id,a.timestamp,r.kind,r.workflow_state,
-               NULL AS from_state,r.issue_version,r.definition_revision
+               NULL AS from_state,r.issue_version,r.definition_revision,target.route_actor
         FROM activity_related r INDEXED BY actor_activity_sequence
         JOIN activity a ON a.sequence=r.sequence AND a.issue_id IS NOT NULL
+        LEFT JOIN route_activity_related target ON (target.issue_id,target.sequence)=(r.issue_id,r.sequence)
         WHERE (r.sequence,r.issue_id)>(?2,?3) AND r.sequence<=?4
         ORDER BY r.sequence,r.issue_id LIMIT ?5
     ), page AS (
@@ -45,21 +46,15 @@ const ACTIVITY_SQL: &str = "
     )
     SELECT * FROM page ORDER BY sequence,related,issue_id";
 
-// Queue membership requires an assigned wait state. External authority on an
-// ordinary Work action alone does not assign that state to the actor.
-const TARGETS: &str = "
-    SELECT s.revision,s.id AS source FROM workflow_states s
-    WHERE s.kind='external_wait' AND EXISTS (
-        SELECT 1 FROM workflow_edges e
-        WHERE e.revision=s.revision AND e.source=s.id AND e.external=1
-    )";
-
 pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
-    // Register new non-issue event kinds here when their writers are added.
+    // Reuse the runtime discriminator when inspecting an offline image.
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS(
-             SELECT 1 FROM activity WHERE issue_id IS NULL
-             AND kind NOT IN ('context_item_updated','context_item_deleted','journal_updated'))
+             SELECT 1 FROM activity a LEFT JOIN runs r ON r.id=a.run_id
+             WHERE NOT a.valid_subject OR (
+               a.issue_id IS NULL AND a.run_id IS NOT NULL
+               AND (r.id IS NULL OR r.issue_id IS NOT NULL OR a.claim_id IS NOT NULL
+                    OR a.route_actor IS NOT NULL OR a.definition_revision IS NOT NULL)))
          AND NOT EXISTS(
              SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
              LEFT JOIN workflow_definitions d ON d.revision=a.definition_revision
@@ -98,18 +93,18 @@ impl Store {
         let high_water = activity::high_water(&tx)?;
         let mut issues = Vec::new();
         if snapshot {
-            let mut query = tx.prepare(&format!(
-                "WITH targets AS ({TARGETS})
-                 SELECT i.id,h.revision,i.workflow_state,i.state_entry_version,i.version
-                 FROM targets t JOIN workflow_heads h ON h.revision=t.revision
-                 CROSS JOIN issues i INDEXED BY actor_activity_issues
-                 WHERE (i.workflow_id,i.workflow_state)=(h.id,t.source)
-                   AND (?1 IS NULL OR t.source=?1)
-                 LIMIT ?2"
-            ))?;
+            let mut query = tx.prepare(
+                "SELECT r.issue_id,r.revision,r.workflow_state,r.state_entry_version,r.version
+                 FROM current_actor_routes r JOIN issues i ON i.id=r.issue_id
+                 WHERE r.route_actor=?3 AND (?1 IS NULL OR r.workflow_state=?1)
+                   AND i.strikes<?4
+                 ORDER BY r.number LIMIT ?2",
+            )?;
             let mut rows = query.query(params![
                 state.as_ref().map(WorkflowStateId::as_str),
-                SNAPSHOT_LIMIT + 1
+                SNAPSHOT_LIMIT + 1,
+                agent_work::ACTOR_NAME,
+                STALL_LIMIT.get(),
             ])?;
             while let Some(row) = rows.next()? {
                 if issues.len() == SNAPSHOT_LIMIT {
@@ -143,9 +138,6 @@ impl Store {
         until: Option<i64>,
     ) -> Result<ActorPage> {
         let mut stmt = self.db.prepare(ACTIVITY_SQL)?;
-        let mut target = self.db.prepare(&format!(
-            "SELECT EXISTS(SELECT 1 FROM ({TARGETS}) WHERE revision=? AND source=?)"
-        ))?;
         if through == after {
             return Ok(ActorPage {
                 events: Vec::new(),
@@ -177,15 +169,17 @@ impl Store {
             }
             let sequence: i64 = row.get(0)?;
             let related: bool = row.get(1)?;
-            let issue_id: String = row.get(2)?;
+            let issue_id: Option<String> = row.get(2)?;
             last = Some(Position {
                 sequence,
                 related_issue: if related {
-                    issue_id.clone()
+                    issue_id.clone().ok_or(Error::InvalidActivity)?
                 } else {
                     String::new()
                 },
             });
+            // Non-issue events consume cursor space without producing an issue projection.
+            let Some(issue_id) = issue_id else { continue };
             let timestamp: i64 = row.get(3)?;
             if since.is_some_and(|bound| timestamp < bound)
                 || until.is_some_and(|bound| timestamp >= bound)
@@ -194,33 +188,23 @@ impl Store {
             }
             let kind: String = row.get(4)?;
             let state: Option<String> = row.get(5)?;
-            let from_state: Option<String> = row.get(6)?;
-            let revision: u32 = row.get(8)?;
-            let mut matches = |state: Option<&str>| -> Result<bool> {
-                let Some(state) = state else { return Ok(false) };
-                if query
+            let actor: Option<String> = row.get(9)?;
+            if actor.as_deref() != Some(agent_work::ACTOR_NAME)
+                || query
                     .state
                     .as_ref()
-                    .is_some_and(|filter| filter.as_str() != state)
-                {
-                    return Ok(false);
-                }
-                Ok(target.query_row(params![revision, state], |r| r.get(0))?)
-            };
-            if kind == "issue_transitioned" && from_state.is_none() {
-                return Err(Error::InvalidActivity);
-            }
-            let before = matches(match kind.as_str() {
-                "issue_transitioned" => from_state.as_deref(),
-                "proposal_approved" | "issue_created" | "issue_proposed" => None,
-                _ => state.as_deref(),
-            })?;
-            let after = matches(state.as_deref())?;
-            let Some(membership) = project_membership(&kind, before, after) else {
+                    .is_some_and(|filter| Some(filter.as_str()) != state.as_deref())
+            {
                 continue;
+            }
+            let revision: u32 = row.get(8)?;
+            let membership = match kind.as_str() {
+                "route_entered" => Membership::Entered,
+                "route_exited" => Membership::Exited,
+                _ => Membership::Updated,
             };
             if membership == Membership::Updated
-                && query.kind.as_ref().is_some_and(|value| value != &kind)
+                && query.kind.as_ref().is_some_and(|filter| filter != &kind)
             {
                 continue;
             }

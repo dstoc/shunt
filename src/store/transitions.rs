@@ -1,17 +1,113 @@
 //! Both credential domains commit the same versioned workflow operation.
+use std::collections::HashMap;
+
 use super::*;
+use shunt::artifact_gate::{CurrentArtifactVersion, GateStatus, evaluate_artifact_gates};
 use shunt::workflow::{Actor, StateEntry, TransitionError};
+use shunt::workflow_graph::{ArtifactKind, ArtifactRequirement};
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
+// Authorization and activity attribution travel together to the writer.
+pub(super) enum ActionAuthor<'a> {
+    Agent(&'a str),
+    External,
+    User,
+}
+
 impl Store {
-    pub fn external_workflow(&self, id: Uuid, key: &str) -> Result<WorkflowView> {
+    pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
+        if self.keys.user(key) {
+            let view = workflow(&self.db, &id.to_string(), Actor::User)?;
+            return Ok(ExternalWorkflow {
+                view,
+                route_decision: None,
+            });
+        }
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
         }
-        workflow(&self.db, &id.to_string(), Actor::External)
+        let tx = self.db.transaction()?;
+        let mut view = workflow(&tx, &id.to_string(), Actor::External)?;
+        let route_decision = agent_work::actor_route(&tx, id)?;
+        if route_decision.is_none() {
+            view.available_actions.clear();
+        }
+        tx.commit()?;
+        Ok(ExternalWorkflow {
+            view,
+            route_decision,
+        })
     }
 
+    pub(crate) fn actor_action(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        action: &str,
+        body: ExternalAction,
+    ) -> Result<WorkflowView> {
+        if !self.keys.external(key) {
+            return Err(Error::Unauthorized);
+        }
+        self.sweep_at((self.clock)())?;
+        let tx = self.db.transaction()?;
+        restore::allow_work(&tx)?;
+        let issue = id.to_string();
+        let current = workflow(&tx, &issue, Actor::External)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
+        if agent_work::actor_route(&tx, id)? != Some(body.route_decision) {
+            return Err(Error::Conflict(
+                "stale or unauthorized route. GET the workflow again",
+            ));
+        }
+        let result = change_state(
+            &tx,
+            &issue,
+            ActionAuthor::External,
+            None,
+            action,
+            TakeAction {
+                base_version: body.base_version,
+                evidence_version: body.evidence_version,
+            },
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn lifecycle_action(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        action: &str,
+        body: LifecycleAction,
+    ) -> Result<WorkflowView> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        self.sweep_at((self.clock)())?;
+        let tx = self.db.transaction()?;
+        restore::allow_work(&tx)?;
+        let issue = id.to_string();
+        let current = workflow(&tx, &issue, Actor::User)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
+        let view = change_state(
+            &tx,
+            &issue,
+            ActionAuthor::User,
+            None,
+            action,
+            TakeAction {
+                base_version: body.base_version,
+                evidence_version: body.evidence_version,
+            },
+        )?;
+        tx.commit()?;
+        Ok(view)
+    }
+
+    #[cfg(test)]
     pub fn external_action(
         &mut self,
         id: Uuid,
@@ -28,22 +124,19 @@ impl Store {
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
         }
-        let result = change_state(&tx, &id.to_string(), None, action, body)?;
+        let result = change_state(
+            &tx,
+            &id.to_string(),
+            ActionAuthor::External,
+            None,
+            action,
+            body,
+        )?;
         tx.commit()?;
         Ok(result)
     }
 
-    pub fn run_workflow(&mut self, id: Uuid, key: &str) -> Result<WorkflowView> {
-        self.with_run(id, key, RunAccess::Read, |tx, run, _| {
-            run.running()?;
-            let mut view = workflow(tx, &run.issue, Actor::Run)?;
-            if !view.available_actions.is_empty() && run.launch_in_current_entry(tx)?.is_none() {
-                view.available_actions.clear();
-            }
-            Ok(view)
-        })
-    }
-
+    #[cfg(test)]
     pub fn run_action(
         &mut self,
         id: Uuid,
@@ -56,9 +149,30 @@ impl Store {
             run.running()?;
             restore::allow_work(tx)?;
             run.current_entry(tx)?;
-            change_state(tx, &run.issue, Some(&run.id), action, body)
+            change_state(
+                tx,
+                &run.issue,
+                ActionAuthor::Agent(&run.id),
+                None,
+                action,
+                body,
+            )
         })
     }
+}
+
+fn check_versions(view: &WorkflowView, revision: u32, version: i64) -> Result<()> {
+    if view.workflow_revision != revision {
+        return Err(Error::Conflict(
+            "stale workflow_revision. GET the workflow again",
+        ));
+    }
+    if view.version != version {
+        return Err(Error::Conflict(
+            "stale base_version. GET the workflow again",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<WorkflowView> {
@@ -76,10 +190,15 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
         .ok_or(Error::Missing)?;
     let available_actions = db
         .prepare(
-            "SELECT action FROM workflow_edges WHERE revision=? AND source=?
-           AND CASE WHEN ? THEN run ELSE external END ORDER BY action",
+            "SELECT e.action FROM workflow_edges e
+             JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
+             JOIN workflow_states destination ON (destination.revision,destination.id)=(e.revision,e.destination)
+             WHERE e.revision=? AND e.source=? AND
+                ((? AND e.run) OR (? AND e.external) OR
+                 (? AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active'))
+             ORDER BY e.action",
         )?
-        .query_map(params![revision, state, actor == Actor::Run], |r| r.get(0))?
+        .query_map(params![revision,state,actor == Actor::Run,actor == Actor::External,actor == Actor::User], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let state = state.map(WorkflowStateId::from);
     Ok(WorkflowView {
@@ -102,17 +221,18 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
     })
 }
 
-fn change_state(
+pub(super) fn change_state(
     tx: &Transaction<'_>,
     issue: &str,
-    author_run: Option<&str>,
+    author: ActionAuthor<'_>,
+    claim: Option<&str>,
     action: &str,
     body: TakeAction,
 ) -> Result<WorkflowView> {
-    let role = if author_run.is_some() {
-        Actor::Run
-    } else {
-        Actor::External
+    let (role, actor, author_run) = match author {
+        ActionAuthor::Agent(run) => (Actor::Run, run, Some(run)),
+        ActionAuthor::External => (Actor::External, EXTERNAL_ACTOR, None),
+        ActionAuthor::User => (Actor::User, "user", None),
     };
     let current = workflow(tx, issue, role)?;
     let entry = current
@@ -154,19 +274,13 @@ fn change_state(
     let evidence = match (required, body.evidence_version) {
         (None, None) => None,
         (Some((kind, name)), Some(id)) => {
-            let id = id.to_string();
-            let file = kind == "file";
-            let lookup = if file {
-                "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE id=? AND issue=? AND name=?)"
-            } else {
-                "SELECT EXISTS(SELECT 1 FROM artifact_folders WHERE id=? AND issue=? AND name=?)"
+            let kind = match kind.as_str() {
+                "file" => ArtifactKind::File,
+                "folder" => ArtifactKind::Folder,
+                _ => return Err(Error::InvalidActivity),
             };
-            if !tx.query_row(lookup, params![id, issue, name], |r| r.get::<_, bool>(0))? {
-                return Err(Error::Conflict(
-                    "artifact version does not satisfy this action",
-                ));
-            }
-            Some((file, id))
+            require_current_evidence(tx, issue, entry.entry_version, name, kind, id)?;
+            Some((kind == ArtifactKind::File, id.to_string()))
         }
         _ => {
             return Err(Error::Conflict(
@@ -179,7 +293,6 @@ fn change_state(
     } else {
         None
     };
-    let actor = author_run.unwrap_or(EXTERNAL_ACTOR);
     let changed = tx.execute(
         "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
          WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6
@@ -198,13 +311,14 @@ fn change_state(
         return Err(Error::Conflict("workflow changed; GET the workflow again"));
     }
     tx.execute(
-        "INSERT INTO activity(kind,issue_id,actor,run_id,workflow_state,issue_version,
+        "INSERT INTO activity(kind,issue_id,actor,run_id,claim_id,workflow_state,issue_version,
             action,from_state,from_entry_version,workflow_revision)
-        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?)",
+        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?,?)",
         params![
             issue,
             actor,
             author_run,
+            claim,
             next.state.as_str(),
             next.entry_version,
             action,
@@ -214,6 +328,9 @@ fn change_state(
         ],
     )?;
     let sequence = tx.last_insert_rowid();
+    if claim.is_none() {
+        agents::revoke_issue(tx, issue)?;
+    }
     if let Some((file, id)) = evidence {
         tx.execute(
             "INSERT INTO transition_evidence(sequence,issue,file_id,folder_id) VALUES(?,?,?,?)",
@@ -226,10 +343,61 @@ fn change_state(
     if destination_kind == "terminal" {
         blockers::completed(tx, sequence, issue)?;
     }
-    if destination_kind != "work"
+    if destination_kind != "active"
         && let Some(run) = recovery::cancel_before_start(tx, issue)?
     {
         pending_cancel::record_cancellation(tx, actor, issue, &run)?;
     }
     workflow(tx, issue, role)
+}
+
+fn require_current_evidence(
+    tx: &Transaction<'_>,
+    issue: &str,
+    entry: i64,
+    name: String,
+    kind: ArtifactKind,
+    supplied: Uuid,
+) -> Result<()> {
+    const CONFLICT: &str = "artifact version does not satisfy this action";
+    // Both publishers consume the same issue version. Resolve the latest
+    // publication for this name before checking kind, visit, or supplied ID.
+    let mut query = tx.prepare(
+        "SELECT id,state_entry_version,1 AS is_file,base_version FROM artifact_versions
+         WHERE issue=?1 AND name=?2
+         UNION ALL
+         SELECT id,state_entry_version,0,base_version FROM artifact_folders
+         WHERE issue=?1 AND name=?2
+         ORDER BY base_version DESC LIMIT 2",
+    )?;
+    let mut rows = query.query(params![issue, name])?;
+    let row = rows.next()?.ok_or(Error::Conflict(CONFLICT))?;
+    let version = CurrentArtifactVersion {
+        version_id: parse_id(&row.get::<_, String>(0)?)?,
+        state_entry_version: row.get(1)?,
+        kind: if row.get(2)? {
+            ArtifactKind::File
+        } else {
+            ArtifactKind::Folder
+        },
+        content_type: None,
+    };
+    let base: i64 = row.get(3)?;
+    if rows.next()?.map(|row| row.get(3)).transpose()? == Some(base) {
+        return Err(Error::InvalidActivity);
+    }
+    let current = HashMap::from([(name.as_str(), version)]);
+    let requirement = ArtifactRequirement {
+        name: name.clone(),
+        kind: Some(kind),
+        content_type_prefix: None,
+    };
+    if evaluate_artifact_gates(&[requirement], entry, &current)
+        != [GateStatus::Satisfied {
+            version_id: supplied,
+        }]
+    {
+        return Err(Error::Conflict(CONFLICT));
+    }
+    Ok(())
 }

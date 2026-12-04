@@ -4,7 +4,7 @@ mod codex_stdio;
 
 use anyhow::{Context, Result, ensure};
 use codex_stdio::{Outcome, Status};
-use shunt::protocol::Launch;
+use serde_json::Value;
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -18,22 +18,59 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-async fn drive(case: &str, ready: &Path) -> Result<u8> {
+async fn drive(case: &str, ready: &Path, issue: &str) -> Result<u8> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(64 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 64 * 1024, "launch size");
-    let launch: Launch = serde_json::from_slice(&bytes)?;
+    let input: Value = serde_json::from_slice(&bytes)?;
+    let launch = &input["launch"];
     ensure!(
-        launch.model == "local-command" && launch.effort == "fixed",
+        launch["model"] == "local-command" && launch["effort"] == "fixed",
         "unexpected assignment"
     );
     ensure!(
-        std::env::current_dir()? != launch.repository.path
+        std::env::current_dir()?
+            != Path::new(
+                launch["repository"]["path"]
+                    .as_str()
+                    .context("repository path")?
+            )
             && std::fs::read("sentinel.txt")? == b"committed fixture\n",
         "unexpected checkout"
     );
+    let agent = |args: &[&str]| -> Result<Value> {
+        let output = std::process::Command::new(
+            std::env::var_os("SHUNT_AGENT_CLI").context("agent executable")?,
+        )
+        .arg("agent")
+        .args(args)
+        .output()?;
+        ensure!(output.status.success(), "fixture agent command failed");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let queue = agent(&["queue"])?;
+    let candidate = queue
+        .as_array()
+        .context("agent queue")?
+        .iter()
+        .find(|candidate| candidate["issue"] == issue)
+        .context("fixture issue missing from queue")?;
+    let claim = agent(&["claim", "--candidate", &candidate.to_string()])?;
+    ensure!(claim.is_string(), "missing claim receipt");
+    let tmp = ready.with_extension("tmp");
+    std::fs::write(&tmp, std::env::var("SHUNT_AGENT_RUN")?)?;
+    std::fs::rename(&tmp, ready.with_extension("agent"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let go = ready.with_extension("go");
+    while !go.exists() {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "fixture start deadline"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let mut peer = tokio::process::Command::new("/usr/bin/python3");
     peer.env_clear().arg("-I").arg(fixture("peer.py")).arg(case);
     if case == "early-assertion" {
@@ -43,7 +80,8 @@ async fn drive(case: &str, ready: &Path) -> Result<u8> {
     if case == "interrupted" {
         let _ = send.send(());
     }
-    let prompt = format!("{}\n\n{}", launch.guidance, launch.task);
+    let guidance = launch["guidance"].as_str().context("fixture guidance")?;
+    let prompt = format!("{guidance}\n\nNo-op protocol rehearsal.");
     let outcome =
         codex_stdio::exchange(peer, "fixture-model", "medium", &prompt, interrupt).await?;
     let (message, code) = match outcome {
@@ -83,7 +121,11 @@ fn main() -> ExitCode {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(drive(args[2].to_str().unwrap(), Path::new(&args[3])));
+            .block_on(drive(
+                args[2].to_str().unwrap(),
+                Path::new(&args[3]),
+                args[4].to_str().unwrap(),
+            ));
         return match result {
             Ok(code) => ExitCode::from(code),
             Err(e) => {

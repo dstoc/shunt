@@ -1,5 +1,7 @@
-use super::blockers::{complete, new_issue};
+use super::activity::{QUEUE_BUILD, QUEUE_INITIAL, install_policy, queue_workflow, take};
+use super::blockers::new_issue;
 use super::*;
+use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 
 fn issue_command(url: &str, args: &[&str]) -> std::process::Output {
     command()
@@ -194,6 +196,8 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
             &Uuid::new_v4().to_string(),
             "--execution-id",
             &Uuid::new_v4().to_string(),
+            "--claim-id",
+            &Uuid::new_v4().to_string(),
         ])
         .output()
         .unwrap();
@@ -245,21 +249,9 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
 #[test]
 fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     let f = Fixture::new();
-    let workflow = f.root.path().join("workflow.json");
-    fs::write(
-        &workflow,
-        json!({
-            "revision": 13,
-            "initial": "done",
-            "states": {"done":"external_wait","build":"work","shipped":"terminal"},
-            "actions": [
-                {"id":"activate","from":"done","to":"build","actors":["external:tracer"]},
-                {"id":"complete","from":"build","to":"shipped","actors":["run"]}
-            ]
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let workflow = queue_workflow(&f);
+    let starter_done = WorkflowStateId::DONE.as_str();
+    let starter_active = WorkflowStateId::IMPLEMENT.as_str();
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&workflow));
     let empty = json!({"items":[], "next_cursor":null});
     assert_eq!(cli(&url, &["list", "--json"]), empty);
@@ -281,7 +273,13 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
         .as_str()
         .unwrap()
         .to_owned();
-    complete(&url, &second);
+    install_policy(
+        &url,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#,
+    );
+    take(&url, &second, "complete");
 
     let summary = cli(&url, &["list", "--json", "--search", "rEPair %_ & +"]);
     let detail = cli(&url, &["show", &second]);
@@ -289,7 +287,7 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
         summary,
         json!({"items":[{
             "issue_id":second, "number":detail["number"], "task":detail["task"],
-            "version":detail["version"], "workflow_revision":2, "workflow_state":"done"
+            "version":detail["version"], "workflow_revision":WORKFLOW_REVISION, "workflow_state":starter_done
         }], "next_cursor":null})
     );
     assert_eq!(cli(&url, &["list", "--json", "--number", "2"]), summary);
@@ -300,13 +298,39 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     assert_eq!(
         cli(
             &url,
-            &["list", "--json", "--search", "repair", "--state", "done"]
+            &[
+                "list",
+                "--json",
+                "--search",
+                "repair",
+                "--state",
+                starter_done
+            ]
         )["items"],
-        json!([
-            summary["items"][0],
-            {"issue_id":third, "number":3, "task":"Repair intake", "version":1,
-             "workflow_revision":13, "workflow_state":"done"}
-        ])
+        summary["items"]
+    );
+    // Both states display as Done, but their UUIDs identify separate queues.
+    let imported = json!([{"issue_id":third,"number":3,"task":"Repair intake","version":1,
+                           "workflow_revision":13,"workflow_state":QUEUE_INITIAL}]);
+    assert_eq!(
+        cli(&url, &["list", "--json", "--search", "repair"])["items"],
+        json!([summary["items"][0], imported[0]])
+    );
+    assert_eq!(
+        cli(
+            &url,
+            &[
+                "list",
+                "--json",
+                "--search",
+                "repair",
+                "--state",
+                QUEUE_INITIAL,
+                "--workflow-revision",
+                "13"
+            ]
+        )["items"],
+        imported
     );
     assert_eq!(
         cli(
@@ -315,12 +339,12 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
                 "list",
                 "--json",
                 "--state",
-                "done",
+                starter_done,
                 "--workflow-revision",
                 "13"
             ]
-        )["items"][0]["issue_id"],
-        third
+        ),
+        empty
     );
 
     let page = cli(&url, &["list", "--json", "--limit", "2"]);
@@ -335,11 +359,11 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     );
     assert_eq!(
         lines.next(),
-        Some("     1  implement  \"Read protocol notes\"")
+        Some(format!("     1  {starter_active}  \"Read protocol notes\"").as_str())
     );
     assert_eq!(
         lines.next(),
-        Some("     2  done       \"Repair %_ & + routing\"")
+        Some(format!("     2  {starter_done}  \"Repair %_ & + routing\"").as_str())
     );
     assert_eq!(
         lines.next().unwrap(),
@@ -347,37 +371,22 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     );
     assert_eq!(lines.next(), None);
     let later = new_issue(&url, "Added after the first page");
-    let activate = command()
-        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-        .args([
-            "--server",
-            &url,
-            "workflow",
-            "take",
-            &third,
-            "activate",
-            "--base-version",
-            "1",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        activate.status.success(),
-        "{}",
-        String::from_utf8_lossy(&activate.stderr)
-    );
+    take(&url, &third, "activate");
     let tail = cli(
         &url,
         &["list", "--json", "--limit", "2", "--cursor", cursor],
     );
     assert_eq!(tail["items"].as_array().unwrap().len(), 1);
     assert_eq!(tail["items"][0]["issue_id"], third);
-    assert_eq!(tail["items"][0]["workflow_state"], "build");
+    assert_eq!(tail["items"][0]["workflow_state"], QUEUE_BUILD);
     assert_eq!(tail["items"][0]["version"], 2);
     assert!(tail["next_cursor"].is_null());
     assert_eq!(
         issue_text(&url, &["list", "--limit", "2", "--cursor", cursor]),
-        "NUMBER  STATE  TASK\n     3  build  \"Repair intake\"\n"
+        format!(
+            "NUMBER  {:36}  TASK\n     3  {QUEUE_BUILD}  \"Repair intake\"\n",
+            "STATE"
+        )
     );
     assert_eq!(
         cli(
@@ -415,10 +424,12 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     let display = issue_text(&url, &["list"]);
     let prefix = "Read first \u{1b}[2J\u{8}\u{202e} ";
     let suffix = "é".repeat(80 - prefix.chars().count());
+    let starter_active = WorkflowStateId::IMPLEMENT.as_str();
     assert_eq!(
         display,
         format!(
-            "NUMBER  STATE      TASK\n     1  implement  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n"
+            "NUMBER  {:36}  TASK\n     1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
+            "STATE"
         )
     );
     let page = cli(&url, &["list", "--json"]);
@@ -479,10 +490,11 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
 
     // The runner credential, an admitted run key and the external
     // workflow actor credential all have narrower authority than the owner.
-    let (_stream, offer) = assignment(&url);
+    declarations::install_agent_policy(&url);
+    let (work, offer) = declarations::launch_fixture(&url);
     let key = offer["run_key"].as_str().unwrap();
     let run = offer["run_id"].as_str().unwrap();
-    let execution = Uuid::new_v4().to_string();
+    let execution = Uuid::new_v4();
     quarantine::post(
         &format!("{url}/v1/runs/{run}/start"),
         key,
@@ -490,20 +502,21 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     )
     .error_for_status()
     .unwrap();
-    let proposed = quarantine::run_cli(
-        &url,
+    let claim = declarations::claim_fixture(&url, run, key, execution);
+    let proposed: Value = quarantine::post(
+        &format!("{url}/v1/agents/{run}/claims/{claim}/proposals"),
         key,
-        &[
-            "propose",
-            run,
-            "--execution-id",
-            &execution,
-            "--task",
-            "proposed issue",
-        ],
-    );
+        json!({"task":"proposed issue","execution_id":execution,"request_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let child = proposed["issue_id"].as_str().unwrap();
+    drop(work);
+    let path = format!("{url}/v1/issues");
     let unentered = cli(&url, &["list", "--json", "--number", "130"]);
-    assert_eq!(unentered["items"][0]["issue_id"], proposed["issue_id"]);
+    assert_eq!(unentered["items"][0]["issue_id"], child);
     assert!(unentered["items"][0]["workflow_state"].is_null());
     assert_eq!(
         issue_text(&url, &["list", "--number", "130"]),

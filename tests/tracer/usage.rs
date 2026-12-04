@@ -1,14 +1,19 @@
+use super::declarations::{agent_history, launch_fixture};
+use super::quarantine::stop;
+use super::usage_export::route_agent;
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn usage_capture_belongs_to_one_real_attempt() {
+fn usage_capture_belongs_to_one_real_agent_run() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let harness = f.root.path().join("harness");
     let stale = f.root.path().join("prior-usage.json");
     let paths = f.root.path().join("paths");
     let expanding_report = f.root.path().join("expanding-usage.json");
+    let scenario = f.root.path().join("scenario");
+    let run_record = f.root.path().join("run");
     let raw = format!(
         r#"{{"input_tokens":99,"numbers":[1e1{}]}}"#,
         ",1e1".repeat(3500)
@@ -26,7 +31,14 @@ test ! -e previous-run
 touch previous-run
 test ! -e "$SHUNT_USAGE_FILE"
 printf '%s\n%s\n' "$PWD" "$SHUNT_USAGE_FILE" >> "$2"
-case "$(cat)" in
+cat >/dev/null
+candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
+claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+version=$(printf '%s' "$candidate" | jq -er .version)
+"$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+printf '%s' "$SHUNT_AGENT_RUN" > "$5.tmp"
+mv "$5.tmp" "$5"
+case "$(cat "$4")" in
     *"failed with usage"*)
         printf '%s' '{"input_tokens":11,"output_tokens":0}' > "$SHUNT_USAGE_FILE"
         printf '%s' '{"input_tokens":81}' > "$1"
@@ -53,38 +65,49 @@ echo success-marker
     )
     .unwrap();
     fs::set_permissions(&harness, fs::Permissions::from_mode(0o700)).unwrap();
-    let _runner = Process(
+    let runner = Process(
         runner_command(&url)
             .env("SHUNT_USAGE_FILE", &stale)
             .arg("--")
-            .args([&harness, &stale, &paths, &expanding_report])
+            .args([
+                &harness,
+                &stale,
+                &paths,
+                &expanding_report,
+                &scenario,
+                &run_record,
+            ])
             .spawn()
             .unwrap(),
     );
     let settle = |task: &str| {
+        if run_record.exists() {
+            fs::remove_file(&run_record).unwrap();
+        }
+        fs::write(&scenario, task).unwrap();
         let issue = blockers::new_issue(&url, task);
+        route_agent(&url, &format!(r#"input.issue.id == "{issue}""#));
+        wait_until(|| run_record.exists());
+        let id = fs::read_to_string(&run_record).unwrap();
         wait_until(|| {
-            let view = cli(&url, &["show", &issue]);
-            view["run"]["phase"] == "settled" && view["run"]["stop_pending"] == false
+            let run = agent_history(&url, &id);
+            run["phase"] == "settled" && run["stop_pending"] == false
         });
-        let view = cli(&url, &["show", &issue]);
-        let id = view["run"]["id"].as_str().unwrap();
-        assert_eq!(
-            cli(&url, &["show", &issue, "--run", id])["run"],
-            view["run"]
-        );
-        let usage = cli(&url, &["usage", &issue, "--run", id]);
+        let view = agent_history(&url, &id);
+        assert_eq!(cli(&url, &["show", &issue, "--run", &id])["run"], view);
+        let usage = cli(&url, &["usage", &issue, "--run", &id]);
         assert_eq!(usage["run_id"], id);
         assert_eq!(usage["phase"], "settled");
-        assert_eq!(usage["usage"], view["run"]["result"]["usage"]);
-        view["run"].clone()
+        assert_eq!(usage["usage_scope"], "agent_run");
+        assert_eq!(usage["usage"], view["settlement"]["usage"]);
+        view
     };
 
     let failed = settle("failed with usage");
-    assert_eq!(failed["result"]["process"]["code"], 7);
-    assert_eq!(failed["result"]["process"]["revision"], f.revision);
-    assert_eq!(failed["result"]["usage"]["input_tokens"], 11);
-    assert_eq!(failed["result"]["usage"]["output_tokens"], 0);
+    assert_eq!(failed["settlement"]["process"]["code"], 7);
+    assert_eq!(failed["settlement"]["process"]["revision"], f.revision);
+    assert_eq!(failed["settlement"]["usage"]["input_tokens"], 11);
+    assert_eq!(failed["settlement"]["usage"]["output_tokens"], 0);
     assert_eq!(failed["logs"][0]["text"], "failed-command\n");
 
     for task in [
@@ -94,29 +117,56 @@ echo success-marker
         "report grows when serialized",
     ] {
         let ran = settle(task);
-        assert_ne!(ran["id"], failed["id"]);
-        assert_eq!(ran["result"]["process"]["code"], 0);
-        assert_eq!(ran["result"]["process"]["revision"], f.revision);
-        assert!(ran["result"]["usage"].is_null());
+        assert_ne!(ran["run_id"], failed["run_id"]);
+        assert_eq!(ran["settlement"]["process"]["code"], 0);
+        assert_eq!(ran["settlement"]["process"]["revision"], f.revision);
+        assert!(ran["settlement"]["usage"].is_null());
         assert_eq!(ran["logs"][0]["text"], "success-marker\n");
     }
 
+    drop(runner);
+    let failed_launch = |task, prepare: &dyn Fn()| {
+        let issue = blockers::new_issue(&url, task);
+        route_agent(&url, &format!(r#"input.issue.id == "{issue}""#));
+        let (_stream, registration) = launch_fixture(&url);
+        let run = registration["run_id"].as_str().unwrap();
+        prepare();
+        let mut executor = Process(
+            command()
+                .args(["--server", &url, "execute", "--"])
+                .arg(&harness)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        serde_json::to_writer(executor.0.stdin.take().unwrap(), &registration).unwrap();
+        let execution = executor.execution_id();
+        assert!(executor.wait_for_exit().success());
+        let before_stop = agent_history(&url, run);
+        assert_eq!(before_stop["stop_pending"], true);
+        assert_eq!(before_stop["claims"], json!([]));
+        stop(&url, run, &execution);
+        assert_eq!(agent_history(&url, run)["stop_pending"], false);
+        let history = agent_history(&url, run);
+        assert_eq!(history["settlement"]["process"]["status"], "launch_failed");
+        assert!(history["settlement"]["usage"].is_null());
+        history
+    };
     let repo = f.root.path().join("moved-source");
-    fs::rename(&f.repo, &repo).unwrap();
-    let checkout_failed = settle("checkout unavailable");
-    assert_eq!(
-        checkout_failed["result"]["process"]["status"],
-        "launch_failed"
-    );
-    assert!(checkout_failed["result"]["process"]["revision"].is_null());
-    assert!(checkout_failed["result"]["usage"].is_null());
+    let checkout_failed = failed_launch("checkout unavailable", &|| {
+        fs::rename(&f.repo, &repo).unwrap()
+    });
+    assert!(checkout_failed["settlement"]["process"]["revision"].is_null());
     fs::rename(repo, &f.repo).unwrap();
 
-    fs::remove_file(harness).unwrap();
-    let spawn_failed = settle("command unavailable");
-    assert_eq!(spawn_failed["result"]["process"]["status"], "launch_failed");
-    assert_eq!(spawn_failed["result"]["process"]["revision"], f.revision);
-    assert!(spawn_failed["result"]["usage"].is_null());
+    let spawn_failed = failed_launch("command unavailable", &|| {
+        fs::remove_file(&harness).unwrap()
+    });
+    assert_eq!(
+        spawn_failed["settlement"]["process"]["revision"],
+        f.revision
+    );
 
     let paths = fs::read_to_string(paths).unwrap();
     let paths: Vec<_> = paths.lines().collect();

@@ -4,6 +4,8 @@ use std::num::NonZeroU32;
 
 use crate::workflow_graph::StateCategory;
 
+pub const STALL_LIMIT: NonZeroU32 = NonZeroU32::new(3).unwrap();
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueStatus {
     Quarantined,
@@ -169,7 +171,7 @@ mod tests {
 
     #[test]
     fn progress_clears_strikes_and_final_outcomes_survive_later_run_events() {
-        let limit = NonZeroU32::new(3).unwrap();
+        let limit = STALL_LIMIT;
         for (event, outcome, strikes) in [
             (
                 ClaimEnd::AgentTransition,
@@ -206,7 +208,7 @@ mod tests {
 
     #[test]
     fn each_run_failure_strikes_only_the_remaining_live_claims_once() {
-        let limit = NonZeroU32::new(3).unwrap();
+        let limit = STALL_LIMIT;
         for event in [
             ClaimEnd::AgentExited,
             ClaimEnd::AgentCrashed,

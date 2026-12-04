@@ -96,6 +96,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::folders::verify_manifests(db)?;
     verify_configured_evidence(db)?;
     record_activity::verify_settlements(db)?;
+    record_activity::verify_claims(db)?;
     record_activity::verify_comments(db)?;
     record_activity::verify_pending_cancellations(db)?;
     record_activity::verify_context_and_journals(db)?;
@@ -104,7 +105,8 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         restore: None,
         schema,
         live_claims: db.query_row(
-            "SELECT count(*) FROM runs WHERE finish IS NULL AND recovery IS NULL",
+            "SELECT (SELECT count(*) FROM runs WHERE issue_id IS NOT NULL AND finish IS NULL AND recovery IS NULL)
+                  + (SELECT count(*) FROM claims WHERE outcome IS NULL)",
             [],
             |r| r.get(0),
         )?,
@@ -115,6 +117,8 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
 }
 
 fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
+    // Publications advance the issue by one from their base version. The
+    // transition advanced it once more, so its observed version is the cutoff.
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS(
            SELECT 1 FROM activity a
@@ -124,10 +128,34 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
            WHERE (edge.evidence_kind IS NOT NULL OR e.sequence IS NOT NULL) AND
              (a.kind<>'issue_transitioned' OR edge.evidence_kind IS NULL OR e.issue IS NOT a.issue_id
               OR edge.destination IS NOT a.workflow_state
-              OR CASE WHEN a.run_id IS NULL THEN (NOT edge.external OR a.actor IS NOT 'external:tracer')
+              OR CASE WHEN a.actor='user' THEN (NOT edge.user_action OR a.run_id IS NOT NULL)
+                      WHEN a.run_id IS NULL THEN (NOT edge.external OR a.actor IS NOT 'external:tracer')
                       ELSE (NOT edge.run OR a.actor IS NOT a.run_id) END
               OR edge.evidence_kind IS NOT (CASE WHEN f.id IS NOT NULL THEN 'file' ELSE 'folder' END)
-              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT edge.evidence_name))",
+              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT edge.evidence_name
+              OR a.from_entry_version IS NULL OR a.issue_version IS NULL
+              OR coalesce(f.state_entry_version,d.state_entry_version) IS NOT a.from_entry_version
+              OR coalesce(f.base_version,d.base_version)<a.from_entry_version
+              OR coalesce(f.base_version,d.base_version)>=a.issue_version-1
+              OR EXISTS (
+                  SELECT 1 FROM artifact_versions newer
+                  WHERE (newer.issue,newer.name)=(a.issue_id,edge.evidence_name)
+                  AND newer.base_version>=coalesce(f.base_version,d.base_version)
+                  AND newer.base_version<a.issue_version-1 AND newer.id IS NOT e.file_id)
+              OR EXISTS (
+                  SELECT 1 FROM artifact_folders newer
+                  WHERE (newer.issue,newer.name)=(a.issue_id,edge.evidence_name)
+                  AND newer.base_version>=coalesce(f.base_version,d.base_version)
+                  AND newer.base_version<a.issue_version-1 AND newer.id IS NOT e.folder_id)))
+         AND NOT EXISTS (
+           SELECT 1 FROM activity a WHERE a.kind='issue_transitioned' AND a.actor='user'
+           AND (a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR NOT EXISTS (
+             SELECT 1 FROM workflow_edges e
+             JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
+             JOIN workflow_states destination ON (destination.revision,destination.id)=(e.revision,e.destination)
+             WHERE (e.revision,e.source,e.action,e.destination)=
+                   (a.workflow_revision,a.from_state,a.action,a.workflow_state)
+             AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active')))",
         [], |r| r.get(0))?;
     ensure!(consistent, "inconsistent configured action evidence");
     Ok(())

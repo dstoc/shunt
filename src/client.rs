@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc::sync_channel};
+use std::sync::mpsc::{TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -17,6 +17,7 @@ use shunt::protocol::*;
 
 use crate::executor::{CommandConfig, USAGE_PARENT};
 use crate::restore::ActivationConflict;
+use crate::store::agent_work::{Availability, Register};
 
 #[derive(Clone)]
 pub struct Api {
@@ -176,38 +177,44 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
         eprintln!("runner capacity held for {id}: local stop evidence unavailable");
     }
 
-    // Keep the declaration connected even when an executor is retrying its
-    // first start across an outage. Only this thread supervises children.
-    let (send, assignments) = sync_channel(1);
+    // Availability does not reserve a run. Only this thread registers launches
+    // and supervises the resulting children.
+    let (send, availability) = sync_channel(1);
     let stream_api = api.clone();
     let stream_key = key.clone();
-    let offered = Arc::new(Mutex::new(None));
-    let last = offered.clone();
     let listener = std::thread::spawn(move || {
-        listen(stream_api, stream_key, |a| {
-            // Repeated frames must not fill the handoff queue while the only
-            // executor waits for this same connection to return.
-            let id = a.run_id;
-            if last.lock().unwrap().replace(id) != Some(id) {
-                send.send(a)
-                    .map_err(|_| anyhow::anyhow!("runner handoff stopped"))?;
-            }
-            Ok(())
+        listen(stream_api, stream_key, |ready| match send.try_send(ready) {
+            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => bail!("runner handoff stopped"),
         })
     });
-    for assignment in assignments {
+    for available in availability {
         crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
-        let (child, capture) = match spawn_executor(&api, &config, assignment.run_id) {
-            Ok(spawned) => spawned,
-            Err(e) => {
-                // No child exists. Accept the next eligible offer for this same run.
-                offered
-                    .lock()
-                    .unwrap()
-                    .take_if(|id| *id == assignment.run_id);
-                eprintln!("executor spawn failed: {e:#}");
+        let registration = Register {
+            request: Uuid::new_v4(),
+            available,
+        };
+        let registered = match request(api.post("/v1/agent-launches", &key, &registration)) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("agent launch unavailable: {error}");
                 continue;
             }
+        };
+        let assignment: Assignment = serde_json::from_slice(&registered)?;
+        let Some((child, capture)) = (0..3).find_map(|attempt| {
+            if attempt != 0 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            match spawn_executor(&api, &config, assignment.run_id) {
+                Ok(spawned) => Some(spawned),
+                Err(error) => {
+                    eprintln!("executor spawn failed for {}: {error:#}", assignment.run_id);
+                    None
+                }
+            }
+        }) else {
+            continue;
         };
         // A handoff can fail before stop is proved. Do not let a destructor
         // remove files that a descendant may still be writing.
@@ -225,11 +232,11 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("runner stream thread failed"))?
 }
 
-fn listen(api: Api, key: String, mut offer: impl FnMut(Assignment) -> Result<()>) -> Result<()> {
+fn listen(api: Api, key: String, mut offer: impl FnMut(Availability) -> Result<()>) -> Result<()> {
     loop {
         let response = api
             .post(
-                "/v1/assignments",
+                "/v1/work-availability",
                 &key,
                 &shunt::runner_declaration::Declaration::local_command(),
             )
@@ -255,7 +262,7 @@ enum StreamEnd {
 }
 fn receive(
     response: Response,
-    offer: &mut impl FnMut(Assignment) -> Result<()>,
+    offer: &mut impl FnMut(Availability) -> Result<()>,
 ) -> Result<StreamEnd> {
     let mut reader = BufReader::new(response);
     let mut line = String::new();
@@ -276,14 +283,10 @@ fn receive(
         }
         if let Some(data) = line.strip_prefix("data:") {
             ensure!(pending.is_none(), "unexpected multiline assignment");
-            pending = Some(serde_json::from_str::<Assignment>(data.trim_start())?);
+            pending = Some(serde_json::from_str::<Availability>(data.trim_start())?);
         } else if line.is_empty()
             && let Some(assignment) = pending.take()
         {
-            ensure!(
-                assignment.model == FIXED_CHOICE.model && assignment.effort == FIXED_CHOICE.effort,
-                "unsupported assignment"
-            );
             offer(assignment)?;
         }
     }

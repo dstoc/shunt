@@ -2,9 +2,9 @@
 
 Create an issue, execute a command in a fresh Git checkout, and read its result after a server restart. This tracer runs on loopback with one runner, one slot, and a fixed model and effort. Use a trusted local command. A live executor retries reports across server outages. A surviving runner stops and reaps the children it adopted after its executor exits. It checks ownership through Linux process file descriptors (pidfds) and verifies that it has no children left before it launches another executor. This proof applies to that daemon's own execution tree. After start admission, the server keeps the runner slot reserved until it accepts the supervising daemon’s matching stop acknowledgement.
 
-Run the blocks in order in one fresh Bash shell from the Shunt repository root. Run the daemon on Linux with procfs mounted at `/proc` and kernel support for `pidfd_open`, `pidfd_send_signal`, and `waitid(P_PIDFD)`. Start it under a separate init process and with no inherited children. The daemon refuses to run as PID 1. You also need the pinned Rust toolchain, Git, OpenSSL and jq. The fixture uses a temporary directory and an automatically assigned port.
+Run the blocks in order through [Reopen the result](#reopen-the-result) in a fresh Bash shell. Start in the Shunt repository root for a source build, or set `SHUNT_TRACER_BIN` to the absolute path of an installed binary from this checkout. Run the daemon on Linux with procfs mounted at `/proc` and kernel support for `pidfd_open`, `pidfd_send_signal`, and `waitid(P_PIDFD)`. Start it under a separate init process and with no inherited children. The daemon refuses to run as PID 1. The fixture needs Git, OpenSSL, curl, and jq. A source build also needs the pinned Rust toolchain. The fixture uses a temporary directory and an automatically assigned port.
 
-To install the release binary and operate it outside the checkout, see [Run an installed server](installed-server.md).
+To install a binary and operate it outside the checkout, see [Run an installed server](installed-server.md).
 
 ## Build and prepare the fixture
 
@@ -25,8 +25,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build --locked --target-dir target
-bin="$PWD/target/debug/shunt"
+if [[ -n ${SHUNT_TRACER_BIN:-} ]]; then
+    bin=$SHUNT_TRACER_BIN
+else
+    cargo build --locked --target-dir target
+    bin="$PWD/target/debug/shunt"
+fi
 work=$(mktemp -d)
 echo "Fixture directory: $work"
 git init -q -b main "$work/repo"
@@ -61,31 +65,57 @@ start_server 127.0.0.1:0
 
 ## Run one issue
 
-The runner starts a separate executor. The command checks the committed file and prints a marker. Each call to the shell function below starts a new CLI process.
+The fresh store starts without a routing program. Install a destination policy that sends ready work to an agent. The example uses the built-in workflow in this checkpoint.
 
 ```bash
-SHUNT_RUNNER_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec \
-    'test "$(cat fixture.txt)" = shunt-fixture; echo checkout-ok' &
-runner_pid=$!
+policy() {
+    curl --silent --show-error --fail-with-body \
+        --header @<(printf 'Authorization: Bearer %s\n' "$user_key") "$@" "$url/v1/policy"
+}
+base=$(policy | jq -er .revision)
+jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination := {"kind":"agent"}' \
+    '{base_revision: $base, source: $source}' |
+    policy --request PUT --header 'Content-Type: application/json' --data-binary @- > /dev/null
+
 issue() { SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue "$@"; }
+history_for() { SHUNT_USER_KEY="$user_key" "$bin" --server "$url" agent history "$1"; }
 id=$(issue create --task 'Verify the fixture checkout' | jq -er .issue_id)
+
+SHUNT_RUNNER_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
+    cat >/dev/null
+    test "$(cat fixture.txt)" = shunt-fixture
+    candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
+    claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er .)
+    observation=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+    test "$(printf "%s" "$observation" | jq -er .task)" = "Verify the fixture checkout"
+    version=$(printf "%s" "$observation" | jq -er .version)
+    "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+    printf "{\"scope\":\"fixture\"}\n" > "$SHUNT_USAGE_FILE"
+    echo checkout-ok
+' sh "$id" &
+runner_pid=$!
+
 for ((i=0; i<100; i++)); do
-    issue show "$id" > "$work/result.json"
-    jq -e '.run.phase == "settled" and .run.stop_pending == false' "$work/result.json" >/dev/null && break
+    if run=$(issue show "$id" | jq -er '.recent_claims[0].run_id'); then
+        history_for "$run" > "$work/result.json"
+        jq -e '.phase == "settled" and .stop_pending == false' "$work/result.json" >/dev/null && break
+    fi
     sleep 0.1
 done
-jq -e --arg rev "$(git -C "$work/repo" rev-parse HEAD)" '
-    .workflow_state == "implement" and .status == "idle" and .run.phase == "settled" and
-    .run.result.outcome == "stalled" and .run.result.process.code == 0 and
-    .run.result.process.revision == $rev and .run.logs[0].text == "checkout-ok\n"
+jq -e --arg id "$id" --arg rev "$(git -C "$work/repo" rev-parse HEAD)" '
+    .phase == "settled" and .stop_pending == false and
+    .claims[0].issue_id == $id and .claims[0].outcome == "transitioned" and
+    .settlement.outcome == "progress" and .settlement.process.code == 0 and
+    .settlement.process.revision == $rev and .logs[0].text == "checkout-ok\n"
 ' "$work/result.json"
+issue usage "$id" --run "$run" | jq -e '.usage_scope == "agent_run" and .usage.raw == {scope: "fixture"}'
 ```
 
-Expect `true`. The issue stays in `implement`. Its status is `idle` because its one attempt has settled. The command exits with code zero. The run records `stalled` because it made no workflow progress.
+Expect both checks to print `true`. The runner registers an agent for available work. The command selects the fixture issue from that agent's queue, claims it, and takes the configured `complete` action. The command runs in a fresh checkout and exits with code zero. The history records the claim, the run's `progress` settlement, and verified stop. The usage check reads back the fixture's raw report. The command measures no tokens.
 
 ## Reopen the result
 
-Use SIGTERM or Ctrl-C to stop the server and wait for its process to exit before copying the database. Shunt stops scheduling assignments and ends both the runner and activity streams. It gives requests already in progress five seconds to finish. If HTTP drain expires, the process reports an error. It waits for any SQLite operation or policy evaluation already running on a blocking thread before exit. A committed claim survives restart. A started run keeps its reservation until the supervising daemon reports verified local stop.
+Use SIGTERM or Ctrl-C to stop the server and wait for its process to exit before copying the database. Shunt stops registering new agent runs and closes the runner and activity streams. It gives requests already in progress five seconds to finish. If HTTP drain expires, the process reports an error. It waits for any SQLite operation or policy evaluation already running on a blocking thread before exit. A committed claim survives restart. A started run keeps its reservation until the supervising daemon reports verified local stop.
 
 ```bash
 kill "$runner_pid" "$server_pid"
@@ -95,7 +125,7 @@ server_pid=
 listen=${url#http://}
 : > "$work/address"
 start_server "$listen"
-issue show "$id" > "$work/reopened.json"
+history_for "$run" > "$work/reopened.json"
 cmp "$work/result.json" "$work/reopened.json"
 kill "$server_pid"
 wait "$server_pid" 2>/dev/null || true
@@ -108,11 +138,12 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 With the server running, use the direct user key to list issues in the server's single project. The default view shows the project-local number, current workflow state, and a single-line task summary. A dash means the issue has never entered a workflow. Use `--json` in scripts to get the issue UUID, number, full task, version, current workflow definition revision, and current workflow state. In JSON, an issue that has never entered a workflow has a null state.
 
-Use `issue show 1` to read issue number 1 in the configured project. The owner CLI also accepts numbers for edits, comments, review, cancel and resume, usage, artifact commands, and issue links. For link commands, the CLI prints each number's resolved UUID and argument name on stderr before sending the write. Issue UUIDs continue to work in these commands. Run-scoped blocker edits use UUIDs for both issue references. Run IDs, artifact version IDs, and references sent directly to the API still use UUIDs.
+Use `issue show 1` to read issue number 1 in the configured project. The owner CLI also accepts numbers for edits, comments, review, claim revocation, usage, artifact commands, and issue links. For link commands, the CLI prints each number's resolved UUID and argument name on stderr before sending the write. Issue UUIDs continue to work in these commands. Run-scoped blocker edits use UUIDs for both issue references. Run IDs, artifact version IDs, and references sent directly to the API still use UUIDs.
 
 ```sh
 issue list --number 1
-issue list --search 'review checklist' --state implement --workflow-revision 2 --limit 10
+state=$(issue show "$id" | jq -er .workflow_state)
+issue list --search 'review checklist' --state "$state" --workflow-revision 2 --limit 10
 issue list --number 1 --json
 ```
 
@@ -128,7 +159,7 @@ Read the current issue version with `issue show`. Use the direct user key to rep
 "$bin" --server "$url" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
 ```
 
-The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current task and version before deciding whether to edit again. An existing assignment keeps its frozen task.
+The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current task and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
 
 ## Add and read issue comments
 
@@ -147,28 +178,30 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 `GET /v1/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
 
-## Complete an issue
+## Take a workflow action
 
-Start the server again with the same database and external key. The actor can inspect an issue's workflow and take `complete` from `implement` to `done`. Use the version from the inspection that informed the decision.
+Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
+
+Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version` and any required `evidence_version`. An action that changes the state ends that claim. An exact replay returns the committed result while the same execution remains authorized.
+
+A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication can be a file or folder and must match the configured kind. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
+
+For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, add `--evidence-version` with the exact artifact version UUID.
 
 ```bash
-: > "$work/address"
-start_server 127.0.0.1:0
-workflow() { SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
-version=$(workflow inspect "$id" | jq -er .version)
-workflow take "$id" complete --base-version "$version" |
-    jq -e '.workflow_state == "done" and .state_entry_version == .version and .available_actions == []'
-issue show "$id" | jq -e '.status == "idle" and .run.result.outcome == "stalled"'
-kill "$server_pid"
-wait "$server_pid" 2>/dev/null || true
-server_pid=
+actor() { SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
+observation=$(actor inspect "$id")
+actor take "$id" "$action" \
+    --base-version "$(jq -er .version <<< "$observation")" \
+    --workflow-revision "$(jq -er .workflow_revision <<< "$observation")" \
+    --route-decision "$(jq -er .route_decision <<< "$observation")"
 ```
 
-The completed issue keeps its earlier attempt and receipt. A repeated write with the old version returns HTTP 409. Read the workflow again and decide whether the action still applies. The state entry version identifies the visit to the state. Issue updates such as starting a run can advance the issue version during the same visit.
+The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
 
-An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /v1/runs/{id}/workflow/complete` with its run key and a JSON body such as `{"execution_id":"<admitted UUID>","report":{"base_version":3}}`. Use the issue version from the current workflow read. The launch snapshot keeps the workflow revision and state entry from assignment. The external CLI uses the corresponding `/v1/issues/{id}/workflow` routes. These routes expose the issue ID, current workflow revision, state, entry version, issue version and available actions. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
+Backlog and terminal issues stay outside normal route queues. A configured `User` action can move either entry to an active state. The direct-user form is API-only. Use the user key with `GET /v1/issues/{id}/workflow` to observe the current actions, issue version, and workflow revision. Post the action to `/v1/issues/{id}/workflow/{action}` with `base_version`, `workflow_revision`, and `evidence_version` when required. Omit `route_decision` and `state_entry_version` from this body. The new state can then enter a route queue. Reopening can block dependent issues again.
 
-If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its admitted execution committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
+Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
 ## Check the server
 
@@ -178,162 +211,73 @@ Shunt binds the TCP listener before opening the database and prints the loopback
 
 Readiness covers the local API. A server can still accept issues and show history while a repository is unavailable or all runner slots are occupied. Inspect the issue's hold reason for dispatch status. A successful probe certifies a read at that instant. Each write still needs its own successful commit.
 
-## Recover a local attempt
+## Recover an agent run
 
-An assignment must start within five minutes of its committed claim. On expiry the server closes that attempt with `run.recovery` set to `launch_timeout`. It holds the runner for five minutes before assigning a fresh attempt. `previous_attempts` preserves the earlier ID and frozen launch inputs.
+A registered agent has five minutes to start. On expiry, `agent history` shows `recovery: "launch_timeout"`. The runner can register another run when work and capacity permit.
 
-The executor generates one execution ID before its first start request and reuses it across retries. Each log append, finish report, and run-authored workflow completion carries that ID in an envelope with fields `execution_id` and `report`. After a lost finish acknowledgement, resend the same report with the admitted ID and run key to retrieve the recorded receipt. The server rejects a different execution ID even when the report matches. Proposals and handoffs retain their existing `execution_id` field. The external actor’s workflow completion uses only `base_version`.
+The executor creates one execution ID before its first start request and reuses it across retries. Log appends and finish reports carry that ID with a `report` body. After a lost finish acknowledgement, resend the same report with the admitted ID and run key to retrieve the recorded receipt. A different execution ID cannot retrieve it.
 
-After admission, the daemon checks its supervised executor and renews ownership every 20 seconds using its runner credential and the execution ID received on a private pipe. A renewal has no activity event. A settled execution can retry its accepted finish while the daemon verifies local stop. After that proof, a delayed liveness report receives the stop directive. If the daemon reports that executor's exit without an accepted finish, or an admitted owner goes five minutes without renewing, Shunt records `interrupted` once. The interrupted run has a null result and keeps the prior strike count. Its key loses authority. Only an executor finish accepted before interruption creates a receipt or contributes usage.
+The runner renews ownership every 20 seconds. If it reports that the matching active executor exited or stopped before an accepted finish, Shunt records `interrupted` and adds one strike for each outstanding claim whose state entry is still current. A repeat report adds no strikes. If ownership lapses without a report while the execution is still active, Shunt also records `interrupted`, but expires the claims without strikes. Use the saved claim outcomes and issue strike counts to distinguish these cases.
 
-On server restart, an admitted owner gets one persisted five-minute window to renew or deliver a retained report. Another restart keeps the same deadline until the matching live owner renews. A settled run stays closed. The one-shot tracer leaves an interrupted issue idle so an ambiguous command does not run again.
+On server restart, the same admitted execution has a persisted five-minute window to renew or deliver a retained report. Another restart preserves that deadline.
 
-Check `run.stop_pending` and `hold_reason` with `issue show`. A surviving daemon stops and reaps its managed descendants before sending the matching stop acknowledgement. If stop arrives ahead of an in-flight start, the daemon retains and resends its proof until admission, assignment expiry or cancellation resolves the race. Even an ordinary finish leaves the slot reserved while that proof is outstanding. A replacement daemon prints the held run ID. It has no process handle for the prior daemon's execution tree and cannot certify that tree's stop. This slice leaves such capacity held for operator investigation. It has no administrative release command.
+Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Shunt initializes the current schema when the database path does not exist. Before 1.0.0, a build can require a new database path after a schema change. Keep incompatible files separately. Backup and restore operate on the current schema. See [offline database maintenance](offline-backup.md).
+Initialize schema 32 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
-Issues retain their workflow identity and state across restart. Issue reads use the current definition. Assignments freeze the definition revision and launch inputs, and settled attempts retain their evidence and verified stop records. Startup with `--workflow-definition` installs a definition or confirms an existing one. It does not reset the workflow’s current definition.
+## Cancel an agent or revoke a claim
 
-## Cancel or resume an unadmitted assignment
+Use the direct user key. Get the run ID from an issue's `recent_claims` or from a run ID reported by the runner. Use `agent history` to check the run before canceling it.
 
-Use the direct owner key. Read the issue ID, run ID and current version with `issue show`.
-Cancel the exact assignment before start admission.
-
-```bash
-issue cancel "$id" --run "$run" --base-version "$version"
+```sh
+SHUNT_USER_KEY="$user_key" "$bin" --server "$url" agent cancel "$run"
 ```
 
-The attempt settles as `cancelled_before_start`. Its run key cannot start the
-executor. The issue keeps its workflow entry and strikes, and routing holds
-that entry until the owner resumes it. A configured transition into a fresh
-work entry follows its own eligibility.
+Cancellation ends the run's authority and revokes its outstanding claims without strikes. Each released issue keeps its current workflow entry and returns to ordinary eligibility checks. An admitted run retains the runner slot until the matching executor and its managed descendants have stopped and the supervising daemon has reported exact stop proof. A replacement daemon cannot verify stop for the prior daemon's process tree.
 
-This first release supports owner cancellation only before admission. A
-cancel request for an admitted attempt returns HTTP 409. Even after settlement,
-the runner slot stays reserved until the supervising daemon verifies that its
-executor and managed descendants stopped. A replacement daemon cannot verify
-stop for the prior daemon's process tree.
+Use the claim ID from `issue show` to release only one claim on a running agent.
 
-Fetch the current issue version again before resuming the canceled attempt.
-
-```bash
-issue resume "$id" --run "$run" --base-version "$version"
+```sh
+issue revoke "$id" --claim "$claim"
 ```
 
-Resume allows normal routing to consider the entry. Open blockers, runner
-capacity and outstanding stop proof still apply. A restored copy must be
-activated before a fresh resume. A subsequent assignment has a new run ID.
-Read the original result with `issue show "$id" --run "$run"`.
+The issue keeps its workflow entry, and the agent keeps its other claims. The API operations are `POST /v1/agents/{id}/cancel` and `POST /v1/issues/{id}/claims/{claim}/revoke`. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
 
-The HTTP operations are `POST /v1/issues/{id}/runs/{run}/cancel` and
-`POST /v1/issues/{id}/runs/{run}/resume` with a JSON `base_version`. An exact
-retry returns HTTP 204, including after restart. A stale change returns
-HTTP 409 with the issue detail path.
+## Resume a parked issue
 
-## Declare the runner’s slot
+An issue parks after three consecutive stalls and stays out of both the agent and external actor queues. An accepted finish adds a strike to each outstanding claim still on its current entry. A verified exit or crash of the matching active executor before an accepted finish also adds a strike. Lease expiry, owner cancellation, and claim revocation leave existing strikes unchanged. An agent transition or confirmed blocker handoff clears the issue's strikes.
 
-The daemon opens its assignment stream with an authenticated `POST /v1/assignments`. Its declaration uses this JSON shape.
+Use the direct owner key and the version you observed in `issue show`. The example assumes `id` identifies the parked issue.
+
+```bash
+version=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue show "$id" | jq -er .version)
+SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue resume "$id" --base-version "$version"
+```
+
+Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. A stale version or a restore hold returns HTTP 409. After a lost response, read the current issue and its activity before attempting another resume.
+
+## Declare capacity and launch an agent
+
+The daemon uses its runner key to open `POST /v1/work-availability` with a full declaration.
 
 ```json
 {"version":1,"sequence":1,"total_slots":1,"groups":[{"id":"local","slots":1,"pairs":[{"model":"local-command","effort":"fixed"}]}]}
 ```
 
-The server accepts one runner with at most one total slot. The daemon advertises the pair its local executor supports. The response header `Shunt-Runner-Generation` identifies the connection. A new connection supersedes the old one. Each assignment still contains only the run ID, run key, model, and effort.
+The response header `Shunt-Runner-Generation` identifies the active connection. A new connection supersedes it. Use the runner key and `PUT /v1/runner/declarations/{generation}` to replace the declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. A group with a reservation must retain its ID even if its pairs are withdrawn.
 
-Use the runner key and `PUT /v1/runner/declarations/{generation}` to replace the full declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A successful replacement returns 204. After an ambiguous response, send the current full declaration with a higher sequence. A stale generation returns 409. Closing the active stream takes the runner offline. A charged group must retain its ID, even when all its pairs are withdrawn.
+1. The stream indicates work availability for a workflow state. No issue is reserved at this point.
+2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration reserves the single runner slot and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry with the same request ID and workflow state returns the same live run.
+3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
+4. The admitted command reads `agent queue`, chooses a candidate, and sends the complete candidate to `agent claim --candidate`. The server checks the current issue, entry, and route. Use the same request ID and candidate to retry a claim after a lost response. A stale candidate requires a fresh queue read. An agent can hold multiple claims on the one runner slot.
 
-Before first start, a missing pair, an offline runner, or a zero ceiling holds the original reservation until the declaration permits it or the assignment deadline expires. A held start returns 503. The stream repeats the original four fields every two seconds while the reservation is eligible and awaiting first start. If the daemon cannot spawn an executor, it can retry on the next offer. Once it spawns a child, the daemon suppresses further offers for that run, including after an ambiguous handoff. An exact retry after admission succeeds through declaration changes. Stop evidence still belongs to the admitted execution.
+The trusted command receives the launch JSON on stdin and a run-scoped credential in its environment. Keep that credential out of logs and any untrusted subprocess.
 
 ## Instance routing policy
 
-The tracer starts at policy revision 1. Its source selects `local-command` with `fixed` effort. Use the direct user key to read the current revision and source or replace the source. The runner, external actor, and run credentials have no policy-management permissions.
+Use the direct user key to read or replace the current policy at `/v1/policy`. The tracer installs a Rego destination with `package shunt.routing`. Ready issues show `hold_reason: "missing_policy"` until a program is installed. Invalid or undefined destinations also leave issues held. Inspect the issue with `issue show`. An owner can still read and edit issues while routing is held.
 
-With the server running, this Bash example installs a policy that can send a task named `deep review` to an unavailable model. Other tasks remain eligible for the local command.
-
-```bash
-policy() {
-    curl --silent --show-error --fail-with-body \
-        --header @<(printf 'Authorization: Bearer %s\n' "$user_key") "$@" "$url/v1/policy"
-}
-policy > "$work/current-policy.json"
-cat > "$work/route.rego" <<'REGO'
-package route
-
-choices contains {"model": "reviewer", "effort": "high"} if {
-    input.issue.task == "deep review"
-}
-
-choices contains {"model": "local-command", "effort": "fixed"} if {
-    input.issue.task != "deep review"
-}
-REGO
-jq -n --slurpfile current "$work/current-policy.json" --rawfile source "$work/route.rego" \
-    '{base_revision: $current[0].revision, source: $source}' |
-    policy --request PUT --header 'Content-Type: application/json' --data-binary @-
-```
-
-A successful replacement returns the new revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Rejected source returns HTTP 422 and preserves the installed policy. HTTP 503 indicates temporary evaluator contention. After an interrupted response, read the installed revision and source before retrying. The [language reference](../policy/README.md) lists the supported Rego subset and limits.
-
-Supply policy source that you wrote or reviewed and authorized. Shunt evaluates it in the server process outside the Store lock. A costly policy can delay routing or shutdown.
-
-Dispatch evaluates the oldest ready issue whose inputs have changed. The input object has two fields.
-
-| Field | Value |
-| --- | --- |
-| `issue` | `id`, `number`, `task`, `version`, `workflow_state`, `state_entry_version`, and `workflow_revision` from this issue |
-| `runners` | An empty array while the runner is offline. A connected runner contributes one object with `id`, `capabilities` (declared pairs), `available_capabilities` (pairs with free total and group capacity), `total_slots`, and `free_slots`. A reservation, backoff, or outstanding stop sets free slots to zero. |
-
-Inspect the issue with `shunt issue show`. An empty, malformed, or failed evaluation produces `routing_error`. A valid set of choices with no eligible capacity produces `waiting`. The hold reason describes the observed condition. Issues can also be waiting for their first evaluation. Ready issues are reconsidered on policy, issue or runner changes. Evaluation produces no activity. SQLite keeps the current policy source and revision. The server rebuilds routing holds from current inputs after restart.
-
-Each new launch records its policy revision and selected pair at claim. A replacement leaves that run's assignment and launch available for replay. Runs created before programmable routing have no policy revision. This tracer has one instance, one direct user, and one runner with one fixed capability and one slot. Labels, metadata and shared-user consent will need their own input and eligibility checks when implemented.
-
-## Import an activation workflow
-
-With the external tracer key configured, pass `--workflow-definition path.json` to
-`shunt serve`. This example declares a wait, a work state, and a terminal state.
-
-```json
-{
-  "revision": 13,
-  "initial": "intake",
-  "states": {"intake": "external_wait", "build": "work", "shipped": "terminal"},
-  "actions": [
-    {"id": "activate", "from": "intake", "to": "build", "actors": ["external:tracer"]},
-    {"id": "complete", "from": "build", "to": "shipped", "actors": ["run"]}
-  ]
-}
-```
-
-Choose a revision from 3 through 4294967295. State IDs must be distinct and
-contain 1 through 64 lowercase ASCII letters, digits, hyphens or underscores.
-Installed definitions and their history are retained in SQLite across restart and restore. Run-created proposals use the default workflow, including proposals created by a run in an imported workflow. A rejected proposal retains its requested destination without entering a state. Reimporting the
-same revision requires the same initial state, state kinds, actions, actors and evidence requirements. Each definition supports one work state. Only an external actor can take a configured action from an external wait or terminal state back to work. The remaining actions must be acyclic. A run can take an action only from its admitted work entry. An external actor can take an action explicitly assigned to it. Use a fresh revision
-for a different definition.
-
-The direct user selects the revision when creating the issue. Omission selects
-the built-in revision 2. Retrying a create requires the original revision.
-
-```sh
-id=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue create \
-  --task "Assess the fixture" --workflow-revision 13 | jq -er .issue_id)
-version=$(workflow inspect "$id" | jq -er .version)
-workflow take "$id" activate --base-version "$version"
-```
-
-The issue begins in `intake` with effective status `external_wait` when it has
-no other hold. The external actor can activate that entry. A stale write
-returns HTTP 409. Activation makes the issue eligible for normal routing
-subject to its other holds and available runner capacity. It records no runner
-consent and earns no run progress. In `build`, an admitted run can take
-`complete`. That transition enters `shipped` and completes the canonical
-prerequisite for dependent issues. A command that simply exits can still
-settle as stalled in the work state.
-
-An imported workflow revision can require one immutable file or folder on a named action. Add `"evidence":{"kind":"file","name":"assessment"}` to that entry in `actions`. This example adds the requirement to `activate`. The direct owner supplies the version ID to the external actor. Run `workflow take "$id" activate --base-version "$version" --evidence-version "$artifact_version"`. Each request explicitly submits that version for this visit. Uploading a replacement advances the issue version, so inspect again before submitting an earlier version. Owner `issue show` displays the latest evidence pin in `transition_evidence`, including the action, actor, source entry, and exact artifact. Earlier pins remain recorded with their transitions. The external key retains its existing inspection scope.
-
-A configured return to work starts a new state entry. From a terminal state it also reblocks affected dependents, including those that name a duplicate alias. An admitted run can still report its result after the issue moves. New work waits for verified stop and existing dispatch holds. Use the current issue version and supply exact evidence again when the named action requires it.
-
-An external actor can also observe workflow changes and resume from a saved activity sequence. [Follow one issue's activity](issue-activity.md)
+A successful replacement returns its revision and source. HTTP 409 means the base revision is stale. Read the current policy and reconsider the edit. Rejected source returns HTTP 422 and preserves the installed policy. After an interrupted response, read the installed revision and source before retrying. The [destination language reference](../policy/README.md#destination-routing) describes the evaluator.
 
 ## Direct blockers
 
@@ -348,15 +292,24 @@ issue unblock "$p" "$d"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-An admitted execution can add or remove a relation if either declared endpoint is its assigned issue or an issue created by that exact run. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and both `--run-id` and `--execution-id`. For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. Supply `run_id` and `execution_id` in the query and the run key in the authorization header. The server checks authority even for repeated additions or absent removals. The execution must still be in its assigned workflow entry, and the instance must be free of a restore hold.
+An admitted execution can add or remove a relation when one declared endpoint is covered by its live claim in the current state entry. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
+
+```bash
+"$bin" --server "$url" issue block "$p" "$d" \
+    --run-id "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
+"$bin" --server "$url" issue unblock "$p" "$d" \
+    --run-id "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
+```
+
+For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. Send `run_id`, `execution_id`, and `claim_id` in the query and the run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
 
 Owner issue detail lists each declared prerequisite in `blockers`, with its current canonical issue and effective completion, in prerequisite-ID order. The `blocks` field lists UUIDs of issues that directly name this issue as a prerequisite. These are declared links, so a link to a duplicate alias appears on that alias. The list contains at most 32 UUIDs in ascending order. If more direct dependents exist, `blocks_truncated` is true.
 
-A prerequisite clears its hold when the canonical issue reaches its terminal state. As long as one prerequisite remains open, the scheduler passes over the dependent. If a blocker arrives after assignment but before start, the run records `blocked_before_start` with zero new strikes. The old run key loses authority. Clearing the final blocker permits a fresh attempt when capacity is available. An admitted run continues and retains its process result and verified-stop requirement. Its issue shows `running` with the blocker visible. Adding a blocker earns no workflow progress.
+A prerequisite clears its hold when the canonical issue reaches its terminal state. The dependent stays out of the agent queue while a prerequisite is open. A registered agent cannot start for a state with no remaining eligible candidates. An existing claim retains its execution ownership. The issue can still show the active claim and the blocker. A blocker edit earns no workflow progress.
 
 ## Duplicate issues
 
-Only an issue without a duplicate target can receive a new assignment. If A points to B and B points to C, C is the canonical issue for both aliases. Each alias keeps its own workflow, prerequisites and run history. A prerequisite declared only on A does not hold C.
+Only an issue without a duplicate target can enter an agent queue. If A points to B and B points to C, C is the canonical issue for both aliases. Each alias keeps its own workflow, prerequisites and run history. A prerequisite declared only on A does not hold C.
 
 Use the direct user key. With existing issue IDs in `alias`, `first` and `second`, run these commands in the guide's shell.
 
@@ -373,21 +326,21 @@ A move requires the observed direct target. Repeating a move that has already re
 
 Inspect `duplicate_of` for the declared pointer. Each entry in `blockers` has a declared `issue_id`, a `canonical_issue_id` and a `complete` flag. A real duplicate edit emits one activity sequence. The alias, the old and new direct targets, and any issue whose displayed blocker rows changed advance once each. Their workflow entry versions stay fixed.
 
-If a reserved issue becomes an alias before admission, its attempt records `duplicate_before_start`. If resolving a prerequisite through a different root reopens it, an unstarted dependent records `blocked_before_start`. Neither cancellation adds a strike. An admitted executor keeps its original issue, report and exact local stop requirement through moves and removals. Editing a relation earns no run progress.
+Changing a duplicate can remove an issue or a dependent from an agent queue. An admitted execution can still report its result and must provide verified stop before the runner slot is free. Editing a relation earns no run progress.
 
 ## Propose work, review it and confirm a handoff
 
-The trusted executor-side client uses `SHUNT_RUN_KEY`. It needs the assigned run ID and the execution ID that the server accepted at start. Keep this credential out of the command harness. In the guide's shell, with `run_id`, `execution_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
+The trusted executor-side client uses `SHUNT_RUN_KEY`. It needs the run ID, admitted execution ID, and current claim ID. Keep this credential within the trusted command and its Shunt client. In the guide's shell, with `run_id`, `execution_id`, `claim_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
 
 ```bash
-"$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" \
+"$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
     --request-id "$request_id" --task 'Review this proposed prerequisite' --blocks-parent
-"$bin" --server "$url" run inspect "$run_id"
+"$bin" --server "$url" run inspect "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
 ```
 
-Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. The optional `--requested-state` accepts `implement` or `done`. The default is `implement`. A retry with the same request ID and inputs returns the original child while this execution owns the active run.
+Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. Use `--requested-state` with a state UUID from the parent issue’s workflow. The default is that workflow’s initial state. An exact retry returns the original child while the same execution and claim still authorize the request.
 
-Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. Even a proposal requesting `done` can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
+Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. A proposal requesting a terminal state can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
 
 ```bash
 issue "$decision" "$child" --base-version "$child_version"
@@ -398,37 +351,29 @@ Approval enters the requested state. Rejection retains the issue and withdraws i
 To hand work off, inspect the current parent version and its effective blockers through `run inspect`. Confirm before finish.
 
 ```bash
-"$bin" --server "$url" run handoff "$run_id" --execution-id "$execution_id" \
+"$bin" --server "$url" run handoff "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
     --base-version "$parent_version"
 ```
 
-The stored receipt identifies the blockers at confirmation. An identical retry while the run remains active returns that receipt, including after the child is rejected. An ordinary finish credits the handoff as progress independently of the process exit code. The parent can receive a fresh assignment when its blockers clear, its workflow permits execution, and the runner proves local stop for the exact owner. An unstarted timeout uses the existing backoff and retry. A later admitted stall closes the earlier handoff. Inspect `run.handoff` or the corresponding entry in `previous_attempts` for the recorded version and blockers.
+A handoff records the effective blockers and releases that claim in one transaction. An identical retry while the run remains active returns the recorded blockers even after they clear. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
-To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$run_id"` with the direct user key. Use the ID from `previous_attempts`. The response contains the issue ID and one run with its launch, ordered log chunks, result, handoff and stop status. The corresponding API is `GET /v1/issues/{issue_id}/runs/{run_id}`. A run belonging to another issue returns HTTP 404.
+Use `agent history "$run_id"` to inspect the requested model and effort, claim outcomes, logs, and settlement. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. The usage API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
 
-Use `issue usage "$issue_id" --run "$run_id"` with the direct user key to inspect usage for one attempt. The API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns the issue ID, run ID, phase, and usage from the accepted receipt. Usage is null until a finish records evidence. Unknown counters are null. A reported zero remains zero. Read the reported scope before interpreting cumulative counts. The raw report is JSON and is limited to 16 KiB at ingestion.
-
-The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Shunt passes only `PATH` and the capture path in the command environment. Keep credentials out of the report.
+The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Keep credentials out of the report.
 
 Loss of the daemon or host before cleanup, failure to verify local stop, or a filesystem error can leave a private `shunt-usage-<run-id>-<suffix>` directory in the daemon's temporary directory (`$TMPDIR`, or `/tmp` when unset). After you confirm that the original executor and all its descendants have stopped, remove only the directory owned by the runner account that matches the affected run ID. Any server stop hold still requires its ordinary reconciliation.
 
-### Export settled attempts by time
+### Export settled agent runs by time
 
-Use the direct user key with `issue usage` to inspect one attempt or `usage export` to extract usage and settlement outcomes for this server's project.
+Use the direct user key with `usage export` to extract usage and settlements for this server's configured project.
 
 ```sh
 "$bin" --server "$url" usage export --since 1767225600 --until 1767312000
 ```
 
-The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes the issue ID, run ID, settlement timestamp, outcome or recovery reason, and recorded usage. Attempts without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
+The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes a run ID, settlement timestamp, outcome or recovery reason, and recorded usage with `usage_scope: "agent_run"`. There is one row per settled run. Runs without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
 
-The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled attempts. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
-
-### Run reports
-
-Log appends, finish reports, and run-authored workflow completion require the admitted execution ID and a `report` body.
-
-A matching finish retry can retrieve its recorded receipt after restart. A workflow completion returns the workflow view at commit. Repeating that completion with its original base version returns HTTP 409. Inspect the current workflow before deciding on another action.
+The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
 
 ## Store one file as issue evidence
 

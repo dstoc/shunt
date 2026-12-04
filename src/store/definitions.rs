@@ -1,59 +1,162 @@
-//! Install workflow identities and verify their immutable definitions.
+//! Persist the shared workflow graph in the instance workflow tables.
 use super::*;
-use shunt::workflow::{Actor, Edge, EvidenceKind, EvidenceRequirement, StateKind};
+use shunt::workflow_graph::{
+    ActionActor, ArtifactKind, ArtifactRequirement, State, StateCategory, Transition,
+    validate_instance_definitions,
+};
 
-pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Result<()> {
+pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
+
+pub(super) fn starter() -> WorkflowDefinition {
+    let implement =
+        Uuid::parse_str(WorkflowStateId::IMPLEMENT.as_str()).expect("starter state UUID");
+    let done = Uuid::parse_str(WorkflowStateId::DONE.as_str()).expect("starter state UUID");
+    WorkflowDefinition {
+        id: STARTER_WORKFLOW,
+        name: "Starter".into(),
+        description: None,
+        revision: WORKFLOW_REVISION,
+        initial_state_id: implement,
+        states: vec![
+            State {
+                id: implement,
+                name: "Implement".into(),
+                position: 0,
+                category: StateCategory::Active,
+            },
+            State {
+                id: done,
+                name: "Done".into(),
+                position: 1,
+                category: StateCategory::Terminal,
+            },
+        ],
+        transitions: vec![Transition {
+            id: uuid::uuid!("a1e1313e-c85b-4361-8fcb-19e4978b86f1"),
+            action: "complete".into(),
+            source_state_id: implement,
+            destination_state_id: done,
+            actors: Some(vec![
+                ActionActor::Agent,
+                ActionActor::External {
+                    name: "tracer".into(),
+                },
+            ]),
+            requirements: vec![],
+        }],
+    }
+}
+
+fn category_name(category: StateCategory) -> &'static str {
+    match category {
+        StateCategory::Backlog => "backlog",
+        StateCategory::Active => "active",
+        StateCategory::Terminal => "terminal",
+    }
+}
+
+fn same_graph(mut left: WorkflowDefinition, mut right: WorkflowDefinition) -> bool {
+    for graph in [&mut left, &mut right] {
+        graph.states.sort_by_key(|state| state.id);
+        graph.transitions.sort_by_key(|edge| edge.id);
+        for edge in &mut graph.transitions {
+            if let Some(actors) = &mut edge.actors {
+                actors.sort_by_key(|actor| match actor {
+                    ActionActor::User => 0,
+                    ActionActor::Agent => 1,
+                    ActionActor::External { .. } => 2,
+                });
+            }
+        }
+    }
+    left == right
+}
+
+pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> anyhow::Result<()> {
     definition.validate()?;
     if let Some(existing) = read(tx, definition.revision)? {
         anyhow::ensure!(
-            existing.initial == definition.initial
-                && existing.states == definition.states
-                && existing.actions.len() == definition.actions.len()
-                && existing
-                    .actions
-                    .iter()
-                    .all(|stored| definition.actions.iter().any(|requested| stored.id
-                        == requested.id
-                        && stored.from == requested.from
-                        && stored.to == requested.to
-                        && stored.evidence == requested.evidence
-                        && stored.actors.len() == requested.actors.len()
-                        && stored
-                            .actors
-                            .iter()
-                            .all(|actor| requested.actors.contains(actor)))),
+            same_graph(existing, definition.clone()),
             "workflow revision already has a different definition"
         );
         return Ok(());
     }
-    let workflow_id = format!("workflow-{}", definition.revision);
+    let id = definition.id.to_string();
+    anyhow::ensure!(
+        !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_heads WHERE id=?)",
+            [&id],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "startup installation cannot edit an existing workflow"
+    );
+    let mut definitions = current_definitions(tx)?;
+    definitions.push(definition.clone());
+    validate_instance_definitions(&definitions)?;
     tx.execute(
         "INSERT INTO workflow_heads(id,revision) VALUES(?,?)",
-        params![workflow_id, definition.revision],
+        params![id, definition.revision],
     )?;
-    for (id, kind) in &definition.states {
+    for state in &definition.states {
         tx.execute(
-            "INSERT INTO workflow_states VALUES(?,?,?)",
-            params![definition.revision, id, kind.as_str()],
+            "INSERT INTO workflow_states(revision,id,kind,name,position) VALUES(?,?,?,?,?)",
+            params![
+                definition.revision,
+                state.id.to_string(),
+                category_name(state.category),
+                state.name,
+                state.position
+            ],
         )?;
     }
     tx.execute(
-        "INSERT INTO workflow_definitions(revision,initial,workflow_id) VALUES(?,?,?)",
-        params![definition.revision, definition.initial, workflow_id],
+        "INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description) VALUES(?,?,?,?,?)",
+        params![definition.revision,definition.initial_state_id.to_string(),id,definition.name,definition.description],
     )?;
-    for edge in &definition.actions {
-        let (kind, name) = edge.evidence.as_ref().map_or((None, None), |e| {
-            (Some(e.kind.as_str()), Some(e.name.as_str()))
-        });
+    for edge in &definition.transitions {
+        // The current transition transport supports a named slug, the state
+        // agent, direct user and configured tracer, and at most one file or folder gate.
+        anyhow::ensure!(
+            shunt::workflow::valid_id(&edge.action),
+            "unsupported startup action name"
+        );
+        let mut run = edge.actors.is_none();
+        let mut external = run;
+        let mut user = run;
+        for actor in edge.actors.iter().flatten() {
+            match actor {
+                ActionActor::User => user = true,
+                ActionActor::Agent => run = true,
+                ActionActor::External { name } if name == "tracer" => external = true,
+                _ => anyhow::bail!("unsupported startup action actor"),
+            }
+        }
+        let (kind, name) = match edge.requirements.as_slice() {
+            [] => (None, None),
+            [gate] if gate.content_type_prefix.is_none() => {
+                let kind = match gate.kind {
+                    Some(ArtifactKind::File) => "file",
+                    Some(ArtifactKind::Folder) => "folder",
+                    _ => anyhow::bail!("unsupported startup artifact gate"),
+                };
+                (Some(kind), Some(gate.name.as_str()))
+            }
+            _ => anyhow::bail!("unsupported startup artifact gates"),
+        };
         tx.execute(
-            "INSERT INTO workflow_edges VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
+                                        run,external,user_action,evidence_kind,evidence_name)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 definition.revision,
-                edge.from,
-                edge.id,
-                edge.to,
-                edge.actors.contains(&Actor::Run),
-                edge.actors.contains(&Actor::External),
+                edge.source_state_id.to_string(),
+                edge.action,
+                edge.destination_state_id.to_string(),
+                edge.id.to_string(),
+                edge.actors.is_none(),
+                run,
+                external,
+                user,
                 kind,
                 name
             ],
@@ -62,93 +165,125 @@ pub(super) fn install(tx: &Transaction, definition: &Definition) -> anyhow::Resu
     Ok(())
 }
 
-fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<Definition>> {
-    let Some(initial) = db
-        .query_row(
-            "SELECT initial FROM workflow_definitions WHERE revision=?",
-            [revision],
-            |r| r.get(0),
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let mut states = std::collections::BTreeMap::new();
-    let mut select = db.prepare("SELECT id,kind FROM workflow_states WHERE revision=?")?;
-    let mut rows = select.query([revision])?;
-    while let Some(row) = rows.next()? {
-        let kind = match row.get::<_, String>(1)?.as_str() {
-            "external_wait" => StateKind::ExternalWait,
-            "work" => StateKind::Work,
-            "terminal" => StateKind::Terminal,
-            _ => anyhow::bail!("invalid stored workflow state kind"),
-        };
-        states.insert(row.get(0)?, kind);
-    }
-    let mut actions = Vec::new();
+fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinition>> {
+    let Some((initial, id, name, description)): Option<(String,String,String,Option<String>)> = db.query_row(
+        "SELECT initial,workflow_id,name,description FROM workflow_definitions WHERE revision=?",
+        [revision], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    ).optional()? else { return Ok(None) };
+    let mut states = Vec::new();
     let mut select = db.prepare(
-        "SELECT source,action,destination,run,external,evidence_kind,evidence_name
-         FROM workflow_edges WHERE revision=?",
+        "SELECT id,kind,name,position FROM workflow_states WHERE revision=? ORDER BY position,id",
     )?;
     let mut rows = select.query([revision])?;
     while let Some(row) = rows.next()? {
-        let mut actors = Vec::new();
-        if row.get(3)? {
-            actors.push(Actor::Run);
-        }
-        if row.get(4)? {
-            actors.push(Actor::External);
-        }
-        let evidence = match row.get::<_, Option<String>>(5)?.as_deref() {
-            Some("file") => Some(EvidenceRequirement {
-                kind: EvidenceKind::File,
-                name: row.get(6)?,
-            }),
-            Some("folder") => Some(EvidenceRequirement {
-                kind: EvidenceKind::Folder,
-                name: row.get(6)?,
-            }),
-            None => None,
-            _ => anyhow::bail!("invalid stored workflow evidence kind"),
+        let category = match row.get::<_, String>(1)?.as_str() {
+            "backlog" => StateCategory::Backlog,
+            "active" => StateCategory::Active,
+            "terminal" => StateCategory::Terminal,
+            _ => anyhow::bail!("invalid stored workflow state category"),
         };
-        actions.push(Edge {
-            from: row.get(0)?,
-            id: row.get(1)?,
-            to: row.get(2)?,
-            actors,
-            evidence,
+        states.push(State {
+            id: canonical(&row.get::<_, String>(0)?)?,
+            name: row.get(2)?,
+            position: row.get(3)?,
+            category,
         });
     }
-    Ok(Some(Definition {
+    let mut transitions = Vec::new();
+    let mut select = db.prepare(
+        "SELECT id,source,action,destination,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
+         FROM workflow_edges WHERE revision=? ORDER BY id",
+    )?;
+    let mut rows = select.query([revision])?;
+    while let Some(row) = rows.next()? {
+        let unrestricted: bool = row.get(4)?;
+        let run: bool = row.get(5)?;
+        let external: bool = row.get(6)?;
+        let user: bool = row.get(7)?;
+        let mut actors = Vec::new();
+        if user {
+            actors.push(ActionActor::User);
+        }
+        if run {
+            actors.push(ActionActor::Agent);
+        }
+        if external {
+            actors.push(ActionActor::External {
+                name: "tracer".into(),
+            });
+        }
+        anyhow::ensure!(
+            !unrestricted || (run && external && user),
+            "invalid unrestricted workflow action"
+        );
+        let mut requirements = Vec::new();
+        if let Some(value) = row.get::<_, Option<String>>(8)? {
+            let kind = match value.as_str() {
+                "file" => ArtifactKind::File,
+                "folder" => ArtifactKind::Folder,
+                _ => anyhow::bail!("invalid stored artifact gate"),
+            };
+            requirements.push(ArtifactRequirement {
+                name: row.get(9)?,
+                kind: Some(kind),
+                content_type_prefix: None,
+            });
+        }
+        transitions.push(Transition {
+            id: canonical(&row.get::<_, String>(0)?)?,
+            source_state_id: canonical(&row.get::<_, String>(1)?)?,
+            action: row.get(2)?,
+            destination_state_id: canonical(&row.get::<_, String>(3)?)?,
+            actors: (!unrestricted).then_some(actors),
+            requirements,
+        });
+    }
+    Ok(Some(WorkflowDefinition {
+        id: canonical(&id)?,
+        name,
+        description,
         revision,
-        initial,
+        initial_state_id: canonical(&initial)?,
         states,
-        actions,
+        transitions,
     }))
+}
+
+fn canonical(value: &str) -> anyhow::Result<Uuid> {
+    shunt::context::parse_canonical_uuid(value)
+        .ok_or_else(|| anyhow::anyhow!("invalid workflow UUID"))
+}
+
+fn current_definitions(db: &Connection) -> anyhow::Result<Vec<WorkflowDefinition>> {
+    let revisions = db
+        .prepare("SELECT revision FROM workflow_heads")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<u32>>>()?;
+    revisions
+        .into_iter()
+        .map(|revision| {
+            read(db, revision)?.ok_or_else(|| anyhow::anyhow!("missing workflow definition"))
+        })
+        .collect()
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     let revisions = db
-        .prepare(
-            "SELECT revision FROM workflow_states UNION SELECT revision FROM workflow_definitions",
-        )?
-        .query_map([], |r| r.get(0))?
+        .prepare("SELECT revision FROM workflow_definitions")?
+        .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<u32>>>()?;
-    anyhow::ensure!(
-        revisions.contains(&WORKFLOW_REVISION),
-        "missing starter workflow"
-    );
     for revision in revisions {
         read(db, revision)?
             .ok_or_else(|| anyhow::anyhow!("missing workflow definition"))?
             .validate()?;
     }
+    validate_instance_definitions(&current_definitions(db)?)?;
     Ok(())
 }
 
 pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
     let valid: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workflow_heads WHERE id='default')
+        "SELECT EXISTS(SELECT 1 FROM configured_project WHERE id='default')
          AND NOT EXISTS(
              SELECT 1 FROM workflow_heads h
              LEFT JOIN workflow_definitions d ON (d.workflow_id,d.revision)=(h.id,h.revision)

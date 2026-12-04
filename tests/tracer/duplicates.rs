@@ -1,4 +1,7 @@
-use super::blockers::{complete, issue_activity, new_issue, run_executor, set};
+use super::blockers::{
+    Agent, actor_complete, actor_observation, assert_no_available_work, complete, issue_activity,
+    new_issue, routing, set,
+};
 use super::*;
 use reqwest::Method;
 
@@ -159,32 +162,51 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
         .send()
         .unwrap();
     assert_eq!(wrong.status(), 409);
-    complete(&url, &middle);
+    routing(&url, &["new root", "middle"]);
+    // The alias is outside normal pickup. Its workflow action cannot stand
+    // in for completing the canonical blocker.
+    let alias = http()
+        .get(format!("{url}/v1/issues/{middle}/workflow"))
+        .bearer_auth(EXTERNAL)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert!(alias["route_decision"].is_null());
+    assert!(alias["available_actions"].as_array().unwrap().is_empty());
     assert_eq!(view(&url, &d), changed);
     complete(&url, &new_root);
+    let expected_version = changed["version"].as_i64().unwrap() + 1;
+    wait_until(|| {
+        let current = view(&url, &d);
+        let blockers = current["blockers"].as_array().unwrap();
+        current["version"] == expected_version
+            && blockers.len() == 2
+            && blockers.iter().all(|blocker| blocker["complete"] == true)
+            && current["hold_reason"].is_null()
+    });
     let done = view(&url, &d);
-    assert_eq!(
-        done["version"].as_i64().unwrap(),
-        changed["version"].as_i64().unwrap() + 1
-    );
     assert_eq!(done["status"], "waiting");
-    assert!(
-        done["blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|b| b["complete"] == true)
-    );
     let events = issue_activity(&url, &d, cursor);
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     assert_eq!(events[0]["kind"], "blocker_completed");
     assert_eq!(events[0]["sequence"], last_sequence(&url, &new_root));
+    assert_eq!(events[1]["kind"], "route_entered");
+    assert_eq!(events[1]["issue_version"], expected_version);
     assert_eq!(view(&url, &unrelated)["version"], 1);
-    drop(server);
+    super::activity::stop_activity_server(server);
     let (_server, url) = f.server("");
     assert_eq!(cli(&url, &create)["issue_id"], middle);
     let restored = view(&url, &d);
-    for key in ["blockers", "version", "state_entry_version", "status"] {
+    for key in [
+        "blockers",
+        "version",
+        "state_entry_version",
+        "status",
+        "hold_reason",
+    ] {
         assert_eq!(restored[key], done[key]);
     }
 }
@@ -261,15 +283,17 @@ fn duplicate_mixed_cycles_and_racing_edits_roll_back_the_entire_write() {
 }
 
 #[test]
-fn duplicate_before_start_fences_delivered_key_and_retarget_can_fence_a_dependent() {
+fn duplicate_and_retarget_fence_observed_candidates_until_canonical_blockers_clear() {
     let f = Fixture::new();
-    let (server, url) = f.server("");
+    let (_server, url) = f.server("");
+    routing(&url, &["closed root", "open root"]);
     let a = new_issue(&url, "oldest");
-    let (_stream, old) = assignment(&url);
-    let done = new_issue(&url, "done");
+    let done = new_issue(&url, "closed root");
     complete(&url, &done);
     let open = new_issue(&url, "open root");
-    for key in [EXTERNAL, RUNNER, old["run_key"].as_str().unwrap()] {
+    let agent = Agent::start(&url);
+    let old = agent.request(agent.candidate(&url, &a));
+    for key in [EXTERNAL, RUNNER, agent.key()] {
         assert_eq!(
             edit(&url, &a, json!({"action":"add","target":done}), key),
             403
@@ -277,19 +301,18 @@ fn duplicate_before_start_fences_delivered_key_and_retarget_can_fence_a_dependen
     }
     let cursor = last_sequence(&url, &a);
     duplicate_cli(&url, &["add", &a, &done]);
-    let cancelled = view(&url, &a);
-    assert_eq!(cancelled["run"]["recovery"], "duplicate_before_start");
-    assert_eq!(cancelled["status"], "duplicate");
-    assert_eq!(cancelled["strikes"], 0);
-    assert!(cancelled["run"]["result"].is_null());
+    let alias = view(&url, &a);
+    assert_eq!(alias["status"], "duplicate");
+    assert_eq!(alias["strikes"], 0);
+    assert!(alias["claim"].is_null());
+    assert_eq!(agent.pickup(&url, old.clone()).status(), 409);
     let rows = issue_activity(&url, &a, cursor);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["run_id"], old["run_id"]);
-    let marker = f.root.path().join("unexpected");
-    let mut old_executor = run_executor(&url, &old, "touch \"$1\"", &[&marker]);
-    assert!(!old_executor.wait_for_exit().success());
-    assert!(!marker.exists());
-    // Hold the open root on D so D can reserve first. Release before retargeting to avoid a cycle.
+    let changed = rows
+        .iter()
+        .find(|row| row["kind"] == "duplicate_changed")
+        .unwrap();
+    assert!(changed["run_id"].is_null());
+
     let dependent = cli(
         &url,
         &[
@@ -305,100 +328,80 @@ fn duplicate_before_start_fences_delivered_key_and_retarget_can_fence_a_dependen
         .as_str()
         .unwrap()
         .to_owned();
-    let (_stream, d_run) = assignment(&url);
-    assert_eq!(view(&url, &dependent)["run"]["id"], d_run["run_id"]);
     assert_eq!(set(&url, Method::DELETE, &open, &dependent, USER), 204);
+    let offered = agent.candidate(&url, &dependent);
+    let request = agent.request(offered.clone());
     let cursor = last_sequence(&url, &dependent);
     duplicate_cli(&url, &["move", &a, &done, &open]);
     let held = view(&url, &dependent);
     assert_eq!(held["status"], "blocked");
     assert_eq!(held["strikes"], 0);
-    assert_eq!(held["run"]["recovery"], "blocked_before_start");
-    assert!(held["run"]["result"].is_null());
-    let rows = issue_activity(&url, &dependent, cursor);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["run_id"], d_run["run_id"]);
-    assert_eq!(rows[0]["sequence"], last_sequence(&url, &a));
-    let mut old_executor = run_executor(&url, &d_run, "touch \"$1\"", &[&marker]);
-    assert!(!old_executor.wait_for_exit().success());
-    assert!(!marker.exists());
-    drop(server);
-    let (_server, url) = f.server("");
-    assert_eq!(view(&url, &dependent), held);
+    assert!(held["claim"].is_null());
+    assert_eq!(held["blockers"][0]["canonical_issue_id"], open);
+    assert_eq!(agent.pickup(&url, request.clone()).status(), 409);
+    let related = issue_activity(&url, &dependent, cursor)
+        .into_iter()
+        .find(|row| row["kind"] == "blocker_resolution_changed")
+        .unwrap();
+    assert_eq!(related["sequence"], last_sequence(&url, &a));
+    assert!(related["run_id"].is_null());
+
     duplicate_cli(&url, &["move", &a, &open, &done]);
     complete(&url, &open);
-    let (_stream, fresh) = assignment(&url);
-    assert_eq!(view(&url, &dependent)["run"]["id"], fresh["run_id"]);
-    assert_ne!(fresh["run_id"], d_run["run_id"]);
-    // Removing A's pointer reopens the direct blocker before D's fresh attempt starts.
+    let fresh = agent.candidate(&url, &dependent);
+    assert_eq!(fresh["entry"], offered["entry"]);
+    assert_ne!(fresh["decision"], offered["decision"]);
+    assert_eq!(agent.pickup(&url, request).status(), 409);
     duplicate_cli(&url, &["remove", &a, &done]);
-    assert_eq!(
-        view(&url, &dependent)["run"]["recovery"],
-        "blocked_before_start"
-    );
-    let (_stream, again) = assignment(&url);
-    assert_eq!(view(&url, &a)["run"]["id"], again["run_id"]);
-    assert_ne!(again["run_id"], old["run_id"]);
+    assert_eq!(agent.pickup(&url, agent.request(fresh)).status(), 409);
+    assert_eq!(view(&url, &dependent)["status"], "blocked");
+    assert_eq!(agent.pickup(&url, old).status(), 409);
+    agent.claim(&url, &a);
 }
 
 #[test]
 fn admitted_alias_keeps_its_report_and_exact_stop_barrier_through_retarget_and_removal() {
     let f = Fixture::new();
     let (server, url) = f.server("");
+    routing(&url, &[]);
     let a = new_issue(&url, "admitted");
-    let (_stream, assigned) = assignment(&url);
-    let started = f.root.path().join("started");
-    let release = f.root.path().join("release");
-    let script = "cat >/dev/null; touch \"$1\"; for i in $(seq 1 300); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
-    let mut child = run_executor(&url, &assigned, script, &[&started, &release]);
-    let nonce = child.execution_id();
-    wait_until(|| started.exists());
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &a);
     let b = new_issue(&url, "target");
     let c = new_issue(&url, "replacement");
     duplicate_cli(&url, &["add", &a, &b]);
     duplicate_cli(&url, &["move", &a, &b, &c]);
-    assert_eq!(view(&url, &a)["status"], "running");
-    assert_eq!(view(&url, &a)["run"]["id"], assigned["run_id"]);
-    fs::write(release, "go").unwrap();
-    assert!(child.wait_for_exit().success());
-    let settled = view(&url, &a);
-    assert_eq!(settled["status"], "duplicate");
-    assert_eq!(settled["run"]["result"]["outcome"], "stalled");
-    assert_eq!(settled["run"]["result"]["process"]["code"], 7);
-    assert_eq!(settled["run"]["stop_pending"], true);
+    assert_eq!(view(&url, &a)["claim"]["id"], claim);
+    assert_eq!(view(&url, &a)["claim"]["run_id"], agent.id());
+    let report = agent.finish(&url, &f.revision, 7);
+    assert_eq!(report["outcome"], "stalled");
+    assert_eq!(report["process"]["code"], 7);
+    assert_eq!(view(&url, &a)["status"], "duplicate");
+    let settled = agent.history(&url);
+    assert_eq!(settled["claims"][0]["outcome"], "stalled");
+    assert_eq!(settled["stop_pending"], true);
     duplicate_cli(&url, &["remove", &a, &c]);
-    drop(server);
+    super::activity::stop_activity_server(server);
     let (_server, url) = f.server("");
-    assert_eq!(view(&url, &a)["run"], settled["run"]);
-    let mut stream = assignments(&url);
-    let stop = |owner: &str| {
-        http()
-            .post(format!(
-                "{url}/v1/runs/{}/ownership",
-                assigned["run_id"].as_str().unwrap()
-            ))
-            .bearer_auth(RUNNER)
-            .json(&json!({"execution_id":owner,"observation":"stopped"}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-    };
-    stop(&Uuid::new_v4().to_string());
-    assert_eq!(view(&url, &a)["run"]["stop_pending"], true);
-    assert!(view(&url, &b)["run"].is_null());
-    stop(&nonce);
-    let next = frame(&mut stream);
-    assert_eq!(view(&url, &b)["run"]["id"], next["run_id"]);
-    assert_eq!(view(&url, &a)["run"]["stop_pending"], false);
-    assert_eq!(view(&url, &a)["run"]["result"], settled["run"]["result"]);
+    assert_eq!(agent.history(&url), settled);
+    assert_eq!(agent.finish(&url, &f.revision, 7), report);
+    quarantine::stop(&url, agent.id(), &Uuid::new_v4().to_string());
+    assert_eq!(agent.history(&url)["stop_pending"], true);
+    assert_no_available_work(&url);
+    assert!(view(&url, &b)["claim"].is_null());
+    agent.stop(&url);
+    let next = Agent::start(&url);
+    next.claim(&url, &b);
+    assert_eq!(agent.history(&url)["stop_pending"], false);
+    assert_eq!(agent.history(&url)["settlement"], report);
 }
 
 #[test]
-fn retarget_and_unblock_orders_preserve_or_cancel_the_original_claim() {
+fn retarget_and_unblock_orders_preserve_live_claims_and_fence_stale_pickup() {
     for retarget_first in [false, true] {
         let f = Fixture::new();
         let (_server, url) = f.server("");
+        routing(&url, &["original root", "replacement root"]);
         let done = new_issue(&url, "original root");
         complete(&url, &done);
         let alias = cli(
@@ -415,34 +418,40 @@ fn retarget_and_unblock_orders_preserve_or_cancel_the_original_claim() {
             .as_str()
             .unwrap()
             .to_owned();
-        let (_stream, run) = assignment(&url);
+        let agent = Agent::start(&url);
+        let offered = agent.candidate(&url, &d);
+        let request = agent.request(offered.clone());
         let open = new_issue(&url, "replacement root");
-        let observed = view(&url, &open)["version"].as_i64().unwrap();
-        let transition = || {
-            http()
-                .post(format!("{url}/v1/issues/{open}/workflow/complete"))
-                .bearer_auth(EXTERNAL)
-                .json(&json!({"base_version":observed}))
-                .send()
-                .unwrap()
-                .status()
-        };
+        let observed = actor_observation(&url, &open);
         let retarget = || duplicate_cli(&url, &["move", &alias, &done, &open]);
-        if retarget_first {
+        let claim = if retarget_first {
             retarget();
-            assert_eq!(view(&url, &d)["run"]["recovery"], "blocked_before_start");
-            assert_eq!(transition(), 409);
+            assert_eq!(view(&url, &d)["status"], "blocked");
+            assert_eq!(agent.pickup(&url, request.clone()).status(), 409);
+            assert_eq!(actor_complete(&url, &open, &observed).status(), 409);
             complete(&url, &open);
-            let (_stream, next) = assignment(&url);
-            assert_ne!(next["run_id"], run["run_id"]);
-            assert_eq!(view(&url, &d)["run"]["id"], next["run_id"]);
+            assert_eq!(agent.pickup(&url, request).status(), 409);
+            let fresh = agent.candidate(&url, &d);
+            assert_eq!(fresh["entry"], offered["entry"]);
+            assert_ne!(fresh["decision"], offered["decision"]);
+            agent.claim(&url, &d)
         } else {
-            assert!(transition().is_success());
+            let claim: String = agent
+                .pickup(&url, request.clone())
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            actor_complete(&url, &open, &observed)
+                .error_for_status()
+                .unwrap();
             retarget();
-            assert_eq!(assignment(&url).1, run);
-            assert!(view(&url, &d)["run"]["recovery"].is_null());
-        }
+            assert_eq!(agent.pickup(&url, request).json::<String>().unwrap(), claim);
+            assert!(agent.history(&url)["claims"][0]["outcome"].is_null());
+            claim
+        };
         let view = view(&url, &d);
+        assert_eq!(view["claim"]["id"], claim);
         assert_eq!(
             view["blockers"],
             json!([{"issue_id":alias,"canonical_issue_id":open,"complete":true}])
@@ -452,20 +461,17 @@ fn retarget_and_unblock_orders_preserve_or_cancel_the_original_claim() {
 }
 
 #[test]
-fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_run_independent() {
+fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_claim_independent() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
-    let dependent = new_issue(&url, "reserved dependent");
-    let (stream, initial) = assignment(&url);
-    // Inspect the create transaction before the released slot claims the canonical issue.
-    let generation = declarations::generation(stream.get_ref());
-    let paused = declarations::declaration(2, "local", &[]);
-    assert_eq!(
-        declarations::replace(&url, RUNNER, generation, &paused),
-        204
-    );
+    routing(&url, &[]);
+    let dependent = new_issue(&url, "ready dependent");
+    let agent = Agent::start(&url);
+    let initial = agent.request(agent.candidate(&url, &dependent));
     let root = new_issue(&url, "canonical issue");
     let prerequisite = new_issue(&url, "alias prerequisite");
+    agent.candidate(&url, &root);
+    agent.candidate(&url, &prerequisite);
     let cursor = last_sequence(&url, &prerequisite);
     let request = Uuid::new_v4().to_string();
     let args = [
@@ -486,26 +492,30 @@ fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_run_indepen
     assert_eq!(primary.len(), 1);
     for id in [&root, &prerequisite, &dependent] {
         let rows = issue_activity(&url, id, cursor);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["sequence"], primary[0]["sequence"]);
-        if id == &dependent {
-            assert_eq!(rows[0]["run_id"], initial["run_id"]);
-        } else {
-            assert!(rows[0]["run_id"].is_null());
-        }
+        let related: Vec<_> = rows
+            .iter()
+            .filter(|row| row["sequence"] == primary[0]["sequence"])
+            .collect();
+        assert_eq!(related.len(), 1);
+        assert!(related[0]["run_id"].is_null());
     }
     let held = view(&url, &alias);
     assert_eq!(held["status"], "duplicate");
     assert_eq!(held["hold_reason"], format!("duplicate of {root}"));
     assert_eq!(held["blockers"][0]["canonical_issue_id"], prerequisite);
-    assert_eq!(
-        view(&url, &dependent)["run"]["recovery"],
-        "blocked_before_start"
-    );
+    assert_eq!(view(&url, &dependent)["status"], "blocked");
+    assert_eq!(agent.pickup(&url, initial).status(), 409);
     assert_eq!(cli(&url, &args)["issue_id"], alias);
-    let (_stream, next) = assignment(&url);
-    assert_eq!(view(&url, &root)["run"]["id"], next["run_id"]);
-    assert!(view(&url, &alias)["run"].is_null());
+    assert_eq!(issue_activity(&url, &alias, cursor), primary);
+    let claim = agent.claim(&url, &root);
+    assert_eq!(view(&url, &root)["claim"]["id"], claim);
+    assert!(view(&url, &alias)["claim"].is_null());
+    assert!(
+        agent
+            .queue(&url)
+            .iter()
+            .all(|row| row["issue"] != alias && row["issue"] != dependent)
+    );
 }
 
 #[test]
@@ -513,9 +523,7 @@ fn sse_deadline_expires_while_keepalives_arrive_without_data() {
     assert_stream_deadline(|url, deadline| sse_stream(url, RUNNER, deadline));
     assert_stream_deadline(|url, deadline| {
         let d = declarations::declaration(1, "local", &[("local-command", "fixed")]);
-        BufReader::new(declarations::connect_with_deadline(
-            url, RUNNER, &d, deadline,
-        ))
+        BufReader::new(declarations::connect_work(url, RUNNER, &d, deadline))
     });
 }
 

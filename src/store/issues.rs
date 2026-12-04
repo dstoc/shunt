@@ -13,6 +13,46 @@ const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflo
      ORDER BY number LIMIT ?6";
 
 impl Store {
+    pub(crate) fn resume_issue(&mut self, key: &str, id: Uuid, base_version: i64) -> Result<()> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        if base_version < 1 {
+            return Err(Error::Invalid("expected a positive issue version"));
+        }
+        let tx = self.db.transaction()?;
+        restore::allow_work(&tx)?;
+        let issue = id.to_string();
+        let version: i64 = tx
+            .query_row("SELECT version FROM issues WHERE id=?", [&issue], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::Missing)?;
+        if version != base_version {
+            return Err(Error::Conflict("stale issue version"));
+        }
+        let next = version
+            .checked_add(1)
+            .ok_or(Error::Conflict("issue version exhausted"))?;
+        let changed = tx.execute(
+            &format!(
+                "UPDATE issues SET strikes=0,version=?2 WHERE id=?1 AND version=?3
+                 AND EXISTS(SELECT 1 FROM issues i JOIN current_workflow_states s
+                   ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+                   WHERE i.id=?1 AND i.strikes>=?4 AND {})",
+                agent_work::ACTIVE_UNHELD
+            ),
+            params![issue, next, base_version, STALL_LIMIT.get()],
+        )?;
+        if changed != 1 {
+            return Err(Error::Conflict("only a parked issue can resume"));
+        }
+        event(&tx, "issue_retry_resumed", "user", &issue, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn edit_issue(
         &mut self,
         key: &str,

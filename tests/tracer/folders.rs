@@ -265,11 +265,19 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
 
     let bundle = root.join("bundle");
     let restored = root.join("restored");
+    let schema = |path: &Path| -> rusqlite::Result<u32> {
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+    };
     let report = maintenance("create", &[&db, &bundle])?;
-    assert_eq!(report["schema"], 23);
+    assert_eq!(report["schema"], schema(&db)?);
     assert_eq!(maintenance("verify", &[&bundle])?, report);
     let restored_report = maintenance("restore", &[&bundle, &restored])?;
     assert_eq!(restored_report["schema"], report["schema"]);
+    assert_eq!(
+        restored_report["schema"],
+        schema(&restored.join("shunt.sqlite"))?
+    );
     assert!(restored_report["restore"]["restore_id"].is_string());
     let (server, url) = start_server(&restored.join("shunt.sqlite"), root)?;
     assert_eq!(current(&url)?, b_receipt);

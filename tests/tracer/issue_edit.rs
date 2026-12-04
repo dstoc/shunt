@@ -1,4 +1,5 @@
 use super::blockers::{issue_activity, new_issue};
+use super::declarations::{agent_history, install_agent_policy, launch_fixture};
 use super::quarantine::{post, stop};
 use super::*;
 
@@ -12,13 +13,44 @@ fn edit(url: &str, issue: &str, key: &str, body: Value) -> reqwest::blocking::Re
 }
 
 #[test]
-fn owner_edits_compete_at_one_version_and_preserve_the_assigned_task() {
+fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
     let issue = new_issue(&url, "original task");
-    let (mut stream, offer) = assignment(&url);
+    install_agent_policy(&url);
+    let (mut stream, offer) = launch_fixture(&url);
     let run = offer["run_id"].as_str().unwrap();
     let key = offer["run_key"].as_str().unwrap();
+    let owner = Uuid::new_v4();
+    let route = format!("{url}/v1/runs/{run}");
+    post(
+        &format!("{route}/start"),
+        key,
+        json!({"execution_id":owner}),
+    )
+    .error_for_status()
+    .unwrap();
+    let queue = || {
+        http()
+            .get(format!("{url}/v1/agents/{run}/queue"))
+            .bearer_auth(key)
+            .query(&[("execution_id", owner)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let before_candidate = queue()[0].clone();
+    assert_eq!(before_candidate["issue"], issue);
+    let claim = |candidate: &Value| {
+        post(
+            &format!("{url}/v1/agents/{run}/claims"),
+            key,
+            json!({"execution_id":owner,"request":Uuid::new_v4(),"candidate":candidate}),
+        )
+    };
     let before = cli(&url, &["show", &issue]);
     let version = before["version"].as_i64().unwrap();
     let edit_body = |task: &str| json!({"task":task,"base_version":version});
@@ -121,7 +153,7 @@ fn owner_edits_compete_at_one_version_and_preserve_the_assigned_task() {
     assert_eq!(after["task"], winner);
     assert_eq!(after["version"], version + 1);
     assert_eq!(after["state_entry_version"], before["state_entry_version"]);
-    assert_eq!(after["run"], before["run"]);
+    assert!(after["claim"].is_null());
     let events = issue_activity(&url, &issue, 0);
     let edits: Vec<_> = events
         .iter()
@@ -132,26 +164,14 @@ fn owner_edits_compete_at_one_version_and_preserve_the_assigned_task() {
     assert_eq!(edits[0]["actor"], "user");
     assert!(edits[0]["run_id"].is_null());
 
-    let owner = Uuid::new_v4().to_string();
-    let route = format!("{url}/v1/runs/{run}");
-    post(
-        &format!("{route}/start"),
-        key,
-        json!({"execution_id":owner}),
-    )
-    .error_for_status()
-    .unwrap();
-    let launch: Value = http()
-        .get(format!("{route}/launch"))
-        .bearer_auth(key)
-        .send()
-        .unwrap()
+    assert_eq!(claim(&before_candidate).status(), 409);
+    wait_until(|| queue()[0]["version"] == version + 1);
+    let claim: String = claim(&queue()[0])
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(launch, before["run"]["launch"]);
-    assert_eq!(launch["task"], "original task");
+    assert_eq!(cli(&url, &["show", &issue])["claim"]["id"], claim);
     let current = cli(&url, &["show", &issue]);
     assert_eq!(
         edit(
@@ -173,11 +193,13 @@ fn owner_edits_compete_at_one_version_and_preserve_the_assigned_task() {
     stop(&url, run, &Uuid::new_v4().to_string());
     let settled = cli(&url, &["show", &issue]);
     assert_eq!(settled["task"], winner);
-    assert_eq!(settled["run"]["stop_pending"], true);
-    assert!(cli(&url, &["show", &queued])["run"].is_null());
-    stop(&url, run, &owner);
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
+    assert!(cli(&url, &["show", &queued])["claim"].is_null());
+    stop(&url, run, &owner.to_string());
     let next = frame(&mut stream);
-    assert_eq!(cli(&url, &["show", &queued])["run"]["id"], next["run_id"]);
+    assert_eq!(agent_history(&url, run)["stop_pending"], false);
+    assert_eq!(next["state"], WorkflowStateId::IMPLEMENT.as_str());
+    assert!(cli(&url, &["show", &queued])["claim"].is_null());
 }
 
 #[test]

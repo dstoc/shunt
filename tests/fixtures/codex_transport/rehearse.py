@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 
 BIN = Path(sys.argv[1]).resolve()
@@ -67,23 +68,47 @@ def cli(url, *args):
                                      capture_output=True, check=True, timeout=15).stdout)
 
 
-def attempt(case, code, root, revision, url):
+def policy(url, revision, source):
+    request = urllib.request.Request(
+        url + "/v1/policy", method="PUT",
+        data=json.dumps({"base_revision": revision, "source": source}).encode(),
+        headers={"Authorization": "Bearer " + USER["SHUNT_USER_KEY"], "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        assert 200 <= response.status < 300
+
+
+def attempt(case, code, root, revision, url, policy_revision):
     ready = root / (case + ".ready")
     issue = cli(url, "create", "--task", "No-op protocol rehearsal.")["issue_id"]
-    args = ["--server", url, "runner", "--", DRIVER, "--fixture-command", case, ready]
+    source = f'package shunt.routing\ndestination := {{"kind":"agent"}} if {{ input.issue.id == "{issue}" }}'
+    policy(url, policy_revision, source)
+    args = ["--server", url, "runner", "--", DRIVER, "--fixture-command", case, ready, issue]
+    registered = ready.with_suffix(".agent")
+    run_id = None
     with child(args, RUNNER) as runner:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             assert os.waitid(os.P_PID, runner.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
             if case == "early-assertion" and ready.exists():
                 raise InjectedFailure("synthetic peer reached the live turn")
-            attempt = cli(url, "show", issue)["run"]
-            if attempt and attempt["phase"] == "settled" and not attempt["stop_pending"]:
-                break
+            if run_id is None and registered.exists():
+                run_id = registered.read_text()
+                policy(url, policy_revision + 1, "")
+                ready.with_suffix(".go").touch()
+            if run_id is not None:
+                attempt = json.loads(subprocess.run(
+                    [BIN, "--server", url, "agent", "history", run_id], env={**ENV, **USER},
+                    capture_output=True, check=True, timeout=15,
+                ).stdout)
+                if attempt["settlement"] is not None and not attempt["stop_pending"]:
+                    break
             time.sleep(.05)
         else:
             raise TimeoutError(f"{case}: run did not settle and release its reservation")
-    receipt = attempt["result"]
+    assert len(attempt["claims"]) == 1
+    assert attempt["claims"][0]["issue_id"] == issue and attempt["claims"][0]["outcome"] == "stalled"
+    receipt = attempt["settlement"]
     logs = "".join(chunk["text"] for chunk in attempt["logs"])
     assert receipt["process"] == {"status": "exited", "code": code, "revision": revision}, logs
     assert receipt["outcome"] == "stalled"
@@ -140,13 +165,15 @@ def main(root, early_failure=False):
         url = address.decode().strip()
         assert url.startswith("http://127.0.0.1:")
         if early_failure:
-            attempt("early-assertion", 70, root, revision, url)
+            attempt("early-assertion", 70, root, revision, url, 1)
             raise AssertionError("missed the live peer")
+        policy_revision = 1
         for case, code in [("completed", 0), ("failed", 1), ("interrupted", 130), ("unsupported", 2),
                            ("drop", 70), ("stale", 0), ("stale-only", 70), ("request", 70),
                            ("wrong-id", 70), ("oversize", 70), ("hang", 70), ("rpc-error", 70),
                            ("partial", 70), ("flood", 70)]:
-            attempt(case, code, root, revision, url)
+            attempt(case, code, root, revision, url, policy_revision)
+            policy_revision += 2
     assert sentinel.read_text() == "uncommitted source\n"
 
 

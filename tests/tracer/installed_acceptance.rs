@@ -1,11 +1,16 @@
 //! Opt-in operator rehearsal using the installed binary and shared tracer fixtures.
 use super::activity::{actor_queue, queue_frame, stop_activity_server};
-use super::blockers::run_executor;
-use super::pending_cancel::{owner_cli, quiet};
+use super::blockers::{issue_activity, run_executor};
+use super::declarations::{
+    agent_history, availability_stream, install_routing_policy, launch_fixture, register,
+};
 use super::quarantine::stop;
 use super::restore::restore_copy;
 use super::usage_export::export;
 use super::*;
+
+const CHECK: &str = "00000000-0000-0000-0000-000000000065";
+const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
 
 fn call(url: &str, name: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
@@ -50,10 +55,16 @@ impl Drop for Gate {
     }
 }
 
-fn queue_event(events: &mpsc::Receiver<Value>) -> Value {
+fn queue_event(events: &mpsc::Receiver<Value>, matches: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + WAIT;
     loop {
-        let frame = queue_frame(events);
-        if let Some(event) = frame.get("event") {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("matching actor activity event deadline");
+        let frame = events
+            .recv_timeout(remaining)
+            .expect("matching actor activity event");
+        if let Some(event) = frame.get("event").filter(|event| matches(event)) {
             return event.clone();
         }
     }
@@ -84,18 +95,40 @@ fn installed_command_acceptance() {
     fs::write(
         &definition,
         r#"{
-        "revision":13,"initial":"work",
-        "states":{"work":"work","check":"external_wait","accepted":"terminal"},
-        "actions":[
-            {"id":"submit","from":"work","to":"check","actors":["run"]},
-            {"id":"accept","from":"check","to":"accepted","actors":["external:tracer"],
-             "evidence":{"kind":"file","name":"verification"}}
+        "id":"00000000-0000-0000-0000-000000000061",
+        "name":"Installed rehearsal",
+        "revision":13,
+        "initial_state_id":"00000000-0000-0000-0000-000000000064",
+        "states":[
+            {"id":"00000000-0000-0000-0000-000000000064","name":"Work","position":0,"category":"active"},
+            {"id":"00000000-0000-0000-0000-000000000065","name":"Check","position":1,"category":"active"},
+            {"id":"00000000-0000-0000-0000-000000000066","name":"Accepted","position":2,"category":"terminal"}
+        ],
+        "transitions":[
+            {"id":"00000000-0000-0000-0000-00000000006e","action":"submit",
+             "source_state_id":"00000000-0000-0000-0000-000000000064",
+             "destination_state_id":"00000000-0000-0000-0000-000000000065",
+             "actors":[{"kind":"agent"}],"requirements":[]},
+            {"id":"00000000-0000-0000-0000-00000000006f","action":"accept",
+             "source_state_id":"00000000-0000-0000-0000-000000000065",
+             "destination_state_id":"00000000-0000-0000-0000-000000000066",
+             "actors":[{"kind":"external","name":"tracer"}],
+             "requirements":[{"kind":"file","name":"verification"}]}
         ]
     }"#,
     )
     .unwrap();
 
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_routing_policy(
+        &url,
+        &format!(
+            r#"package shunt.routing
+            destination := {{"kind":"agent"}} if input.state.id != "{CHECK}"
+            destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{CHECK}"
+        "#,
+        ),
+    );
     let issue = cli(
         &url,
         &[
@@ -118,9 +151,9 @@ fn installed_command_acceptance() {
         ],
     );
     let dependent = dependent["issue_id"].as_str().unwrap();
-    let (queue, events) = actor_queue(&url, &["--snapshot", "--state", "check"]);
+    let (queue, events) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
     assert_eq!(queue_frame(&events)["issues"], json!([]));
-    let (mut stream, offer) = assignment(&url);
+    let (stream, offer) = launch_fixture(&url);
     let run = offer["run_id"].as_str().unwrap();
     let key = offer["run_key"].as_str().unwrap();
 
@@ -167,22 +200,31 @@ fn installed_command_acceptance() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    read_json(call(
-        &url,
-        "SHUNT_RUN_KEY",
-        key,
-        &[
-            "run",
-            "take",
-            run,
-            "submit",
-            "--execution-id",
-            &execution,
-            "--base-version",
-            &version(&url, id),
-        ],
-    ));
-    let entered = queue_event(&events);
+    let agent = |args: &[&str]| {
+        read_json(
+            command()
+                .env("SHUNT_RUN_KEY", key)
+                .env("SHUNT_AGENT_RUN", run)
+                .env("SHUNT_AGENT_EXECUTION", &execution)
+                .args(["--server", &url, "agent"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let candidates = agent(&["queue"]);
+    let candidate = &candidates[0];
+    assert_eq!(candidate["issue"], id);
+    let claim = agent(&["claim", "--candidate", &candidate.to_string()]);
+    let claim = claim.as_str().unwrap();
+    agent(&[
+        "take",
+        claim,
+        "submit",
+        "--base-version",
+        &candidate["version"].to_string(),
+    ]);
+    let entered = queue_event(&events, |_| true);
     assert_eq!(entered["issue_id"], id);
     assert_eq!(entered["membership"], "entered");
 
@@ -217,8 +259,9 @@ fn installed_command_acceptance() {
             ],
         ))
     };
-    let proof = publish();
-    let proof = proof["version_id"].as_str().unwrap();
+    let uploaded = publish();
+    let uploaded_version = uploaded["issue_version"].as_i64().unwrap();
+    let proof = uploaded["version_id"].as_str().unwrap();
     assert_eq!(cli(&url, &note), receipt);
     let mut changed = note;
     changed[7] = "Different note";
@@ -231,12 +274,33 @@ fn installed_command_acceptance() {
     let comments = cli(&url, &["comments", id]);
     assert_eq!(comments["items"].as_array().unwrap().len(), 1);
 
-    let (snapshot, current) = actor_queue(&url, &["--snapshot", "--state", "check"]);
-    let current = queue_frame(&current);
-    assert_eq!(current["issues"][0]["issue_id"], id);
-    let base = current["issues"][0]["version"].to_string();
-    drop(snapshot);
-    read_json(call(
+    // Upload withdraws the earlier route. Wait for the actor to enter the queue at the
+    // version returned by upload, then open a new watch beyond those buffered events.
+    let republished = queue_event(&events, |event| {
+        event["issue_id"] == id
+            && event["membership"] == "entered"
+            && event["issue_version"] == uploaded_version
+    });
+    drop(queue);
+    let observed = read_json(call(
+        &url,
+        "SHUNT_EXTERNAL_KEY",
+        EXTERNAL,
+        &["workflow", "inspect", id],
+    ));
+    assert_eq!(observed["version"], uploaded_version);
+    let revision = observed["workflow_revision"].to_string();
+    let route = observed["route_decision"].as_str().unwrap();
+
+    let (accept_watch, accept_events) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
+    let snapshot = queue_frame(&accept_events);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["issues"][0]["issue_id"], id);
+    assert_eq!(snapshot["issues"][0]["version"], uploaded_version);
+    let through = snapshot["high_water"].as_i64().unwrap();
+    assert!(through >= republished["sequence"].as_i64().unwrap());
+
+    let accepted = read_json(call(
         &url,
         "SHUNT_EXTERNAL_KEY",
         EXTERNAL,
@@ -246,45 +310,121 @@ fn installed_command_acceptance() {
             id,
             "accept",
             "--base-version",
-            &base,
+            &uploaded_version.to_string(),
+            "--workflow-revision",
+            &revision,
+            "--route-decision",
+            route,
             "--evidence-version",
             proof,
         ],
     ));
-    loop {
-        let exit = queue_event(&events);
-        if exit["membership"] == "exited" {
-            assert_eq!(exit["issue_id"], id);
-            break;
-        }
-    }
-    drop(queue);
+    let terminal_version = uploaded_version + 1;
+    assert_eq!(accepted["version"], terminal_version);
+    assert_eq!(accepted["workflow_state"], ACCEPTED);
+
+    let exit = queue_event(&accept_events, |event| event["membership"] == "exited");
+    assert_eq!(exit["issue_id"], id);
+    let exit_sequence = exit["sequence"].as_i64().unwrap();
+    assert!(exit_sequence > through);
+    // Queue exits expose only membership and sequence. Match the sequence
+    // to the durable exit for the same version as the acceptance transition.
+    let activity = issue_activity(&url, id, through);
+    assert!(activity.iter().any(|event| {
+        event["sequence"] == exit_sequence
+            && event["kind"] == "route_exited"
+            && event["issue_version"] == terminal_version
+    }));
+    assert!(activity.iter().any(|event| {
+        event["kind"] == "issue_transitioned"
+            && event["action"] == "accept"
+            && event["issue_version"] == terminal_version
+            && event["workflow_state"] == ACCEPTED
+            && event["sequence"].as_i64().unwrap() > exit_sequence
+    }));
+    drop(accept_watch);
     let pin = cli(&url, &["show", id])["transition_evidence"].clone();
     assert_eq!(pin["version_id"], proof);
     fs::write(&file, "replacement\n").unwrap();
     assert_ne!(publish()["version_id"], proof);
     fs::write(&gate.release, "").unwrap();
     assert!(gate.process.wait_for_exit().success());
-    let parent = cli(&url, &["show", id]);
-    assert_eq!(parent["run"]["result"]["outcome"], "progress");
-    assert_eq!(parent["run"]["result"]["process"]["code"], 0);
+    let parent = agent_history(&url, run);
+    assert_eq!(parent["claims"][0]["id"], claim);
+    assert_eq!(parent["settlement"]["outcome"], "progress");
+    assert_eq!(parent["settlement"]["process"]["code"], 0);
     assert_eq!(
-        parent["run"]["result"]["process"]["revision"],
+        parent["settlement"]["process"]["revision"],
         fixture.revision
     );
-    assert_eq!(parent["run"]["logs"][0]["text"], "installed-checkout-ok\n");
+    assert_eq!(parent["logs"][0]["text"], "installed-checkout-ok\n");
     stop(&url, run, &Uuid::new_v4().to_string());
-    assert_eq!(cli(&url, &["show", id])["run"]["stop_pending"], true);
-    assert!(cli(&url, &["show", dependent])["run"].is_null());
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
+    assert!(cli(&url, &["show", dependent])["claim"].is_null());
+    drop(stream);
+    let deadline = availability_stream(&url, Duration::from_millis(450));
+    let failure = BufReader::new(deadline)
+        .lines()
+        .find_map(|line| match line {
+            Ok(line) => {
+                assert!(
+                    !line.starts_with("data:"),
+                    "work offered before verified stop"
+                );
+                None
+            }
+            Err(error) => Some(error),
+        })
+        .expect("availability closed before the deadline");
+    assert!(
+        failure
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+    );
+    let mut stream = availability_stream(&url, WAIT);
+
     stop(&url, run, &execution);
 
-    let canceled = frame(&mut stream);
+    let available = frame(&mut stream);
+    let canceled: Value = register(&url, Uuid::new_v4(), &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let canceled_key = canceled["run_key"].as_str().unwrap().to_owned();
     let canceled = canceled["run_id"].as_str().unwrap();
-    let base = version(&url, dependent).parse().unwrap();
-    owner_cli(&url, dependent, canceled, "cancel", base);
-    let parked = cli(&url, &["show", dependent]);
-    assert_eq!(parked["status"], "parked");
-    assert_eq!(parked["run"]["recovery"], "cancelled_before_start");
+    let pre_cancel = cli(&url, &["show", dependent]);
+    let cancel = ["agent", "cancel", canceled];
+    for (name, key) in [("SHUNT_USER_KEY", EXTERNAL), ("SHUNT_USER_KEY", RUNNER)] {
+        let denied = call(&url, name, key, &cancel);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 403"));
+    }
+    for _ in 0..2 {
+        let stopped = call(&url, "SHUNT_USER_KEY", USER, &cancel);
+        assert!(
+            stopped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        assert!(stopped.stdout.is_empty());
+    }
+    let canceled_history = agent_history(&url, canceled);
+    assert_eq!(canceled_history["recovery"], "cancelled");
+    assert_eq!(canceled_history["claims"], json!([]));
+    assert_eq!(canceled_history["stop_pending"], false);
+    assert_eq!(
+        cli(&url, &["show", dependent])["strikes"],
+        pre_cancel["strikes"]
+    );
+    let stale = http()
+        .post(format!("{url}/v1/runs/{canceled}/start"))
+        .bearer_auth(&canceled_key)
+        .json(&json!({"execution_id":Uuid::new_v4()}))
+        .send()
+        .unwrap();
+    assert_eq!(stale.status(), 403);
     let rows = export(&url, "0", "9999999999", None);
     let row = rows["items"]
         .as_array()
@@ -309,30 +449,29 @@ fn installed_command_acceptance() {
     stop_activity_server(server);
 
     let (server, url) = fixture.server("");
-    assert_eq!(cli(&url, &["show", dependent]), parked);
-    quiet(&url);
-    let mut stream = assignments(&url);
-    owner_cli(
-        &url,
-        dependent,
-        canceled,
-        "resume",
-        version(&url, dependent).parse().unwrap(),
-    );
-    let resumed = frame(&mut stream);
+    assert_eq!(agent_history(&url, canceled), canceled_history);
+    assert!(cli(&url, &["show", dependent])["claim"].is_null());
+    let mut stream = availability_stream(&url, WAIT);
+    let available = frame(&mut stream);
+    let resumed: Value = register(&url, Uuid::new_v4(), &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
     let resumed_id = resumed["run_id"].as_str().unwrap();
     assert_ne!(resumed_id, canceled);
     let mut executor = run_executor(
         &url,
         &resumed,
-        "cat >/dev/null; test -f fixture; echo resumed-fixture",
+        r#"cat >/dev/null; test -f fixture; candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]'); "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null; echo resumed-fixture"#,
         &[],
     );
     let resumed_owner = executor.execution_id();
     assert!(executor.wait_for_exit().success());
-    let resumed = cli(&url, &["show", dependent]);
-    assert_eq!(resumed["run"]["result"]["process"]["code"], 0);
-    assert_eq!(resumed["run"]["stop_pending"], true);
+    let resumed = agent_history(&url, resumed_id);
+    assert_eq!(resumed["claims"][0]["issue_id"], dependent);
+    assert_eq!(resumed["settlement"]["process"]["code"], 0);
+    assert_eq!(resumed["stop_pending"], true);
     drop(stream);
 
     fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
@@ -367,15 +506,12 @@ fn installed_command_acceptance() {
     );
     assert_eq!(fs::read(dest).unwrap(), b"verified fixture bytes\n");
     stop(&url, resumed_id, &resumed_owner);
-    assert_eq!(
-        cli(&url, &["show", dependent])["run"]["stop_pending"],
-        false
-    );
+    assert_eq!(agent_history(&url, resumed_id)["stop_pending"], false);
     assert_eq!(
         read_json(call(&url, "SHUNT_USER_KEY", USER, &activate))["restore_id"],
         Value::Null
     );
     println!(
-        "Installed command executor: queue/evidence, comment replay, cancel/resume, usage window, verified stop, and held restore passed"
+        "Installed command executor: queue/evidence, comment replay, cancel/fresh claim, usage window, verified stop, and held restore passed"
     );
 }

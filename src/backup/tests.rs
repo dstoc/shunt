@@ -29,7 +29,7 @@ impl Fixture {
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
         VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);
         INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
-        VALUES(25,'run_finished','server','i','old','implement');
+        SELECT 25,'run_finished','server',id,'old',workflow_state FROM issues WHERE id='i';
         UPDATE runs SET settlement_timestamp=25,settlement_sequence=last_insert_rowid() WHERE id='old';")?;
         Ok(Self {
             root,
@@ -103,12 +103,16 @@ fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Resu
         let f = Fixture::new()?;
         Connection::open(&f.source)?.execute_batch(
             "BEGIN;
-             INSERT INTO workflow_states VALUES(13,'implement','work');
-             INSERT INTO workflow_heads VALUES('workflow-13',13);
-             INSERT INTO workflow_definitions VALUES(13,'implement','workflow-13');
-             INSERT INTO issues(id,task,workflow_id) VALUES('related','fixture','workflow-13');
+             INSERT INTO workflow_states(revision,id,kind,name,position)
+             VALUES(13,'00000000-0000-0000-0000-000000000013','active','Work',0);
+             INSERT INTO workflow_heads VALUES('00000000-0000-0000-0000-000000000014',13);
+             INSERT INTO workflow_definitions(revision,initial,workflow_id,name)
+             VALUES(13,'00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000014','Other');
+             INSERT INTO issues(id,task,workflow_id,workflow_state)
+             SELECT 'related','fixture',workflow_id,initial FROM workflow_definitions WHERE revision=13;
              INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-             SELECT sequence,'related','blocker_completed','implement',1 FROM activity;
+             SELECT a.sequence,i.id,'blocker_completed',i.workflow_state,i.version
+             FROM activity a CROSS JOIN issues i WHERE i.id='related';
              COMMIT;",
         )?;
         f.backup()?;

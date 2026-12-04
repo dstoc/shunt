@@ -26,50 +26,209 @@ pub(super) fn set(
         .status()
 }
 
-pub(super) fn set_as_run(
-    url: &str,
-    method: Method,
-    endpoints: (&str, &str),
-    run: &str,
-    execution: &str,
-    key: &str,
-) -> reqwest::StatusCode {
-    let (dependent, prerequisite) = endpoints;
-    http()
-        .request(
-            method,
-            format!("{url}/v1/issues/{dependent}/blockers/{prerequisite}"),
-        )
-        .query(&[("run_id", run), ("execution_id", execution)])
-        .bearer_auth(key)
-        .send()
-        .unwrap()
-        .status()
+pub(super) fn complete(url: &str, issue: &str) {
+    super::activity::take(url, issue, "complete");
 }
 
-pub(super) fn complete(url: &str, issue: &str) {
-    let version = cli(url, &["show", issue])["version"]
-        .as_i64()
-        .unwrap()
-        .to_string();
-    let output = command()
-        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-        .args([
-            "--server",
-            url,
-            "workflow",
-            "take",
-            issue,
-            "complete",
-            "--base-version",
-            &version,
-        ])
-        .output()
+pub(super) fn actor_observation(url: &str, issue: &str) -> Value {
+    let inspect = || -> Value {
+        http()
+            .get(format!("{url}/v1/issues/{issue}/workflow"))
+            .bearer_auth(EXTERNAL)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    wait_until(|| inspect()["route_decision"].is_string());
+    inspect()
+}
+
+pub(super) fn actor_complete(url: &str, issue: &str, view: &Value) -> reqwest::blocking::Response {
+    quarantine::post(
+        &format!("{url}/v1/issues/{issue}/workflow/complete"),
+        EXTERNAL,
+        json!({"base_version":view["version"],"workflow_revision":view["workflow_revision"],
+               "route_decision":view["route_decision"]}),
+    )
+}
+
+pub(super) fn routing(url: &str, actor_tasks: &[&str]) {
+    let tasks = serde_json::to_string(actor_tasks).unwrap();
+    super::activity::install_policy(
+        url,
+        &format!(
+            r#"package shunt.routing
+        destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.task in {tasks}
+        destination := {{"kind":"agent"}} if not input.issue.task in {tasks}
+    "#
+        ),
+    );
+}
+
+pub(super) struct Agent {
+    _work: BufReader<reqwest::blocking::Response>,
+    pub(super) launch: Value,
+    pub(super) execution: Uuid,
+}
+
+impl Agent {
+    pub(super) fn start(url: &str) -> Self {
+        let (_work, launch) = declarations::launch_fixture(url);
+        let a = Self {
+            _work,
+            launch,
+            execution: Uuid::new_v4(),
+        };
+        quarantine::post(
+            &format!("{url}/v1/runs/{}/start", a.id()),
+            a.key(),
+            json!({"execution_id":a.execution}),
+        )
+        .error_for_status()
         .unwrap();
+        a
+    }
+
+    pub(super) fn id(&self) -> &str {
+        self.launch["run_id"].as_str().unwrap()
+    }
+    pub(super) fn key(&self) -> &str {
+        self.launch["run_key"].as_str().unwrap()
+    }
+
+    pub(super) fn queue(&self, url: &str) -> Vec<Value> {
+        http()
+            .get(format!("{url}/v1/agents/{}/queue", self.id()))
+            .bearer_auth(self.key())
+            .query(&[("execution_id", self.execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    }
+
+    pub(super) fn candidate(&self, url: &str, issue: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(candidate) = self
+                .queue(url)
+                .into_iter()
+                .find(|row| row["issue"] == issue)
+            {
+                return candidate;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "issue never became claimable: {issue}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(super) fn pickup(&self, url: &str, body: Value) -> reqwest::blocking::Response {
+        quarantine::post(
+            &format!("{url}/v1/agents/{}/claims", self.id()),
+            self.key(),
+            body,
+        )
+    }
+
+    pub(super) fn request(&self, candidate: Value) -> Value {
+        json!({"execution_id":self.execution,"request":Uuid::new_v4(),"candidate":candidate})
+    }
+
+    pub(super) fn claim(&self, url: &str, issue: &str) -> String {
+        self.pickup(url, self.request(self.candidate(url, issue)))
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    }
+
+    pub(super) fn history(&self, url: &str) -> Value {
+        declarations::agent_history(url, self.id())
+    }
+
+    pub(super) fn finish(&self, url: &str, revision: &str, code: i32) -> Value {
+        quarantine::post(&format!("{url}/v1/runs/{}/finish", self.id()), self.key(),
+            json!({"execution_id":self.execution,"report":{"process":{"status":"exited","code":code,"revision":revision}}}))
+            .error_for_status().unwrap().json().unwrap()
+    }
+
+    pub(super) fn stop(&self, url: &str) {
+        quarantine::stop(url, self.id(), &self.execution.to_string());
+    }
+
+    fn action(&self, url: &str, claim: &str, action: &str, version: &Value) -> Value {
+        quarantine::post(
+            &format!("{url}/v1/agents/{}/claims/{claim}/action", self.id()),
+            self.key(),
+            json!({"execution_id":self.execution,"action":action,"body":{"base_version":version}}),
+        )
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+    }
+
+    fn relation(
+        &self,
+        url: &str,
+        method: Method,
+        endpoints: (&str, &str),
+        claim: &str,
+        run: &str,
+        execution: Uuid,
+    ) -> reqwest::StatusCode {
+        http()
+            .request(
+                method,
+                format!("{url}/v1/issues/{}/blockers/{}", endpoints.0, endpoints.1),
+            )
+            .query(&[
+                ("run_id", run),
+                ("execution_id", &execution.to_string()),
+                ("claim_id", claim),
+            ])
+            .bearer_auth(self.key())
+            .send()
+            .unwrap()
+            .status()
+    }
+
+    fn edit(
+        &self,
+        url: &str,
+        method: Method,
+        endpoints: (&str, &str),
+        claim: &str,
+    ) -> reqwest::StatusCode {
+        self.relation(url, method, endpoints, claim, self.id(), self.execution)
+    }
+}
+
+pub(super) fn assert_no_available_work(url: &str) {
+    let stream = declarations::availability_stream(url, Duration::from_millis(250));
+    let error = stream
+        .lines()
+        .find_map(|line| match line {
+            Ok(line) => {
+                assert!(!line.starts_with("data:"));
+                None
+            }
+            Err(error) => Some(error),
+        })
+        .expect("availability stream ended before the deadline");
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
     );
 }
 
@@ -115,18 +274,11 @@ fn owner_issue_detail_reads_both_directions_of_a_direct_link() {
     );
     assert_eq!(blocked["blocks"], json!([indirect]));
 
-    let (_stream, offer) = assignment(&url);
-    let run = offer["run_id"].as_str().unwrap();
-    assert_eq!(cli(&url, &["show", "1"])["run"]["id"], run);
-    let key = offer["run_key"].as_str().unwrap();
-    quarantine::post(
-        &format!("{url}/v1/runs/{run}/start"),
-        key,
-        json!({"execution_id":Uuid::new_v4()}),
-    )
-    .error_for_status()
-    .unwrap();
-    for key in [EXTERNAL, RUNNER, key] {
+    routing(&url, &[]);
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &prerequisite);
+    assert_eq!(cli(&url, &["show", "1"])["claim"]["id"], claim);
+    for key in [EXTERNAL, RUNNER, agent.key()] {
         let response = http()
             .get(format!("{url}/v1/issues/{prerequisite}"))
             .bearer_auth(key)
@@ -188,11 +340,15 @@ fn owner_issue_detail_bounds_dependents_in_uuid_order() {
 }
 
 #[test]
-fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion() {
+fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completion() {
     let fixture = Fixture::new();
-    let (server, url) = fixture.server("");
+    let (_server, url) = fixture.server("");
+    routing(&url, &["new prerequisite"]);
     let dependent = new_issue(&url, "first eligible");
-    let (_stream, old) = assignment(&url);
+    let agent = Agent::start(&url);
+    let candidate = agent.candidate(&url, &dependent);
+    let request = agent.request(candidate.clone());
+    let dependent_entry = candidate["entry"].clone();
     let prerequisite = cli(
         &url,
         &[
@@ -206,70 +362,50 @@ fn blocker_before_admission_revokes_delivered_key_and_retries_after_completion()
         .as_str()
         .unwrap()
         .to_owned();
-    let marker = fixture.root.path().join("old-harness");
-    let mut process = run_executor(&url, &old, "touch \"$1\"", &[&marker]);
-    assert!(!process.wait_for_exit().success());
-    assert!(!marker.exists());
-    let view = cli(&url, &["show", &dependent]);
-    assert_eq!(view["status"], "blocked");
-    assert_eq!(view["run"]["recovery"], "blocked_before_start");
-    assert_eq!(view["run"]["stop_pending"], false);
-    assert_eq!(view["strikes"], 0);
-    assert!(view["run"]["result"].is_null());
-    let terminal = issue_activity(&url, &dependent, 0)
-        .into_iter()
-        .find(|event| event["kind"] == "run_blocked_before_start")
-        .unwrap();
-    assert_eq!(
-        usage_export::export(&url, "0", "9223372036854775807", None),
-        json!({
-            "items":[{"issue_id":dependent,"run_id":old["run_id"],"settled_at":terminal["timestamp"],
-                      "outcome":null,"recovery":"blocked_before_start","usage":null}],
-            "next_cursor":null
-        })
+
+    assert_eq!(agent.pickup(&url, request.clone()).status(), 409);
+    let blocked = cli(&url, &["show", &dependent]);
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["state_entry_version"], dependent_entry);
+    assert_eq!(blocked["strikes"], 0);
+    assert!(blocked["claim"].is_null());
+    assert!(
+        agent
+            .queue(&url)
+            .iter()
+            .all(|row| row["issue"] != dependent)
     );
-    for key in [RUNNER, EXTERNAL, old["run_key"].as_str().unwrap()] {
+    assert_eq!(agent.history(&url)["claims"], json!([]));
+    for key in [RUNNER, EXTERNAL, agent.key()] {
         assert_eq!(set(&url, Method::PUT, &dependent, &prerequisite, key), 403);
         assert_eq!(
             set(&url, Method::DELETE, &prerequisite, &dependent, key),
             403
         );
     }
-    drop(server);
-    let (_server, url) = fixture.server("");
+
     complete(&url, &prerequisite);
-    let completed = cli(&url, &["show", &dependent]);
+    let current = agent.candidate(&url, &dependent);
+    assert_eq!(current["entry"], dependent_entry);
+    assert_ne!(current["decision"], candidate["decision"]);
+    assert_eq!(agent.pickup(&url, request).status(), 409);
+    let claim = agent.claim(&url, &dependent);
+    let view = cli(&url, &["show", &dependent]);
+    assert_eq!(view["claim"]["id"], claim);
     assert_eq!(
-        completed["blockers"],
+        view["blockers"],
         json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":true}])
     );
-    assert_eq!(completed["state_entry_version"], 1);
-    let (_stream, fresh) = assignment(&url);
-    assert_ne!(fresh["run_id"], old["run_id"]);
-    let _runner = run_runner(&url, "cat >/dev/null; echo fresh", &[]);
-    wait_until(|| {
-        let d = cli(&url, &["show", &dependent]);
-        d["run"]["id"] == fresh["run_id"]
-            && d["run"]["result"]["process"]["code"] == 0
-            && d["run"]["stop_pending"] == false
-    });
-    let d = cli(&url, &["show", &dependent]);
-    assert_eq!(d["previous_attempts"].as_array().unwrap().len(), 1);
-    assert_eq!(d["previous_attempts"][0]["id"], old["run_id"]);
 }
 
 #[test]
 fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
+    routing(&url, &["prerequisite"]);
     let dependent = new_issue(&url, "first");
-    let (_stream, assigned) = assignment(&url);
-    let started = fixture.root.path().join("started");
-    let release = fixture.root.path().join("release");
-    let script = "cat >/dev/null; touch \"$1\"; for i in $(seq 1 300); do if test -f \"$2\"; then exit 7; fi; sleep 0.05; done; exit 98";
-    let mut child = run_executor(&url, &assigned, script, &[&started, &release]);
-    let nonce = child.execution_id();
-    wait_until(|| started.exists());
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &dependent);
     let prerequisite = new_issue(&url, "prerequisite");
     let queued = new_issue(&url, "eligible after stop");
     let output = command()
@@ -284,59 +420,38 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
         ])
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert!(output.status.success());
     assert_eq!(
-        set(
-            &url,
-            Method::PUT,
-            &dependent,
-            &prerequisite,
-            assigned["run_key"].as_str().unwrap()
-        ),
+        set(&url, Method::PUT, &dependent, &prerequisite, agent.key()),
         403
     );
     let active = cli(&url, &["show", &dependent]);
-    assert_eq!(active["status"], "running");
+    assert_eq!(active["status"], "claimed");
+    assert_eq!(active["claim"]["id"], claim);
     assert_eq!(
         active["blockers"],
         json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":false}])
     );
-    fs::write(release, "go").unwrap();
-    assert!(child.wait_for_exit().success());
-    let settled = cli(&url, &["show", &dependent]);
-    assert_eq!(settled["status"], "blocked");
-    assert_eq!(settled["run"]["result"]["outcome"], "stalled");
-    assert_eq!(settled["run"]["result"]["process"]["code"], 7);
-    assert_eq!(settled["run"]["stop_pending"], true);
+
+    let receipt = agent.finish(&url, &fixture.revision, 7);
+    assert_eq!(agent.finish(&url, &fixture.revision, 7), receipt);
+    assert_eq!(receipt["outcome"], "stalled");
+    assert_eq!(receipt["process"]["code"], 7);
+    let settled = agent.history(&url);
+    assert_eq!(settled["claims"][0]["outcome"], "stalled");
+    assert_eq!(settled["stop_pending"], true);
+    assert_eq!(cli(&url, &["show", &dependent])["status"], "blocked");
     complete(&url, &prerequisite);
-    let endpoint = format!(
-        "{url}/v1/runs/{}/ownership",
-        assigned["run_id"].as_str().unwrap()
-    );
-    let stopped = |id: &str| {
-        http()
-            .post(&endpoint)
-            .bearer_auth(RUNNER)
-            .json(&json!({"execution_id":id,"observation":"stopped"}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-    };
-    let mut connection = assignments(&url);
-    stopped(&Uuid::new_v4().to_string());
-    assert_eq!(
-        cli(&url, &["show", &dependent])["run"]["stop_pending"],
-        true
-    );
-    assert!(cli(&url, &["show", &queued])["run"].is_null());
-    stopped(&nonce);
-    let next = frame(&mut connection);
-    assert_eq!(cli(&url, &["show", &queued])["run"]["id"], next["run_id"]);
-    assert_eq!(
-        cli(&url, &["show", &dependent])["run"]["stop_pending"],
-        false
-    );
+
+    quarantine::stop(&url, agent.id(), &Uuid::new_v4().to_string());
+    assert_eq!(agent.history(&url)["stop_pending"], true);
+    assert_no_available_work(&url);
+    assert!(cli(&url, &["show", &queued])["claim"].is_null());
+    agent.stop(&url);
+    let next = Agent::start(&url);
+    assert_ne!(next.id(), agent.id());
+    next.claim(&url, &queued);
+    assert_eq!(agent.history(&url)["stop_pending"], false);
 }
 
 pub(super) fn issue_activity(url: &str, issue: &str, after: i64) -> Vec<Value> {
@@ -403,37 +518,19 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert_eq!(d_rows[0]["issue_version"], 1);
     assert_eq!(p_rows[1]["kind"], "blocking_relations_added");
     assert_eq!(p_rows[1]["issue_version"], 2);
-    // Complete P with its admitted run key. Only P's stream can see its run identity.
-    let (_stream, a) = assignment(&url);
-    let run = a["run_id"].as_str().unwrap();
-    let key = a["run_key"].as_str().unwrap();
-    let execution = Uuid::new_v4();
-    let path = format!("{url}/v1/runs/{run}");
-    http()
-        .post(format!("{path}/start"))
-        .bearer_auth(key)
-        .json(&json!({"execution_id":execution}))
-        .send()
-        .unwrap()
-        .error_for_status()
+    // Complete P with a real claim. Only P's stream can see the agent identity.
+    routing(&url, &[]);
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &p);
+    let base = cli(&url, &["show", &p])["version"].clone();
+    let complete = agent.action(&url, &claim, "complete", &base);
+    assert_eq!(agent.action(&url, &claim, "complete", &base), complete);
+    let run = agent.id();
+    let key = agent.key();
+    let primary = issue_activity(&url, &p, 0)
+        .into_iter()
+        .find(|event| event["kind"] == "issue_transitioned")
         .unwrap();
-    let v: Value = http()
-        .get(format!("{path}/workflow"))
-        .bearer_auth(key)
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(v["issue_id"], p);
-    http()
-        .post(format!("{path}/workflow/complete"))
-        .bearer_auth(key)
-        .json(&json!({"execution_id":execution,"report":{"base_version":v["version"]}}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let primary = issue_activity(&url, &p, 0).pop().unwrap();
     let updates = issue_activity(&url, &d, d_rows[1]["sequence"].as_i64().unwrap());
     assert_eq!(updates.len(), 1);
     let related = &updates[0];
@@ -442,7 +539,10 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert_eq!(related["kind"], "blocker_completed");
     assert_eq!(related["membership"], "updated");
     assert_eq!(related["issue_id"], d);
-    assert_eq!(related["workflow_state"], "implement");
+    assert_eq!(
+        related["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
     assert_eq!(related["issue_version"], 3);
     assert_eq!(related["actor"], "run");
     for private in [p.as_str(), q.as_str(), run, key] {
@@ -564,18 +664,44 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
         .send()
         .unwrap();
     assert_eq!(r.status(), 500);
-    let old = cli(&url, &["show", &b]);
-    let failed_completion = http()
-        .post(format!("{url}/v1/issues/{b}/workflow/complete"))
-        .bearer_auth(EXTERNAL)
-        .json(&json!({"base_version":old["version"]}))
-        .send()
-        .unwrap();
+    routing(&url, &["B", "C", "D", "A"]);
+    // Whichever writer won, complete the open end of that graph.
+    // The other candidate may now be blocked and cannot take a routed action.
+    let root = [&b, &d]
+        .into_iter()
+        .find(|issue| cli(&url, &["show", issue])["blockers"] == json!([]))
+        .expect("the winning graph must have a root");
+    let old_actor = actor_observation(&url, root);
+    let old = cli(&url, &["show", root]);
+    let stable = issue_activity(&url, root, 0);
+    let failed_completion = actor_complete(&url, root, &old_actor);
     assert_eq!(failed_completion.status(), 500);
-    assert_eq!(cli(&url, &["show", &b]), old);
+    assert_eq!(cli(&url, &["show", root]), old);
+    assert_eq!(issue_activity(&url, root, 0), stable);
     drop(server);
     let db = Connection::open(&f.db).unwrap();
-    assert_eq!(totals(&db), before);
+    let after = totals(&db);
+    assert_eq!(
+        (after.0, after.1, after.2, after.4),
+        (before.0, before.1, before.2, before.4)
+    );
+    let route_entries = db
+        .query_row(
+            "SELECT count(*) FROM activity WHERE kind='route_entered'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(after.3 - before.3, route_entries);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM activity WHERE kind='issue_transitioned'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
     db.execute_batch("DROP TRIGGER fail_related").unwrap();
     drop(db);
     let (_server, url) = f.server("");
@@ -592,105 +718,51 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
 }
 
 #[test]
-fn admitted_run_edits_declared_endpoints_and_keeps_activity_scoped() {
-    use super::quarantine::{post, run_cli, stop};
-
+fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
     let f = Fixture::new();
-    let (server, url) = f.server("");
-    let source = new_issue(&url, "assigned issue");
-    let (mut stream, first) = assignment(&url);
-    let body = |execution: &str| json!({"execution_id":execution});
-    let run_path = |run: &str, op: &str| format!("{url}/v1/runs/{run}/{op}");
-    let first_run = first["run_id"].as_str().unwrap();
-    let first_key = first["run_key"].as_str().unwrap();
-    let first_owner = Uuid::new_v4().to_string();
-    let new_child = |run: &str, key: &str, owner: &str, blocks: bool| {
-        let mut args = vec!["propose", run, "--execution-id", owner, "--task", "child"];
-        if blocks {
-            args.push("--blocks-parent");
-        }
-        run_cli(&url, key, &args)["issue_id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let finish = |run: &str, key: &str, owner: &str| {
-        post(
-            &run_path(run, "finish"),
-            key,
-            json!({"execution_id":owner,"report":{"process":{"status":"exited","code":0,"revision":f.revision}}}),
-        )
-        .error_for_status()
-        .unwrap();
-    };
-    post(&run_path(first_run, "start"), first_key, body(&first_owner))
-        .error_for_status()
-        .unwrap();
-    let old_child = new_child(first_run, first_key, &first_owner, true);
-    let parent_version = cli(&url, &["show", &source])["version"].clone();
-    post(
-        &run_path(first_run, "handoff"),
-        first_key,
-        json!({"execution_id":first_owner,"base_version":parent_version}),
-    )
-    .error_for_status()
-    .unwrap();
-    finish(first_run, first_key, &first_owner);
-    stop(&url, first_run, &first_owner);
-    assert_eq!(set(&url, Method::DELETE, &source, &old_child, USER), 204);
-
-    let assigned = frame(&mut stream);
-    let run = assigned["run_id"].as_str().unwrap();
-    let key = assigned["run_key"].as_str().unwrap();
-    assert_eq!(
-        cli(&url, &["show", &source])["run"]["id"],
-        assigned["run_id"]
-    );
+    let (_server, url) = f.server("");
+    routing(&url, &[]);
+    let source = new_issue(&url, "claimed issue");
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &source);
     let peer = new_issue(&url, "peer");
     let other = new_issue(&url, "other peer");
-    let owner = Uuid::new_v4().to_string();
-    let wrong = Uuid::new_v4().to_string();
+    let endpoints = (source.as_str(), peer.as_str());
     let edit = |method, dependent: &str, prerequisite: &str| {
-        set_as_run(&url, method, (dependent, prerequisite), run, &owner, key).as_u16()
+        agent.edit(&url, method, (dependent, prerequisite), &claim)
     };
-    assert_ne!(run, first_run);
-    assert_eq!(edit(Method::DELETE, &source, &peer), 409);
-    post(&run_path(run, "start"), key, body(&owner))
-        .error_for_status()
-        .unwrap();
     assert_eq!(
-        set_as_run(&url, Method::DELETE, (&source, &peer), run, &wrong, key),
-        403
-    );
-    assert_eq!(
-        set_as_run(
+        agent.relation(
             &url,
             Method::DELETE,
-            (&source, &peer),
-            first_run,
-            &owner,
-            key
+            endpoints,
+            &claim,
+            agent.id(),
+            Uuid::new_v4()
         ),
         403
     );
     assert_eq!(
-        set_as_run(
+        agent.relation(
             &url,
             Method::DELETE,
-            (&source, &peer),
-            first_run,
-            &first_owner,
-            first_key
+            endpoints,
+            &claim,
+            &Uuid::new_v4().to_string(),
+            agent.execution
         ),
+        403
+    );
+    assert_eq!(
+        agent.edit(&url, Method::DELETE, endpoints, &Uuid::new_v4().to_string()),
         403
     );
     assert_eq!(edit(Method::DELETE, &peer, &other), 403);
-    assert_eq!(edit(Method::PUT, &old_child, &peer), 403);
-    assert_eq!(set(&url, Method::PUT, &source, &peer, key), 403);
+    assert_eq!(set(&url, Method::PUT, &source, &peer, agent.key()), 403);
     assert_eq!(
         http()
             .put(format!("{url}/v1/issues/{source}/blockers/{peer}"))
-            .query(&[("run_id", run)])
+            .query(&[("run_id", agent.id())])
             .bearer_auth(USER)
             .send()
             .unwrap()
@@ -705,13 +777,34 @@ fn admitted_run_edits_declared_endpoints_and_keeps_activity_scoped() {
         edit(Method::PUT, alias["issue_id"].as_str().unwrap(), &peer),
         403
     );
-    let child = new_child(run, key, &owner, false);
-    let assert_pair = |first: &str, second: &str, first_actor: &str, second_actor: &str| {
-        let a = issue_activity(&url, first, 0).pop().unwrap();
-        let b = issue_activity(&url, second, 0).pop().unwrap();
+
+    let claim_endpoint = format!("{url}/v1/agents/{}/claims/{claim}", agent.id());
+    let child: Value = quarantine::post(
+        &format!("{claim_endpoint}/proposals"),
+        agent.key(),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"child"}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let child = child["issue_id"].as_str().unwrap();
+    // The proposal does not give this claim authority over unrelated endpoints.
+    assert_eq!(edit(Method::PUT, child, &other), 403);
+
+    let assert_pair = |primary: &str, related: &str, primary_actor: &str, related_actor: &str| {
+        let event = |issue: &str| {
+            issue_activity(&url, issue, 0)
+                .into_iter()
+                .rev()
+                .find(|event| event["kind"] == "blocking_relations_added")
+                .unwrap()
+        };
+        let a = event(primary);
+        let b = event(related);
         assert_eq!(a["sequence"], b["sequence"]);
-        for (event, issue, actor) in [(&a, first, first_actor), (&b, second, second_actor)] {
-            assert_eq!(event["kind"], "blocking_relations_added");
+        for (event, issue, actor) in [(&a, primary, primary_actor), (&b, related, related_actor)] {
+            assert_eq!(event["issue_id"], issue);
             assert_eq!(event["actor"], actor);
             assert_eq!(
                 event["issue_version"],
@@ -719,111 +812,187 @@ fn admitted_run_edits_declared_endpoints_and_keeps_activity_scoped() {
             );
             assert_eq!(
                 event["run_id"],
-                if actor == run {
-                    json!(run)
+                if actor == agent.id() {
+                    json!(agent.id())
                 } else {
                     Value::Null
                 }
             );
         }
     };
-    let run_command = |verb: &str| {
-        let requested = command()
-            .env("SHUNT_RUN_KEY", key)
-            .args([
-                "--server",
-                &url,
-                "issue",
-                verb,
-                &peer,
-                &source,
-                "--run-id",
-                run,
-                "--execution-id",
-                &owner,
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            requested.status.success() && requested.stdout.is_empty(),
-            "{requested:?}"
-        );
-    };
-    run_command("block");
-    assert_pair(&source, &peer, run, "run");
+    assert_eq!(edit(Method::PUT, &source, &peer), 204);
+    assert_pair(&source, &peer, agent.id(), "run");
     let blocked = cli(&url, &["show", &source]);
-    let before_events = issue_activity(&url, &source, 0);
-    assert_eq!(blocked["status"], "running");
+    let history = issue_activity(&url, &source, 0);
+    assert_eq!(blocked["status"], "claimed");
     assert_eq!(blocked["blockers"][0]["issue_id"], peer);
     assert_eq!(edit(Method::PUT, &source, &peer), 204);
     assert_eq!(edit(Method::PUT, &peer, &source), 422);
     assert_eq!(cli(&url, &["show", &source]), blocked);
-    assert_eq!(issue_activity(&url, &source, 0), before_events);
-    run_command("unblock");
-    assert_eq!(cli(&url, &["show", &source])["blockers"], json!([]));
-    let after_removal = issue_activity(&url, &source, 0);
-    assert_eq!(edit(Method::DELETE, &source, &peer), 204);
-    assert_eq!(issue_activity(&url, &source, 0), after_removal);
-    assert_eq!(edit(Method::PUT, &peer, &source), 204);
-    assert_pair(&peer, &source, "run", run);
-    assert_eq!(edit(Method::PUT, &child, &other), 204);
-    assert_pair(&child, &other, "run", "run");
-    assert_eq!(edit(Method::DELETE, &child, &other), 204);
-    assert_eq!(edit(Method::PUT, &other, &child), 204);
-    assert_pair(&other, &child, "run", "run");
+    assert_eq!(issue_activity(&url, &source, 0), history);
 
-    // The terminal entry change revokes writes before the executor settles.
-    complete(&url, &source);
-    assert_eq!(edit(Method::PUT, &peer, &source), 409);
-    assert_eq!(edit(Method::DELETE, &other, &child), 409);
+    assert_eq!(edit(Method::DELETE, &source, &peer), 204);
+    assert_eq!(cli(&url, &["show", &source])["blockers"], json!([]));
+    let history = issue_activity(&url, &source, 0);
+    assert_eq!(edit(Method::DELETE, &source, &peer), 204);
+    assert_eq!(issue_activity(&url, &source, 0), history);
+    assert_eq!(edit(Method::PUT, &peer, &source), 204);
+    assert_pair(&peer, &source, "run", agent.id());
+
+    let base = cli(&url, &["show", &source])["version"].clone();
+    agent.action(&url, &claim, "complete", &base);
+    assert_eq!(edit(Method::PUT, &peer, &source), 403);
     assert_eq!(cli(&url, &["show", &peer])["blockers"][0]["complete"], true);
-    finish(run, key, &owner);
-    assert_eq!(edit(Method::DELETE, &other, &child), 403);
-    stop(&url, run, &wrong);
-    assert_eq!(cli(&url, &["show", &source])["run"]["stop_pending"], true);
-    assert!(cli(&url, &["show", &peer])["run"].is_null());
-    stop(&url, run, &owner);
-    let next = frame(&mut stream);
-    assert_ne!(next["run_id"], assigned["run_id"]);
-    assert_eq!(cli(&url, &["show", &peer])["run"]["id"], next["run_id"]);
-    drop(server);
+    assert_eq!(agent.finish(&url, &f.revision, 0)["outcome"], "progress");
+    assert_eq!(edit(Method::DELETE, &peer, &source), 403);
+    quarantine::stop(&url, agent.id(), &Uuid::new_v4().to_string());
+    assert_eq!(agent.history(&url)["stop_pending"], true);
+    assert_no_available_work(&url);
+    agent.stop(&url);
+    let next = Agent::start(&url);
+    assert_ne!(next.id(), agent.id());
+    next.claim(&url, &peer);
 }
 
 #[test]
-fn late_relation_projection_failure_rolls_back_run_edit() {
-    use super::quarantine::post;
-
+fn late_relation_projection_failure_rolls_back_claim_edit() {
     let f = Fixture::new();
     let (server, url) = f.server("");
+    routing(&url, &[]);
     let source = new_issue(&url, "author");
     let peer = new_issue(&url, "adjacent");
-    let (_stream, offer) = assignment(&url);
-    let run = offer["run_id"].as_str().unwrap();
-    let key = offer["run_key"].as_str().unwrap();
-    let execution = Uuid::new_v4().to_string();
-    post(
-        &format!("{url}/v1/runs/{run}/start"),
-        key,
-        json!({"execution_id":execution}),
-    )
-    .error_for_status()
-    .unwrap();
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &source);
+    agent.candidate(&url, &peer);
     let view = |url: &str, issue: &str| (cli(url, &["show", issue]), issue_activity(url, issue, 0));
     let source_before = view(&url, &source);
     let peer_before = view(&url, &peer);
-    drop(server);
+    super::activity::stop_activity_server(server);
     let db = Connection::open(&f.db).unwrap();
     db.execute_batch(
         "CREATE TRIGGER fail_related BEFORE INSERT ON activity_related
-        BEGIN SELECT RAISE(ABORT,'fixture late projection failure'); END;",
+         BEGIN SELECT RAISE(ABORT,'fixture late projection failure'); END;",
     )
     .unwrap();
     drop(db);
     let (_server, url) = f.server("");
-    assert_eq!(
-        set_as_run(&url, Method::PUT, (&source, &peer), run, &execution, key),
-        500
-    );
+    let _work = declarations::availability_stream(&url, WAIT);
+    quarantine::post(
+        &format!("{url}/v1/runs/{}/ownership", agent.id()),
+        RUNNER,
+        json!({"execution_id":agent.execution,"observation":"live"}),
+    )
+    .error_for_status()
+    .unwrap();
+    assert_eq!(agent.edit(&url, Method::PUT, (&source, &peer), &claim), 500);
     assert_eq!(view(&url, &source), source_before);
     assert_eq!(view(&url, &peer), peer_before);
+}
+
+#[test]
+fn blocker_cli_scopes_each_edit_to_its_live_claim_and_replays_safely() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    routing(&url, &[]);
+    let issue = new_issue(&url, "first claim");
+    let sibling = new_issue(&url, "sibling claim");
+    let blocker = new_issue(&url, "blocker");
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &issue);
+    let sibling_claim = agent.claim(&url, &sibling);
+    agent.candidate(&url, &blocker);
+    let execution = agent.execution.to_string();
+    let auth = |claim| {
+        [
+            ("--run-id", agent.id()),
+            ("--execution-id", execution.as_str()),
+            ("--claim-id", claim),
+        ]
+    };
+    let invoke = |verb: &str, prerequisite: &str, dependent: &str, flags: &[(&str, &str)]| {
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_RUN_KEY", agent.key())
+            .args(["--server", &url, "issue", verb, prerequisite, dependent])
+            .args(flags.iter().flat_map(|&(flag, value)| [flag, value]))
+            .output()
+            .unwrap()
+    };
+    let check_ok = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    };
+    let versions =
+        || [&issue, &sibling, &blocker].map(|id| cli(&url, &["show", id])["version"].clone());
+    let relation_history = || {
+        issue_activity(&url, &issue, 0)
+            .into_iter()
+            .filter(|row| {
+                matches!(
+                    row["kind"].as_str(),
+                    Some("blocking_relations_added" | "blocking_relations_removed")
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let flags = auth(claim.as_str());
+    let before = versions();
+    for mask in 1..7 {
+        let partial: Vec<_> = flags
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, flag)| ((mask & (1 << index)) != 0).then_some(flag))
+            .collect();
+        let result = invoke("block", &blocker, &issue, &partial);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("required arguments"));
+    }
+    let number = invoke("block", "3", &issue, &flags);
+    assert!(!number.status.success());
+    assert!(String::from_utf8_lossy(&number.stderr).contains("UUID"));
+    for (target, wrong_claim) in [(&issue, &sibling_claim), (&sibling, &claim)] {
+        let result = invoke("block", &blocker, target, &auth(wrong_claim.as_str()));
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 403"));
+    }
+    assert_eq!(versions(), before);
+    assert!(relation_history().is_empty());
+
+    check_ok(invoke("block", &blocker, &issue, &flags));
+    let linked = versions();
+    assert_ne!(linked, before);
+    assert_eq!(
+        cli(&url, &["show", &issue])["blockers"][0]["issue_id"],
+        blocker
+    );
+    assert_eq!(cli(&url, &["show", &issue])["claim"]["id"], claim);
+    check_ok(invoke("block", &blocker, &issue, &flags));
+    assert_eq!(versions(), linked);
+    let history = relation_history();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["actor"], agent.id());
+
+    check_ok(invoke("unblock", &blocker, &issue, &flags));
+    let unlinked = versions();
+    assert_ne!(unlinked, linked);
+    check_ok(invoke("unblock", &blocker, &issue, &flags));
+    assert_eq!(versions(), unlinked);
+    assert_eq!(relation_history().len(), 2);
+    assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
+
+    check_ok(invoke("block", "3", "1", &[]));
+    assert_eq!(
+        cli(&url, &["show", &issue])["blockers"][0]["issue_id"],
+        blocker
+    );
+    let history = relation_history();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[2]["actor"], "user");
+    check_ok(invoke("unblock", "3", "1", &[]));
+    assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
 }

@@ -17,7 +17,7 @@ cargo test --locked --test tracer --test tracer_checkout
 
 These tests exercise CLI creation and readback, real executor processes, replay, transaction rollback, server restart, and fresh Git checkouts. For a manual round trip, follow the [local tracer guide](local-tracer.md). The later delivery gates remain pending. The [proposal](proposal.md#implementation-and-acceptance) defines their scope.
 
-The [first-release runbook](first-release-acceptance.md) covers the installed binary, acceptance evidence, and the pending Codex preflight.
+The [first-release runbook](first-release-acceptance.md) covers the installed command check, historical schema 20 evidence, and the remaining first-release gates.
 
 ### Offline verification
 
@@ -35,45 +35,26 @@ CARGO_NET_OFFLINE=true scripts/all-checks.sh
 
 ## First end-to-end milestone
 
-Use temporary SQLite storage and a local Git repository. Commit a file named `fixture.txt` containing the single line `shunt-fixture`. Record the commit ID. Use this command as the deterministic harness in the checkout:
+For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh schema 32 database, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. This schema has no migration from earlier databases.
 
-```sh
-test "$(cat fixture.txt)" = shunt-fixture &&
-  test ! -e prior-attempt &&
-  touch prior-attempt &&
-  git rev-parse HEAD &&
-  echo shunt-checkout-ok
-```
+The [installed command check](first-release-acceptance.md#run-the-installed-command-check) adds a canonical startup graph, a claimed agent action, external acceptance at an observed route and workflow revision, exact evidence, and held restore. The regular tracer suite tests these failure boundaries against local processes and SQLite:
 
-1. Start the built server, then the runner as a separate process. Wait for its advertised model and effort to be available. Create one eligible issue with the CLI and save the returned issue ID. Use synthetic credentials and one fixed model and effort.
-2. Pause delivery after the claim commits. Verify the stored run ID, assignment and assignment event before releasing the message. At the stream and executor boundaries, assert that the assignment contains exactly the run ID, run key, requested model and requested effort. Compare values in memory and retain only field names and nonsecret values. Observe a separate executor process fetching this run's launch inputs with its run key. Verify that its environment contains neither the user nor the runner credential.
-3. Let the command exit. Start a new CLI process to read the issue's run. Require the expected commit ID, the log marker exactly once, exit status zero, and the assigned model and effort. Keep the process outcome separate from workflow progress. This one-shot fixture requires no transition.
-4. Stop the server and start a new process against the same data directory. Use another CLI process to read the same issue. Compare the run ID, terminal result, logs and usage with the pre-restart record. Save both reads and the server process identities.
-
-Repeat with a fresh data directory for each failure below. Use synchronization at the indicated boundary and bounded waits. Keep the real server and runner on the execution path.
-
-| Fault to introduce | Observation required |
+| Boundary | Test and expected record |
 | --- | --- |
-| Interrupt the stream after claim commit and before acknowledgement. Reconnect within the grace period and reconcile. | The delivered run ID matches the committed claim. Count executor starts in the fixture, independently of Shunt's log. Expect one start, one attempt and one terminal result. |
-| Withhold the response after a log chunk commits. Resend the same chunk and sequence, then send the next chunk. Use the same sequence numbers and distinct markers on a second run. | Each run's log contains only its own markers, once and in order. |
-| Drop the finish response after commit. Restart the server and resend the identical finish with the same run ID and run key. | The settled key retrieves the original finish receipt. A fresh CLI read shows the original result and usage. Verify one usage contribution and one terminal event in SQLite. |
-| After accepting a finish, try two retries separately. Change only the usage count in one. Change only the run key in the other. Use the settled key to fetch launch inputs and to append a new log chunk. | Every request fails. None discloses the receipt or launch inputs. The recorded result, usage, event count and log stay unchanged. |
-| Fail the claim transaction before commit. | The runner receives no assignment for that transaction. Storage contains neither a partial claim nor its assignment event. |
-| Use one active run's key to fetch another run's launch inputs. | Access fails and discloses no launch inputs. The matching active key can fetch its own snapshot. |
-| Exit with status 7 after emitting the marker. Write an optional usage report to the executor-provided `SHUNT_USAGE_FILE` with input count 11, output count 0 and omitted cache counters. Repeat with an invalid optional counter. | The failed process result, marker and supplied usage evidence survive settlement and restart. Zero remains zero and missing counts remain unknown. An invalid optional counter does not block settlement. |
-| Start a second attempt on the same fixture revision after the first wrote `prior-attempt`. | The new checkout passes the command again. Record distinct attempt IDs and the actual revision for each. |
+| Availability reconnect and lost replies | `real_cli_runner_executor_survive_lost_delivery_and_acknowledgements` interrupts delivery and drops responses for registration, start, claim, log, and finish. Registration replay returns the same four fields and no issue ID. The agent chooses an issue after admission. Expect one checkout invocation, claim, log marker, and terminal result. The failure exit, raw supplied usage, and unknown counters survive restart. |
+| Exact callbacks after restart | `execution_identity::restart_after_discarded_completion_and_finish_replies` checks completion and finish receipts with the admitted execution. Replay preserves the original results without another transition or settlement. A changed report or different execution cannot retrieve the original receipt. |
+| Claim rollback | `failed_claim_commits_no_claim_or_activity` aborts the claim write on an admitted agent. Neither the claim nor its activity survives. |
+| Stop and held restore | `agent_daemon_cancel::canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns` checks real process reaping before capacity returns. `restore::connected_runner_waits_through_two_restored_boots_until_fenced_owner_activation` checks that a connected runner stays held across two restored boots before fenced owner activation. |
 
-**Settlement rollback.** The expected finish path commits settlement, usage, the replay receipt and terminal activity in one guarded transaction. Inject a failure after staging these writes and before commit. Expect no success response. Reopen SQLite before retrying. Verify the claim is live, issue accounting matches its prior value, and no terminal result, usage contribution, receipt or terminal event exists. Remove the fault and retry. Expect one complete settlement.
+For additional fault checks, use a fresh database for each run and bounded waits at the transaction boundary. For settlement rollback, abort after staging the result, raw usage, receipt and terminal activity. Reopen SQLite, check the prior claim and issue accounting, and retry for one complete settlement. For a write already in flight, pause a log append after authentication, settle the run, then release the append and check that no bytes were added.
 
-**Write already in flight.** Pause a new log append after authentication and before its write. Settle the run and release the append. Expect rejection and no new bytes. When issue editing is available, repeat with an issue edit and compare its contents and version with their values immediately after settlement.
-
-For each gate, attach the tested Shunt commit, the exact invocation or test selector, the fixture revision or inputs, and the observed result. Include the failing assertion for an incomplete gate. Redact bearer material from command transcripts, process observations and diagnostics.
+Record the tested commit, invocation or selector, fixture inputs, and observed result for each gate. Include the failing assertion for an incomplete gate. Redact bearer values from transcripts and diagnostics.
 
 ## Later delivery gates
 
 ### Controlled repository work
 
-Run an actual harness on a small fixture repository change. Save the requested and observed Git revisions, diff, launch prompt snapshot, log, evidence version and reported usage. Change guidance after assignment and check that the executor still reads the snapshot. Move the issue after launch and check that its run's journal contribution remains anchored to the launch state. Attempt a stale edit and a write after key revocation. Compare the issue version and contents before and after each denied write. Use synthetic credentials for these tests. [Pinned Tines journal tests](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/journal.test.ts#L91-L108)
+Run an actual harness on a small fixture repository change. Save the requested and observed Git revisions, diff, launch prompt snapshot, log, evidence version and reported usage. Change guidance after launch and check that the executor still reads the snapshot. Move the issue after launch and check that its run's journal contribution remains anchored to the launch state. Attempt a stale edit and a write after key revocation. Compare the issue version and contents before and after each denied write. Use synthetic credentials for these tests. [Pinned Tines journal tests](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/journal.test.ts#L91-L108)
 
 ### Parallel and delegated work
 
@@ -83,23 +64,17 @@ In a separate run, create a single proposed blocker and confirm the parent's han
 
 ### Programmable routing
 
-The tracer suite installs a source through the loopback API, reads distinct routing holds through the CLI, and executes a frozen assignment after a policy replacement and a restart. A Store test stops after evaluation and changes the policy revision, connection state, workflow entry, or claim before committing. The selector and evaluator tests cover equal and unavailable choices, restricted source, malformed output, serialized size limits, and evaluator contention. The remaining rehearsal includes multiple users and instances.
+Install a destination program and verify ready issues enter the agent or external actor queue indicated by the program. Before installation and on invalid output, inspect the hold and verify there is no pickup fallback. Change a routing input and check the affected queue exits and entries. Attempt to claim or take a routed action with the stale observation while the issue version is otherwise unchanged. Verify that the accepted launch retains its registered model and effort and that an existing live claim stays fenced to its admitted agent.
 
-Prepare ready, waiting and assigned issues. Pause the assigned executor before launch. Replace the policy and release the executor. Compare the delivered model and effort with the original assignment. Verify that ready issues affected by the change use the new policy and that another instance is unaffected. Compare activity cursors around a heartbeat, reevaluation and committed assignment. Only the assignment emits an instance event.
-
-Test empty or invalid output, an unavailable model, and two equally acceptable pairs. Expect a routing error, a wait that ends when capacity returns, and selection from the supplied set, respectively.
-
-- Give two eligible runners spare capacity. Pause two dispatch passes after both select the same issue, then release them. Expect one live claim, one run and one assignment event. Only the chosen runner receives the assignment.
-- Pause a dispatch pass after it selects a runner for a shared issue. Commit the runner owner's opt-out, then resume the pass. Expect no run, assignment event or delivery for that selection.
-- Race claims from two instances against one remaining runner slot. Record both decisions and the durable reservation count. Stop the server after the winning claim commits and before delivery. Restart while that claim is live. Verify the second issue still waits.
+Exercise equally acceptable model and effort choices and an unavailable pair. Use two eligible agents to race a claim for one issue and require one live claim. Broader deployments also need consent and instance-isolation checks, including opt-out before reservation and two instances contending for one runner slot. Record the committed claim and the durable reservation count before and after restart.
 
 ### Integration and recovery
 
-Have a CI actor snapshot its query, disconnect and change the issue's PR reference. Attempt the transition using the inspected version. Require a conflict. Resume from the saved cursor, read the new PR and submit a fresh decision. Save the cursor, version conflict, transition and query exit. Repeat with an expired cursor. Require an error, then a current snapshot and a gap-free tail from its high-water sequence.
+Have a CI actor snapshot its query, disconnect and change the issue's PR reference. Attempt the transition using the inspected issue version, workflow revision, and route decision. Require a conflict. Resume from the saved cursor, read the new PR and submit a fresh decision. Save the cursor, version conflict, transition and query exit. Repeat with an expired cursor. Require an error, then a current snapshot and a gap-free tail from its high-water sequence.
 
-Kill the runner before acknowledgement. Advance a controlled clock to the five-minute deadline. Require launch failure and runner backoff.
+Kill the runner after registration and before start admission. Advance a controlled clock to the five-minute deadline. Require launch failure and runner backoff.
 
-In a separate run, keep an acknowledged, quiet worker connected and owned for more than five minutes. Its claim must survive. Terminate the runner after execution starts and leave the fixture worker alive. Sweep just before the offline grace period expires and verify the claim is live. Sweep again at expiry. Require settlement, run-key revocation and no issue strike. With the runner still disconnected, verify the server has received no local stop acknowledgement. Restart the runner and require the server to return the settled ID during reconciliation. Observe the surviving fixture worker stop before accepting the local acknowledgement. Also cancel a live harness with a child process and observe both processes exit. [Pinned runner cancellation test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_cancellation.rs#L361-L431) · [Pinned runner failed-finish retry test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_execution.rs#L368-L370)
+In a separate run, keep an admitted, quiet agent connected and owned for more than five minutes. Its claim must survive. Terminate the runner after execution starts and leave the fixture worker alive. Sweep just before the offline grace period expires and verify the claim is live. Sweep again at expiry. Require settlement, run-key revocation and no issue strike. With the runner still disconnected, verify the server has received no local stop acknowledgement. Restart the runner and require the server to return the settled ID during reconciliation. Observe the surviving fixture worker stop before accepting the local acknowledgement. Also cancel an owned agent whose harness has a child process and observe both processes exit. [Pinned runner cancellation test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_cancellation.rs#L361-L431) · [Pinned runner failed-finish retry test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_execution.rs#L368-L370)
 
 Race an ordinary finish against the offline sweep for a started run with no workflow progress. Exercise both commit orders. After restart, expect one terminal result and one matching terminal event. If finish wins, the stall adds one strike and the supplied usage counts once. If the sweep wins, the interruption preserves the prior strike count. The late finish receives no receipt and contributes no usage.
 
@@ -117,4 +92,4 @@ In the second, follow implementation, checks, review, rework and merge in a fixt
 
 Rehearse in isolation with scheduling and dispatch paused. Restore an offline backup with the real binary. Compare registry and instance records, reservations, access, cursors and referenced blob hashes against the manifest and source reads. Repeat with a missing or damaged blob and require validation to fail before activation.
 
-Trial-import the selected projects and their dependency and context closure. Reconcile source IDs, counts, links, workflow state, effective context, evidence hashes and historical usage. Record gaps and confirm imported runs remain historical. For the final rehearsal, freeze the fixture source, reconcile credentials and outstanding claims, then repeat both workflows with only Shunt scheduling the projects. Record who controls the scheduler during rollback and how to reconcile external effects already performed.
+For future bulk transfer tooling, trial-import the selected projects and their dependency and context closure. Reconcile source IDs, counts, links, workflow state, effective context, evidence hashes and historical usage. Record gaps and confirm imported runs remain historical. For the final rehearsal, freeze the fixture source, reconcile credentials and outstanding claims, then repeat both workflows with only Shunt scheduling the projects. Record who controls the scheduler during rollback and how to reconcile external effects already performed.

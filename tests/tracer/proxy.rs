@@ -15,7 +15,8 @@ use serde_json::Value;
 #[derive(Default)]
 pub struct Traffic {
     pub streams: usize,
-    pub assignments: Vec<Value>,
+    pub availability: Vec<Value>,
+    pub registrations: Vec<Value>,
     pub writes: HashMap<String, Vec<Value>>,
     pub launches: usize,
 }
@@ -121,40 +122,65 @@ fn forward(
     if path.ends_with("/start") {
         let (state, _) = replayed
             .wait_timeout_while(traffic.lock().unwrap(), Duration::from_secs(10), |state| {
-                state.assignments.len() < 3
+                state.streams < 3
             })
             .unwrap();
         ensure!(
-            state.assignments.len() >= 3,
+            state.streams >= 3,
             "runner did not reconnect before first start"
         );
     }
     let response = call.body(body.clone()).send()?;
-    if path == "/v1/assignments" {
+    if path == "/v1/work-availability" {
         ensure!(
             response.status().is_success(),
             "upstream refused the stream"
         );
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: connected\n\n")?;
-        traffic.lock().unwrap().streams += 1;
+        let connection = {
+            let mut state = traffic.lock().unwrap();
+            state.streams += 1;
+            state.streams
+        };
+        replayed.notify_all();
         let _ = ready.send(());
         for line in BufReader::new(response).lines() {
             let line = line?;
             if let Some(data) = line.strip_prefix("data:") {
-                let deliveries = {
-                    let mut t = traffic.lock().unwrap();
-                    t.assignments.push(serde_json::from_str(data)?);
-                    t.assignments.len()
-                };
-                if deliveries == 1 {
-                    stream.write_all(b"data: {")?;
-                    break;
-                } else {
-                    writeln!(stream, "{line}\n")?;
-                    if deliveries == 2 {
+                match connection {
+                    1 => {
+                        traffic
+                            .lock()
+                            .unwrap()
+                            .availability
+                            .push(serde_json::from_str(data)?);
+                        stream.write_all(b"data: {")?;
                         break;
                     }
-                    replayed.notify_all();
+                    2 => {
+                        traffic
+                            .lock()
+                            .unwrap()
+                            .availability
+                            .push(serde_json::from_str(data)?);
+                        writeln!(stream, "{line}\n")?;
+                        // Retain this generation until registration has replayed.
+                        let (state, _) = replayed
+                            .wait_timeout_while(
+                                traffic.lock().unwrap(),
+                                Duration::from_secs(10),
+                                |state| state.registrations.len() < 2,
+                            )
+                            .unwrap();
+                        ensure!(
+                            state.registrations.len() == 2,
+                            "registration did not replay"
+                        );
+                        break;
+                    }
+                    // Keep the reconnected stream open without delivering a new
+                    // launch opportunity for the same stalled fixture issue.
+                    _ => {}
                 }
             }
         }
@@ -163,9 +189,16 @@ fn forward(
     let status = response.status();
     let reply = response.bytes()?;
     if status.is_success() {
-        let operation = path.rsplit('/').next().unwrap();
+        let operation = path.split('?').next().unwrap().rsplit('/').next().unwrap();
         let mut t = traffic.lock().unwrap();
-        if matches!(operation, "start" | "logs" | "finish" | "journal") {
+        if operation == "agent-launches" {
+            t.registrations.push(serde_json::from_slice(&reply)?);
+            replayed.notify_all();
+        }
+        if matches!(
+            operation,
+            "agent-launches" | "start" | "claims" | "logs" | "finish" | "journal"
+        ) {
             let reports = t.writes.entry(operation.to_owned()).or_default();
             reports.push(serde_json::from_slice(&body)?);
             if reports.len() == 1 {

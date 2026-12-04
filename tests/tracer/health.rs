@@ -29,7 +29,10 @@ fn probes_report_api_availability_with_no_runner_or_resolvable_source() {
     wait_until(|| status(&url, "readyz") == (200, "no-store".into(), String::new()));
     let issue = cli(&url, &["create", "--task", "disposable private task"]);
     let id = issue["issue_id"].as_str().unwrap();
-    assert_eq!(cli(&url, &["show", id])["status"], "repository_unavailable");
+    let held = cli(&url, &["show", id]);
+    assert_eq!(held["status"], "ready");
+    assert!(held["hold_reason"].as_str().unwrap().contains("repository"));
+    assert!(held["claim"].is_null());
     kill_process(Pid::from_child(&server.0), Signal::TERM).unwrap();
     assert!(server.wait_for_exit().success());
     assert!(http().get(format!("{url}/readyz")).send().is_err());

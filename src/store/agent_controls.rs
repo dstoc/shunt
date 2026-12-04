@@ -1,0 +1,88 @@
+//! Direct-owner controls for the single configured runner and its claims.
+use super::*;
+use rusqlite::TransactionBehavior;
+
+impl Store {
+    pub(crate) fn cancel_agent(&mut self, key: &str, run: Uuid) -> Result<()> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = run.to_string();
+        let (recovery, finished): (Option<String>, bool) = tx
+            .query_row(
+                "SELECT recovery,finish IS NOT NULL FROM runs
+                 WHERE id=? AND runner=? AND issue_id IS NULL",
+                params![id, RUNNER_ID],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        if recovery.as_deref() == Some("cancelled") {
+            return Ok(());
+        }
+        if finished || recovery.is_some() {
+            return Err(Error::Conflict("agent run is already settled"));
+        }
+
+        let claims = tx
+            .prepare("SELECT id FROM claims WHERE run_id=? AND outcome IS NULL ORDER BY id")?
+            .query_map([&id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for claim in claims {
+            revoke(&tx, &claim)?;
+        }
+        // Revokes the agent credential while retaining any admitted execution's stop hold.
+        tx.execute("UPDATE runs SET recovery='cancelled' WHERE id=?", [&id])?;
+        agents::run_event(&tx, "agent_cancelled", "user", &id)?;
+        record_settlement(&tx, &id, tx.last_insert_rowid())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn revoke_claim(&mut self, key: &str, issue: Uuid, claim: Uuid) -> Result<()> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = claim.to_string();
+        let (outcome, current, revoked_by_owner): (Option<String>, bool, bool) = tx
+            .query_row(
+                "SELECT c.outcome,c.state_entry IS i.state_entry_version,
+                    EXISTS(SELECT 1 FROM activity a WHERE a.claim_id=c.id
+                           AND a.issue_id=c.issue_id AND a.run_id=c.run_id
+                           AND a.kind='claim_revoked' AND a.actor='user')
+                 FROM claims c JOIN issues i ON i.id=c.issue_id
+                 WHERE c.id=? AND i.id=?",
+                params![id, issue.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
+        if revoked_by_owner {
+            return if outcome.as_deref() == Some("revoked") {
+                Ok(())
+            } else {
+                Err(Error::Conflict("inconsistent claim revocation"))
+            };
+        }
+        if outcome.is_some() || !current {
+            return Err(Error::Conflict("claim is no longer current"));
+        }
+        revoke(&tx, &id)?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn revoke(tx: &Transaction<'_>, claim: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE claims SET outcome='revoked' WHERE id=? AND outcome IS NULL",
+        [claim],
+    )?;
+    agents::claim_event_as(tx, "claim_revoked", claim, Some("user"))
+}
