@@ -367,7 +367,7 @@ issue unblock "$p" "$d"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-An admitted execution can add or remove a relation when one declared endpoint is covered by its live claim in the current state entry. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
+Both endpoints of a direct-user blocker or duplicate edit must be in the configured project. An admitted execution can add or remove a blocker when both endpoints are in its run's project and one is covered by its live claim in the current state entry. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
 
 ```bash
 "$bin" --server "$url" issue block "$p" "$d" \
