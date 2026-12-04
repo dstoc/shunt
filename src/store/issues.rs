@@ -98,9 +98,11 @@ impl Store {
         let tx = self.db.transaction()?;
         let issue = id.to_string();
         let version: i64 = tx
-            .query_row("SELECT version FROM issues WHERE id=?", [&issue], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT version FROM issues WHERE id=? AND project_id=?",
+                params![issue, agent_work::PROJECT],
+                |row| row.get(0),
+            )
             .optional()?
             .ok_or(Error::Missing)?;
         if version != edit.base_version {
@@ -337,6 +339,47 @@ mod tests {
                 Err(Error::Unauthorized)
             ));
         }
+        let before = activity::high_water(&store.db).unwrap();
+        let edit = |base_version| {
+            Ok(EditIssue {
+                task: "updated task".into(),
+                base_version,
+            })
+        };
+        for id in [sibling_first, Uuid::nil()] {
+            for base in [1, 2] {
+                assert!(matches!(
+                    store.edit_issue("test-user", id, edit(base)),
+                    Err(Error::Missing)
+                ));
+            }
+        }
+        let sibling_issue: (String, i64) = store
+            .db
+            .query_row(
+                "SELECT task,version FROM issues WHERE id=?",
+                [sibling_first.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sibling_issue, ("sibling first".into(), 1));
+        assert_eq!(activity::high_water(&store.db).unwrap(), before);
+        store
+            .edit_issue("test-user", default_first, edit(1))
+            .unwrap();
+        let detail = store.show("test-user", default_first).unwrap();
+        assert_eq!(detail["task"], "updated task");
+        assert_eq!(detail["version"], 2);
+        assert_eq!(activity::high_water(&store.db).unwrap(), before + 1);
+        let event: (String, String, i64) = store
+            .db
+            .query_row(
+                "SELECT kind,issue_id,issue_version FROM activity WHERE sequence>?",
+                [before],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(event, ("issue_edited".into(), default_first.to_string(), 2));
         let default_second = create(&mut store, default, "default second");
         let sibling_second = create(&mut store, sibling, "sibling second");
 
