@@ -170,7 +170,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .put(edit_workflow)
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
-        .route("/v1/projects/{project}/issues", get(issues::list))
+        .route(
+            "/v1/projects/{project}/issues",
+            get(issues::list).post(create),
+        )
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))
@@ -457,11 +460,15 @@ fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
 
 async fn create(
     State(app): State<App>,
+    project: Option<Path<String>>,
     h: HeaderMap,
     Json(req): Json<CreateIssue>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
-    let result = app.change(move |db| db.create(&key, req)).await?;
+    let project = project.map(|Path(project)| project);
+    let result = app
+        .change(move |db| db.create(&key, project.as_deref(), req))
+        .await?;
     Ok(Json(result))
 }
 

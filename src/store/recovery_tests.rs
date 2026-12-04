@@ -60,6 +60,7 @@ impl Fixture {
 pub(super) fn issue(s: &mut Store) -> Uuid {
     s.create(
         USER,
+        None,
         CreateIssue {
             workflow_revision: None,
             request_id: Uuid::new_v4(),
@@ -667,10 +668,10 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
         blocked_by: Default::default(),
         blocks: [dependent].into(),
     };
-    let alias = s.create(USER, create()).unwrap().issue_id;
+    let alias = s.create(USER, None, create()).unwrap().issue_id;
     claim(&mut s);
     f.at(300);
-    assert_eq!(s.create(USER, create()).unwrap().issue_id, alias);
+    assert_eq!(s.create(USER, None, create()).unwrap().issue_id, alias);
     assert_eq!(events(&s, "run_finished"), 0);
     s.change_duplicate(USER, alias, ChangeDuplicate::Add { target })
         .unwrap();
@@ -1066,7 +1067,7 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
         blocked_by: Default::default(),
         blocks: [dependent].into(),
     };
-    let prerequisite = s.create(USER, create()).unwrap().issue_id;
+    let prerequisite = s.create(USER, None, create()).unwrap().issue_id;
     let claim = claim(&mut s);
     assert_eq!(
         s.show(USER, waiting).unwrap()["run"]["id"],
@@ -1074,7 +1075,10 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
     );
     f.at(300);
 
-    assert_eq!(s.create(USER, create()).unwrap().issue_id, prerequisite);
+    assert_eq!(
+        s.create(USER, None, create()).unwrap().issue_id,
+        prerequisite
+    );
     assert_eq!(
         events(&s, "run_finished"),
         0,
@@ -1241,15 +1245,18 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
         duplicate_of: None,
     };
     assert!(matches!(
-        store.create(USER, create(Some(13))),
+        store.create(USER, None, create(Some(13))),
         Err(Error::Invalid(_))
     ));
-    let id = store.create(USER, create(Some(12))).unwrap().issue_id;
+    let id = store.create(USER, None, create(Some(12))).unwrap().issue_id;
     assert!(matches!(
-        store.create(USER, create(None)),
+        store.create(USER, None, create(None)),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(store.create(USER, create(Some(12))).unwrap().issue_id, id);
+    assert_eq!(
+        store.create(USER, None, create(Some(12))).unwrap().issue_id,
+        id
+    );
     store.db.execute_batch("CREATE TEMP TRIGGER fail_event BEFORE INSERT ON activity WHEN NEW.action='activate' BEGIN SELECT RAISE(ABORT,'fixture failure');END;").unwrap();
     assert!(matches!(
         store.external_action(

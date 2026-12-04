@@ -213,6 +213,7 @@ mod tests {
         let issue_id = store
             .create(
                 "user",
+                None,
                 CreateIssue {
                     workflow_revision: None,
                     request_id: Uuid::new_v4(),

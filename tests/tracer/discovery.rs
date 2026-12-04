@@ -301,6 +301,94 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
 }
 
 #[test]
+fn owner_issue_create_shares_receipts_across_collection_paths() {
+    let fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let local = format!("{url}/v1/issues");
+    let selected = format!("{url}/v1/projects/default/issues");
+    let other = format!("{url}/v1/projects/other/issues");
+    let post = |path: &str, key, body: &Value| {
+        http()
+            .post(path)
+            .bearer_auth(key)
+            .json(body)
+            .send()
+            .unwrap()
+    };
+    let receipt = |response: reqwest::blocking::Response| -> Value {
+        response.error_for_status().unwrap().json().unwrap()
+    };
+    let task = |text| json!({"task":text,"request_id":Uuid::new_v4()});
+
+    let parent = cli(&url, &["create", "--task", "parent"]);
+    let request_id = Uuid::new_v4().to_string();
+    let create = |project: &str| {
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server",
+                &url,
+                "--project",
+                project,
+                "issue",
+                "create",
+                "--task",
+                "child",
+                "--request-id",
+                &request_id,
+                "--blocked-by",
+                "default/1",
+            ])
+            .output()
+            .unwrap()
+    };
+    let explicit_cli = create("default");
+    assert!(explicit_cli.status.success(), "{explicit_cli:?}");
+    let child: Value = serde_json::from_slice(&explicit_cli.stdout).unwrap();
+    let same = json!({"task":"child","request_id":request_id,"blocked_by":[parent["issue_id"]]});
+    assert_eq!(receipt(post(&local, USER, &same)), child);
+    assert_eq!(receipt(post(&selected, USER, &same)), child);
+
+    let fresh = task("denied fresh issue");
+    for body in [&same, &fresh] {
+        assert_eq!(post(&other, USER, body).status(), 404);
+        for key in [RUNNER, EXTERNAL] {
+            assert_eq!(post(&selected, key, body).status(), 403);
+            assert_eq!(post(&other, key, body).status(), 403);
+        }
+    }
+    let wrong_cli = create("other");
+    assert!(
+        !wrong_cli.status.success() && wrong_cli.stdout.is_empty(),
+        "{wrong_cli:?}"
+    );
+    assert!(String::from_utf8_lossy(&wrong_cli.stderr).contains("HTTP 404"));
+    let children = cli(&url, &["list", "--json"]);
+    assert_eq!(children["items"].as_array().unwrap().len(), 2);
+    let detail = cli(&url, &["show", "default/2"]);
+    assert_eq!(detail["blockers"][0]["issue_id"], parent["issue_id"]);
+    assert_eq!(detail["version"], 1);
+
+    let scoped_api = task("scoped API issue");
+    let unscoped_api = task("unscoped API issue");
+    let third = receipt(post(&selected, USER, &scoped_api));
+    let fourth = receipt(post(&local, USER, &unscoped_api));
+    assert_eq!(receipt(post(&local, USER, &scoped_api)), third);
+    assert_eq!(receipt(post(&selected, USER, &unscoped_api)), fourth);
+    assert_eq!(cli(&url, &["show", "3"])["issue_id"], third["issue_id"]);
+    assert_eq!(cli(&url, &["show", "4"])["issue_id"], fourth["issue_id"]);
+
+    drop(server);
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    let counts: (i64, i64) = db.query_row(
+        "SELECT (SELECT count(*) FROM issues), (SELECT count(*) FROM activity WHERE kind='issue_created')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(counts, (4, 4));
+}
+
+#[test]
 fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     let f = Fixture::new();
     let workflow = queue_workflow(&f);
