@@ -36,7 +36,7 @@ const DEFINITION: &str = r#"{
        "actors":[{"kind":"external","name":"tracer"}], "requirements":[{"kind":"file","name":"proof","content_type_prefix":null}]},
       {"id":"00000000-0000-0000-0000-000000000072", "action":"reopen",
        "source_state_id":"00000000-0000-0000-0000-000000000066", "destination_state_id":"00000000-0000-0000-0000-000000000064",
-       "actors":[{"kind":"external","name":"tracer"}], "requirements":[{"kind":"file","name":"proof","content_type_prefix":null}]}
+       "actors":[{"kind":"user"}], "requirements":[{"kind":"file","name":"proof","content_type_prefix":null}]}
     ]
 }"#;
 
@@ -118,7 +118,6 @@ fn terminal_write(
     mut body: Value,
 ) -> Response {
     body["workflow_revision"] = view["workflow_revision"].clone();
-    body["state_entry_version"] = view["state_entry_version"].clone();
     quarantine::post(
         &format!("{url}/v1/issues/{issue}/workflow/{action}"),
         key,
@@ -756,14 +755,12 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
         owner_action(&url, "unconfigured", &terminal, body.clone()).status(),
         409
     );
-    for field in ["workflow_revision", "state_entry_version"] {
-        let mut stale = terminal.clone();
-        stale[field] = json!(terminal[field].as_i64().unwrap() - 1);
-        assert_eq!(
-            owner_action(&url, "reopen", &stale, body.clone()).status(),
-            409
-        );
-    }
+    let mut stale = terminal.clone();
+    stale["workflow_revision"] = json!(terminal["workflow_revision"].as_i64().unwrap() - 1);
+    assert_eq!(
+        owner_action(&url, "reopen", &stale, body.clone()).status(),
+        409
+    );
     for invalid in [
         json!({"base_version":terminal["version"].as_i64().unwrap()-1,"evidence_version":proof}),
         json!({"base_version":terminal["version"]}),

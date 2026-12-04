@@ -140,7 +140,8 @@ Use `issue show 1` to read issue number 1 in the configured project. The owner C
 
 ```sh
 issue list --number 1
-issue list --search 'review checklist' --state implement --workflow-revision 2 --limit 10
+state=$(issue show "$id" | jq -er .workflow_state)
+issue list --search 'review checklist' --state "$state" --workflow-revision 2 --limit 10
 issue list --number 1 --json
 ```
 
@@ -179,11 +180,22 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 An admitted agent can read `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with its run key. Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version` and any required `evidence_version`. An action that changes the state ends that claim. An exact replay returns the committed result while the same execution remains authorized.
 
-For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass the observed `version`, `workflow_revision`, and `route_decision` to `workflow take` with `--base-version`, `--workflow-revision`, and `--route-decision`. The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
+For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, add `--evidence-version` with the exact artifact version UUID.
 
-Terminal issues stay outside normal route queues. The direct-user form is API-only. Use the user key with `POST /v1/issues/{id}/workflow/{action}` for a configured terminal action. Send the `version` from `issue show` as `base_version` and include its `workflow_revision` and `state_entry_version`. Supply the exact `evidence_version` when required. Omit `route_decision`. The response returns the new entry with an empty `available_actions` list. An external actor reads its own actions after the new entry is routed. Reopening starts a new entry and can block dependent issues again.
+```bash
+actor() { SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
+observation=$(actor inspect "$id")
+actor take "$id" "$action" \
+    --base-version "$(jq -er .version <<< "$observation")" \
+    --workflow-revision "$(jq -er .workflow_revision <<< "$observation")" \
+    --route-decision "$(jq -er .route_decision <<< "$observation")"
+```
 
-Canonical workflow UUIDs and context inputs for claims are still in development. The fixture above uses the checked-in default workflow.
+The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
+
+Backlog and terminal issues stay outside normal route queues. A configured `User` action can move either entry to an active state. The direct-user form is API-only. Use the user key with `GET /v1/issues/{id}/workflow` to observe the current actions, issue version, and workflow revision. Post the action to `/v1/issues/{id}/workflow/{action}` with `base_version`, `workflow_revision`, and `evidence_version` when required. The new state can then enter a route queue. Reopening can block dependent issues again.
+
+Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
 ## Check the server
 

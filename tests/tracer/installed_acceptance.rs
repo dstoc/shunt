@@ -72,6 +72,7 @@ impl Drop for InstalledBinary {
 #[test]
 #[ignore = "operator release check using SHUNT_ACCEPTANCE_BIN"]
 fn installed_command_acceptance() {
+    const CHECK: &str = "20000000-0000-4000-8000-000000000003";
     let path =
         PathBuf::from(std::env::var_os("SHUNT_ACCEPTANCE_BIN").expect("set SHUNT_ACCEPTANCE_BIN"));
     assert!(
@@ -86,12 +87,21 @@ fn installed_command_acceptance() {
     fs::write(
         &definition,
         r#"{
-        "revision":13,"initial":"work",
-        "states":{"work":"work","check":"external_wait","accepted":"terminal"},
-        "actions":[
-            {"id":"submit","from":"work","to":"check","actors":["run"]},
-            {"id":"accept","from":"check","to":"accepted","actors":["external:tracer"],
-             "evidence":{"kind":"file","name":"verification"}}
+        "id":"20000000-0000-4000-8000-000000000001","name":"Installed acceptance","revision":13,
+        "initial_state_id":"20000000-0000-4000-8000-000000000002",
+        "states":[
+            {"id":"20000000-0000-4000-8000-000000000002","name":"Work","position":0,"category":"active"},
+            {"id":"20000000-0000-4000-8000-000000000003","name":"Check","position":1,"category":"active"},
+            {"id":"20000000-0000-4000-8000-000000000004","name":"Accepted","position":2,"category":"terminal"}
+        ],
+        "transitions":[
+            {"id":"20000000-0000-4000-8000-000000000005","action":"submit",
+             "source_state_id":"20000000-0000-4000-8000-000000000002",
+             "destination_state_id":"20000000-0000-4000-8000-000000000003","actors":[{"kind":"agent"}]},
+            {"id":"20000000-0000-4000-8000-000000000006","action":"accept",
+             "source_state_id":"20000000-0000-4000-8000-000000000003",
+             "destination_state_id":"20000000-0000-4000-8000-000000000004","actors":[{"kind":"external","name":"tracer"}],
+             "requirements":[{"kind":"file","name":"verification"}]}
         ]
     }"#,
     )
@@ -100,10 +110,12 @@ fn installed_command_acceptance() {
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(
         &url,
-        r#"package shunt.routing
-            destination := {"kind":"agent"} if input.state.id != "check"
-            destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "check"
-        "#,
+        &format!(
+            r#"package shunt.routing
+            destination := {{"kind":"agent"}} if input.state.id != "{CHECK}"
+            destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{CHECK}"
+        "#
+        ),
     );
     let issue = cli(
         &url,
@@ -127,7 +139,7 @@ fn installed_command_acceptance() {
         ],
     );
     let dependent = dependent["issue_id"].as_str().unwrap();
-    let (queue, events) = actor_queue(&url, &["--snapshot", "--state", "check"]);
+    let (queue, events) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
     assert_eq!(queue_frame(&events)["issues"], json!([]));
     let (stream, offer) = launch_fixture(&url);
     let run = offer["run_id"].as_str().unwrap();
@@ -249,7 +261,7 @@ fn installed_command_acceptance() {
     let comments = cli(&url, &["comments", id]);
     assert_eq!(comments["items"].as_array().unwrap().len(), 1);
 
-    let (snapshot, current) = actor_queue(&url, &["--snapshot", "--state", "check"]);
+    let (snapshot, current) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
     let current = queue_frame(&current);
     assert_eq!(current["issues"][0]["issue_id"], id);
     let base = current["issues"][0]["version"].to_string();
