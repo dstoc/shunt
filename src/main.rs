@@ -44,7 +44,7 @@ struct Cli {
         global = true
     )]
     server: String,
-    /// Select a project for issue list or create.
+    /// Select a project by exact name or ID for issue list or create.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -619,7 +619,7 @@ fn main() -> Result<()> {
                 owner_key: &key,
             };
             let bytes = match command {
-                Issue::List(options) => return options.run(&api, &key, cli.project.as_deref()),
+                Issue::List(options) => return options.run(&project, cli.project.as_deref()),
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
                     let id = project.resolve(&id)?;
@@ -717,7 +717,7 @@ fn main() -> Result<()> {
                     blocks,
                     duplicate_of,
                 } => {
-                    let path = issue_list::collection_path(cli.project.as_deref())?;
+                    let path = project.collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
                         task,
                         workflow_revision,

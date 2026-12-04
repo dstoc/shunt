@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -24,11 +24,9 @@ impl FromStr for IssueReference {
             return Ok(Self::Id(id));
         }
         let invalid = "expected a positive issue number, project/number, or issue UUID";
-        let (project, number) = match value.split_once('/') {
-            Some((project, number)) => {
-                shunt::context::validate_id(project, invalid)?;
-                (Some(project), number)
-            }
+        let (project, number) = match value.rsplit_once('/') {
+            Some(("", _)) => return Err(invalid),
+            Some((project, number)) => (Some(project), number),
             None => (None, value),
         };
         if number.bytes().all(|b| b.is_ascii_digit())
@@ -60,6 +58,12 @@ pub(crate) struct ConfiguredProject<'a> {
 }
 
 #[derive(Deserialize)]
+struct ProjectIdentity {
+    project_id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct LookupPage {
     items: Vec<LookupIssue>,
     next_cursor: Option<String>,
@@ -72,17 +76,34 @@ struct LookupIssue {
 }
 
 impl ConfiguredProject<'_> {
+    pub(crate) fn collection_path(&self, selector: Option<&str>) -> Result<String> {
+        let Some(selector) = selector else {
+            return Ok("/v1/issues".into());
+        };
+        let response = client::request_bounded(
+            self.api.get(crate::project_pause::PATH, self.owner_key),
+            4096,
+        )
+        .context("read the configured project")?;
+        let project: ProjectIdentity =
+            serde_json::from_slice(&response).context("invalid project metadata")?;
+        if selector != project.project_id {
+            ensure!(selector == project.name, "unknown project {selector:?}");
+        }
+        shunt::context::validate_id(&project.project_id, "invalid project ID in metadata")
+            .map_err(anyhow::Error::msg)?;
+        Ok(format!("/v1/projects/{}/issues", project.project_id))
+    }
+
     pub(crate) fn resolve(&self, reference: &IssueReference) -> Result<Uuid> {
         let (project, number) = match reference {
             IssueReference::Id(id) => return Ok(*id),
             IssueReference::Number { project, number } => (project.as_deref(), *number),
         };
-        let (path, scope) = match project {
-            Some(project) => (
-                format!("/v1/projects/{project}/issues"),
-                format!("project {project}"),
-            ),
-            None => ("/v1/issues".into(), "the configured project".into()),
+        let path = self.collection_path(project)?;
+        let scope = match project {
+            Some(project) => format!("project {project:?}"),
+            None => "the configured project".into(),
         };
         let bytes = client::request(
             self.api
@@ -112,7 +133,10 @@ impl ConfiguredProject<'_> {
                 project: Some(project),
                 number,
             } => {
-                eprintln!("Resolved {argument} issue reference {project}/{number} to {id}");
+                eprintln!(
+                    "Resolved {argument} issue reference {}/{number} to {id}",
+                    project.escape_debug()
+                );
             }
             IssueReference::Number {
                 project: None,

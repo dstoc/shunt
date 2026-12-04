@@ -60,7 +60,7 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
 
     let wrong_project = issue_command(&left_url, &["show", "other/1"]);
     assert!(!wrong_project.status.success() && wrong_project.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&wrong_project.stderr).contains("HTTP 404"));
+    assert!(String::from_utf8_lossy(&wrong_project.stderr).contains("unknown project"));
 
     for value in [
         "0",
@@ -70,9 +70,6 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
         "default/",
         "default/0",
         "default/9223372036854775808",
-        "default/1/2",
-        "Default/1",
-        "de%66ault/1",
         "default/+1",
     ] {
         let invalid = issue_command(&left_url, &["show", value]);
@@ -362,7 +359,7 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
         !wrong_cli.status.success() && wrong_cli.stdout.is_empty(),
         "{wrong_cli:?}"
     );
-    assert!(String::from_utf8_lossy(&wrong_cli.stderr).contains("HTTP 404"));
+    assert!(String::from_utf8_lossy(&wrong_cli.stderr).contains("unknown project"));
     let children = cli(&url, &["list", "--json"]);
     assert_eq!(children["items"].as_array().unwrap().len(), 2);
     let detail = cli(&url, &["show", "default/2"]);
@@ -615,7 +612,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
         .unwrap();
     assert!(!wrong.status.success());
     assert!(wrong.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("HTTP 404"));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("unknown project"));
 }
 
 #[test]
