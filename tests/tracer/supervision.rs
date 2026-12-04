@@ -125,15 +125,20 @@ fn verified_stop_releases_capacity_after_interruption() {
     let first_capture = f.root.path().join("first-capture");
     let untouched = f.root.path().join("other-usage.json");
     let execution_record = f.root.path().join("execution");
+    let release_next = f.root.path().join("release-next");
     fs::write(&untouched, r#"{"input_tokens":123}"#).unwrap();
-    let issue = cli(&url, &["create", "--task", "interrupt this command"]);
-    let first_id = issue["issue_id"].as_str().unwrap();
-    let next = cli(&url, &["create", "--task", "take released capacity"]);
-    let next_id = next["issue_id"].as_str().unwrap();
+    let issues = ["first claim", "second claim", "third claim"]
+        .map(|task| super::blockers::new_issue(&url, task));
+    let show = |id: &str| cli(&url, &["show", id]);
+    wait_until(|| issues.iter().all(|id| show(id)["hold_reason"].is_null()));
     let runner = agent_runner(
         &url,
         r#"
         if test ! -e "$1"; then
+            queue=$("$SHUNT_AGENT_CLI" agent queue | jq -ce 'select(length == 2)')
+            for pending in $(printf '%s' "$queue" | jq -c '.[]'); do
+                "$SHUNT_AGENT_CLI" agent claim --candidate "$pending" >/dev/null
+            done
             printf '%s' '{"input_tokens":81}' > "$SHUNT_USAGE_FILE"
             printf '%s
 ' "$SHUNT_USAGE_FILE" > "$2"
@@ -153,13 +158,36 @@ fn verified_stop_releases_capacity_after_interruption() {
             test "$SHUNT_USAGE_FILE" != "$prior"
             test ! -e "$SHUNT_USAGE_FILE"
             test -s "$3"
+            for attempt in $(seq 1 600); do
+                if test -e "$5"; then break; fi
+                sleep 0.05
+            done
+            test -e "$5"
             echo recovered-slot
             complete
         fi
     "#,
-        &[&markers, &first_capture, &untouched, &execution_record],
+        &[
+            &markers,
+            &first_capture,
+            &untouched,
+            &execution_record,
+            &release_next,
+        ],
     );
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
+    let first_run = run_id(&markers, 0);
+    let live = agent_history(&url, &first_run);
+    assert_eq!(live["claims"].as_array().unwrap().len(), issues.len());
+    assert!(live["settlement"].is_null());
+    for id in &issues {
+        let issue = show(id);
+        assert_eq!(issue["claim"]["run_id"], first_run);
+        assert_eq!(issue["strikes"], 0);
+    }
+    let next_id = super::blockers::new_issue(&url, "take released capacity");
+    wait_until(|| show(&next_id)["hold_reason"].is_null());
+    assert!(show(&next_id)["claim"].is_null());
     let ids: Vec<i32> = fs::read_to_string(&markers)
         .unwrap()
         .split_whitespace()
@@ -180,11 +208,24 @@ fn verified_stop_releases_capacity_after_interruption() {
     );
     pidfd_send_signal(handle, Signal::KILL).unwrap();
 
-    let first_run = run_id(&markers, 0);
     let second_run = run_id(&markers, -1);
+    assert_eq!(show(&next_id)["claim"]["run_id"], second_run);
+    // Keep the stalled issues from being claimed again after the successor exits.
+    http()
+        .put(format!("{url}/v1/policy"))
+        .bearer_auth(USER)
+        .json(&json!({
+            "base_revision":2,
+            "source":r#"package shunt.routing
+                destination := {"kind":"external_actor","actor":"tracer"}"#
+        }))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    fs::write(release_next, "").unwrap();
     wait_until(|| settled(&url, &second_run));
     let first = agent_history(&url, &first_run);
-    assert_eq!(first["claims"][0]["issue_id"], first_id);
     assert_eq!(first["recovery"], "interrupted");
     assert_eq!(first["stop_pending"], false);
     assert!(first["settlement"]["process"].is_null());
@@ -211,7 +252,18 @@ fn verified_stop_releases_capacity_after_interruption() {
     assert_eq!(second["settlement"]["process"]["code"], 0);
     assert!(second["settlement"]["usage"].is_null());
     assert!(first["settlement"]["usage"].is_null());
-    assert_eq!(first["claims"].as_array().unwrap().len(), 1);
+    let claims = first["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), issues.len());
+    for id in &issues {
+        let claim = claims
+            .iter()
+            .find(|claim| claim["issue_id"] == *id)
+            .unwrap();
+        assert_eq!(claim["outcome"], "stalled");
+        let issue = show(id);
+        assert_eq!(issue["strikes"], 1);
+        assert!(issue["claim"].is_null());
+    }
     let execution_record = fs::read_to_string(execution_record).unwrap();
     let [execution, key] = execution_record.lines().collect::<Vec<_>>()[..] else {
         panic!("missing execution credential fixture");
@@ -226,6 +278,11 @@ fn verified_stop_releases_capacity_after_interruption() {
             .status(),
         403
     );
+    super::quarantine::stop(&url, &first_run, execution);
+    assert_eq!(agent_history(&url, &first_run), first);
+    for id in &issues {
+        assert_eq!(show(id)["strikes"], 1);
+    }
     drop(runner);
     drop(server);
     let db = Connection::open(f.db).unwrap();
@@ -237,6 +294,30 @@ fn verified_stop_releases_capacity_after_interruption() {
         )
         .unwrap();
     assert_eq!(count, 1);
+    let mut events = db
+        .prepare(
+            "SELECT issue_id,claim_id FROM activity
+             WHERE run_id=? AND kind='claim_stalled'",
+        )
+        .unwrap()
+        .query_map([&first_run], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    events.sort_unstable();
+    let mut expected: Vec<_> = claims
+        .iter()
+        .map(|claim| {
+            (
+                claim["issue_id"].as_str().unwrap().to_owned(),
+                claim["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(events, expected);
 }
 
 #[test]
