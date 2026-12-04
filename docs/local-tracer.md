@@ -179,11 +179,11 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 An admitted agent can read `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with its run key. Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version` and any required `evidence_version`. An action that changes the state ends that claim. An exact replay returns the committed result while the same execution remains authorized.
 
-For a ready issue routed to the external actor, use the optional `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass the observed `version`, `workflow_revision`, and `route_decision` to `workflow take` with `--base-version`, `--workflow-revision`, and `--route-decision`. The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
+For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass the observed `version`, `workflow_revision`, and `route_decision` to `workflow take` with `--base-version`, `--workflow-revision`, and `--route-decision`. The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
 
-Terminal issues stay outside normal route queues. A direct user can take a configured terminal action with `POST /v1/issues/{id}/workflow/{action}` using the user key. Send the `version` from `issue show` as `base_version` and include its `workflow_revision` and `state_entry_version`. Supply the exact `evidence_version` when required. The direct-user body omits `route_decision`. Reopening starts a new entry and can block dependent issues again.
+Terminal issues stay outside normal route queues. The direct-user form is API-only. Use the user key with `POST /v1/issues/{id}/workflow/{action}` for a configured terminal action. Send the `version` from `issue show` as `base_version` and include its `workflow_revision` and `state_entry_version`. Supply the exact `evidence_version` when required. Omit `route_decision`. The response returns the new entry with an empty `available_actions` list. An external actor reads its own actions after the new entry is routed. Reopening starts a new entry and can block dependent issues again.
 
-Workflow definition and context setup for the canonical graph are pending. The fixture above uses the checked-in default workflow.
+Canonical workflow UUIDs and context inputs for claims are still in development. The fixture above uses the checked-in default workflow.
 
 ## Check the server
 

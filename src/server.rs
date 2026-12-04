@@ -870,7 +870,11 @@ async fn external_action(
     let view = app
         .change(move |db| match body {
             WorkflowAction::Routed(body) => db.actor_action(id, &key, &action, body),
-            WorkflowAction::Terminal(body) => db.terminal_action(id, &key, &action, body),
+            WorkflowAction::Terminal(body) => {
+                let mut view = db.terminal_action(id, &key, &action, body)?;
+                view.available_actions.clear();
+                Ok(view)
+            }
         })
         .await?;
     Ok(Json(view))

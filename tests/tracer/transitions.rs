@@ -170,6 +170,70 @@ pub(super) fn revoke(url: &str, issue: &str, claim: &str, key: &str) -> Response
 }
 
 #[test]
+fn terminal_owner_response_omits_actions_for_the_routed_actor() {
+    let fixture = Fixture::new();
+    let definition = fixture.root.path().join("workflow.json");
+    fs::write(
+        &definition,
+        r#"{
+            "revision":13,"initial":"build",
+            "states":{"build":"work","done":"terminal"},
+            "actions":[
+                {"id":"complete","from":"build","to":"done","actors":["external:tracer"]},
+                {"id":"reopen","from":"done","to":"build","actors":["external:tracer"]}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_routing_policy(&url, ACTOR);
+    let created = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "routed work",
+            "--workflow-revision",
+            "13",
+        ],
+    );
+    let issue = created["issue_id"].as_str().unwrap();
+    let active = observed(&url, issue);
+    assert_eq!(active["available_actions"], json!(["complete"]));
+    let terminal: Value = actor_write(
+        &url,
+        issue,
+        "complete",
+        EXTERNAL,
+        &active,
+        json!({"base_version":active["version"]}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(terminal["workflow_state"], "done");
+    assert!(inspect(&url, issue)["route_decision"].is_null());
+
+    let reopened: Value = post(
+        &format!("{url}/v1/issues/{issue}/workflow/reopen"),
+        USER,
+        json!({"base_version":terminal["version"],
+               "workflow_revision":terminal["workflow_revision"],
+               "state_entry_version":terminal["state_entry_version"]}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(reopened["workflow_state"], "build");
+    assert_eq!(reopened["available_actions"], json!([]));
+    let routed = observed(&url, issue);
+    assert_eq!(routed["version"], reopened["version"]);
+    assert_eq!(routed["available_actions"], json!(["complete"]));
+}
+
+#[test]
 fn terminal_transition_invalidates_old_availability_and_leaves_slot_free() {
     let f = Fixture::new();
     let (server, url) = f.server("");
