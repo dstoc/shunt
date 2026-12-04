@@ -382,7 +382,10 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
     let (server, _) = start_server(&database, root.path())?;
     server.stop()?;
     Connection::open(&database)?.execute_batch(
-        "INSERT INTO issues(id,task) VALUES('claimed','fixture'),('peer','related fixture'),('handed','handed off');
+        r#"INSERT INTO issues(id,task) VALUES('claimed','fixture'),('peer','related fixture'),('handed','handed off');
+         INSERT INTO issues(id,task,workflow_state) VALUES
+               ('aaaaaaaa-0000-0000-0000-000000000001','former blocker alias','b27b9e16-41d0-486a-90cf-b0681f9a0056'),
+               ('bbbbbbbb-0000-0000-0000-000000000002','former root now terminal','93bb59f3-2088-4d63-adb0-ffc27db7fc25');
          INSERT INTO issues(id,task,workflow_state,state_entry_version) VALUES('child','proposal',NULL,NULL);
          INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,runner,seed_id,launch,
                           assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
@@ -403,7 +406,9 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
          VALUES('c','agent','claimed',1,1,'claim','revoked'),
                ('prior','agent','peer',1,1,'earlier','expired'),
                ('h','agent','handed',1,1,'handoff','handed_off');
-         INSERT INTO claim_handoffs(claim_id,base_version,blockers) VALUES('h',1,'[]');
+         UPDATE runs SET stop_pending=1 WHERE id='agent';
+         INSERT INTO claim_handoffs(claim_id,base_version,blockers)
+         VALUES('h',1,'[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]');
          INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,blocks_parent)
          SELECT 'child','agent','c','proposal request','proposal',workflow_state,1 FROM issues WHERE id='claimed';
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
@@ -416,9 +421,10 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
                (7,17,'claim_handoff_confirmed','agent','handed','agent','h','implement',2),
                (8,18,'issue_proposed','agent','child','agent','c',NULL,1),
                (10,30,'agent_cancelled','user',NULL,'agent',NULL,NULL,NULL),
-               (11,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);",
+               (11,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);"#,
     )?;
     const ERROR: &str = "inconsistent claim activity";
+    const BLOCKERS: &str = "invalid claim handoff blockers";
     assert_inconsistent_activity_rejected(
         root.path(),
         &database,
@@ -434,6 +440,14 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
             ("UPDATE claims SET outcome='expired' WHERE id='c'", ERROR),
             ("DELETE FROM claim_handoffs WHERE claim_id='h'", ERROR),
             ("UPDATE claim_handoffs SET base_version=2 WHERE claim_id='h'", ERROR),
+            ("UPDATE claim_handoffs SET blockers='[]' WHERE claim_id='h'", BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers='{' WHERE claim_id='h'", BLOCKERS),
+            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":123,"canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]' WHERE claim_id='h'"#, BLOCKERS),
+            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"cccccccc-0000-0000-0000-000000000003"}]' WHERE claim_id='h'"#, BLOCKERS),
+            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":"cccccccc-0000-0000-0000-000000000003","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]' WHERE claim_id='h'"#, BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers=replace(blockers,'aaaaaaaa','AAAAAAAA') WHERE claim_id='h'", BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers='[' || trim(blockers,'[]') || ',' || trim(blockers,'[]') || ']' WHERE claim_id='h'", BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers=blockers || printf('%4096s','') WHERE claim_id='h'", BLOCKERS),
             ("DELETE FROM activity WHERE sequence=7", ERROR),
             ("UPDATE activity SET issue_id='peer' WHERE sequence=7", ERROR),
             ("UPDATE activity SET run_id='other' WHERE sequence=7", ERROR),
@@ -447,7 +461,23 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
             ("UPDATE activity SET claim_id='prior' WHERE sequence=8", ERROR),
             ("UPDATE proposals SET creator_claim='prior' WHERE child='child'", ERROR),
         ],
-    )
+    )?;
+    let restored = Connection::open(root.path().join("restored/shunt.sqlite"))?;
+    let snapshot: String = restored.query_row(
+        "SELECT blockers FROM claim_handoffs WHERE claim_id='h'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        snapshot,
+        r#"[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]"#
+    );
+    let held: bool =
+        restored.query_row("SELECT stop_pending FROM runs WHERE id='agent'", [], |r| {
+            r.get(0)
+        })?;
+    assert!(held);
+    Ok(())
 }
 
 #[test]

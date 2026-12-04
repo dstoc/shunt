@@ -89,7 +89,57 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent claim activity");
+    verify_handoff_blockers(db)?;
     verify_agent_launch_scopes(db)
+}
+
+fn verify_handoff_blockers(db: &Connection) -> Result<()> {
+    use anyhow::Context;
+    use shunt::{context::parse_canonical_uuid, protocol::HandoffBlocker};
+
+    // The writer stores one compact JSON entry per distinct direct blocker.
+    // Bound each read by the largest snapshot this database could contain.
+    const ENTRY_BYTES: i64 =
+        br#"{"issue_id":"","canonical_issue_id":""}"#.len() as i64 + 2 * 36 + 1;
+    let issues: i64 = db.query_row("SELECT count(*) FROM issues", [], |row| row.get(0))?;
+    let limit = issues.saturating_mul(ENTRY_BYTES).saturating_add(1);
+    let mut snapshots = db.prepare(
+        "SELECT c.issue_id, CASE WHEN octet_length(h.blockers)<=? THEN h.blockers END
+         FROM claim_handoffs h JOIN claims c ON c.id=h.claim_id",
+    )?;
+    let mut references = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?1)
+            AND EXISTS(SELECT 1 FROM issues WHERE id=?2)",
+    )?;
+    let mut rows = snapshots.query([limit])?;
+    const ERROR: &str = "invalid claim handoff blockers";
+    while let Some(row) = rows.next()? {
+        let issue: String = row.get(0)?;
+        let snapshot: String = row.get::<_, Option<String>>(1)?.context(ERROR)?;
+        let blockers: Vec<HandoffBlocker> =
+            serde_json::from_str(&snapshot).map_err(|_| anyhow::anyhow!(ERROR))?;
+        ensure!(
+            !blockers.is_empty()
+                && blockers.windows(2).all(|b| b[0].issue_id < b[1].issue_id)
+                && serde_json::to_string(&blockers)? == snapshot,
+            ERROR
+        );
+        // Historical aliases and blocker relationships can change after release.
+        for blocker in blockers {
+            ensure!(
+                blocker.issue_id != issue
+                    && blocker.canonical_issue_id != issue
+                    && parse_canonical_uuid(&blocker.issue_id).is_some()
+                    && parse_canonical_uuid(&blocker.canonical_issue_id).is_some()
+                    && references.query_row(
+                        [&blocker.issue_id, &blocker.canonical_issue_id],
+                        |row| row.get::<_, bool>(0)
+                    )?,
+                ERROR
+            );
+        }
+    }
+    Ok(())
 }
 
 fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
