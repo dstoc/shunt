@@ -57,12 +57,6 @@ pub(super) fn validate_task(task: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_issue(tx: &Transaction<'_>, issue: &str) -> Result<()> {
-    tx.query_row("SELECT 1 FROM issues WHERE id=?", [issue], |_| Ok(()))
-        .optional()?
-        .ok_or(Error::Missing)
-}
-
 // The caller holds the serialized writer. Walk the graph including the staged edits.
 // A cycle introduced by a set edit or a new issue's initial links must contain origin.
 fn validate(tx: &Transaction<'_>, origin: &str) -> Result<()> {
@@ -216,14 +210,15 @@ struct BlockerAuthor<'a> {
 
 fn edit_blocker(
     tx: &Transaction<'_>,
+    project: &str,
     dependent: &str,
     prerequisite: &str,
     add: bool,
     author: Option<BlockerAuthor<'_>>,
     now: i64,
 ) -> Result<bool> {
-    require_issue(tx, dependent)?;
-    require_issue(tx, prerequisite)?;
+    issues::require_project_issue(tx, project, dependent)?;
+    issues::require_project_issue(tx, project, prerequisite)?;
     let changed = if add {
         insert(tx, dependent, prerequisite)?
     } else {
@@ -415,6 +410,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let expired = edit_blocker(
             &tx,
+            agent_work::PROJECT,
             &dependent.to_string(),
             &prerequisite.to_string(),
             add,
@@ -451,8 +447,10 @@ impl Store {
                 .optional()?
                 .ok_or(Error::Unauthorized)?;
             restore::allow_work(tx)?;
+            let (project, _) = agents::agent_scope(tx, run)?;
             edit_blocker(
                 tx,
+                &project,
                 &dependent,
                 &prerequisite,
                 add,
@@ -478,6 +476,14 @@ impl Store {
         };
         let tx = self.db.transaction()?;
         let alias = id.to_string();
+        let expected = expected.map(|id| id.to_string());
+        let target = target.map(|id| id.to_string());
+        for endpoint in std::iter::once(&alias)
+            .chain(expected.iter())
+            .chain(target.iter())
+        {
+            issues::require_project_issue(&tx, agent_work::PROJECT, endpoint)?;
+        }
         let current: Option<String> = tx
             .query_row(
                 "SELECT duplicate_of FROM issues WHERE id=?",
@@ -486,11 +492,6 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
-        let expected = expected.map(|id| id.to_string());
-        let target = target.map(|id| id.to_string());
-        for peer in expected.iter().chain(target.iter()) {
-            require_issue(&tx, peer)?;
-        }
         if current == target || (target.is_none() && current != expected) {
             return Ok(());
         }
@@ -535,6 +536,149 @@ impl Store {
         }
         tx.commit()?;
         self.dispatch_changed |= expired;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::recovery_tests::{Fixture, issue};
+    use super::*;
+
+    #[test]
+    fn relation_writes_use_the_owner_or_live_claim_project() -> anyhow::Result<()> {
+        const USER: &str = "test-user";
+        const SIBLING: &str = "sibling";
+
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let local = issue(&mut store);
+        let local_peer = issue(&mut store);
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id) VALUES(?,?)",
+            params![SIBLING, workflow],
+        )?;
+        let mut sibling_issue = || {
+            store
+                .create_in_project(
+                    SIBLING,
+                    CreateIssue {
+                        workflow_revision: None,
+                        request_id: Uuid::new_v4(),
+                        task: "Sibling fixture".into(),
+                        blocked_by: Default::default(),
+                        blocks: Default::default(),
+                        duplicate_of: None,
+                    },
+                )
+                .map(|created| created.issue_id)
+        };
+        let claimed = sibling_issue()?;
+        let sibling_peer = sibling_issue()?;
+        store.change_duplicate(USER, local, ChangeDuplicate::Add { target: local_peer })?;
+
+        let run = store.register_agent(
+            "test-runner",
+            Uuid::new_v4(),
+            &workflow,
+            WorkflowStateId::IMPLEMENT.as_str(),
+            "local",
+            |_| Ok(()),
+        )?;
+        // The public runner adapter selects default. Seed the sibling scope before admission.
+        store.db.execute(
+            "UPDATE runs SET agent_project=? WHERE id=?",
+            params![SIBLING, run.to_string()],
+        )?;
+        let key = store.keys.issue(run);
+        let execution = Uuid::new_v4();
+        store.admit_agent(run, &key, execution, |_| Ok(()))?;
+        let claim = store.claim_issue(
+            run,
+            &key,
+            execution,
+            agents::ClaimRequest {
+                issue: claimed,
+                request: Uuid::new_v4(),
+                route: None,
+                entry: 1,
+                version: 1,
+            },
+            |_, _| Ok(()),
+        )?;
+        let authority = (run, execution, claim);
+        let snapshot = |store: &Store| -> Result<String> {
+            Ok(store.db.query_row(
+                "SELECT json_array(
+                    (SELECT json_group_array(json_array(id,version,state_entry_version,duplicate_of, strikes))
+                     FROM (SELECT * FROM issues ORDER BY id)),
+                    (SELECT count(*) FROM issue_blockers),
+                    (SELECT count(*) FROM activity),
+                    (SELECT count(*) FROM activity_related),
+                    (SELECT json_array(issue_id,run_id,state_entry,outcome) FROM claims WHERE id=?1),
+                    (SELECT json_array(execution_id,owner_deadline,finish,recovery,stop_pending)
+                     FROM runs WHERE id=?2))",
+                params![claim.to_string(), run.to_string()],
+                |row| row.get(0),
+            )?)
+        };
+        let before = snapshot(&store)?;
+        let missing =
+            |result: Result<()>| assert!(matches!(result, Err(Error::Missing)), "{result:?}");
+        for outside in [claimed, Uuid::nil()] {
+            for add in [true, false] {
+                missing(store.set_blocker(USER, local, outside, add));
+                missing(store.set_blocker(USER, outside, local, add));
+            }
+            missing(store.change_duplicate(
+                USER,
+                outside,
+                ChangeDuplicate::Add { target: local_peer },
+            ));
+            missing(store.change_duplicate(USER, local, ChangeDuplicate::Add { target: outside }));
+            missing(store.change_duplicate(
+                USER,
+                local,
+                ChangeDuplicate::Move {
+                    from: local_peer,
+                    to: outside,
+                },
+            ));
+            // Both would be no-ops if equality or absence were checked before scope.
+            missing(store.change_duplicate(
+                USER,
+                local,
+                ChangeDuplicate::Move {
+                    from: outside,
+                    to: local_peer,
+                },
+            ));
+            missing(store.change_duplicate(
+                USER,
+                local,
+                ChangeDuplicate::Remove { target: outside },
+            ));
+        }
+        for outside in [local_peer, Uuid::nil()] {
+            for add in [true, false] {
+                missing(store.set_claim_blocker(authority, &key, (claimed, outside), add));
+                missing(store.set_claim_blocker(authority, &key, (outside, claimed), add));
+            }
+        }
+        assert_eq!(snapshot(&store)?, before);
+        assert_eq!(
+            store
+                .claim_workflow(run, &key, execution, claim)?
+                .view
+                .issue_id,
+            claimed
+        );
+        store.set_claim_blocker(authority, &key, (sibling_peer, claimed), true)?;
+        assert_eq!(
+            direct(&store.db, &sibling_peer.to_string())?[0].issue_id,
+            claimed.to_string()
+        );
         Ok(())
     }
 }
