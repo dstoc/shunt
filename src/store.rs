@@ -1,6 +1,7 @@
 // Agent Store entry points are wired by the local integration cutover.
 pub(crate) mod activity;
 pub(crate) mod actor_activity;
+mod agent_controls;
 mod agent_routes;
 pub(crate) mod agent_work;
 #[allow(dead_code)]
@@ -57,7 +58,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 24;
+pub(crate) const SCHEMA_VERSION: u32 = 25;
 
 enum RunAccess {
     Read,
@@ -446,40 +447,39 @@ impl Store {
     }
 
     pub fn run_usage(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
-        let (settled, admitted, usage): (bool, bool, Option<String>) = self
-            .db
-            .query_row(
-                "SELECT finish IS NOT NULL OR recovery IS NOT NULL, execution_id IS NOT NULL,
-                    json_extract(receipt, '$.usage') FROM runs WHERE issue_id=? AND id=?",
-                params![issue.to_string(), id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
+        self.require_issue_agent_run(user, issue, id)?;
+        let (settled, admitted, usage): (bool, bool, Option<String>) = self.db.query_row(
+            "SELECT finish IS NOT NULL OR recovery IS NOT NULL, execution_id IS NOT NULL,
+                    json_extract(receipt,'$.usage') FROM runs WHERE id=?",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         let usage = usage_export::decode_usage(usage.as_deref())?;
-        Ok(
-            json!({"issue_id":issue, "run_id":id, "phase":run_phase(settled, admitted), "usage":usage}),
-        )
+        Ok(json!({
+            "issue_id":issue, "run_id":id, "phase":run_phase(settled, admitted),
+            "usage_scope":"agent_run", "usage":usage,
+        }))
     }
 
     pub fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
+        self.require_issue_agent_run(user, issue, id)?;
+        Ok(json!({"issue_id":issue, "run":self.agent_history(user, id)?}))
+    }
+
+    fn require_issue_agent_run(&self, user: &str, issue: Uuid, run: Uuid) -> Result<()> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
-        let run = self
-            .db
-            .query_row(
-                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending
-             FROM runs WHERE issue_id=? AND id=?",
-                params![issue.to_string(), id.to_string()],
-                Run::from_row,
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
-        Ok(json!({"issue_id":run.issue, "run":self.run_view(&run)?}))
+        let claimed: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims c JOIN runs r ON r.id=c.run_id
+                           WHERE c.issue_id=? AND c.run_id=? AND r.issue_id IS NULL)",
+            params![issue.to_string(), run.to_string()],
+            |row| row.get(0),
+        )?;
+        if !claimed {
+            return Err(Error::Missing);
+        }
+        Ok(())
     }
 
     fn run_view(&self, run: &Run) -> Result<Value> {
@@ -626,10 +626,6 @@ impl Store {
                 "settled" => "idle",
                 phase => phase,
             };
-            if work && pending_cancel::parked(&self.db, &run)? {
-                status = "parked";
-                hold = Some("assignment canceled by owner; resume to allow routing".into());
-            }
             view = self.run_view(&run)?;
         }
         if work && let Some(reason) = self.route_hold(&issue)? {
@@ -682,6 +678,19 @@ impl Store {
         if claim.is_some() {
             status = "claimed";
         }
+        let recent_claims = self
+            .db
+            .prepare(
+                "SELECT c.id,c.run_id,c.state_entry,c.outcome
+             FROM claims c WHERE c.issue_id=? ORDER BY c.rowid DESC LIMIT 32",
+            )?
+            .query_map([&issue], |row| {
+                Ok(json!({
+                    "id":row.get::<_,String>(0)?, "run_id":row.get::<_,String>(1)?,
+                    "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut view = json!({
             "proposal":proposal,
             "duplicate_of": duplicate,
@@ -700,6 +709,7 @@ impl Store {
             "status": status,
             "hold_reason": hold,
             "claim": claim,
+            "recent_claims": recent_claims,
             "run": view,
         });
         if let Some(evidence) = evidence {

@@ -103,7 +103,7 @@ CREATE TABLE runs (
     assignment_deadline INTEGER NOT NULL,
     owner_deadline INTEGER,
     reconcile_deadline INTEGER,
-    recovery TEXT CHECK (recovery IN ('launch_timeout', 'interrupted', 'cancelled_before_start', 'blocked_before_start', 'duplicate_before_start')),
+    recovery TEXT CHECK (recovery IN ('launch_timeout', 'interrupted', 'cancelled', 'cancelled_before_start', 'blocked_before_start', 'duplicate_before_start')),
     stop_pending INTEGER NOT NULL DEFAULT 0 CHECK (stop_pending IN (0,1)),
     retry_after INTEGER,
     capacity_group TEXT NOT NULL DEFAULT 'local',
@@ -123,6 +123,7 @@ CREATE TABLE runs (
     CHECK (reconcile_deadline IS NULL OR execution_id IS NOT NULL),
     CHECK (recovery NOT IN ('launch_timeout', 'cancelled_before_start', 'blocked_before_start', 'duplicate_before_start') OR execution_id IS NULL),
     CHECK (recovery != 'interrupted' OR execution_id IS NOT NULL),
+    CHECK (recovery != 'cancelled' OR issue_id IS NULL),
     CHECK (retry_after IS NULL OR recovery IS 'launch_timeout'),
     CHECK (stop_pending = 0 OR execution_id IS NOT NULL)
 ) STRICT;
@@ -152,6 +153,8 @@ CREATE TABLE claims (
 
 CREATE UNIQUE INDEX one_live_claim ON claims(issue_id) WHERE outcome IS NULL;
 CREATE INDEX run_live_claims ON claims(run_id) WHERE outcome IS NULL;
+CREATE INDEX claims_by_issue ON claims(issue_id);
+CREATE INDEX claims_by_run ON claims(run_id,issue_id,state_entry,id);
 
 CREATE TABLE run_logs (
     run_id TEXT NOT NULL REFERENCES runs(id),
@@ -219,7 +222,7 @@ CREATE TABLE activity (
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
         WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
             THEN issue_id IS NULL AND run_id IS NULL
-        WHEN kind IN ('agent_registered','agent_started')
+        WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
             THEN issue_id IS NULL AND run_id IS NOT NULL
         WHEN kind IN ('run_finished','local_stop_verified','log_appended')
             THEN issue_id IS NOT NULL OR run_id IS NOT NULL
@@ -235,6 +238,9 @@ BEGIN
     SELECT RAISE(ABORT,'invalid activity subject');
 END;
 
+CREATE INDEX owner_claim_revocation ON activity(claim_id)
+    WHERE kind='claim_revoked' AND actor='user';
+
 CREATE INDEX transition_by_run ON activity(issue_id,run_id) WHERE kind='issue_transitioned';
 
 CREATE TABLE activity_related (
@@ -247,8 +253,8 @@ CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
 CREATE INDEX actor_activity_issues ON issues(workflow_id,workflow_state,id);
 
-CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_sequence,id,issue_id)
-    WHERE issue_id IS NOT NULL AND settlement_sequence IS NOT NULL;
+CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_sequence,id)
+    WHERE settlement_sequence IS NOT NULL;
 
 CREATE TRIGGER capture_activity_definition
 AFTER INSERT ON activity

@@ -136,7 +136,7 @@ fn events(s: &Store, kind: &str) -> usize {
     .unwrap()
 }
 
-fn assert_recovery_export(s: &Store, run: Uuid, issue: Uuid, recovery: &str) {
+fn assert_recovery_export(s: &Store, run: Uuid, recovery: &str) {
     let timestamp: i64 =
         s.db.query_row(
             "SELECT timestamp FROM activity WHERE kind='run_finished' AND run_id=?",
@@ -157,7 +157,7 @@ fn assert_recovery_export(s: &Store, run: Uuid, issue: Uuid, recovery: &str) {
     assert_eq!(
         serde_json::to_value(page).unwrap(),
         json!({"items":[{
-        "issue_id":issue,"run_id":run,"settled_at":timestamp,
+        "usage_scope":"agent_run","run_id":run,"settled_at":timestamp,
         "outcome":null,"recovery":recovery,"usage":null
     }],"next_cursor":null})
     );
@@ -188,7 +188,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
     assert_eq!(v["strikes"], 0);
     assert!(v["run"]["result"].is_null());
     assert_eq!(events(&s, "run_finished"), 1);
-    assert_recovery_export(&s, a.run_id, id, "launch_timeout");
+    assert_recovery_export(&s, a.run_id, "launch_timeout");
     drop(s);
     f.at(599);
     let mut s = f.open();
@@ -271,7 +271,7 @@ fn only_exact_live_owner_renews_a_quiet_execution() {
     }
     assert_eq!(events(&s, "run_finished"), 1);
     assert_eq!(events(&s, "local_stop_verified"), 1);
-    assert_recovery_export(&s, a.run_id, first, "interrupted");
+    assert_recovery_export(&s, a.run_id, "interrupted");
     assert_ne!(claim(&mut s).run_id, a.run_id);
 }
 

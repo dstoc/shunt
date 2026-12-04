@@ -13,6 +13,7 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
               AND (a.sequence IS NULL OR r.settlement_timestamp IS NOT a.timestamp OR (
                 (a.run_id=r.id AND a.issue_id IS r.issue_id AND (
                     (a.kind='run_finished' AND (r.finish IS NOT NULL OR r.recovery IN ('launch_timeout','interrupted')))
+                    OR (a.kind='agent_cancelled' AND a.actor='user' AND r.recovery='cancelled' AND r.issue_id IS NULL)
                     OR (a.kind='run_cancelled_before_start' AND r.recovery='cancelled_before_start')
                     OR (a.kind IN ('run_blocked_before_start','duplicate_changed')
                         AND r.recovery IN ('blocked_before_start','duplicate_before_start'))

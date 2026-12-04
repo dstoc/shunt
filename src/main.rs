@@ -9,7 +9,6 @@ mod issue_comments;
 mod issue_edit;
 mod issue_list;
 mod issue_reference;
-mod pending_attempt;
 mod recovery;
 mod restore;
 mod server;
@@ -184,10 +183,12 @@ enum Issue {
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
-    /// Cancel the issue's unadmitted assignment as the direct owner.
-    Cancel(pending_attempt::PendingAttempt),
-    /// Resume an assignment canceled by the direct owner.
-    Resume(pending_attempt::PendingAttempt),
+    /// Revoke one exact issue claim as the direct owner.
+    Revoke {
+        id: IssueReference,
+        #[arg(long)]
+        claim: Uuid,
+    },
     Approve {
         id: IssueReference,
         #[arg(long)]
@@ -226,17 +227,17 @@ enum Issue {
         #[command(subcommand)]
         command: Duplicate,
     },
-    /// Inspect recorded usage for one exact issue attempt.
+    /// Inspect run-level usage for an agent that claimed this issue.
     Usage {
         id: IssueReference,
         #[arg(long)]
         run: Uuid,
     },
-    /// Show an issue or read one of its attempts.
+    /// Show an issue or read an agent run that claimed it.
     Show {
         /// Issue number in the configured project or issue UUID.
         id: IssueReference,
-        /// Inspect one attempt, including its ordered log chunks.
+        /// Inspect the agent run, including its ordered log chunks.
         #[arg(long)]
         run: Option<Uuid>,
     },
@@ -448,33 +449,13 @@ fn main() -> Result<()> {
                     })?;
                     return Ok(());
                 }
-                Issue::Cancel(ref args) | Issue::Resume(ref args) => {
-                    let action = if matches!(command, Issue::Cancel(_)) {
-                        pending_attempt::PendingAction::Cancel
-                    } else {
-                        pending_attempt::PendingAction::Resume
-                    };
-                    let id = project.resolve(args.id)?;
-                    let run = args.run;
-                    let operation = action.name();
+                Issue::Revoke { id, claim } => {
+                    let id = project.resolve(id)?;
                     client::request(api.post(
-                        &format!("/v1/issues/{id}/runs/{run}/{operation}"),
+                        &format!("/v1/issues/{id}/claims/{claim}/revoke"),
                         &key,
-                        &pending_attempt::AttemptVersion {
-                            base_version: args.base_version,
-                        },
-                    ))
-                    .with_context(|| {
-                        let rule = match action {
-                            pending_attempt::PendingAction::Cancel => {
-                                "Only unadmitted assignments can be canceled."
-                            }
-                            pending_attempt::PendingAction::Resume => {
-                                "Only the current owner-canceled assignment can be resumed."
-                            }
-                        };
-                        format!("{operation} failed. {rule} Inspect with `shunt issue show {id}`")
-                    })?;
+                        &(),
+                    ))?;
                     return Ok(());
                 }
                 Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {

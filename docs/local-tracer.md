@@ -194,41 +194,23 @@ Shunt initializes the current schema when the database path does not exist. Befo
 
 Issues retain their workflow identity and state across restart. Issue reads use the current definition. Assignments freeze the definition revision and launch inputs, and settled attempts retain their evidence and verified stop records. Startup with `--workflow-definition` installs a definition or confirms an existing one. It does not reset the workflow’s current definition.
 
-## Cancel or resume an unadmitted assignment
+## Cancel an agent or revoke a claim
 
-Use the direct owner key. Read the issue ID, run ID and current version with `issue show`.
-Cancel the exact assignment before start admission.
+Use the direct owner key. Get the run ID from `agent history` or an issue's recent claims, then cancel that exact run.
 
-```bash
-issue cancel "$id" --run "$run" --base-version "$version"
+```sh
+"$bin" --server "$url" agent cancel "$run"
 ```
 
-The attempt settles as `cancelled_before_start`. Its run key cannot start the
-executor. The issue keeps its workflow entry and strikes, and routing holds
-that entry until the owner resumes it. A configured transition into a fresh
-work entry follows its own eligibility.
+Cancellation ends the run's authority and revokes its outstanding claims without strikes. Each released issue keeps its current workflow entry and returns to ordinary eligibility checks. An admitted run retains the runner slot until the matching executor and its managed descendants have stopped and the supervising daemon has reported exact stop proof. A replacement daemon cannot verify stop for the prior daemon's process tree.
 
-This first release supports owner cancellation only before admission. A
-cancel request for an admitted attempt returns HTTP 409. Even after settlement,
-the runner slot stays reserved until the supervising daemon verifies that its
-executor and managed descendants stopped. A replacement daemon cannot verify
-stop for the prior daemon's process tree.
+Use the claim ID from `issue show` to release only one claim on a running agent.
 
-Fetch the current issue version again before resuming the canceled attempt.
-
-```bash
-issue resume "$id" --run "$run" --base-version "$version"
+```sh
+"$bin" --server "$url" issue revoke "$id" --claim "$claim"
 ```
 
-Resume allows normal routing to consider the entry. Open blockers, runner
-capacity and outstanding stop proof still apply. A restored copy must be
-activated before a fresh resume. A subsequent assignment has a new run ID.
-Read the original result with `issue show "$id" --run "$run"`.
-
-The HTTP operations are `POST /v1/issues/{id}/runs/{run}/cancel` and
-`POST /v1/issues/{id}/runs/{run}/resume` with a JSON `base_version`. An exact
-retry returns HTTP 204, including after restart. A stale change returns
-HTTP 409 with the issue detail path.
+The issue keeps its workflow entry, and the agent keeps its other claims. The API operations are `POST /v1/agents/{id}/cancel` and `POST /v1/issues/{id}/claims/{claim}/revoke`. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
 
 ## Declare the runner’s slot
 
@@ -406,23 +388,23 @@ The stored receipt identifies the blockers at confirmation. An identical retry w
 
 To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$run_id"` with the direct user key. Use the ID from `previous_attempts`. The response contains the issue ID and one run with its launch, ordered log chunks, result, handoff and stop status. The corresponding API is `GET /v1/issues/{issue_id}/runs/{run_id}`. A run belonging to another issue returns HTTP 404.
 
-Use `issue usage "$issue_id" --run "$run_id"` with the direct user key to inspect usage for one attempt. The API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns the issue ID, run ID, phase, and usage from the accepted receipt. Usage is null until a finish records evidence. Unknown counters are null. A reported zero remains zero. Read the reported scope before interpreting cumulative counts. The raw report is JSON and is limited to 16 KiB at ingestion.
+Use `agent history "$run_id"` to inspect the requested model and effort, claim outcomes, logs, and settlement. `issue show` lists up to 32 recent claims. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. The usage API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null until a finish records evidence. Unknown counters are null, and a reported zero remains zero. The raw report is JSON and is limited to 16 KiB at ingestion.
 
 The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Shunt passes only `PATH` and the capture path in the command environment. Keep credentials out of the report.
 
 Loss of the daemon or host before cleanup, failure to verify local stop, or a filesystem error can leave a private `shunt-usage-<run-id>-<suffix>` directory in the daemon's temporary directory (`$TMPDIR`, or `/tmp` when unset). After you confirm that the original executor and all its descendants have stopped, remove only the directory owned by the runner account that matches the affected run ID. Any server stop hold still requires its ordinary reconciliation.
 
-### Export settled attempts by time
+### Export settled agent runs by time
 
-Use the direct user key with `issue usage` to inspect one attempt or `usage export` to extract usage and settlement outcomes for this server's project.
+Use the direct user key with `usage export` to extract usage and settlements for this server's configured project.
 
 ```sh
 "$bin" --server "$url" usage export --since 1767225600 --until 1767312000
 ```
 
-The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes the issue ID, run ID, settlement timestamp, outcome or recovery reason, and recorded usage. Attempts without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
+The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes a run ID, settlement timestamp, outcome or recovery reason, and recorded usage with `usage_scope: "agent_run"`. There is one row per settled run. Runs without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
 
-The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled attempts. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
+The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
 
 ### Run reports
 

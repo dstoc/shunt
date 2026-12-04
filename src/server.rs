@@ -157,8 +157,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
-        .route("/v1/issues/{id}/runs/{run}/cancel", post(issues::cancel))
-        .route("/v1/issues/{id}/runs/{run}/resume", post(issues::resume))
+        .route(
+            "/v1/issues/{id}/claims/{claim}/revoke",
+            post(issues::revoke_claim),
+        )
         .route(
             "/v1/issues/{id}/artifacts",
             get(artifacts::find_version)
@@ -208,6 +210,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/agents/{id}/claims", post(agent_claim))
         .route("/v1/agents/{id}/claims/{claim}/action", post(agent_action))
         .route("/v1/agents/{id}", get(agent_history))
+        .route("/v1/agents/{id}/cancel", post(cancel_agent))
         .route(
             "/v1/runner/declarations/{generation}",
             axum::routing::put(replace_declaration).layer(DefaultBodyLimit::max(4096)),
@@ -733,6 +736,16 @@ async fn agent_action(
         })
         .await?,
     ))
+}
+
+async fn cancel_agent(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    app.change(move |db| db.cancel_agent(&key, id)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn agent_history(
