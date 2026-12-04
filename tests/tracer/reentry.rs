@@ -1437,6 +1437,21 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
             ],
         ),
         (
+            "event after the visit closed",
+            vec![
+                (
+                    "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+                     WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
+                    vec![file_id],
+                ),
+                (
+                    "UPDATE artifact_reaffirmations SET sequence=(SELECT max(sequence) FROM activity)
+                     WHERE file_id=?",
+                    vec![file_id],
+                ),
+            ],
+        ),
+        (
             "wrong event",
             vec![(
                 "UPDATE activity SET kind='artifact_published' WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
@@ -1447,6 +1462,7 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
         fs::write(&image, &pristine).unwrap();
         let mut db = Connection::open(&image).unwrap();
         let tx = db.transaction().unwrap();
+        tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
         for (sql, params) in edits {
             assert_eq!(
                 tx.execute(sql, rusqlite::params_from_iter(params)).unwrap(),

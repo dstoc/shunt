@@ -154,10 +154,19 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
          LEFT JOIN artifact_versions sf ON sf.id=r.source_file
          LEFT JOIN artifact_folders sd ON sd.id=r.source_folder",
     )?;
-    let mut visit = db.prepare(
-        "SELECT issue_version,workflow_state FROM activity WHERE issue_id=?1 AND issue_version<=?2
+    // Both lookups seek the existing partial index by issue and version.
+    // Check sequence after choosing the neighbors so a misordered event
+    // cannot hide the opening of the visit it actually belongs to.
+    let mut opening = db.prepare(
+        "SELECT issue_version,workflow_state,sequence FROM activity
+         WHERE issue_id=?1 AND issue_version<=?2
            AND kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
-           AND sequence<?3 ORDER BY issue_version DESC LIMIT 1",
+         ORDER BY issue_version DESC LIMIT 1",
+    )?;
+    let mut closing = db.prepare(
+        "SELECT sequence FROM activity WHERE issue_id=?1 AND issue_version>?2
+           AND kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+         ORDER BY issue_version LIMIT 1",
     )?;
     let mut rows = receipts.query([])?;
     while let Some(row) = rows.next()? {
@@ -179,16 +188,27 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             check_name(&name).is_ok() && shunt::context::parse_canonical_uuid(&request).is_some(),
             ERROR
         );
-        let previous = visit
-            .query_row(params![issue, base, row.get::<_, i64>(8)?], |row| {
+        let sequence: i64 = row.get(8)?;
+        let issue_version = next_version(base)?;
+        let (opened_version, opened_state, opened_sequence) = opening
+            .query_row(params![issue, issue_version], |row| {
                 Ok((
-                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, i64>(0)?,
                     row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
                 ))
             })
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!(ERROR))?;
+        let closed_sequence: Option<i64> = closing
+            .query_row(params![issue, issue_version], |row| row.get(0))
             .optional()?;
         anyhow::ensure!(
-            entry.is_some() && state.is_some() && previous == Some((entry, state)),
+            entry == Some(opened_version)
+                && state.is_some()
+                && state == opened_state
+                && opened_sequence < sequence
+                && closed_sequence.is_none_or(|closed| sequence < closed),
             ERROR
         );
         let current = |version| {
@@ -198,7 +218,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         anyhow::ensure!(
             current(base)?
                 .is_some_and(|publication| publication.id == source && publication.kind == kind)
-                && current(next_version(base)?)?
+                && current(issue_version)?
                     == Some(gates::Publication {
                         id: result,
                         entry,
@@ -209,4 +229,64 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaffirmation_sequence_must_be_inside_the_visit_selected_by_version() {
+        let db = schema_reference().unwrap();
+        db.execute_batch(
+            "INSERT INTO issues(id,task,version,state_entry_version,workflow_state)
+                 VALUES('i','fixture',8,8,'later');
+             INSERT INTO activity(sequence,kind,actor,issue_id,issue_version,workflow_state)
+                 VALUES(10,'issue_created','user','i',1,'earlier'),
+                       (20,'issue_transitioned','user','i',4,'current'),
+                       (30,'artifact_reaffirmed','user','i',6,'current'),
+                       (40,'issue_directly_moved','user','i',8,'later');
+             INSERT INTO artifact_blobs(sha256,content) VALUES(zeroblob(32),X'00');
+             INSERT INTO artifact_versions(id,issue,name,request_id,base_version,state_entry_version,sha256)
+                 VALUES('10000000-0000-4000-8000-000000000001','i','proof','upload',2,1,zeroblob(32)),
+                       ('10000000-0000-4000-8000-000000000002','i','proof',NULL,5,4,zeroblob(32));
+             INSERT INTO artifact_reaffirmations(issue,request_id,sequence,file_id,source_file)
+                 VALUES('i','10000000-0000-4000-8000-000000000003',30,
+                        '10000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001');",
+        ).unwrap();
+        verify(&db).unwrap();
+
+        for (reason, edits) in [
+            (
+                "before the opening",
+                "UPDATE activity SET sequence=35 WHERE sequence=20;",
+            ),
+            (
+                "after the closing",
+                "UPDATE activity SET sequence=25 WHERE sequence=40;",
+            ),
+            (
+                "falsely attributed to the earlier visit",
+                "UPDATE activity SET sequence=35 WHERE sequence=20;
+                 UPDATE activity SET workflow_state='earlier' WHERE sequence=30;
+                 UPDATE artifact_versions SET state_entry_version=1 WHERE request_id IS NULL;",
+            ),
+        ] {
+            db.execute_batch("SAVEPOINT corruption").unwrap();
+            db.execute_batch(edits).unwrap();
+            assert_eq!(
+                verify(&db).unwrap_err().to_string(),
+                "inconsistent artifact reaffirmation",
+                "{reason}"
+            );
+            db.execute_batch("ROLLBACK TO corruption; RELEASE corruption;")
+                .unwrap();
+        }
+
+        db.execute_batch(
+            "DELETE FROM activity WHERE sequence=40;
+             UPDATE issues SET version=6,state_entry_version=4,workflow_state='current' WHERE id='i';",
+        ).unwrap();
+        verify(&db).unwrap();
+    }
 }
