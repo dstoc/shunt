@@ -19,6 +19,7 @@ pub(crate) mod journals;
 mod pending_cancel;
 mod proposals;
 pub(crate) mod restore;
+pub(crate) use transitions::TerminalAction;
 mod transitions;
 pub(crate) mod usage_export;
 

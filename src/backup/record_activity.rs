@@ -23,7 +23,7 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
                      AND ((a.kind='duplicate_changed' AND p.kind IN ('duplicate_changed','blocker_resolution_changed'))
                           OR (a.kind='issue_created' AND p.kind='blocking_relations_added')))
                     OR (p.kind='blocker_reopened' AND r.recovery='blocked_before_start'
-                        AND a.kind='issue_transitioned' AND a.actor='external:tracer' AND a.run_id IS NULL
+                        AND a.kind='issue_transitioned' AND a.actor IN ('external:tracer','user') AND a.run_id IS NULL
                         AND a.issue_id<>p.issue_id AND EXISTS (
                             SELECT 1 FROM workflow_edges e JOIN workflow_states s
                               ON (s.revision,s.id)=(e.revision,e.source)

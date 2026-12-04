@@ -1,8 +1,17 @@
-//! Both credential domains commit the same versioned workflow operation.
+//! Configured workflow actions use the same versioned transaction.
 use super::*;
 use shunt::workflow::{Actor, StateEntry, TransitionError};
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TerminalAction {
+    pub base_version: i64,
+    pub workflow_revision: u32,
+    pub state_entry_version: i64,
+    pub evidence_version: Option<Uuid>,
+}
 
 impl Store {
     pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
@@ -55,6 +64,59 @@ impl Store {
         let result = change_state(
             &tx,
             &issue,
+            None,
+            None,
+            action,
+            TakeAction {
+                base_version: body.base_version,
+                evidence_version: body.evidence_version,
+            },
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn terminal_action(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        action: &str,
+        body: TerminalAction,
+    ) -> Result<WorkflowView> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        self.sweep_at((self.clock)())?;
+        let tx = self.db.transaction()?;
+        restore::allow_work(&tx)?;
+        let issue = id.to_string();
+        // The current workflow format uses external edges for named terminal
+        // returns. The direct user can take such an edge only from a terminal entry.
+        let current = workflow(&tx, &issue, Actor::External)?;
+        let terminal: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issues i JOIN current_workflow_states s
+             ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+             WHERE i.id=? AND s.kind='terminal')",
+            [&issue],
+            |r| r.get(0),
+        )?;
+        if !terminal {
+            return Err(Error::Conflict("this action requires a terminal issue"));
+        }
+        if current.workflow_revision != body.workflow_revision {
+            return Err(Error::Conflict(
+                "stale workflow_revision; inspect the issue again",
+            ));
+        }
+        if current.entry.as_ref().map(|e| e.entry_version) != Some(body.state_entry_version) {
+            return Err(Error::Conflict(
+                "stale state_entry_version; inspect the issue again",
+            ));
+        }
+        let result = apply_state(
+            &tx,
+            &issue,
+            "user",
             None,
             None,
             action,
@@ -156,6 +218,26 @@ pub(super) fn change_state(
     action: &str,
     body: TakeAction,
 ) -> Result<WorkflowView> {
+    apply_state(
+        tx,
+        issue,
+        author_run.unwrap_or(EXTERNAL_ACTOR),
+        author_run,
+        claim,
+        action,
+        body,
+    )
+}
+
+fn apply_state(
+    tx: &Transaction<'_>,
+    issue: &str,
+    actor: &str,
+    author_run: Option<&str>,
+    claim: Option<&str>,
+    action: &str,
+    body: TakeAction,
+) -> Result<WorkflowView> {
     let role = if author_run.is_some() {
         Actor::Run
     } else {
@@ -226,7 +308,6 @@ pub(super) fn change_state(
     } else {
         None
     };
-    let actor = author_run.unwrap_or(EXTERNAL_ACTOR);
     let changed = tx.execute(
         "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
          WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6

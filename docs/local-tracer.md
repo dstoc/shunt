@@ -168,6 +168,8 @@ The completed issue keeps its earlier attempt and receipt. A repeated write with
 
 An admitted agent can read `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with its run key. Use the issue version from this read when posting an action to `/v1/agents/{id}/claims/{claim}/action`. The body contains `execution_id`, `action`, and `body` with the observed `base_version` and any required `evidence_version`. The external CLI uses the `/v1/issues/{id}/workflow` routes and supplies the observed workflow revision and route decision. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
 
+A direct user can take a configured terminal action with `POST /v1/issues/{id}/workflow/{action}` using the direct user key. Send the `version` from `issue show` as `base_version` and include the observed `workflow_revision` and `state_entry_version`. Supply `evidence_version` when the configured action requires it. The direct-user form has no `route_decision`. Terminal issues stay outside normal route queues.
+
 If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its admitted execution committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
 
 ## Check the server

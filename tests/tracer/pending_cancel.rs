@@ -5,45 +5,6 @@ use super::restore::restore_copy;
 use super::usage_export::export;
 use super::*;
 
-pub(super) fn change(
-    url: &str,
-    issue: &str,
-    run: &str,
-    action: &str,
-    key: &str,
-    base: i64,
-) -> reqwest::blocking::Response {
-    post(
-        &format!("{url}/v1/issues/{issue}/runs/{run}/{action}"),
-        key,
-        json!({"base_version": base}),
-    )
-}
-
-pub(super) fn owner_cli(url: &str, issue: &str, run: &str, action: &str, base: i64) {
-    let output = command()
-        .env("SHUNT_USER_KEY", USER)
-        .args([
-            "--server",
-            url,
-            "issue",
-            action,
-            issue,
-            "--run",
-            run,
-            "--base-version",
-        ])
-        .arg(base.to_string())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stdout.is_empty());
-}
-
 fn start(url: &str, offer: &Value, execution: &str) -> reqwest::blocking::Response {
     let id = offer["run_id"].as_str().unwrap();
     post(
@@ -51,30 +12,6 @@ fn start(url: &str, offer: &Value, execution: &str) -> reqwest::blocking::Respon
         offer["run_key"].as_str().unwrap(),
         json!({"execution_id": execution}),
     )
-}
-
-pub(super) fn quiet(url: &str) {
-    let declaration = declarations::declaration(1, "local", &[("local-command", "fixed")]);
-    let response =
-        declarations::connect_with_deadline(url, RUNNER, &declaration, Duration::from_millis(450))
-            .error_for_status()
-            .unwrap();
-    let failure = BufReader::new(response)
-        .lines()
-        .find_map(|line| match line {
-            Ok(line) => {
-                assert!(!line.starts_with("data:"), "unexpected assignment");
-                None
-            }
-            Err(error) => Some(error),
-        })
-        .expect("assignment stream closed before deadline");
-    assert!(
-        failure
-            .get_ref()
-            .and_then(|error| error.downcast_ref::<reqwest::Error>())
-            .is_some_and(reqwest::Error::is_timeout)
-    );
 }
 
 fn cancel(url: &str, id: &str, key: &str) -> u16 {

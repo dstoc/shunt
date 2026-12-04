@@ -65,19 +65,32 @@ fn policy(url: &str, base: i32, source: &str) {
 }
 
 fn issue_action(url: &str, issue: &str, action: &str, body: Value) -> Response {
-    // A terminal reopen needs its own authorized lifecycle action. Keep the
-    // expectation visible when ordinary ready-only routing cannot advertise it.
-    let view = if action == "reopen" {
-        let view = inspect(url, issue);
+    if action == "reopen" {
         assert!(
-            view["route_decision"].is_null(),
+            inspect(url, issue)["route_decision"].is_null(),
             "terminal issue entered the ready route"
         );
-        view
-    } else {
-        observed(url, issue)
-    };
-    actor_write(url, issue, action, EXTERNAL, &view, body)
+        let current = show(url, issue);
+        return terminal_write(url, issue, action, USER, &current, body);
+    }
+    actor_write(url, issue, action, EXTERNAL, &observed(url, issue), body)
+}
+
+fn terminal_write(
+    url: &str,
+    issue: &str,
+    action: &str,
+    key: &str,
+    view: &Value,
+    mut body: Value,
+) -> Response {
+    body["workflow_revision"] = view["workflow_revision"].clone();
+    body["state_entry_version"] = view["state_entry_version"].clone();
+    quarantine::post(
+        &format!("{url}/v1/issues/{issue}/workflow/{action}"),
+        key,
+        body,
+    )
 }
 
 fn take(url: &str, issue: &str, action: &str, base: i64, proof: &str) -> Value {
@@ -509,7 +522,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         assert_eq!(terminal["workflow_state"], "done");
         let terminal_entry = terminal["state_entry_version"].as_i64().unwrap();
         assert_eq!(terminal["version"], base);
-        let mut queue = activity::stream(&format!("{url}/v1/activity?snapshot=true"));
+        let mut queue = activity::stream(&format!("{url}/v1/activity?state=check&snapshot=true"));
         assert_eq!(frame(&mut queue)["issues"], json!([]));
         let mut dependent_activity = activity::stream(&format!(
             "{url}/v1/issues/{dependent}/activity?snapshot=true"
@@ -524,22 +537,40 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         let pin = show(&url, &issue)["transition_evidence"].clone();
         assert_eq!(pin["version_id"], proof);
         assert_eq!(pin["from_entry_version"], terminal_entry);
+        assert_eq!(pin["actor"], "user");
         let event = frame(&mut dependent_activity);
         assert_eq!(event["event"]["issue_id"], dependent);
         assert_eq!(event["event"]["kind"], "blocker_reopened");
+        assert_eq!(event["event"]["actor"], "user");
         assert_eq!(
             event["event"]["issue_version"],
             prior["version"].as_i64().unwrap() + 1
         );
-        let checkpoint = frame(&mut dependent_activity);
-        assert_eq!(checkpoint["type"], "checkpoint");
+        loop {
+            let packet = frame(&mut dependent_activity);
+            if packet["type"] == "checkpoint" {
+                assert!(
+                    packet["through"].as_i64().unwrap()
+                        >= event["event"]["sequence"].as_i64().unwrap()
+                );
+                break;
+            }
+            assert_ne!(packet["event"]["kind"], "blocker_reopened", "{packet}");
+        }
         drop(dependent_activity);
         // Terminal and work are outside the landed actor queue.
-        let checkpoint = frame(&mut queue);
-        assert_eq!(checkpoint["type"], "checkpoint");
-        assert!(
-            checkpoint["through"].as_i64().unwrap() >= event["event"]["sequence"].as_i64().unwrap()
-        );
+        let reopen_sequence = event["event"]["sequence"].as_i64().unwrap();
+        loop {
+            let packet = frame(&mut queue);
+            if packet["type"] == "checkpoint" {
+                if packet["through"].as_i64().unwrap() >= reopen_sequence {
+                    break;
+                }
+            } else {
+                assert_ne!(packet["event"]["issue_id"], issue, "{packet}");
+                assert_ne!(packet["event"]["issue_id"], dependent, "{packet}");
+            }
+        }
         assert_eq!(finish(&url, &root, &f.revision), original_receipt);
         let current = show(&url, &dependent);
         assert_eq!(
@@ -568,22 +599,10 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             assert_eq!(agent_history(&url, &attempt.id)["stop_pending"], true);
             attempt.stop(&url, attempt.execution);
         } else {
-            assert_eq!(attempt.start(&url).status(), 204);
-            let candidates: Value = attempt
-                .queue(&url, &attempt.key)
-                .error_for_status()
-                .unwrap()
-                .json()
-                .unwrap();
-            assert!(
-                !candidates
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["issue"] == dependent)
-            );
-            assert_eq!(finish(&url, &attempt, &f.revision)["outcome"], "completed");
-            attempt.stop(&url, attempt.execution);
+            assert_eq!(attempt.start(&url).status(), 503);
+            assert_eq!(attempt.queue(&url, &attempt.key).status(), 403);
+            assert_eq!(agent_history(&url, &attempt.id)["claims"], json!([]));
+            cancel(&url, &attempt);
         }
         let usage = export(&url, "0", "9223372036854775807", None);
         let rows = usage["items"].as_array().unwrap();
@@ -596,12 +615,14 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             assert_eq!(dependent_usage["outcome"], "stalled");
             assert!(dependent_usage["recovery"].is_null());
         } else {
-            assert_eq!(dependent_usage["outcome"], "completed");
-            assert!(dependent_usage["recovery"].is_null());
+            assert!(dependent_usage["outcome"].is_null());
+            assert_eq!(dependent_usage["recovery"], "cancelled");
         }
         if let Some(id) = live_claim {
             assert_eq!(agent_history(&url, &attempt.id)["claims"][0]["id"], id);
         }
+        drop(stream);
+        let mut stream = availability_stream(&url, WAIT);
         let next = register_next(&url, &mut stream);
         assert_ne!(next.id, root.id);
         assert_eq!(next.start(&url).status(), 204);
@@ -632,4 +653,126 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         ).unwrap();
         assert_eq!(event, (1, None));
     }
+}
+
+#[test]
+fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store() {
+    let mut fixture = Fixture::new();
+    let (server, url) = server(&fixture);
+    install_routing_policy(&url, ACTOR);
+    let issue = create(&url, &["--workflow-revision", "13"]);
+    let proof = publish(&url, &issue);
+    let owner_action = |url: &str, action: &str, view: &Value, body: Value| {
+        terminal_write(url, &issue, action, USER, view, body)
+    };
+    let working = show(&url, &issue);
+    assert_eq!(
+        owner_action(
+            &url,
+            "send",
+            &working,
+            json!({"base_version":working["version"]}),
+        )
+        .status(),
+        409
+    );
+    issue_action(
+        &url,
+        &issue,
+        "send",
+        json!({"base_version":working["version"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    issue_action(
+        &url,
+        &issue,
+        "accept",
+        json!({"base_version":version(&url, &issue)}),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let terminal = show(&url, &issue);
+    let body = json!({"base_version":terminal["version"],"evidence_version":proof});
+    assert!(inspect(&url, &issue)["route_decision"].is_null());
+    for key in [EXTERNAL, RUNNER] {
+        assert_eq!(
+            terminal_write(&url, &issue, "reopen", key, &terminal, body.clone()).status(),
+            403
+        );
+    }
+    let endpoint = format!("{url}/v1/issues/{issue}/workflow/reopen");
+    assert_eq!(
+        post(&endpoint, EXTERNAL, json!({
+            "base_version":terminal["version"],"workflow_revision":terminal["workflow_revision"],
+            "route_decision":Uuid::new_v4(),"evidence_version":proof
+        })).status(),
+        409
+    );
+    assert_eq!(
+        owner_action(&url, "unconfigured", &terminal, body.clone()).status(),
+        409
+    );
+    for field in ["workflow_revision", "state_entry_version"] {
+        let mut stale = terminal.clone();
+        stale[field] = json!(terminal[field].as_i64().unwrap() - 1);
+        assert_eq!(
+            owner_action(&url, "reopen", &stale, body.clone()).status(),
+            409
+        );
+    }
+    for invalid in [
+        json!({"base_version":terminal["version"].as_i64().unwrap()-1,"evidence_version":proof}),
+        json!({"base_version":terminal["version"]}),
+        json!({"base_version":terminal["version"],"evidence_version":Uuid::new_v4()}),
+    ] {
+        assert_eq!(
+            owner_action(&url, "reopen", &terminal, invalid).status(),
+            409
+        );
+    }
+    assert_eq!(show(&url, &issue), terminal);
+
+    fixture.db = super::restore::restore_copy(&fixture, server).join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    let held: Value = http()
+        .get(format!("{url}/v1/restore"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let denied = owner_action(&url, "reopen", &terminal, body.clone());
+    assert_eq!(denied.status(), 409);
+    assert_eq!(denied.text().unwrap(), "dispatch held after restore");
+    let unchanged = show(&url, &issue);
+    assert_eq!(
+        unchanged["state_entry_version"],
+        terminal["state_entry_version"]
+    );
+    assert_eq!(unchanged["version"], terminal["version"]);
+    post(
+        &format!("{url}/v1/restore"),
+        USER,
+        json!({"restore_id":held["restore_id"],"original_fenced":true}),
+    )
+    .error_for_status()
+    .unwrap();
+    let reopened: Value = owner_action(&url, "reopen", &terminal, body.clone())
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(reopened["workflow_state"], "build");
+    assert_eq!(owner_action(&url, "reopen", &terminal, body).status(), 409);
+    let evidence = &show(&url, &issue)["transition_evidence"];
+    assert_eq!(evidence["actor"], "user");
+    assert_eq!(evidence["version_id"], proof);
+    assert_eq!(
+        evidence["from_entry_version"],
+        terminal["state_entry_version"]
+    );
 }
