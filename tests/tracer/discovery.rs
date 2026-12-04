@@ -433,7 +433,24 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
         )
     );
     let page = cli(&url, &["list", "--json"]);
-    assert_eq!(cli(&url, &["list", "--project", "default", "--json"]), page);
+    let selected = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server",
+            &url,
+            "--project",
+            "default",
+            "issue",
+            "list",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(selected.status.success(), "{selected:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&selected.stdout).unwrap(),
+        page
+    );
     let response: Value = http()
         .get(format!("{url}/v1/projects/default/issues"))
         .bearer_auth(USER)
@@ -449,10 +466,9 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     let help = issue_text(&url, &["list", "--help"]);
     assert!(help.contains("--json") && help.contains("Print the page as JSON"));
     assert!(help.contains("--cursor") && help.contains("using the same filters"));
-    assert!(help.contains("--project"));
     let wrong = command()
         .env("SHUNT_USER_KEY", USER)
-        .args(["--server", &url, "issue", "list", "--project", "other"])
+        .args(["--server", &url, "--project", "other", "issue", "list"])
         .output()
         .unwrap();
     assert!(!wrong.status.success());

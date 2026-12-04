@@ -7,9 +7,6 @@ const TASK_SUMMARY_CHARS: usize = 80;
 
 #[derive(clap::Args)]
 pub(crate) struct Options {
-    /// List issues in this project. Defaults to the sole configured project.
-    #[arg(long)]
-    project: Option<String>,
     #[command(flatten)]
     query: IssueList,
     /// Print the page as JSON.
@@ -57,20 +54,16 @@ pub(crate) struct IssueSummary {
 }
 
 impl Options {
-    pub(crate) fn run(self, api: &Api, key: &str) -> Result<()> {
-        let project = match self.project {
-            Some(project) => project,
-            None => {
-                let bytes =
-                    client::request_bounded(api.get(crate::project_pause::PATH, key), 4096)?;
-                serde_json::from_slice::<crate::project_pause::ProjectView>(&bytes)?.project_id
+    pub(crate) fn run(self, api: &Api, key: &str, project: Option<&str>) -> Result<()> {
+        let request = match project {
+            Some(project) => {
+                shunt::context::validate_id(project, "invalid project ID")
+                    .map_err(anyhow::Error::msg)?;
+                api.get(&format!("/v1/projects/{project}/issues"), key)
             }
+            None => api.get("/v1/issues", key),
         };
-        shunt::context::validate_id(&project, "invalid project ID").map_err(anyhow::Error::msg)?;
-        let bytes = client::request(
-            api.get(&format!("/v1/projects/{project}/issues"), key)
-                .query(&self.query),
-        )?;
+        let bytes = client::request(request.query(&self.query))?;
         if self.json {
             return crate::print_json(&bytes);
         }

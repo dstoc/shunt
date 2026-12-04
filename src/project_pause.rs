@@ -7,7 +7,7 @@ use crate::{client, print_json, secret};
 pub(crate) const PATH: &str = "/v1/project/pickup";
 pub(crate) const DEFAULT_WORKFLOW_PATH: &str = "/v1/project/default-workflow";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct ProjectView {
     pub project_id: String,
     pub default_workflow_id: String,

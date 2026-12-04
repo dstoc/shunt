@@ -44,6 +44,9 @@ struct Cli {
         global = true
     )]
     server: String,
+    /// Select a project for issue list.
+    #[arg(long)]
+    project: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -435,6 +438,16 @@ fn main() -> Result<()> {
     let mut matches = Cli::command().get_matches();
     let server_source = matches.value_source("server");
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    anyhow::ensure!(
+        cli.project.is_none()
+            || matches!(
+                &cli.command,
+                Command::Issue {
+                    command: Issue::List(_)
+                }
+            ),
+        "--project is supported only by shunt issue list"
+    );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),
         Command::Context { command } => command.run(&cli.server),
@@ -606,7 +619,7 @@ fn main() -> Result<()> {
                 owner_key: &key,
             };
             let bytes = match command {
-                Issue::List(options) => return options.run(&api, &key),
+                Issue::List(options) => return options.run(&api, &key, cli.project.as_deref()),
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
                     let id = project.resolve(id)?;
