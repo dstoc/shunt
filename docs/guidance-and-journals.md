@@ -64,7 +64,7 @@ Use the same request ID and intent to retry an append or rewrite from the same r
 
 ## Scoped launch context storage
 
-Schema 32 uses the [proposal's context and journal model](proposal.md#guidance-and-journals) for agent launches. Only resolved prompt items contribute to the launch guidance text alongside the server's `--guidance`. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor uses the server-configured checkout and leaves scoped skill files uninstalled. A resolved scoped repository holds admission.
+Schema 33 uses the [proposal's context and journal model](proposal.md#guidance-and-journals) for agent launches. Only resolved prompt items contribute to the launch guidance text alongside the server's `--guidance`. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor uses the server-configured checkout and leaves scoped skill files uninstalled. A resolved scoped repository holds admission.
 
 The executor clears the inherited environment, sets `PATH` and `SHUNT_USAGE_FILE`, and injects resolved scoped environment variables from the frozen launch. It also sets `SHUNT_SERVER`, `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, `SHUNT_AGENT_CLI`, and the run-scoped `SHUNT_RUN_KEY`. Keep the run key out of logs and untrusted subprocesses.
 
