@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod artifact_gate;
 pub mod claim_lifecycle;
 pub mod protocol;
 pub mod routing;
