@@ -356,6 +356,106 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
 }
 
 #[test]
+fn harness_exit_settles_three_live_claims_once() {
+    use super::blockers::{issue_activity, new_issue, run_executor};
+    use super::declarations::{agent_history, install_agent_policy, launch_fixture};
+    use super::quarantine::{post, stop};
+
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    install_agent_policy(&url);
+    let issues = ["first", "second", "third"].map(|task| new_issue(&url, task));
+    let show = |issue: &str| cli(&url, &["show", issue]);
+    wait_until(|| {
+        issues
+            .iter()
+            .all(|issue| show(issue)["hold_reason"].is_null())
+    });
+
+    let (_stream, offer) = launch_fixture(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+    let picked = fixture.root.path().join("picked");
+    let release = fixture.root.path().join("release");
+    let mut executor = run_executor(
+        &url,
+        &offer,
+        r#"
+        cat >/dev/null
+        queue=$("$SHUNT_AGENT_CLI" agent queue)
+        test "$(printf '%s' "$queue" | jq 'length')" = 3
+        for candidate in $(printf '%s' "$queue" | jq -c '.[]'); do
+            "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
+        done
+        touch "$1"
+        for attempt in $(seq 1 200); do
+            if test -f "$2"; then exit 7; fi
+            sleep 0.05
+        done
+        exit 9
+        "#,
+        &[&picked, &release],
+    );
+    let execution = executor.execution_id();
+    wait_until(|| picked.is_file());
+
+    let before = agent_history(&url, run);
+    assert!(before["settlement"].is_null());
+    let live = before["claims"].as_array().unwrap();
+    assert_eq!(live.len(), 3);
+    let claim_ids = issues.each_ref().map(|issue| {
+        let view = show(issue);
+        assert_eq!(view["status"], "claimed");
+        assert_eq!(view["strikes"], 0);
+        let claim = live
+            .iter()
+            .find(|claim| claim["issue_id"] == *issue)
+            .unwrap();
+        assert!(claim["outcome"].is_null());
+        assert_eq!(view["claim"]["id"], claim["id"]);
+        claim["id"].clone()
+    });
+
+    fs::write(release, "").unwrap();
+    assert!(executor.wait_for_exit().success());
+    let settled = agent_history(&url, run);
+    let receipt = &settled["settlement"];
+    assert_eq!(receipt["outcome"], "stalled");
+    assert_eq!(receipt["process"]["status"], "exited");
+    assert_eq!(receipt["process"]["code"], 7);
+    let replay: Value = post(
+        &format!("{url}/v1/runs/{run}/finish"),
+        key,
+        json!({"execution_id":execution,"report":{"process":receipt["process"],"usage":null}}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(replay, *receipt);
+    assert_eq!(agent_history(&url, run), settled);
+
+    let claims = settled["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 3);
+    for (issue, id) in issues.iter().zip(claim_ids) {
+        let claim = claims.iter().find(|claim| claim["id"] == id).unwrap();
+        assert_eq!(claim["issue_id"], *issue);
+        assert_eq!(claim["outcome"], "stalled");
+        let view = show(issue);
+        assert_eq!(view["strikes"], 1);
+        assert!(view["claim"].is_null());
+        let stalled: Vec<_> = issue_activity(&url, issue, 0)
+            .into_iter()
+            .filter(|event| event["kind"] == "claim_stalled")
+            .collect();
+        assert_eq!(stalled.len(), 1);
+        assert_eq!(stalled[0]["claim_id"], id);
+        assert_eq!(stalled[0]["run_id"], run);
+    }
+    stop(&url, run, &execution);
+}
+
+#[test]
 fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() {
     use super::activity::{actor_queue, queue_frame};
     use super::blockers::{
