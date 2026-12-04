@@ -1,14 +1,14 @@
 # Proposal: Shunt
 
-Shunt is a self-hosted work orchestrator written in Rust. An issue carries the work across people, external programs, and agent runs. Its workflow says which decisions are valid. Each instance decides what models suit its work, and users decide where their runners may be used. Operators and integrations use the same Shunt API, with a CLI as the primary human interface.
+Shunt is a self-hosted work orchestrator written in Rust. An issue carries work across people, external programs, and agents. Runners launch agents for a project and workflow state. A ready issue routes to an agent or an actor. Agents choose which routed issues to claim, and workflows define how participants can advance them. Projects configure which models and effort levels their agents can use. Users and integrations use the same Shunt API, with a CLI as the primary human interface.
 
 ## Motivation and product boundary
 
-Consider an engineer breaking an issue into three prerequisites. The prerequisites can enter the same Implement state with different labels and use different models. Their parent can wait for them. A supervisor can inspect the proposed work before any child consumes runner capacity. Later, a GitHub integration can advance a child when CI passes. The engineer should be able to reconstruct all of this from the CLI after the original run and its workspace are gone.
+Consider an engineer breaking an issue into three prerequisites. A supervisor can approve the proposed issues before agents pick them up. Two Implement agents can choose different prerequisites, or one can claim related work and handle it together. Their parent can wait for them, and a GitHub integration can advance a child when CI passes. The engineer can reconstruct the work from the CLI after the agent and its workspace are gone.
 
-Shunt is a greenfield project. This proposal defines first-release acceptance and the broader product requirements. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. Before 1.0.0, initialize the current database schema and require that schema for backup and restore. Do not migrate older databases. [Lessons from Tines](tines-lessons.md)
+Shunt is a greenfield project. This proposal defines first-release acceptance and the broader product requirements. Use Shunt’s goals to resolve open questions. The pinned Tines sources provide engineering examples. Early Shunt contracts, schemas, and commands can change when a better design serves these goals. Update their callers, tests, and documentation together and remove superseded paths. Before 1.0.0, initialize the current database schema and require that schema for backup and restore. Do not migrate older databases. [Lessons from Tines](https://github.com/dstoc/shunt/blob/main/docs/tines-lessons.md)
 
-The current scope includes ordinary issue creation and authorized workflow actions by people and external actors. [Built-in issue schedules](#built-in-issue-schedules) and [bulk transfer and cutover tooling](#bulk-transfer-and-cutover-tooling) are deferred.
+The current scope includes ordinary issue creation and authorized workflow actions by people and external actors. [Bulk transfer and cutover tooling](#bulk-transfer-and-cutover-tooling) is deferred.
 
 ### First-release scope
 
@@ -16,22 +16,36 @@ The first release serves one owner and one configured project in a self-hosted i
 
 ### The Shunt manifesto
 
-See the [Shunt manifesto](../manifesto.md) for the project principles.
+See the [Shunt manifesto](https://github.com/dstoc/shunt/blob/main/manifesto.md) for the project principles.
+
+- **Keep Shunt small.** It should be practical to host yourself and simple enough to understand when something goes wrong.
+
+- **Let the issue outlive the run.** Someone picking up an issue should be able to tell what happened, what remains, and why.
+
+- **Give people and programs a place in the workflow.** Work should be able to pass naturally between a person and an automated participant in either direction.
+
+- **Let each team choose how to run its work.** Different tasks call for different models and levels of effort. Operators should be free to change those choices as their needs change.
+
+- **Give runners room to evolve.** A team should be able to change the tools that execute its work without redesigning its workflows.
+
+- **Share work on the owner’s terms.** Each person decides where their resources may be used and how much authority to delegate.
+
+- **Make work easy to follow from outside.** People and their tools should be able to see what changed and pick up where they left off.
+
+- **Respect the context of a decision.** When work changes underneath someone, give them a chance to reconsider an action that depended on what they saw.
 
 ## Architecture and storage
 
-Build the server, CLI, runner daemon, and executor in Rust. The server owns dispatch, authorization, claims, and durable state. The CLI is an API client. A runner keeps an outbound connection to the server and supervises executors locally or across an execution boundary. Each executor prepares a workspace and starts a harness. A user can move execution into a container or onto a different host without changing workflow definitions. The executor may be a subcommand of the runner binary.
+Build the server, CLI, runner daemon, and executor in Rust. The server owns authorization, destination routing, claim arbitration, and durable state. The CLI is an API client. A runner watches for eligible work and supervises executors locally or across an execution boundary. An executor prepares the project and state workspace and starts the agent harness. The executor may be a subcommand of the runner binary.
 
 ```mermaid
 flowchart TD
     CLI["Shunt CLI"] --> API["Shunt server"]
     Actor["External actor"] --> API
-    API --> Registry["Registry and private user logs"]
-    API --> Instance["Instance database and artifacts"]
-    API -->|Assignment stream| Runner["Runner daemon"]
-    Runner -->|Delegate run| Executor["Executor"]
-    Executor -->|Run API| API
-    Executor --> Harness["Harness in fresh workspace"]
+    API --> DB["SQLite and artifacts"]
+    API -->|Work availability| Runner["Runner daemon"]
+    Runner -->|Launch and supervise| Executor["Executor and agent harness"]
+    Executor -->|Read, claim, and update issues| API
 ```
 
 Use a single server deployment and local SQLite databases. A practical Rust stack is Tokio and Axum for transport, Serde for contracts, rusqlite for persistence, and Clap for the CLI. Keep domain operations shared across API entry points. Separate process supervision and harness adapters from the server. A broker, independent scheduler service, and network filesystem are unnecessary for this deployment.
@@ -42,30 +56,65 @@ The registry answers who owns a resource, who can access an instance, and which 
 
 | Store | Records | Important relationships and invariants |
 | --- | --- | --- |
-| Registry | Users, instances, grants, keys, actor permissions, runners, capabilities | One owner per key, runner, and instance. Record whether an instance has ever been shared. Store key identity separately from bearer material. |
+| Registry | Users, instances, grants, keys, actor permissions, runners, capabilities | One owner per key, runner, and instance. An instance grant confers membership and read/write access across its projects. Record whether an instance has ever been shared and whether each runner is paused. Store key identity separately from bearer material. |
 | Private user log | Sequence, timestamp, change kinds, resource references | One sequence per user. Top-level changes are readable only in that user’s authorized context. Sharing an instance does not expose this log to another member. |
-| Instance definitions | Projects, named workflows, states, named transitions, context and routing policy revisions | Each workflow has one current definition. Stable state IDs survive display-name changes. One current routing program per instance. Instance-wide context is the least specific scope. |
-| Instance work | Issues, labels, metadata, per-issue user consent, links, comments, review decisions | Unique issue number within project. Store the workflow identity, current state ID, issue version, and identity of the run that created a proposed issue. Validate link endpoints within the instance. |
-| Execution | Runs, live claim, assignment, launch inputs, blocker handoff, sequenced logs, result and usage | One run is one attempt. At most one live execution claim per issue. Preserve the chosen runner, model, and effort for that attempt. |
+| Instance definitions | Projects, named workflows, states, named transitions, context, routing program revisions, and state agent model settings | Each instance holds named workflow definitions that its projects can share. Each workflow has one current definition. Track project archival and pickup pause independently. Stable state IDs survive display-name changes. Each instance has at most one active Rego routing policy. Each project configures allowed model and effort pairs for the shared states it uses. Instance-wide context is the least specific scope. |
+| Instance work | Issues, labels, metadata, per-issue user consent, current routes, links, comments, review decisions | Unique issue number within project. Store the workflow identity, current state ID, issue version, and agent run that created a proposed issue. Validate link endpoints within the instance. |
+| Execution | Agent runs, launch inputs, issue claims and outcomes, sequenced logs, usage | One run per launched agent. Each run can own multiple claims. Each issue has at most one live claim, tied to its current state entry. |
 | Evidence | Context versions, journals, artifact versions and manifests | Immutable evidence references and ordered versions. |
-| Instance activity | Sequence, timestamp, actor key ID, resource IDs, change kinds, issue state and run attribution | Persist the mutation and its event together. A single mutation can identify several affected issues. |
+| Instance activity | Sequence, timestamp, actor key ID, resource IDs, change kinds, issue state, agent run and claim attribution | Persist the mutation and its event together. A single mutation can identify several affected issues. |
 
-Keep artifact bytes in instance-owned, content-addressed storage. Stage and verify bytes before committing references. Use foreign keys, uniqueness constraints, short write transactions, and an explicit schema version. Claiming work commits the run, its assignment and the instance activity event before delivery. Deployment-wide checks such as runner capacity must account for assignments across instances: serialize reservations for a runner, recheck instance eligibility at claim time, and rebuild outstanding reservations from durable claims on restart. A partial failure must never deliver an assignment whose claim failed to commit.
+Keep artifact bytes in instance-owned, content-addressed storage. Stage and verify bytes before committing references. Use foreign keys, uniqueness constraints, short write transactions, and an explicit schema version. Persist a claim and its activity event before confirming pickup. Serialize runner capacity reservations across instances, recheck access at launch and claim time, and rebuild outstanding reservations from durable agent runs on restart.
 
 ## Users, keys, and execution consent
 
-Users own instances, runners, and named keys. In the later sharing design, an owner can grant other users access to an instance. A runner inherits its owner’s instance access and issue opt-ins. A user with instance access may offer their runners to any issue there. The dispatcher intersects that consent with policy output, capacity, and runner capabilities. There is no second runner allow-list attached to an issue.
+### Identity and authority
+
+- **User** is a Shunt account that can act with a direct-user key and receive routed work.
+
+- **Member** is a user with instance-wide read and write access through ownership or a membership grant.
+
+- **Owner** is the user who owns a specific instance, runner, or key.
+
+- **Operator** is a user exercising administrative authority for an operation, such as installing a routing policy or releasing a restore hold.
+
+The instance owner grants and revokes membership. Members can manage work across the instance, including projects, shared workflows, context at every scope, issues, and artifacts. Members can revoke claims or pause project agent pickup across the instance. Workflow actor restrictions still apply to individual actions. The instance owner manages the trusted routing policy and confirms release of the restore hold. Each user controls their own keys, runners, and execution consent, and their private activity stays scoped to that user.
+
+### Authentication keys
+
+| Key type | Who uses it | Authority |
+| --- | --- | --- |
+| Direct-user | A person using the CLI | Acts as the user within their instance access and resource ownership. Takes human workflow actions, manages resources the user owns, and grants or withdraws the user's consent to spend runner capacity on an issue. |
+| Integration | A CI watcher, ChatGPT Dot, or supervisor service | Reads and subscribes within its granted scope. Represents one named external actor and can take its configured workflow actions. Extra capabilities such as issue creation and approving or rejecting quarantined issues are explicit grants. |
+| Runner | One registered runner daemon | Advertises its capabilities and capacity, watches for eligible work, and registers and reconciles its own agent runs. The runner key authorizes daemon operations. Issue edits and workflow actions require an authorized user, integration, or agent run key. |
+| Agent run | One launched agent session | Fetches launch inputs, claims eligible issues in its configured project and state, makes permitted project-level and claim-scoped changes, and reports its own run. The credential expires with the run. |
+
+### Key and client configuration
+
+Bootstrap the first owner locally. Manage key registrations, grants, rotation, and revocation through the CLI. Store the key type, owner, and stable audit ID separately from bearer material. Preserve historical attribution when a credential is rotated or revoked.
+
+- **Direct-user.** Name the key and bind it to its user. The user record holds instance access.
+
+- **Integration.** Set the owner, allowed instance and project scope, one external actor name per key for the first release, and the granted capabilities. The workflow identifies the actor eligible for each action. For example, a `ci` key can follow `Check` and submit its configured CI action, while a `supervisor` key can approve or reject quarantined issues.
+
+- **Runner.** Register the runner under its owner with a stable ID and configured name. Configure enabled project and state agents, harnesses, and the concurrent agent-run cap on the daemon. The project supplies allowed model and effort pairs per state.
+
+- **Agent run.** Shunt issues the temporary key at launch and binds it to the run ID, runner, project, and workflow state. The executor receives that key for the session. Claim-scoped requests also carry the claim ID.
+
+Configure the CLI, integration, and runner with the server URL and their own credentials.
+
+### Execution consent
 
 | Issue creation | Initial consent for the creator’s runners |
 | --- | --- |
 | Nonterminal issue in a shared instance, direct-user key | Opted in by default. The creator can opt out. |
-| Nonterminal issue in a shared instance, integration or run key | Opted out until the owner personally opts in with a direct-user key. |
-| Nonterminal issue in a never-shared instance | Opted in by default. Runner-created issues still require supervisor review. |
+| Nonterminal issue in a shared instance, integration or agent key | Opted out until the owner personally opts in with a direct-user key. |
+| Nonterminal issue in a never-shared instance | Opted in by default. Agent-created issues still require supervisor review. |
 | Issue created done | Record no execution-consent choice. |
 
-A direct-user key represents its owner’s personal decisions, including spending their runner resources. A user creates named keys to give to integrations. The proposed key permissions identify which external actors a key can represent and whether it can approve quarantined work. An integration cannot acquire the owner’s personal consent by knowing the owner’s name. Supervisor approval and runner consent are independent decisions. [Tines shared-project consent](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/docs/shared-projects.md)
+A runner inherits its owner's instance access and issue opt-ins. Shunt checks consent when advertising claimable work and when committing a claim. Personal consent changes require a direct-user key. Supervisor approval is an independent decision. [Tines shared-project consent](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/docs/shared-projects.md) Recheck access and consent on claim-scoped writes. If membership, runner authorization, or issue consent is withdrawn, revoke any claim that depended on it without a strike. Re-evaluate that issue's effective status and pickup eligibility. If membership or the runner credential is revoked, end the affected agent's authority in that instance. Restoring access requires a new claim.
 
-Every run operates on an assigned issue. Its temporary key can read the launch material, report work, make permitted issue-scoped modifications, take any valid transition from that issue’s current state, create issues, and change blocking relations involving the assigned issue or an issue that run created. Its authority ends with the run. Project-wide assessment, triage, and bulk decisions belong to separately authorized external actors. Keep long-lived user and runner credentials out of executor environments. Recheck authority when committing mutations, including late executor reports.
+An agent run key can read every issue in the project, create quarantined issues, and post ordinary comments on unclaimed issues. It can edit the description and labels of issues it holds, attach evidence, and take valid workflow actions while its claim is current. It can add permitted relations in either direction involving a claimed issue or an issue it created, within its project, including making an unclaimed issue wait on a claimed issue. It can edit relations on issues it holds. Apply the usual endpoint authorization and graph checks. Claim-scoped writes identify the claim they rely on. Recheck agent and claim authority in the write transaction. Keep long-lived user and runner credentials with their holders.
 
 ## Issues and workflows
 
@@ -75,95 +124,240 @@ When adding project-aware storage or operations, resolve the project at the boun
 
 The current single-project adapter uses `issues.number INTEGER PRIMARY KEY` and a two-number issue-list seek cursor. Keep allocation, lookup by number, and cursor handling confined to that adapter. New comments, exports, and links use the stable opaque `issues.id` for identity, as runs, relationships, and activity already do. They can also display the project-local issue number. When adding multiple projects, backfill the default project without changing issue IDs or their history. Allocate numbers and scope cursors per project, so a second project can have its own issue 1.
 
-A project can have several named workflows. Issues refer to the workflow identity and current state ID. Authorized callers can create and inspect a workflow and update its current definition in place. An edit supplies the observed definition revision. Reject a stale edit or an edit that removes a state occupied by an issue. Keep the local startup path for installing a definition with `shunt serve --workflow-definition PATH`. [Tines workflow definitions](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts)
+Workflow definitions are shared within an instance. Projects can use one or more named workflows, and multiple projects can use the same definition. An issue belongs to a project and refers to its workflow and current state. Select a default shared workflow when creating a project and allow members to change it later. New issues use that default unless creation names another workflow. Existing issues keep their workflow and state when the project default changes.
 
-States and transitions have stable IDs and named actions. Support backlog, active work, waits for external actors, terminal states, rework, and explicit reopening. An Obsolete state can retire work. Preserve the recorded interpretation of past transitions and run results when the current definition changes.
+States and transitions have stable IDs and named actions. Preserve the recorded interpretation of past transitions and run results when the current definition changes.
 
-Every configured action uses the issue version and current definition revision observed by the caller. Check both in the transaction that checks the current state entry, actor authority, and action requirements. If either observation is stale, the caller must inspect the current issue and definition before deciding again.
+Every configured action uses the issue version and current definition revision observed by the caller. Check both in the transaction that checks the current state entry, actor authority, and action requirements. If either observation is stale, the caller must inspect the current issue and definition before deciding again. A normal routed actor action also supplies the observed routing decision. Check that the caller still matches the current destination.
+
+### Project lifecycle
+
+A member can archive or unarchive any project in the instance. Archiving first puts the project into a draining state. Withhold new agent launches, claims, and ordinary project writes. Agents that already hold claims can finish those claims, including claim-scoped updates, evidence submission, transitions, and blocker handoffs. Claim revocation, agent cancellation, and terminal run reporting remain available during draining. An affected issue cannot be picked up again while the project is draining.
+
+When the last live claim ends, the project becomes archived and its work is read-only. Issues, links, artifacts, and run history remain accessible to authorized readers. Unarchiving restores ordinary writes and rechecks pickup eligibility under the current routing and pause settings.
+
+### Workflow schema
+
+Use the Tines workflow graph as the basis for the definition. Each issue stores its project ID, workflow ID, and current state entry. A definition edit applies to issues using that workflow across the instance. Historical actions retain their recorded interpretation. [Tines workflow types](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/packages/shared/src/types.ts#L236)
+
+| Record | Fields |
+| --- | --- |
+| Workflow | Stable ID, instance-unique name, optional description, current definition revision, and initial state ID. |
+| State | Stable ID, name, display position, and category (`backlog`, `active`, or `terminal`). |
+| Transition | Stable ID, action name, source and destination state IDs, optional actor restrictions, and optional artifact requirements. |
+| Artifact requirement | Artifact name, optional kind, and optional content-type prefix where applicable. The matching artifact version is recorded with the transition. |
+
+Validate unique state names and references within the workflow. Require at least one state. The initial state can be backlog or active, including an active state routed to a human or an external actor. Reject self-transitions and action names that differ only by case within the same source state. Distinct actions may share the same destination. Rework and reopening use explicit transitions. [Tines workflow validation](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/workflows.ts#L184)
+
+Create and inspect definitions through the API. Members can edit a shared workflow at its observed revision. Preserve state and transition IDs across edits. Reject stale updates. Reject deletion of a workflow or state while any live reference would remain after the change. Live references include project defaults, workflow initial states and transition endpoints, current issue states, pending quarantine destinations, active agent runs, context and journals, and stored project or runner agent settings. Report the blocking references so a member can move or clear them. Historical runs, transitions, and evidence remain readable after deletion. Keep `shunt serve --workflow-definition PATH` as the local startup path for installing a definition. Store prompts and other guidance in scoped context records.
+
+#### Example workflow
+
+`Implement` is the initial state in this example. The project separately configures the model and effort pairs available to Implement agents.
+
+| State | Category | Action | Destination state | Required artifact |
+| --- | --- | --- | --- | --- |
+| Implement | Active | Submit for check | Check | Pull request reference |
+| Check | Active | Accept | Done | CI result |
+| Check | Active | Send back | Implement | None |
+| Done | Terminal | Reopen | Implement | None |
+
+The routing program sends Implement issues to state agents. It sends Check issues with the `manual-check` label to eligible users and other Check issues to `ci`. The workflow can authorize both for the Check actions. The Reopen action is available to an authorized user from the terminal state.
 
 ### Workflow state and effective status
 
-The configured workflow state answers “where is this work?” The issue’s meta-state answers “what can happen now?” An issue in Implement may be running, blocked, ready for routing, or waiting for an eligible runner. A wait for an external actor can be the initial workflow state. Unblocking a backlog issue leaves it in backlog. Unblocking an eligible active issue lets routing resume.
+Expose the configured workflow state and the effective issue status side by side in the CLI and API. For example, an issue can be in `Implement` and have effective status `blocked`. Use the first matching row to determine the status. Expose active claims, effective blockers, the routing destination, and pickup holds as separate details.
 
-A quarantined issue always displays `quarantined`. Outside quarantine, an issue with an executing run displays `running` even if a blocker appears. The blocker takes effect immediately and the issue version advances. Once the run ends, an effective blocker yields `blocked`. Record process status, workflow progress, and effective issue status separately so a failed process, a stalled run, and a blocked issue can each be diagnosed.
+| Precedence | Effective status | When it applies |
+| --- | --- | --- |
+| 1 | `quarantined` | The issue awaits supervisor approval. |
+| 2 | `terminal` | The issue is in a terminal workflow state, such as Done or Obsolete. |
+| 3 | `backlog` | The issue is in a backlog state and awaits activation. |
+| 4 | `claimed` | An agent holds a live claim for this state entry. An effective blocker can coexist with the claim. |
+| 5 | `blocked` | The issue is in an active state, has no live claim, and has an effective blocker. |
+| 6 | `parked` | The issue is in an active state and pickup has been suspended after repeated stalls. |
+| 7 | `ready` | The issue is in an active state and no earlier row applies. Its current route determines which normal pickup queue it can enter. |
+
+A blocker advances the issue version immediately, including while an issue is `claimed`. The claim stays live until released, revoked, or expired. If an issue is both blocked and parked, clearing the last blocker reveals `parked` until it is resumed. Unblocking a backlog issue leaves it in backlog. Unblocking an active issue makes it ready when no other hold applies.
+
+The diagram follows one visit to an active state. A workflow transition ends that visit and any claim. Shunt evaluates the destination using the table again. Ready issues can route to either an agent or an actor.
+
+```mermaid
+stateDiagram-v2
+    state Check <<choice>>
+    [*] --> Quarantined: Proposed issue
+    [*] --> Check: Enter active state
+    Quarantined --> Check: Approved into active state
+    Quarantined --> [*]: Rejected
+    Check --> Blocked: Effective blocker
+    Check --> Parked: No blocker and retries parked
+    Check --> Ready: No blocker and retry allowed
+    Ready --> Claimed: Agent claim accepted
+    Ready --> [*]: Routed actor transition
+    Ready --> Blocked: Blocker added
+    Claimed --> Claimed: Blocker added
+    Claimed --> Blocked: Explicit blocker handoff
+    Claimed --> Check: Claim expires or stalls
+    Claimed --> [*]: Workflow transition
+    Blocked --> Check: Last blocker clears
+    Parked --> Check: Resumed or blocker added
+```
 
 ### Dependencies, supervisor review, and handoff
 
 Support blocking and duplicate relations, including cross-project links inside an instance where authorized. Create an issue and its initial links atomically. Evaluate each direct blocker using the effective completion of its canonical issue. Follow duplicate chains to find that issue. Validate new links against cycles and self-dependencies, and expose which prerequisite holds work. An issue’s other fields do not inherit the state or version of every issue reachable from it.
 
-Every issue created with a run key begins in quarantine across all instances and workflows. Remember the requested destination state, falling back to the workflow’s initial state. A supervisor approves the issue for entry into that state. A proposed child can block a parent as soon as the relation is added. Rejection clears its blocking effect immediately. If it was the last effective blocker, advance the parent’s version and notify subscribers watching the parent. A parent in quarantine continues to show quarantine regardless of its own dependencies.
+Every issue created by an agent begins in quarantine across all instances and workflows. Remember the requested destination state, falling back to the workflow’s initial state. A supervisor approves the issue for entry into that state. A proposed child can block a parent as soon as the relation is added. Rejection clears its blocking effect immediately. If it was the last effective blocker, advance the parent’s version and notify subscribers watching the parent. A parent in quarantine continues to show quarantine regardless of its own dependencies.
 
-A runner can explicitly hand its issue off to effective blockers before finishing. Persist the confirmation against the run. A confirmed handoff counts as progress even if all blockers clear a moment later. An ordinary completed run with neither a valid transition by its own run key nor a confirmed handoff is stalled, including when someone else transitioned the issue or a blocker remains. This preserves the reason the run ended independently of the issue’s state at settlement.
+An agent releases a claim by taking a valid workflow transition or explicitly handing the issue off to an effective blocker. Validate the blocker and record the handoff and release in one transaction. A blocker handoff keeps the issue in its current workflow state and counts as progress even if the blocker clears immediately afterward. An authorized external transition revokes the old claim in the transition transaction. A member can also revoke a claim directly while leaving the workflow state unchanged. Recheck the issue's eligibility for a new claim. Returning to the same state creates a new state entry and requires a new claim. The former agent can still use the same project-level permissions it has on any unclaimed issue.
 
 ### External actors and acceptance
 
-A wait state can target any eligible actor, any human, a named user, or a named external actor. A person using the CLI, a ChatGPT Dot, and a CI watcher can all participate without registering as runners. An actor subscribes to its authorized issue query, reads current state, and takes a valid transition with its own key. For a Check state, the watcher reads the linked pull request, checks CI, and submits the transition against the issue version it inspected. A changed PR reference forces a new decision.
+A routed user acts with a direct-user key. A routed external actor acts with an integration key for that actor. The actor follows its authorized queue and reads the current issue and route before acting. For a Check issue routed to `ci`, the watcher reads the linked pull request, checks CI, and submits an authorized transition against the issue version and routing decision it inspected. A changed PR reference or destination requires a new decision.
 
-Represent acceptance milestones as ordinary issues with criteria, prerequisites, evidence, and an ordinary workflow state assigned to an external actor. Accept and Reopen are named transitions. Preserve the evidence versions and actor behind acceptance so later edits cannot rewrite the record. Ordinary milestone acceptance and approval of a runner-created issue serve different purposes.
+Represent acceptance milestones as ordinary issues with criteria, prerequisites, evidence, and an ordinary workflow state routed to an external actor. Accept and Reopen are named transitions. Preserve the evidence versions and actor behind acceptance so later edits cannot rewrite the record. Ordinary milestone acceptance and approval of an agent-created issue serve different purposes.
 
-## Routing and dispatch
+## Destination routing
 
-Each instance has one replaceable policy for choosing acceptable model and effort pairs. An operator can encode a requirement once, for example that a deep-review label selects high effort only in Review. A parent can consequently create several proposed blockers with different labels or metadata, all using the same workflow. Users express intent through issue data. Model-specific workflow copies and a direct model override on each issue are unnecessary.
+The instance has at most one active Rego routing policy for all its projects. The policy selects one pickup destination for each ready issue. Shared and project-specific rules live in the same policy, which receives the project ID on every evaluation.
 
-### Policy contract
+### Routing contract
 
 | Part | Behavior |
 | --- | --- |
-| Input | A consistent view of the issue, workflow state, labels and metadata, and relevant runner configuration, capabilities, availability, and load. Runner visibility follows the instance’s access boundary. The reason a runner went offline is immaterial. |
-| Output | A nonempty set of acceptable model and effort pairs. All members have equal standing. The policy can choose a model for which capacity is currently zero. |
-| Valid result with capacity | The dispatcher chooses a compatible pair and consenting runner based on availability and load. Recheck policy freshness, consent, capacity, blockers, and claim ownership before committing. |
-| Valid result without capacity | Keep the issue waiting. A matching runner’s return can make it dispatchable. |
-| Empty, invalid, or failed result | Surface a routing error on the issue and hold dispatch. Do not silently substitute a model. |
+| Inputs | Supply a consistent view of the issue and its routing-relevant fields, including `input.project.id`, `input.workflow.id`, `input.state.id`, `input.issue.labels`, and `input.issue.metadata`. Evaluate against an observed issue version, workflow definition revision, and routing program revision. |
+| Result | Accept one destination object from `data.shunt.routing.destination`. The `kind` is `agent`, `external_actor` with an `actor` name, `user` with a `user_id` for a specific user, `any_user` for any eligible user, or `any_actor` for any eligible user or external actor. The agent destination refers to the issue's own project and state. |
+| Missing program, pending evaluation, or invalid result | Keep the issue `ready` and expose the applicable routing hold separately. Withhold normal pickup until there is a current, valid result. Expose undefined results, conflicting results, invalid destination objects, and evaluation failures as routing holds. |
+| Routed issue | Include the issue in the matching authorized queue. Runner capacity, runner consent, and the project’s allowed model and effort pairs are checked separately for agent pickup. |
 
-Queue evaluation when an issue becomes ready, and again when a policy-visible input changes for an affected ready issue. Replacing the policy queues all ready issues in that instance, including those waiting for a runner. Changes may coalesce while the issue is `ready-awaiting-routing`. An evaluator can tag its work with input and policy revisions, discarding a stale result before assignment. Evaluation and reevaluation generate no activity events.
+Require the instance owner's direct-user key to install, replace, or remove the policy. Treat the policy as trusted operator code and evaluate it in the Shunt server process without a sandbox. Compile a replacement before activating its revision. Evaluate the program when an issue becomes ready, when a program-visible input changes, and when the program is installed or replaced. Publish a result only if its inputs and revisions are still current. Removing the program withdraws routes for ready issues. When a route changes or becomes unavailable, record the effective queue change in instance activity so subscribers can observe queue entry and exit.
 
-Entering Assigned commits a specific runner, model, and effort and generates a run event. That assignment is frozen through launch. Retry keeps the prior model and effort when the routing decision is unchanged. Reevaluate relevant changes before assigning a new attempt. The owner supplies or authorizes Rego source and Shunt treats it as trusted. The server evaluates it in process outside the Store lock. [Gantry](https://github.com/dstoc/gantry) · [Tines routing example](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/routing.ts)
+Check the current route in the same transaction as an agent claim or a normal actor action. A valid route identifies which queue may act. The caller still needs the workflow and key permissions for the action. Recheck the observed route when an actor acts, including when a program edit changes the destination without changing the issue. An existing claim keeps its authority until it is released, revoked, or expired. Members can revoke a claim directly. A member or an external actor explicitly authorized for direct issue moves can use a separate audited action to change an issue's workflow or state.
 
-```mermaid
-flowchart TD
-    Ready["Ready or routing input changed"] --> Eval["Evaluate instance policy"]
-    Eval -->|Invalid or empty| Error["Hold with routing error"]
-    Eval -->|Valid options| Match{"Eligible runner has capacity?"}
-    Match -->|No| Wait["Wait for availability"]
-    Wait -->|Capacity changes| Eval
-    Match -->|Yes| Claim["Recheck and commit assignment"]
-    Claim --> Stream["Stream to chosen runner"]
+Blocked, parked, quarantined, backlog, and terminal issues stay out of normal pickup queues. Explicit authorized actions such as approval, backlog activation, resume, and reopening can make an issue ready again. Model and effort belong to the agent run and are chosen at launch.
+
+#### Rego example
+
+Shunt evaluates the complete rule at `data.shunt.routing.destination`. The example uses stable project and state IDs. Keep project-specific rules in the instance policy by matching `input.project.id`. [OPA Rego policy language](https://www.openpolicyagent.org/docs/policy-language)
+
+```rego
+package shunt.routing
+
+import rego.v1
+
+destination := {"kind": "agent"} if {
+    input.project.id == "project-shunt"
+    input.state.id == "state-implement"
+}
+
+destination := {"kind": "any_user"} if {
+    input.project.id == "project-shunt"
+    input.state.id == "state-check"
+    manual_check
+}
+
+destination := {"kind": "external_actor", "actor": "ci"} if {
+    input.project.id == "project-shunt"
+    input.state.id == "state-check"
+    not manual_check
+}
+
+manual_check if "manual-check" in input.issue.labels
 ```
 
-### Runner capabilities and the executor handoff
+This policy gives an instance with several projects one place to express shared rules and project-specific decisions. An issue outside the rules shown here produces no destination and stays on routing hold.
 
-A runner discovers available models and efforts through its installed harnesses. It advertises capabilities on connection and sends updates when they change. One runner can run several harnesses. It might permit four Codex jobs and four Antigravity jobs with six jobs total. The runner enforces both limits and reports usable capacity so the dispatcher need not understand harness names. A custom executor can expose a distinct model name when policy needs to select that execution path.
+## State agents and issue pickup
 
-The runner maintains a connection for new assignments. Each assignment carries exactly four fields: run ID, run key, requested model, and requested effort. The daemon chooses an executor and passes those four values across the execution boundary. The executor authenticates to the run API with that run key and obtains everything required to execute, including the task, workflow context, repository declarations, resolved guidance, and scoped execution inputs. The run API checks that the key belongs to the requested active run. The long-lived runner credential stays with the daemon. [Two-part executor architecture in Tines PR 352](https://github.com/tbuckley/tines/pull/352)
+A state agent works in one project and one workflow state. It can hold several issues at once and choose whether to work on them directly or delegate to subagents. The agent uses its instructions to decide what to pick up and how to divide the work.
+
+### Model and effort configuration
+
+Each project maps the shared workflow state IDs it uses to sets of allowed model and effort pairs. For example, Implement may allow `(sol, xhigh)` and `(neon, medium)`. The map governs top-level agent sessions. Agents choose their own subagents using the guidance they receive. A config change applies to new launches and claims. An agent whose pair is removed can finish existing claims, then exits when it has no claimable work.
+
+### Queue and claims
+
+The runner watches for work routed to agents that its configured agents could claim. When eligible work appears, it can start one or more agents within its limits. A work notification conveys availability. Claims begin when agents themselves select and request specific issues. The CLI presents candidates in FIFO order by default. Agents can choose any claimable issue.
+
+A claim transaction checks that the agent is live, the issue is still ready in the agent’s project and state with a current agent destination, the runner and project permit pickup, the project accepts new work, the model and effort pair remains allowed, the runner owner's consent covers the issue, capacity is available, and no claim already exists. Bind the claim to the issue’s state entry and record the observed issue version. Concurrent requests for the same issue can commit only one live claim. A replay of a committed request returns the recorded outcome.
+
+#### Claim outcomes
+
+A claim belongs to one agent run and one issue state entry. Its outcome is final. A subsequent pickup creates a new claim, including after the issue returns to the same workflow state.
+
+| Event | Claim outcome | Effect on the issue |
+| --- | --- | --- |
+| Claim accepted | Live | The agent can make claim-scoped changes while the claim remains current. |
+| Agent takes a valid workflow transition | Released by transition | Enter the destination state and clear consecutive stall strikes. |
+| Agent confirms an effective blocker | Released to blocker | Stay in the current state and clear consecutive stall strikes. Recheck eligibility when blockers clear. |
+| Another authorized caller transitions the issue | Revoked | End claim authority in the transition transaction. Apply no strike and evaluate the destination state independently. |
+| Member revokes the claim | Revoked | End claim authority immediately and keep the current workflow state. Apply no strike and recheck pickup eligibility. |
+| Runner owner cancels the agent | Revoked | End authority for each live claim on the canceled run. Apply no strike and recheck pickup eligibility. |
+| Agent run exceeds the offline grace period | Expired | End remaining claim authority. Apply no strike and recheck eligibility in the current state. |
+| Membership, runner authorization, or issue consent is withdrawn | Revoked | End authority for affected claims. Apply no strike and recheck eligibility. |
+| Agent exits with outstanding claims, crashes, or reaches its execution timeout | Stalled | Release every remaining live claim and add one strike to each affected issue. Park any issue that reaches the configured limit. |
+
+Check the claim ID and state entry on each claim-scoped write. Replaying a committed request returns its recorded result without reopening the claim or applying its effects again.
+
+### Runner capabilities and agent launch
+
+A runner discovers model and effort capabilities through its installed harnesses and reports updates. Each runner advertises a cap on its concurrent agent runs and can also report harness-specific caps. For example, a runner can launch a Codex Implement agent and an Antigravity Implement agent for the same project within those caps. One agent run consumes one runner slot and can hold multiple issue claims.
+
+Record each launch under a durable agent run ID with project, workflow and state, harness, model, effort, runner ID, configured runner name at launch, and owner user ID. The executor fetches launch inputs using the temporary agent credential. The runner can supervise the executor locally or across an execution boundary. [Two-part executor architecture in Tines PR 352](https://github.com/tbuckley/tines/pull/352)
 
 ```mermaid
 sequenceDiagram
     participant S as Shunt server
     participant R as Runner daemon
-    participant E as Executor
-    R->>S: Connect and advertise capacity
-    S-->>R: Run ID, run key, model, effort
-    R->>E: Delegate assignment
-    E->>S: Fetch launch inputs with run key
-    S-->>E: Inputs for this attempt
-    E->>E: Check out repository and invoke harness
+    participant A as State agent
+    R->>S: Watch eligible work
+    S-->>R: Work available
+    R->>S: Register agent launch
+    R->>A: Launch with scoped credential
+    A->>S: Read queue and claim selected issue
+    S-->>A: Confirm claim
+    A->>S: Transition issue or hand off to blocker
 ```
 
-Start every run with a fresh checkout, including retries and rework on the same branch. Record repository and revision actually checked out alongside the requested branch or commit. A later run can recover from durable issue state, artifacts, and Git. Repository context may eventually request a shallow clone. Harness selection, process isolation, Git credentials, and executor placement belong to the runner deployment.
+Prepare the configured repository checkout when the agent starts and record the checked-out revision. The agent can reuse that workspace across claims. Guidance can direct the agent’s use of worktrees, branches, pull requests, or subagents. The workflow governs the artifacts and transitions required for each issue.
+
+### Pause and cancel controls
+
+A user can pause and resume their own runners. A member can pause and resume agent pickup for any project in the instance. Persist both settings and check them when advertising available work, admitting an agent launch, and committing a claim. Either pause holds new agent work. Existing claims can finish, and ordinary authorized actor actions and project edits remain available. Resume rechecks current eligibility.
+
+Users can list and cancel agent runs on their own runners. On cancellation, record the acting user, revoke the agent credential, and end its live claims without strikes. Recheck each issue's eligibility in its current workflow state. The runner stops the matching process and acknowledges the stop before reusing that local slot. A disconnected runner reconciles the canceled run before allowing a surviving process to continue. Replaying cancellation preserves the recorded outcome.
 
 ### Recovery and outcomes
 
-Persist claim ownership before streaming the assignment. Deduplicate redelivery by run ID, sequence log chunks per run, and settle each attempt once. A retried finish returns its recorded result. The system can fence late mutations and duplicate accounting even when an external tool has already performed a side effect.
+The CLI lets an agent inspect every outstanding claim, its current state, blockers, and available actions. Before a normal exit, the agent checks that it has released every claim and that no ready issue remains that it can claim. Support agents following updates on their claims using the issue activity stream. A revoked claim loses authority immediately, even if the agent observes the change later.
 
-| Situation | Shunt behavior |
-| --- | --- |
-| Assignment unacknowledged for five minutes | Fail the launch, make the issue eligible for normal retry, and apply runner backoff. A reconnecting runner reconciles before executing stale work. |
-| Delivered or running attempt loses contact | Apply the five-minute offline grace period. Settle an abandoned attempt and revoke its key. A started attempt interrupted by runner loss incurs no issue strike. |
-| Runner restarts | Reconcile owned run IDs automatically. Return settled IDs so the daemon can terminate surviving workers. Track local stop acknowledgement separately from server settlement. |
-| Valid progress or ordinary stall | Progress clears the consecutive-strike count. A stall consumes a strike and can park the issue for attention at the configured limit. Parking and supervisor quarantine have distinct causes. |
-| Explicit cancellation or rate limit | Cancel a never-started assignment without an issue strike. For admitted work, Shunt records the stop request and accepts an acknowledgement only for the matching run and request. Replaying the acknowledgement has no additional effect. Respect reported runner backoff before allocating further work. Resuming a parked issue restores ordinary eligibility checks. |
+#### Agent run lifecycle
 
-Preserve the reported process result even when the issue has already advanced. A quiet but connected executor can still be running. Use liveness and ownership to distinguish interrupted work from ordinary failure. An operator can inspect assigned runner, model, effort, claim, logs, outcome, and retry state from the CLI. [Tines settlement and offline sweep](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/supervisor/engine.ts#L1436) · [Runner reconciliation](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/runner-protocol.ts#L698)
+```mermaid
+stateDiagram-v2
+    state "Offline grace" as Grace
+    [*] --> Starting: Register launch
+    Starting --> Active: Agent starts
+    Starting --> Finished: Launch fails
+    Active --> Grace: Lose contact
+    Grace --> Active: Reconnect and reconcile
+    Grace --> Interrupted: Grace expires
+    Active --> Finished: Exit, crash, or timeout
+    Starting --> Canceled: Owner cancels
+    Active --> Canceled: Owner cancels
+    Grace --> Canceled: Owner cancels
+    Finished --> [*]
+    Interrupted --> [*]
+    Canceled --> [*]
+```
+
+During the five-minute offline grace period, existing claims stay held unless they are released or revoked. Reconnect before the deadline resumes the same run after reconciliation with the server’s current claim records. If the deadline passes, mark the run interrupted, revoke its credential, and expire only its remaining live claims. After a runner restart, reconcile run IDs and stop any surviving process whose run has ended. A confirmed crash or execution timeout ends the run and counts as a stall for every claim still live when Shunt settles it.
+
+For example, an agent disconnects while holding three issues. An external transition of the first issue immediately revokes that claim. If the agent reconnects in time, it resumes with the other two claims, provided they are still live. If the grace period expires, those two claims expire without strikes and Shunt rechecks their eligibility. The first claim stays revoked and the transitioned issue stays in its destination state.
+
+Honor reported runner backoff before launching more work. Resuming a parked issue restores ordinary eligibility checks.
+
+Sequence logs per agent run and persist each terminal report once. Keep claim outcomes after the process exits. An operator can inspect the runner, model, effort, held and released issues, logs, outcome, and retry state through the CLI.
 
 ## Versioned writes and activity streams
 
@@ -180,13 +374,13 @@ An explicit blind append skips a concurrency check. Replay protection addresses 
 
 ### What enters the log
 
-Give each committed, user-visible instance change a sequence number and timestamp in that instance’s log. The event names affected resource types and IDs, including deletions, and one or more change kinds such as `blocking_relations_added`. Consumers fetch current state for values. Include the acting key’s record ID, workflow state, state actor and run when applicable. Transition events retain both endpoints and the action. The key record identifies its owner and applicable actor. Never include bearer secrets in an event.
+Give each committed, user-visible instance change a sequence number and timestamp in that instance’s log. The event names affected resource types and IDs, including deletions, and one or more change kinds such as `blocking_relations_added`. Consumers fetch current state for values. Include the acting key’s record ID, workflow state, state actor, agent run ID, and claim ID when applicable. Transition events retain both endpoints and the action. The key record identifies its owner and applicable actor. Never include bearer secrets in an event.
 
-Routine heartbeats and routing changes, including evaluations and their results, are silent. A committed assignment produces activity. Visible changes to a top-level runner’s availability or capabilities belong in the owner’s private log. Consumers maintain a separate cursor for each instance and private user log they can read. Sequences from different logs cannot be compared.
+Routine heartbeats and work-availability notifications are silent. Changes to effective queue membership, claims, releases, revocations, project pauses, archive changes, and agent-authored changes produce activity. Repeated evaluations that leave membership unchanged are silent. Visible changes to a top-level runner’s availability, pause setting, or capabilities belong in the owner’s private log. Consumers maintain a separate cursor for each instance and private user log they can read. Sequences from different logs cannot be compared.
 
 ### Subscriptions and resynchronization
 
-The CLI and API support forward subscriptions filtered by issue state, external actor query, or change kind. For a query over issues, report entry, updates while an issue still matches, and exit when it leaves. Evaluate membership before and after the change so an actor learns when to stop watching an issue. Include an affected dependent in the result even when the original mutation targeted its last blocker.
+The CLI and API support forward subscriptions filtered by issue state, routing destination or authorized actor queue, agent claim, or change kind. For a query over issues, report entry, updates while an issue still matches, and exit when it leaves. Evaluate membership before and after the change so an actor learns when to stop watching an issue. Include an affected dependent in the result even when the original mutation targeted its last blocker.
 
 Clients can start at a sequence or timestamp, request a snapshot, or follow events alone. A requested snapshot contains issues matching the query **now**, including on resync from an older cursor. Bind the snapshot to a high-water sequence and deliver later changes without a gap. Distinguish any requested historical replay from the forward tail so a client cannot apply old notifications as newer snapshot state. Change-kind filters can also request a snapshot. An explicit cursor older than retained history returns an error. The client can then request a fresh snapshot. Tines’s newest-first events listing remains a reference for attribution; Shunt’s durable forward cursor is a new contract. [Tines events endpoint](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/routes/api/v1/events/%2Bserver.ts#L44-L103)
 
@@ -194,23 +388,40 @@ Clients can start at a sequence or timestamp, request a snapshot, or follow even
 
 ### Guidance and journals
 
-Support scoped prompt items, skills, repositories, and environment entries. Within an instance, match every supplied dimension of a context entry against the project, workflow state, label, or issue. Apply matching entries in deterministic order, from broader scopes to more specific scopes. The implementation chooses the precedence among partially overlapping scopes. Matching prompt items concatenate even if their names coincide. For a named skill, repository, or environment variable, the more specific matching entry replaces the whole value. Validate repository destinations and skill paths before execution.
+Context comprises prompts, skills, repository declarations, and plain environment settings. Resolve it for an agent's project and workflow state. Put issue-specific instructions, references, and evidence on the issue. Validate repository destinations and skill paths before execution.
 
-At assignment, capture the resolved launch inputs, workflow identity, current definition revision, state entry, and policy decision. Fetch those frozen inputs through the run API. A workflow edit cannot rewrite a run's launch record, settlement, or stop evidence. Keep launch instructions bounded and make older discussion, complete skills, and evidence retrievable with the run key. Tell the executor what was omitted. If required instructions alone exceed the supported bound, expose the problem and hold launch. Keep secret values out of ordinary context reads, activity, and diagnostics.
+| Scope | Applies to | Who can edit |
+| --- | --- | --- |
+| `global` | Every project and state in the instance | Any member |
+| `global + state` | The same shared workflow state in every project using it | Any member |
+| `project` | Every state in one project | Any member or an external actor explicitly authorized for that project and action |
+| `project + state` | One shared workflow state in one project | Any member or an external actor explicitly authorized for that project and action |
 
-Project/state journals carry working knowledge across runs. Append atomically even on first creation, retain versions, and guard rewrites with the observed version. An admitted run can launch work and make fresh work mutations only while its assigned state entry remains current. After exit it can report final logs and settle. The runner must still prove that execution stopped before its slot becomes available. Journal contributions stay anchored to their launch context. Team-wide journal maintenance uses an appropriately authorized key. A subsequent visit to the same state can read the accumulated guidance from a fresh workspace.
+Apply the layers in the order shown. Match projects and states by stable ID. Concatenate matching prompt items. For a skill, repository, or environment setting with the same name, the last matching entry replaces the whole value. Use item position and stable ID for deterministic ordering within a scope. Show the resolved items and their source scopes and revisions when inspecting an agent's context.
+
+At agent admission, record the database launch timestamp and current instance activity sequence with the workflow revision, model, and effort. For each ordinary context item, select its latest committed revision at or before that sequence. Resolve the matching scopes from those revisions and omit deleted items. Record context edits and deletions as revisions in the same transaction as the corresponding activity event. Fetch skills and launch inputs within the agent's project and state authority using the same cutoff. Keep launch instructions bounded, report omitted material, and hold launch if required instructions exceed the supported bound.
+
+Each project and state pair can have its own journal. Agents read and edit the live journal for their own pair. Append atomically even on first creation, retain versions, and guard rewrites with the observed version. Members and explicitly authorized external actors can maintain the journal.
 
 ### Versioned artifacts
 
-Support named text, links, pull request references, individual files, and folder snapshots. Each submitted version has an immutable identity. File versions reference content hashes and folder versions reference a complete manifest. Enforce the transition’s evidence requirements and allow a caller to reaffirm an existing version for the current state entry. For an action with a named file or folder requirement, the authorized caller explicitly submits an immutable version with the observed issue version. In one transaction, validate its issue, kind and name, advance the state, and record the actor and exact artifact reference. A later visit requires an explicit submission again. Uploading an artifact alone leaves the workflow state unchanged. Freshness concerns when evidence was submitted to the workflow; the CI integration is responsible for checking the current commit.
+Support named text, links, pull request references, individual files, and folder snapshots. Each artifact version has an immutable identity. File versions reference content hashes and folder versions reference complete manifests. Uploading or reaffirming an artifact leaves the workflow state unchanged.
 
-Bound uploads, reject paths that escape the artifact directory, and validate manifests before publication. Commit the version and issue update only after all referenced content is durable. A failed folder upload leaves the previous version usable. An acceptance record can still resolve its pinned version after the logical artifact is replaced. Export HTML as artifact data. The serving path must not turn uploaded content into a hosted site.
+Bound uploads, reject paths that escape the artifact directory, and validate manifests before publication. Commit the artifact version and issue update only after all referenced content is durable. A failed folder upload leaves the previous version usable. Export HTML as artifact data. The serving path must not turn uploaded content into a hosted site.
+
+#### Artifact gates
+
+Each transition can require one or more named artifacts, with an optional kind and content-type prefix where applicable. For each requirement, use the current version of the matching artifact. A version is fresh for that transition if it was attached or reaffirmed during the issue's current state visit. Reaffirming appends a fresh version that reuses the current version's content. A return to a state starts a new visit, so the previous visit's evidence must be attached or reaffirmed again. A CI actor still checks the current commit.
+
+The CLI and API show each requirement and its status before the action: satisfied, missing, type mismatch, or stale. When a requirement is unmet, return the same details and the action needed to satisfy it. The caller attaches or reaffirms evidence, then requests the named workflow action using the observed issue version.
+
+Validate all gates in the transaction that advances the issue. Record the exact immutable versions that satisfied the gates and the actor who took the action. Preserve those versions and their bytes for authorized historical reads after replacement or deletion. Members using a direct-user key and external actors with an explicit direct-move grant can use the separate, audited action to change an issue's workflow or state. Check its observed issue version and the target workflow revision, validate the destination state, start a new state entry when the workflow or state changes, and revoke any old claim in the same transaction. Direct moves bypass ordinary workflow gates. All normal named transitions enforce their gates. [Tines artifact gates](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/specs/artifacts/SPEC.md#L218)
 
 ### Raw usage and run history
 
-Store supplied usage from the first run-record implementation. Capture input, output, cache-read, and cache-write counts as nullable values alongside the bounded original report, reported model, requested model and effort, reporter, and measurement scope. Distinguish per-attempt evidence from cumulative provider totals. Preserve supplied effort evidence, including a harness reporting that it could not apply the requested effort. Provider provenance is useful in a run record even though harness choice stays out of routing.
+Store supplied usage from the first run-record implementation. Capture input, output, cache-read, and cache-write counts as nullable values alongside the bounded original report, reported model, requested model and effort, reporter, and measurement scope. Distinguish agent-run totals, any explicitly issue-attributed evidence, and cumulative provider totals. Preserve supplied effort evidence, including a harness reporting that it could not apply the requested effort. Keep provider and measurement provenance with the report.
 
-Count an accepted terminal report once. Failed runs may report usage, canceled runs may have none, and an invalid optional counter must not prevent settlement. Represent unknown values explicitly. A command-only executor need not invent token counts. Support per-run inspection and project/time-window export. Keeping measurements and normalization provenance allows a later valuation against a specified rate set without rewriting history. Pricing tools are independent of bringing Shunt into service.
+Count an accepted terminal report once. Failed runs may report usage, interrupted runs may have none, and an invalid optional counter must not prevent settlement. Represent unknown values explicitly. A command-only executor need not invent token counts. Support per-run inspection and project/time-window export. Keeping measurements and normalization provenance allows a later valuation against a specified rate set without rewriting history. Pricing tools are independent of bringing Shunt into service.
 
 ## Operator interfaces
 
@@ -218,58 +429,65 @@ The CLI should be sufficient to operate a self-hosted deployment. Use machine-re
 
 | CLI area | Operations an operator or integration needs |
 | --- | --- |
-| Instances and identities | Select instance, grant access, create and revoke named keys, configure actor capabilities, register runners, inspect own activity. |
-| Projects and workflows | Create, inspect, update, and archive projects. Create and inspect named workflows and update their definitions at an observed revision. Manage context records and inspect an issue’s valid next transitions. |
-| Issues | Create, search and filter, edit at an observed version, comment, link, opt runners in/out, inspect blockers, approve/reject quarantine, and transition. |
-| Evidence | Append or inspect journals, upload/download artifact versions and folders, reaffirm evidence, inspect launch guidance and secret metadata according to authority. |
-| Dispatch and runs | Inspect why an issue is held, distinguish unavailable capacity from a routing error, replace instance policy, inspect active claims, cancel, resume eligible work, inspect results and usage. |
+| Instances and identities | Select instance, grant access, create, rotate, and revoke keys, configure integration scope and capabilities, register and pause or resume owned runners, manage the instance Rego policy, inspect own activity. |
+| Projects and workflows | Use `shunt project` to create, inspect, update, pause, resume, archive, and unarchive projects. Select the default shared workflow at creation or change it later. Create and inspect instance workflows and update their definitions at an observed revision. Manage context records and inspect an issue’s valid next transitions. |
+| Issues | Create, search and filter, edit at an observed version, comment, link, opt runners in/out, inspect blockers, approve/reject quarantine, transition, change workflow or state directly with authorization, and revoke a claim. |
+| Evidence | Append or inspect journals, upload/download artifact versions and folders, reaffirm evidence, inspect gate preflight, inspect launch guidance according to authority. |
+| State agents and claims | Configure allowed model and effort pairs, list claimable issues and outstanding claims, request a claim, hand it off to blockers, inspect destinations and holds, resume eligible work, list and cancel owned agent runs, and inspect agent history and usage. |
 | Sync and maintenance | Snapshot or follow a filtered stream, resume by cursor, extract usage and run history, back up and restore, and inspect or release the restore dispatch hold. |
 
-Report holds in terms an operator can act on: pending approval, an open dependency, a wait for an actor, absent consent, invalid policy output, no matching capacity, an existing claim, or retry parking. Protect secrets and other users’ private runner details while explaining why the caller’s work is waiting.
+Report holds in terms an operator can act on: pending approval, an open dependency, the routed destination, a missing routing program or a pending or failed evaluation, absent consent, no configured model and effort pair, no matching runner capacity, a paused runner or project, a draining or archived project, an existing claim, or retry parking. Protect other users’ private runner details while explaining why the caller’s work is waiting.
 
 ## Tines features outside Shunt’s scope
 
-This register defines the product boundary. Keep it current when adopting a Tines feature or replacing it with a Shunt behavior. Instance sharing, programmable model routing, and subscribable activity are explicit additions to the earlier self-hosted scope.
+This register defines the product boundary. Keep it current when adopting a Tines feature or replacing it with a Shunt behavior. Instance sharing, project and state agents, and subscribable activity are explicit additions to the earlier self-hosted scope.
 
 | Area | Outside Shunt | Supported boundary |
 | --- | --- | --- |
 | Hosted execution | Managed runner fleets, server-managed runner installation, upgrades, or provider accounts | Users operate their runners and executors. |
-| Session continuation | Provider-session resume, retained workspaces for continuing an earlier attempt | Fresh checkout per run, durable issue history, retry and reconnect. |
-| Run authority | Project-scoped and workspace-wide administrative runs | All run keys are issue-scoped. External actors can perform authorized project work. |
-| Legacy execution and routing | Tines assignment polling contract, runner types fixed to a harness, ordered runner targets, fixed-precedence routing rules | Stream a four-field assignment, evaluate an instance policy, dispatch an equally acceptable model/effort pair. Ranked options are outside the initial contract. |
-| User and organization product | Organizations, invitation workflows, general member roles, interactive browser accounts/sessions, OAuth/SSO, collaborative issue transfer | Direct-user and named integration keys, instance access grants, issue-level runner consent, and limited key capabilities. |
-| Publication and distribution | Workflow marketplace, marketplace publication and moderation, hosted libraries, hosted package installation | Manage named workflows and context records through Shunt’s API. |
-| Automation frameworks | General trigger/action engine, context-inheritance graphs, generic bulk orchestration, separate epic/subtask hierarchy | Declarative workflows, direct context matching, issue relations, instance routing policy, and external actors. |
+| Session continuation | Provider-session resume, retained workspaces for continuing an earlier attempt | Checkout at agent launch, reusable across that agent’s claims, with durable issue history and reconnect. |
+| Run authority | Project-scoped and workspace-wide administrative runs | Project-scoped agent identity, claim-scoped issue updates, and limited project-wide actions. |
+| Execution and model selection | Manual issue dispatch, per-issue runner or model pins, per-issue model and effort routing, fixed harness types, and ordering enforced by the server | The program selects a destination. State agents select issues. Projects configure allowed model and effort pairs. |
+| User and organization product | Organizations, invitation workflows, configurable member roles and per-project member grants, interactive browser accounts/sessions, OAuth/SSO, collaborative issue transfer | Direct-user and named integration keys, instance access grants, issue-level runner consent, and limited key capabilities. |
+| Publication and distribution | Workflow marketplace, marketplace publication and moderation, hosted libraries, hosted package installation, built-in project starters | Manage named workflows and context records through Shunt’s API. |
+| Issue scheduling | Built-in recurring issue creation, schedule management, and manual schedule triggers | An external scheduler can create ordinary issues and take authorized workflow actions through the API. |
+| Context | Private guidance libraries and selective sharing, issue- or label-scoped context, managed environment secrets | Instance and project context, with optional workflow state scoping and plain environment settings. |
+| Automation frameworks | General trigger/action engine, context-inheritance graphs, generic bulk orchestration, separate epic/subtask hierarchy | Declarative workflows, direct context matching, issue relations, destination routing, state agent configuration, and external actors. |
 | Interfaces and integrations | Bundled web UI, server-side GitHub integration, mandatory compatibility with the existing CLI, MCP adapter, runner wire API, or harness-specific prompt format | Native Shunt CLI/API. Bespoke clients and CI watchers can live outside the server. |
 | Hosting and infrastructure | Public HTML artifact hosting, Cloudflare-specific infrastructure, distributed control plane | Self-hosted Rust server, local databases, downloadable evidence. |
-| Commercial features | Billing, subscriptions, invoicing, multi-tenant budget allocation, comprehensive pricing catalogues, advanced cost analytics | Raw usage evidence and export. Runner concurrency, retry limits, and backoff remain operational controls. |
+| Agent internals | Shunt-managed subagents, branching, worktrees, and pull request layouts | Agent instructions and workspace context, with workflow transitions and artifact checks. |
+| Concurrency quotas | User-wide concurrency caps and per-state user quotas | Each runner advertises its own concurrent agent-run cap. |
+| Workflow reporting | Built-in stage-flow reports, such as queue wait, time in state, or send-back rates | External clients can derive reports from instance activity and run history. |
+| Commercial features | Billing, subscriptions, invoicing, multi-tenant budget allocation, comprehensive pricing catalogues, advanced cost analytics | Raw usage evidence and export. Retry limits and backoff remain operational controls. |
 
 ## Implementation and acceptance
 
 ### First end-to-end milestone
 
-Start with one instance, project, workflow state, runner, executor, and fixed policy result. Use SQLite from the first test. The path is complete when a user can create an issue through the CLI, see a real executor process run, and retrieve the persisted terminal result through a second CLI invocation. Fixed routing and a deterministic local command are acceptable for this milestone. Exercise the real stream, credential handoff, run API, workspace, and finish path.
+Start with one instance, project, one active workflow state, a Rego policy that always returns the agent destination, a runner, an executor, and one allowed model and effort pair. Use SQLite from the first test. A deterministic local command can stand in for the harness while exercising the actual availability stream, agent launch, claim, and release APIs.
 
-1. Start the Rust server and connect a runner advertising one model and effort. Create the issue through the CLI and record its ID.
+1. Start the Rust server and connect a runner with an allowed model and effort pair. Create an issue through the CLI and observe that eligible work wakes the runner.
 
-2. Observe a committed assignment. Verify the stream carries exactly the four assignment fields and the executor fetches the correct launch inputs using its run key.
+2. Launch the agent and inspect its persisted identity. Have the process fetch its launch inputs and claim the issue through the ordinary API.
 
-3. Run a deterministic command in a fresh checkout. It verifies a repository fixture and emits a known log marker. Retrieve the marker and process result through the CLI.
+3. Verify a repository fixture in the configured checkout, emit a known log marker, and transition the issue. Retrieve the marker, claim outcome, and agent result through the CLI.
 
-4. Drop the connection around delivery, replay a log chunk and a finish request, and confirm there is one run, one terminal result, and no duplicate effects. Restart the server and retrieve the same record.
+4. Replay the claim request, a log chunk, and the finish request after reconnecting. Verify one claim, one transition, and one terminal agent result. Restart the server and retrieve the same records.
 
-5. Supply a usage fixture separately from the command. Verify missing counters, failed-run evidence, and replayed reports. This fixed one-shot issue can remain in its workflow state.
+5. Supply a usage fixture separately from the command. Verify missing counters, failed-run evidence, and replayed reports.
 
 ### First-release acceptance
 
-Rehearse the complete path in the configured project from an installed Shunt binary. The owner creates an ordinary issue in a named workflow and follows it through assignment, execution, an external wait, and acceptance.
+Rehearse the complete path in the configured project from an installed Shunt binary. Follow an issue from creation through agent pickup, an externally routed check, and acceptance.
 
 | Gate | Observable acceptance |
 | --- | --- |
-| Workflow and execution | Use the ordinary CLI/API to create and advance the issue. Run a supported harness on a small repository change in a fresh checkout. Inspect the frozen launch inputs, repository revision, logs, result, and any supplied usage. Verify that the project can run work under its configured routing policy. |
-| Scoped actor and evidence | An authorized actor follows its issue or queue, reconnects from a cursor, and takes a configured action at the version it inspected. Reject stale writes and actions outside its authority. Pin the exact required artifact version with the transition. Verify that the owner can retrieve those bytes after replacement. |
-| Settlement and verified stop | Reconnect around delivery or finish and recover one committed result. Preserve exact settlement after the workflow advances. Verify that the prior execution's stop hold blocks the next assignment until matching stop evidence arrives. |
-| Held restore | Back up and restore the project. Verify the issue, artifact and run history, and restart with dispatch held. Reconcile outstanding claims and stops before the owner confirms the source is fenced and releases the hold. Resume work in the restored project. |
+| Workflow and execution | Run a supported harness using an allowed pair and the configured checkout. One agent claims two issues, advances one and hands the other off to an effective blocker. Verify that an agent can read and comment on an unclaimed issue and that an issue it creates begins quarantined. Inspect the launch inputs, repository revision, agent attribution, claim outcomes, logs, and any supplied usage. |
+| Destination routing | Verify that ready issues enter no pickup queue before a program is installed. Install a Rego policy that routes two issues in the same active state to an agent and to an actor. Change a routing input and verify queue exit and entry, stale action rejection, and preservation of live claims. Exercise missing or invalid results and verify blocked and parked issues enter neither queue. |
+| Scoped actor and evidence | An authorized actor follows its issue or queue, reconnects from a cursor, and takes a configured action at the version it inspected. Reject stale writes, an actor-name mismatch, and actions outside the granted scope. Verify that an integration key cannot change personal runner consent and that a runner key cannot edit issues. Show missing and stale gates in preflight, then reaffirm evidence and advance. Verify that the transition records the matching versions and those bytes stay retrievable after replacement or deletion. Verify that direct workflow or state changes are audited and require a member’s direct-user key or an integration key with the explicit direct-move grant. |
+| Revocation and recovery | An authorized external transition revokes an outstanding claim. Returning to the state leaves the old claim revoked and stale writes fail. Reconnect around claim and finish requests and recover one outcome per request. Verify expiry after the offline grace period. Confirm that a crash with three live claims adds exactly one strike to each issue, and that access revocation releases affected claims without strikes. |
+| Execution controls | Pause owned runners and project pickup, then verify both holds prevent new claims while existing claims can finish. Revoke one claim without stopping the agent. Cancel an owned agent and verify every remaining claim ends without a strike. |
+| Held restore | Back up and restore the project. Verify the issue, artifact and run history, and restart with dispatch held. Reconcile outstanding agent runs and claims before the owner confirms the source is fenced and releases the hold. Resume work in the restored project. |
 
 Review new storage and domain changes for dependencies on globally unique issue numbers or an implicit singleton project. Use focused fixtures to verify that references use opaque issue IDs and that numerical lookups and cursors stay in the single-project adapter. When adding project-aware storage, verify that the default-project backfill preserves IDs and history, that each project can have issue 1, and that scoped reads and writes select only the intended project. Verify that an issue-list cursor from another project is rejected even when its numeric bounds match. The release rehearsal uses the single configured project.
 
@@ -279,48 +497,40 @@ The following gates retain the broader roadmap, including operation with multipl
 
 | Gate | Observable acceptance |
 | --- | --- |
-| Controlled repository work | Use an actual harness to complete a small repository change. Inspect the prompt snapshot, repository revision, logs, evidence, and supplied usage. Test revocation and rejection of stale writes before using real secrets. |
-| Parallel and delegated work | Two users share an instance and run different models on approved prerequisites. Exercise consent defaults, quarantine, rejection, a confirmed handoff, and a stall. Keep different instances’ work and private user logs isolated. |
-| Programmable routing | Replace the policy while issues are ready, waiting, and assigned. Only affected ready issues reroute. Verify invalid output, temporarily unavailable models, equally acceptable alternatives, and concurrent reservations against the runner’s total limit. |
-| Integration and recovery | A CI actor subscribes, disconnects, resynchronizes, and advances only the current PR version. Kill and restart a runner before and after acknowledgement. Verify server settlement, run-key revocation, and local cancellation. |
+| Controlled repository work | Use an actual harness to complete a small repository change. Inspect the prompt snapshot, repository revision, logs, evidence, and supplied usage. Test revocation and rejection of stale writes. |
+| Parallel and delegated work | Two users share an instance and run different models on approved prerequisites. Verify a member can edit issues and context in either project and update a shared workflow. Verify membership, routing policy, and restore-hold controls require the instance owner. Exercise consent defaults, quarantine, rejection, a confirmed handoff, and a stall. Keep different instances’ work and private user logs isolated. |
+| State agent configuration | Run agents with different allowed pairs in the same queue. Change the project settings, verify a removed pair cannot launch or claim, and let existing claims finish. Exercise concurrent claims and runner capacity limits. |
+| Integration and recovery | A CI actor subscribes, disconnects, resynchronizes, and advances only the current PR version. Kill and restart a runner around agent launch and claim responses. Verify reconciliation, credential revocation, and claim expiry. |
 | Self-development | Execute, verify, and accept a small change to Shunt through Shunt. Deployment of the new server build stays under operator control. |
-| Multi-project workflow rehearsals | Create multiple projects and manage their named workflows and context records through the ordinary APIs. Verify project-local numbering, scoped queries, and authorized cross-project relations. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-dependent routing. Rework starts a fresh execution. |
-| Multi-project and instance restore | Restore a validated backup with dispatch held. Preserve separate project and instance histories and their access boundaries. Reconcile claims and stop holds, confirm the original deployment is fenced, and resume both project workflows. |
+| Multi-project workflow rehearsals | Use one named instance workflow in two projects. Verify that a definition edit applies in both projects, while each has its own agent settings and project context. Verify that deletion is rejected while live references remain across projects, including a project default and a pending quarantine destination. Clear the references, delete the unused definition or state, and verify historical records remain readable. Verify project-local numbering, scoped queries, and authorized cross-project relations. Archive one project during execution, drain its live claims, and verify that work stays readable and sealed against writes until unarchived. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-specific agents. Rework requires a fresh claim. |
+| Multi-project and instance restore | Restore a validated backup with dispatch held. Preserve separate project and instance histories and their access boundaries. Reconcile agent runs and claims, confirm the original deployment is fenced, and resume both project workflows. |
 
 ### Verification
 
-Test pure decisions independently of transport: dependency resolution, actor targeting, consent, policy freshness, retry classification, and event filter membership. Run database and protocol tests for simultaneous claims, opposing graph edits, first journal append, lost acknowledgements, partial uploads, and stale keys. Use the actual Rust binaries for stream, execution, cancellation, and restore tests. Reconnect an eligible runner to a restored server and verify that dispatch stays held across restart. Verify that exact recovery reports can reconcile claims and stop holds before owner activation. Time-controlled tests should cover the offline grace period, backoff, and a backward clock adjustment.
+Test dependency resolution, actor targeting, routing validity and freshness, consent, claim eligibility, retry classification, and event filter membership independently of transport. Run database and protocol tests for simultaneous claims, opposing graph edits, first journal append, lost responses, partial uploads, stale credentials, and races between a gate check and artifact replacement, pickup and pause, or claim completion and cancellation. Use the Rust binaries for availability, launch, claim, release, recovery, and restore tests. Verify that the restore hold survives a restart with an eligible runner connected. Time-controlled tests cover the offline grace period, backoff, and a backward clock adjustment.
 
-Two cases deserve explicit regression tests. First, reject a runner-created child while its parent’s runner is finishing: the parent subscriber observes unblocking, its own version advances, and a previously confirmed handoff still counts. Second, replace the routing policy after assignment but before executor startup: the executor must receive the frozen launch decision. Ordinary heartbeats and reevaluations must produce no activity, while the committed assignment does.
+Reject an agent-created child after its parent’s blocker handoff. The parent subscriber observes unblocking, its version advances, and the recorded handoff still counts. Race two agents for the same issue and verify exactly one claim succeeds. Revoke a claim with a workflow transition, return the issue to the same state, then prove a fresh claim works and the old one cannot authorize writes. Disconnect an agent holding three claims and transition one issue during the grace period. Test both timely reconnect and expiry. Verify the transitioned claim stays revoked and that expiry applies no strike to either remaining issue. Change shared state context after an agent launches. Verify that the agent resolves the earlier revision, a later launch resolves the new one, and each project can override the shared item independently. Change the project default workflow and verify only new issues use it. Move an existing claimed issue to another workflow and state, then verify its old claim loses authority and an actor without the direct-move grant cannot bypass the workflow.
 
 ## Deployment, backup, and restore
 
-Run one server against a local data volume with an exclusive application lock. Use foreign keys, durable transactions, a versioned schema, bounded uploads and logs, health/readiness reporting, and a separate encryption key for recoverable secrets. Keep bearer values and repository credentials out of ordinary read responses and diagnostics. A database or disk failure must not produce a successful write acknowledgement. Runner deployments control sandboxing and the credentials available to their harnesses.
+Run one server against a local data volume with an exclusive application lock. Use foreign keys, durable transactions, a versioned schema, bounded uploads and logs, and health/readiness reporting. Keep bearer values and repository credentials out of ordinary read responses and diagnostics. A database or disk failure must not produce a successful write acknowledgement. Runner deployments control sandboxing and the credentials available to their harnesses.
 
-Provide an offline backup operation that captures the instance database and all referenced immutable blobs consistently. As the registry and multiple instance databases are introduced, include them in the consistent backup. Write a manifest of versions and hashes and back up secret material separately.
+Provide an offline backup operation that captures the instance database and all referenced immutable blobs consistently. As the registry and multiple instance databases are introduced, include them in the consistent backup. Write a manifest of versions and hashes.
 
-Restore in isolation with a persistent dispatch hold. Across restarts, the hold blocks new claims, assignment replay, start admission, execution launch, and run-authored workflow completion. Accept exact recovery reports for previously admitted runs under their existing authority and deadlines. Verify references, instance access, cursors, and artifact bytes. Reconcile credentials, claims, and stop holds before the owner confirms the original deployment is fenced and releases the observed restore hold. Release requires all live claims and stop holds to be resolved. See [offline database maintenance](offline-backup.md).
+Restore in isolation with a persistent dispatch hold. Across restarts, the hold blocks new agent launches, claims, and agent-authored issue mutations. Accept exact recovery reports for known runs. Verify references, instance access, cursors, and artifact bytes. Before releasing the hold, reconcile active agent runs and claims, revoke old agent credentials, and require the owner to confirm the original deployment is fenced. See [offline database maintenance](https://github.com/dstoc/shunt/blob/main/docs/offline-backup.md).
 
 ## Deferred design
-
-### Built-in issue schedules
-
-Built-in cron issue creation, manual schedule triggers, enable and disable controls, and schedule pause and resume are deferred beyond the current scope. Users and authorized integrations can still create ordinary issues and take permitted workflow actions, including explicit activation from an external wait.
-
-The future design uses five-field cron evaluated against UTC instants in an IANA time zone. A nonexistent local time has no occurrence. Both instants in a repeated local time can fire once. On restart, skip missed occurrences and calculate the next future time. Each occurrence creates an ordinary issue in its configured workflow, which can begin in an external wait. Commit the issue and its receipt together, and allow only one receipt per scheduled instant. A manual trigger can replay an accepted request by its ID. For optional non-overlap, wait until the prior issue is terminal, any run has settled, and any outstanding stop hold has cleared.
-
-When scheduling is introduced, keep it paused on restored copies. Resume from a future occurrence without catching up missed ticks. Preserve schedule definitions and occurrence history in backup and restore. Verify duplicate ticks, daylight-saving boundaries, backward clock adjustments, and restore behavior with a controlled clock.
 
 ### Bulk transfer and cutover tooling
 
 Defer dedicated bulk import and export for projects, workflow definitions, and context. Also defer dedicated tools for importing data and cutting over from another control plane. Standard authenticated APIs support operations on individual records. Shunt backup and restore and extraction of usage and run history remain in scope.
 
-For future imports, select only the requested projects and their dependency/context closure. Preserve project-local references, workflow definitions and state, labels, links, comments, journals, artifact versions and hashes, run history, and available raw usage. Record source identifiers and gaps. Imported runs are historical. Re-provision secrets and keys, assign instance ownership, and translate routing and project-scoped tasks into instance policy and external actors. Report unsupported features and unresolved dependencies before activation.
+For future imports, select only the requested projects and their dependency/context closure. Preserve project-local references, workflow definitions and state, labels, links, comments, journals, artifact versions and hashes, run history, and available raw usage. Record source identifiers and gaps. Imported runs are historical. Re-provision keys, assign instance ownership, and translate model configuration and project-scoped tasks into state agent settings, destination routing, and external actors. Report unsupported features and unresolved dependencies before activation.
 
 Trial the import with dispatch held and automated integrations paused. At cutover, stop source dispatch and any automated triggers, drain or stop live work, freeze source writes, import the final consistent dataset, and compare counts, graph references, state, effective context, evidence hashes, and usage. Validate credentials and reconnect runners before enabling the new instance. Verify both project workflows on Shunt after cutover. Rollback must account for any external work already performed and prevent both deployments from triggering the same recurring work.
 
 ## Open implementation choices
 
-Rego is the leading policy-language candidate. Confirm embeddability, deterministic evaluation over a supplied input, and bounded evaluation cost in Rust. A shallow-clone setting in repository context, blind writes for append operations beyond comments, exact stream framing, and activity retention duration remain open. These choices do not change the first round trip or the rules for approval, consent, versioning, and assignment.
+Choose the Rust Rego evaluator and define how to bound evaluation cost. A shallow-clone setting in repository context, blind writes for append operations beyond comments, exact stream framing, and activity retention duration also remain open. The issue activity API provides the basis for claim updates. Delivery through a background CLI subscription or an MCP integration can be chosen separately.
 
-The reviewed Tines revisions are optional references for engineering lessons. The split-executor PR illustrates process separation. Shunt defines its own assignment and executor-side fetch. [Tines](https://github.com/tbuckley/tines/tree/264c86dcd2577924be4fa5e50ca231be18f036c4) · [tines-runner-rs](https://github.com/dstoc/tines-runner-rs/tree/5e94dbc870378c1de3d73659789b1d7130f483f0)
+The reviewed Tines revisions are optional references for engineering lessons. The split-executor PR illustrates process separation. Shunt defines its own agent launch and claim protocol. [Tines](https://github.com/tbuckley/tines/tree/264c86dcd2577924be4fa5e50ca231be18f036c4) · [tines-runner-rs](https://github.com/dstoc/tines-runner-rs/tree/5e94dbc870378c1de3d73659789b1d7130f483f0)
