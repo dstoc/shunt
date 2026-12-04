@@ -8,23 +8,30 @@ use shunt::claim_lifecycle::IssueStatus::{Blocked, Ready};
 use shunt_policy::Destination;
 use uuid::Uuid;
 
-const PROJECT: &str = "project-fixture";
-const SOURCE: &str = r#"package shunt.routing
+const PROJECT: &str = "default";
+const WORKFLOW: &str = "30000000-0000-4000-8000-000000000001";
+const STATE: &str = "30000000-0000-4000-8000-000000000002";
 
-destination := {"kind":"external_actor","actor":"ci"} if {
-    input.project.id == "project-fixture"
-    input.workflow.id == "default"
-    input.state.id == "implement"
+fn source() -> String {
+    format!(
+        r#"package shunt.routing
+
+destination := {{"kind":"external_actor","actor":"ci"}} if {{
+    input.project.id == "{PROJECT}"
+    input.workflow.id == "{WORKFLOW}"
+    input.state.id == "{STATE}"
     "ci" in input.issue.labels
-}
+}}
 
-destination := {"kind":"agent"} if {
-    input.project.id == "project-fixture"
-    input.workflow.id == "default"
-    input.state.id == "implement"
+destination := {{"kind":"agent"}} if {{
+    input.project.id == "{PROJECT}"
+    input.workflow.id == "{WORKFLOW}"
+    input.state.id == "{STATE}"
     input.issue.metadata.agent
+}}
+"#
+    )
 }
-"#;
 
 fn fixture() -> (Connection, Uuid, Uuid) {
     let mut db = Connection::open_in_memory().unwrap();
@@ -33,16 +40,37 @@ fn fixture() -> (Connection, Uuid, Uuid) {
     tx.execute_batch(include_str!("../src/schema.sql")).unwrap();
     tx.execute_batch(include_str!("../src/store/agent_routes.sql"))
         .unwrap();
-    tx.commit().unwrap();
+    tx.execute(
+        "INSERT INTO workflow_heads(id,revision) VALUES (?1,2)",
+        [WORKFLOW],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO workflow_states(revision,id,kind,name,position) VALUES (2,?1,'active','Implement',0)",
+        [STATE],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO workflow_definitions(revision,initial,workflow_id,name) VALUES (2,?1,?2,'Routing fixture')",
+        (STATE, WORKFLOW),
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO configured_project(id,default_workflow_id) VALUES (?1,?2)",
+        (PROJECT, WORKFLOW),
+    )
+    .unwrap();
     let a = Uuid::from_u128(1);
     let b = Uuid::from_u128(2);
     for id in [a, b] {
-        db.execute(
-            "INSERT INTO issues(id,task) VALUES (?,'fixture')",
-            [id.to_string()],
+        tx.execute(
+            "INSERT INTO issues(id,task,version,project_id,workflow_id,workflow_state)
+             VALUES (?1,'fixture',2,?2,?3,?4)",
+            (id.to_string(), PROJECT, WORKFLOW, STATE),
         )
         .unwrap();
     }
+    tx.commit().unwrap();
     (db, a, b)
 }
 
@@ -78,7 +106,7 @@ fn route(tx: &Transaction<'_>, issue: Uuid) -> (Uuid, Destination) {
 #[test]
 fn same_state_issues_have_distinct_routes_and_only_current_decisions_can_act() {
     let (mut db, a, b) = fixture();
-    policy(&db, 1, SOURCE);
+    policy(&db, 1, &source());
     let agent = work(&mut db, a, false);
     let external = work(&mut db, b, true);
     let tx = db.transaction().unwrap();
@@ -113,16 +141,18 @@ fn same_state_issues_have_distinct_routes_and_only_current_decisions_can_act() {
 #[test]
 fn publication_fences_issue_input_entry_workflow_and_policy_races() {
     for change in [
-        "UPDATE issues SET task='changed', version=2 WHERE number=1",
-        "UPDATE issues SET state_entry_version=2, version=2 WHERE number=1",
-        "INSERT INTO workflow_states VALUES (3,'implement','work');
-         INSERT INTO workflow_definitions VALUES (3,'implement','default');
-         UPDATE workflow_heads SET revision=3",
+        "UPDATE issues SET task='changed', version=3 WHERE number=1",
+        "UPDATE issues SET state_entry_version=2 WHERE number=1",
+        "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT 3,id,kind,name,position FROM workflow_states WHERE revision=2;
+         INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
+             SELECT 3,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
+         UPDATE workflow_heads SET revision=3 WHERE revision=2",
         "UPDATE routing_policy SET revision=2",
         "DELETE FROM routing_policy",
     ] {
         let (mut db, issue, _) = fixture();
-        policy(&db, 1, SOURCE);
+        policy(&db, 1, &source());
         let initial = work(&mut db, issue, false);
         let evaluation = work(&mut db, issue, true);
         let tx = db.transaction().unwrap();
@@ -163,7 +193,8 @@ fn publication_fences_issue_input_entry_workflow_and_policy_races() {
 #[test]
 fn replay_keeps_identity_and_same_membership_refresh_is_silent() {
     let (mut db, issue, _) = fixture();
-    policy(&db, 1, SOURCE);
+    let program = source();
+    policy(&db, 1, &program);
     let first = work(&mut db, issue, false);
     let replay = work(&mut db, issue, false);
     let tx = db.transaction().unwrap();
@@ -177,7 +208,7 @@ fn replay_keeps_identity_and_same_membership_refresh_is_silent() {
         Published::Current(None)
     );
     assert_eq!(route(&tx, issue).0, old);
-    policy(&tx, 2, SOURCE);
+    policy(&tx, 2, &program);
     assert_eq!(
         inspect(&tx, issue, PROJECT, Ready).unwrap(),
         RouteView::Held(Hold::Pending)
@@ -214,7 +245,7 @@ fn missing_and_invalid_policy_hold_ready_issues_and_withdraw_membership_once() {
             .unwrap()
             .is_none()
     );
-    policy(&tx, 1, SOURCE);
+    policy(&tx, 1, &source());
     tx.commit().unwrap();
 
     let evaluation = work(&mut db, issue, false);
