@@ -380,6 +380,10 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
                 "UPDATE activity SET issue_version=3 WHERE sequence=3",
                 "inconsistent comment activity",
             ),
+            (
+                "UPDATE activity SET actor='run',run_id='run' WHERE sequence=3",
+                "inconsistent comment activity",
+            ),
         ],
     )
 }

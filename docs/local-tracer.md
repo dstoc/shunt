@@ -180,6 +180,13 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 `GET /v1/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
 
+An admitted agent can use its run bearer with `GET /v1/issues/{id}` and
+`POST /v1/issues/{id}/comments`. Supply `run_id` and `execution_id` together as
+query parameters. The issue UUID must belong to the run's project. The read
+returns issue fields and whether a live claim exists. New agent comments
+require an unclaimed issue. A restore hold blocks new agent comments. The same
+authorized execution can replay its exact request after the issue is claimed.
+
 ## Reaffirm artifact evidence
 
 Use the direct owner key to reaffirm the current file or folder version for a

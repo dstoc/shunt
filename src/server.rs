@@ -539,13 +539,41 @@ async fn review_proposal(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+struct IssueActor {
+    run_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
+}
+
+fn issue_actor(
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
+) -> Result<Option<(Uuid, Uuid)>, ApiError> {
+    let Query(actor) =
+        actor.map_err(|_| ApiError::Domain(Error::Invalid("invalid issue actor")))?;
+    match (actor.run_id, actor.execution_id) {
+        (None, None) => Ok(None),
+        (Some(run), Some(execution)) => Ok(Some((run, execution))),
+        _ => Err(ApiError::Domain(Error::Invalid(
+            "provide run_id and execution_id together",
+        ))),
+    }
+}
+
 async fn show(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.db(move |db| db.show(&key, id)).await?))
+    let actor = issue_actor(actor)?;
+    Ok(Json(
+        app.db(move |db| match actor {
+            Some(scope) => db.show_for_agent(&key, scope, id),
+            None => db.show(&key, id),
+        })
+        .await?,
+    ))
 }
 
 async fn run_usage(

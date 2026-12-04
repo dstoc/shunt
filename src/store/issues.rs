@@ -13,6 +13,34 @@ const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflo
      ORDER BY number LIMIT ?6";
 
 impl Store {
+    pub(crate) fn show_for_agent(
+        &mut self,
+        key: &str,
+        (run, execution): (Uuid, Uuid),
+        id: Uuid,
+    ) -> Result<Value> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let issue = id.to_string();
+            require_agent_issue(tx, run, &issue)?;
+            Ok(tx.query_row(
+                "SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,
+                        EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
+                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=?",
+                [&issue],
+                |row| Ok(json!({
+                    "issue_id": id,
+                    "number": row.get::<_, i64>(0)?,
+                    "task": row.get::<_, String>(1)?,
+                    "version": row.get::<_, i64>(2)?,
+                    "workflow_state": row.get::<_, Option<String>>(3)?,
+                    "state_entry_version": row.get::<_, Option<i64>>(4)?,
+                    "workflow_revision": row.get::<_, i64>(5)?,
+                    "claimed": row.get::<_, bool>(6)?,
+                })),
+            )?)
+        })
+    }
+
     pub(crate) fn resume_issue(&mut self, key: &str, id: Uuid, base_version: i64) -> Result<()> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
@@ -199,6 +227,19 @@ impl Store {
         }
         Ok((after, through))
     }
+}
+
+pub(super) fn require_agent_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<()> {
+    let project = agents::agent_scope(tx, run)?.0;
+    let visible: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=? AND project_id=?)",
+        params![issue, project],
+        |row| row.get(0),
+    )?;
+    if !visible {
+        return Err(Error::Missing);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
