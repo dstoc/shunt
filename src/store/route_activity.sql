@@ -58,14 +58,15 @@ CREATE VIEW current_actor_routes AS
 SELECT i.id AS issue_id,i.number,h.revision,i.workflow_state,i.state_entry_version,i.version,
        CASE r.outcome WHEN 'external_actor' THEN r.target WHEN 'any_actor' THEN 'tracer' END AS route_actor
 FROM agent_routes r JOIN issues i ON i.id=r.issue_id
+JOIN configured_project project ON project.id=i.project_id AND project.id=r.project_id
 JOIN workflow_heads h ON h.id=i.workflow_id
 JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
 JOIN routing_policy p ON p.singleton=1
-WHERE r.project_id='default' AND p.source IS NOT NULL
+WHERE p.source IS NOT NULL
   AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
     =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
   AND r.outcome IN ('external_actor','any_actor')
-  AND s.kind IN ('work','external_wait') AND i.duplicate_of IS NULL
+  AND s.kind='active' AND i.duplicate_of IS NULL
   AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
   AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn);
 
