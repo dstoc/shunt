@@ -333,7 +333,11 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
             .status(),
         422
     );
-    let forged = format!("{state}:35:32");
+    let forged = format!(
+        "{}:{state}:35:{}",
+        first["project_id"].as_str().unwrap(),
+        versions[31]["activity_sequence"]
+    );
     assert_eq!(
         get(&format!("{path}/versions"), USER)
             .query(&[("cursor", forged)])

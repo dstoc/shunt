@@ -55,19 +55,40 @@ fn live_version(db: &Connection, project: &str, state: Uuid) -> Result<i64> {
     }
 }
 
-fn history_bounds(cursor: Option<&str>, state: Uuid, live: i64) -> Result<(i64, i64)> {
+fn history_bounds(
+    db: &Connection,
+    project_id: &str,
+    state: Uuid,
+    cursor: Option<&str>,
+    live: i64,
+) -> Result<(i64, i64)> {
     let Some(cursor) = cursor else {
         return Ok((live, 0));
     };
     let invalid = || Error::Invalid("invalid journal history cursor");
+    let (project, cursor) = cursor.split_once(':').ok_or_else(invalid)?;
     let (scope, cursor) = cursor.split_once(':').ok_or_else(invalid)?;
-    if parse_canonical_uuid(scope) != Some(state) {
+    if project != project_id || parse_canonical_uuid(scope) != Some(state) {
         return Err(invalid());
     }
-    let (through, after) = cursor.split_once(':').ok_or_else(invalid)?;
-    let through = through.parse().map_err(|_| invalid())?;
-    let after = after.parse().map_err(|_| invalid())?;
-    if after < 1 || after >= through || through > live {
+    let (through, sequence) = cursor.split_once(':').ok_or_else(invalid)?;
+    let through: i64 = through.parse().map_err(|_| invalid())?;
+    let sequence: i64 = sequence.parse().map_err(|_| invalid())?;
+    if through > live {
+        return Err(invalid());
+    }
+    // The globally unique sequence identifies one version, even when journals
+    // in different projects share a state and have identical version bounds.
+    let after: i64 = db
+        .query_row(
+            "SELECT version FROM journal_versions
+             WHERE activity_sequence=? AND project_id=? AND state_id=?",
+            params![sequence, project_id, canonical_uuid(state)],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(invalid)?;
+    if after >= through {
         return Err(invalid());
     }
     Ok((through, after))
@@ -109,8 +130,17 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let project_id = owner_project(&self.db)?;
-        let live = live_version(&self.db, &project_id, state)?;
-        let (through_version, after) = history_bounds(cursor, state, live)?;
+        self.journal_history_in(&project_id, state, cursor)
+    }
+
+    fn journal_history_in(
+        &self,
+        project_id: &str,
+        state: Uuid,
+        cursor: Option<&str>,
+    ) -> Result<JournalPage> {
+        let live = live_version(&self.db, project_id, state)?;
+        let (through_version, after) = history_bounds(&self.db, project_id, state, cursor, live)?;
         let mut query = self.db.prepare(
             "SELECT version, activity_sequence, operation, actor, request_id, base_version
              FROM journal_versions
@@ -129,7 +159,10 @@ impl Store {
         while let Some(row) = rows.next()? {
             if versions.len() == JOURNAL_PAGE_LIMIT {
                 next_cursor = versions.last().map(|version: &JournalVersionMetadata| {
-                    format!("{state}:{through_version}:{}", version.version)
+                    format!(
+                        "{project_id}:{state}:{through_version}:{}",
+                        version.activity_sequence
+                    )
                 });
                 break;
             }
@@ -143,7 +176,7 @@ impl Store {
             });
         }
         Ok(JournalPage {
-            project_id,
+            project_id: project_id.to_owned(),
             state_id: state,
             through_version,
             versions,
@@ -207,5 +240,78 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_history_rejects_foreign_anchors_at_equal_version_bounds() -> anyhow::Result<()> {
+        const OWNER: &str = "test-user";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let project = owner_project(&store.db)?;
+        let state = parse_canonical_uuid(WorkflowStateId::IMPLEMENT.as_str()).unwrap();
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM projects WHERE id=?",
+            [&project],
+        )?;
+        for _ in 0..=JOURNAL_PAGE_LIMIT {
+            store.owner_append_journal(OWNER, state, Uuid::new_v4(), "local entry".into())?;
+            let tx = store.db.transaction()?;
+            append_in(
+                &tx,
+                JournalAppendRequest {
+                    project_id: "sibling".into(),
+                    state_id: state,
+                    actor: "user".into(),
+                    request_id: Uuid::new_v4(),
+                    entry: "sibling entry".into(),
+                },
+                || Ok(()),
+            )?;
+            tx.commit()?;
+        }
+
+        let local = store.owner_journal_history(OWNER, state, None)?;
+        let sibling = store.journal_history_in("sibling", state, None)?;
+        assert_eq!(local.through_version, sibling.through_version);
+        assert_eq!(
+            local.versions.last().unwrap().version,
+            sibling.versions.last().unwrap().version
+        );
+        let local_cursor = local.next_cursor.as_deref().unwrap();
+        let sibling_cursor = sibling.next_cursor.as_deref().unwrap();
+        let invalid = |cursor| {
+            matches!(
+                store.owner_journal_history(OWNER, state, Some(cursor)),
+                Err(Error::Invalid("invalid journal history cursor"))
+            )
+        };
+        assert!(invalid(sibling_cursor));
+        let relabelled = sibling_cursor.replacen("sibling:", &format!("{project}:"), 1);
+        assert_ne!(sibling_cursor, relabelled);
+        assert!(invalid(&relabelled));
+        assert!(matches!(
+            store.owner_journal_history("test-runner", state, Some(local_cursor)),
+            Err(Error::Unauthorized)
+        ));
+
+        let sibling_rest = store.journal_history_in("sibling", state, Some(sibling_cursor))?;
+        store.owner_append_journal(OWNER, state, Uuid::new_v4(), "after cutoff".into())?;
+        let rest = store.owner_journal_history(OWNER, state, Some(local_cursor))?;
+        assert_eq!(rest.project_id, project);
+        assert_eq!(rest.through_version, local.through_version);
+        assert_eq!(rest.versions.len(), 1);
+        assert_eq!(rest.versions[0].version, local.through_version);
+        assert_ne!(
+            rest.versions[0].activity_sequence,
+            sibling_rest.versions[0].activity_sequence
+        );
+        assert!(rest.next_cursor.is_none());
+        Ok(())
     }
 }

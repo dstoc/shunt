@@ -98,7 +98,7 @@ shunt journal show --state "$state" --version 1
 shunt journal rewrite --state "$state" --request-id e27f5a23-8f0a-4779-bcd1-e085e10b9473 --base-version 1 --file replacement.txt
 ```
 
-The owner and active agents in the same scope see the same live journal. History returns up to 32 versions of metadata per page. Pass `next_cursor` as `--cursor` to continue through the version observed on the first page. Use `show --version` to read a retained body.
+The owner and active agents in the same scope see the same live journal. History returns up to 32 versions of metadata per page. Pass `next_cursor` unchanged as `--cursor` for the same project and state to continue through the version observed on the first page. Use `show --version` to read a retained body.
 
 The API uses `GET /v1/journals/by-state/{state}` for the live journal and accepts a `version` query for an exact read. Use `GET /v1/journals/by-state/{state}/versions` for history and pass `next_cursor` as the `cursor` query. Send `request_id` and `entry` to the journal path with `POST`, or `request_id`, `base_version`, and `body` with `PUT`. Keep the same request ID and text when recovering a lost response. The same ID with a different writer or intent returns HTTP 409.
 
