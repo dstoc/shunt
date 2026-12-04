@@ -122,13 +122,16 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
 
 fn verify_workflow_publications(db: &Connection) -> Result<()> {
     // Every revision has one publication. Only the initial revision may
-    // come from the server, and later revisions follow it in sequence.
+    // come from the server. Revisions follow publication order, and the
+    // last published revision is the current head.
     let complete: bool = db.query_row(
         "WITH history AS (
-            SELECT a.sequence,a.actor,
+            SELECT a.sequence,a.actor,d.revision,h.revision AS head,
                    lag(a.sequence) OVER revisions AS predecessor,
-                   row_number() OVER revisions AS position
+                   row_number() OVER revisions AS position,
+                   lead(d.revision) OVER revisions AS successor
             FROM workflow_definitions d
+            JOIN workflow_heads h ON h.id=d.workflow_id
             LEFT JOIN activity a ON a.definition_revision=d.revision
                 AND a.kind='workflow_definition_published'
             WINDOW revisions AS (PARTITION BY d.workflow_id ORDER BY d.revision)
@@ -136,6 +139,7 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
          SELECT NOT EXISTS (
              SELECT 1 FROM history WHERE sequence IS NULL
                  OR (position>1 AND (actor<>'user' OR predecessor>=sequence))
+                 OR (successor IS NULL AND head<>revision)
          )",
         [],
         |row| row.get(0),
