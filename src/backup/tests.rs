@@ -96,8 +96,8 @@ fn backup_rejects_missing_workflow_activity_provenance() -> Result<()> {
 #[test]
 fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Result<()> {
     for corruption in [
-        "UPDATE activity SET definition_revision=13",
-        "UPDATE activity SET workflow_revision=13",
+        "UPDATE activity SET definition_revision=13 WHERE issue_id IS NOT NULL",
+        "UPDATE activity SET workflow_revision=13 WHERE issue_id IS NOT NULL",
         "UPDATE activity_related SET definition_revision=2",
     ] {
         let f = Fixture::new()?;
@@ -108,11 +108,12 @@ fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Resu
              INSERT INTO workflow_heads VALUES('00000000-0000-0000-0000-000000000014',13);
              INSERT INTO workflow_definitions(revision,initial,workflow_id,name)
              VALUES(13,'00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000014','Other');
+             INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','server',13);
              INSERT INTO issues(number,id,task,workflow_id,workflow_state)
              SELECT 2,'related','fixture',workflow_id,initial FROM workflow_definitions WHERE revision=13;
              INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
              SELECT a.sequence,i.id,'blocker_completed',i.workflow_state,i.version
-             FROM activity a CROSS JOIN issues i WHERE i.id='related';
+             FROM activity a CROSS JOIN issues i WHERE i.id='related' AND a.issue_id IS NOT NULL;
              COMMIT;",
         )?;
         f.backup()?;

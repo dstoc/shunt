@@ -274,7 +274,7 @@ CREATE TABLE activity (
         WHEN project_id IS NOT NULL OR project_pickup_revision IS NOT NULL
             OR project_default_workflow_revision IS NOT NULL THEN 0
         WHEN kind='workflow_definition_published' THEN
-            issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL AND actor='user'
+            issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL AND actor IN ('user','server')
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL

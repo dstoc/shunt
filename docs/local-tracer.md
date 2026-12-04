@@ -250,6 +250,18 @@ The HTTP form is `POST /v1/issues/{id}/move` with `state`, `base_version`, and `
 
 On conflict, inspect the issue and destination definition again before retrying. A restore hold or an issue without an approved active entry prevents the move.
 
+## Create a shared workflow
+
+Use the direct user key. Prepare a JSON definition with a new workflow UUID, a unique name, and stable state and transition UUIDs. Leave out `revision`. Shunt assigns it on creation.
+
+```bash
+"$bin" --server "$url" workflow definition create workflow.json
+```
+
+The HTTP equivalent is `POST /v1/workflows` with the definition as its JSON body. The CLI and API use the same size limits as workflow edits. Retry with the same UUID and graph to recover the original definition and revision. A UUID already used for a different graph returns a conflict. A restore hold prevents fresh creation until activation.
+
+The server records one publication per workflow revision, including bootstrap and startup installation. Creation leaves the project's default unchanged. To use the new workflow for future issues, [change the project default workflow](#change-the-project-default-workflow).
+
 ## Edit a workflow definition
 
 Use the direct user key. Read the current definition, edit the JSON, and submit the file with its original `id` and `revision`.
@@ -286,7 +298,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 38 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 39 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 

@@ -181,7 +181,7 @@ mod tests {
              SELECT printf('run-%05d',n),printf('request-%05d',n),p.default_workflow_id,d.initial,p.id,
                  'runner','fixture','{}',0,'launch_timeout',
                  CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
-                 CASE WHEN n<=25000 THEN 1 WHEN n=50001 THEN 100001 ELSE n END
+                 CASE WHEN n<=25000 THEN 2 WHEN n=50001 THEN 100002 ELSE n+1 END
              FROM numbers CROSS JOIN projects p
              JOIN workflow_heads h ON h.id=p.default_workflow_id
              JOIN workflow_definitions d ON (d.workflow_id,d.revision)=(h.id,h.revision);
@@ -189,22 +189,22 @@ mod tests {
                  SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100001
              )
              INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id)
-             SELECT n,CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
+             SELECT n+1,CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
                  CASE WHEN n<=50000 OR n=100001 THEN 'run_finished' ELSE 'log_appended' END,
                  'server',NULL,printf('run-%05d',min(n,50001))
              FROM numbers;
              INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
                  settlement_timestamp,settlement_sequence)
-             VALUES ('run-00041-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,1),
-                    ('run-25002-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,25002),
-                    ('run-50001-legacy','issue','runner','fixture','{}',0,'launch_timeout',1000,100001)",
+             VALUES ('run-00041-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,2),
+                    ('run-25002-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,25003),
+                    ('run-50001-legacy','issue','runner','fixture','{}',0,'launch_timeout',1000,100002)",
         )
         .unwrap();
         let plan_sql = format!("EXPLAIN QUERY PLAN {PAGE_SQL}");
         let plan = db
             .prepare(&plan_sql)
             .unwrap()
-            .query_map(params![1000, 0, "", 1001, 100001, PAGE_ROWS + 1], |row| {
+            .query_map(params![1000, 0, "", 1001, 100002, PAGE_ROWS + 1], |row| {
                 row.get::<_, String>(3)
             })
             .unwrap()
@@ -229,7 +229,7 @@ mod tests {
                     sequence,
                     run_id,
                     until,
-                    100001,
+                    100002,
                     PAGE_ROWS + 1
                 ])
                 .unwrap();
@@ -246,7 +246,7 @@ mod tests {
         let same_event = [40, 24_000].map(|n| {
             check(
                 100,
-                1,
+                2,
                 &format!("run-{n:05}"),
                 101,
                 n + 1,
@@ -256,7 +256,7 @@ mod tests {
         let same_time = [25_001, 49_000].map(|n| {
             check(
                 100,
-                n,
+                n + 1,
                 &format!("run-{n:05}"),
                 101,
                 n + 1,

@@ -648,7 +648,7 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
             [],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?))).unwrap()
     };
     let before = totals(&db);
-    assert_eq!(before, (4, 10, 3, 7, 3));
+    assert_eq!(before, (4, 10, 3, 8, 3));
     db.execute_batch(
         "CREATE TRIGGER fail_related BEFORE INSERT ON activity_related
         BEGIN SELECT RAISE(ABORT,'fixture late projection failure'); END;",

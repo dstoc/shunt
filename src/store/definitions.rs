@@ -90,15 +90,74 @@ pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> 
         )?,
         "startup installation cannot edit an existing workflow"
     );
-    let mut definitions = current_definitions(tx)?;
-    definitions.push(definition.clone());
-    validate_instance_definitions(&definitions)?;
-    anyhow::ensure!(owns_transitions(tx, definition)?, TRANSITION_OWNERSHIP);
+    insert_workflow(tx, definition, "server")?;
+    Ok(())
+}
+
+fn insert_workflow(
+    tx: &Transaction<'_>,
+    definition: &WorkflowDefinition,
+    actor: &str,
+) -> Result<()> {
+    validate_install(tx, definition)?;
     tx.execute(
         "INSERT INTO workflow_heads(id,revision) VALUES(?,?)",
-        params![id, definition.revision],
+        params![definition.id.to_string(), definition.revision],
     )?;
-    insert_revision(tx, definition)
+    write_revision(tx, definition)?;
+    publish(tx, definition.revision, actor)
+}
+
+fn write_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> Result<()> {
+    insert_revision(tx, definition).map_err(|error| match error.downcast::<rusqlite::Error>() {
+        Ok(database) => Error::Database(database),
+        Err(_) => Error::Invalid("unsupported workflow action, actor, or artifact gate"),
+    })
+}
+
+fn publish(tx: &Transaction<'_>, revision: u32, actor: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published',?,?)",
+        params![actor, revision],
+    )?;
+    Ok(())
+}
+
+// Find the first free revision above the supplied floor without scanning gaps.
+fn next_revision(db: &Connection, floor: u32) -> Result<u32> {
+    db.query_row(
+        "SELECT d.revision+1 FROM workflow_definitions d
+         WHERE d.revision>=? AND d.revision<4294967295
+         AND NOT EXISTS(SELECT 1 FROM workflow_definitions next WHERE next.revision=d.revision+1)
+         ORDER BY d.revision LIMIT 1",
+        [floor],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(Error::Conflict("workflow revisions exhausted"))
+}
+
+fn validate_install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> Result<()> {
+    let mut definitions = current_definitions(tx).map_err(|_| Error::InvalidActivity)?;
+    definitions.retain(|workflow| workflow.id != definition.id);
+    definitions.push(definition.clone());
+    validate_instance_definitions(&definitions)
+        .map_err(|_| Error::Invalid("workflow conflicts with another current definition"))?;
+    if !owns_transitions(tx, definition)? {
+        return Err(Error::Invalid(TRANSITION_OWNERSHIP));
+    }
+    Ok(())
+}
+
+fn check_response_bound(definition: &mut WorkflowDefinition) -> Result<()> {
+    // Reserve space for the revision width of future reads and edits.
+    definition.revision = u32::MAX;
+    if serde_json::to_vec(definition)?.len() > shunt::workflow_graph::MAX_WORKFLOW_EDIT_BYTES {
+        return Err(Error::Invalid(
+            "canonical workflow definition exceeds the editor byte limit",
+        ));
+    }
+    Ok(())
 }
 
 fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> anyhow::Result<()> {
@@ -216,6 +275,53 @@ impl Store {
             .ok_or(Error::MissingWorkflow)
     }
 
+    pub(crate) fn create_workflow(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<WorkflowDefinition> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let mut definition: WorkflowDefinition = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Invalid("invalid workflow definition"))?;
+        if definition.revision != 0 {
+            return Err(Error::Invalid("omit the revision when creating a workflow"));
+        }
+        check_response_bound(&mut definition)?;
+        definition
+            .validate()
+            .map_err(|_| Error::Invalid("invalid workflow definition"))?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let original: Option<u32> = tx.query_row(
+            "SELECT min(revision) FROM workflow_definitions WHERE workflow_id=?",
+            [definition.id.to_string()],
+            |row| row.get(0),
+        )?;
+        if let Some(revision) = original {
+            let existing = read(&tx, revision)
+                .map_err(|_| Error::InvalidActivity)?
+                .ok_or(Error::InvalidActivity)?;
+            definition.revision = revision;
+            if same_graph(existing.clone(), definition) {
+                return Ok(existing);
+            }
+            return Err(Error::Conflict(
+                "workflow ID already used for a different definition",
+            ));
+        }
+        restore::allow_work(&tx)?;
+        definition.revision = next_revision(&tx, WORKFLOW_REVISION)?;
+        insert_workflow(&tx, &definition, "user")?;
+        let published = read(&tx, definition.revision)
+            .map_err(|_| Error::InvalidActivity)?
+            .ok_or(Error::InvalidActivity)?;
+        tx.commit()?;
+        Ok(published)
+    }
+
     pub(crate) fn edit_workflow(
         &mut self,
         key: &str,
@@ -260,34 +366,10 @@ impl Store {
                 "edits must preserve existing state IDs, categories, and the initial state",
             ));
         }
-        let mut definitions = current_definitions(&tx).map_err(|_| Error::InvalidActivity)?;
-        definitions.retain(|workflow| workflow.id != id);
-        definitions.push(definition.clone());
-        validate_instance_definitions(&definitions)
-            .map_err(|_| Error::Invalid("workflow conflicts with another current definition"))?;
-        if !owns_transitions(&tx, &definition)? {
-            return Err(Error::Invalid(TRANSITION_OWNERSHIP));
-        }
-        // Reserve space for the revision width of future reads and edits.
-        definition.revision = u32::MAX;
-        if serde_json::to_vec(&definition)?.len() > shunt::workflow_graph::MAX_WORKFLOW_EDIT_BYTES {
-            return Err(Error::Invalid(
-                "canonical workflow definition exceeds the editor byte limit",
-            ));
-        }
-        definition.revision = tx.query_row(
-            "SELECT d.revision+1 FROM workflow_definitions d
-             WHERE d.revision>=? AND d.revision<4294967295
-             AND NOT EXISTS(SELECT 1 FROM workflow_definitions next WHERE next.revision=d.revision+1)
-             ORDER BY d.revision LIMIT 1",
-            [base], |row| row.get(0),
-        ).optional()?.ok_or(Error::Conflict("workflow revisions exhausted"))?;
-        insert_revision(&tx, &definition).map_err(|error| {
-            match error.downcast::<rusqlite::Error>() {
-                Ok(database) => Error::Database(database),
-                Err(_) => Error::Invalid("unsupported workflow action, actor, or artifact gate"),
-            }
-        })?;
+        validate_install(&tx, &definition)?;
+        check_response_bound(&mut definition)?;
+        definition.revision = next_revision(&tx, base)?;
+        write_revision(&tx, &definition)?;
         let changed = tx.execute(
             "UPDATE workflow_heads SET revision=? WHERE id=? AND revision=?",
             params![definition.revision, id.to_string(), base],
@@ -297,10 +379,7 @@ impl Store {
                 "stale workflow revision. Read the workflow again",
             ));
         }
-        tx.execute(
-            "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',?)",
-            [definition.revision],
-        )?;
+        publish(&tx, definition.revision, "user")?;
         let published = read(&tx, definition.revision)
             .map_err(|_| Error::InvalidActivity)?
             .ok_or(Error::InvalidActivity)?;

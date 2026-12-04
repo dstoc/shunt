@@ -27,6 +27,7 @@ pub struct WorkflowDefinition {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default)]
     pub revision: u32,
     pub initial_state_id: Uuid,
     pub states: Vec<State>,
