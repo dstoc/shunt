@@ -18,6 +18,7 @@ impl Store {
         if self.keys.user(key) {
             let tx = self.db.transaction()?;
             let issue = id.to_string();
+            issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
             let mut view = workflow(&tx, &issue, Actor::User)?;
             gates::preflight(&tx, &issue, &mut view)?;
             tx.commit()?;
@@ -30,12 +31,14 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let tx = self.db.transaction()?;
-        let mut view = workflow(&tx, &id.to_string(), Actor::External)?;
+        let issue = id.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        let mut view = workflow(&tx, &issue, Actor::External)?;
         let route_decision = agent_work::actor_route(&tx, id)?;
         if route_decision.is_none() {
             view.available_actions.clear();
         } else {
-            gates::preflight(&tx, &id.to_string(), &mut view)?;
+            gates::preflight(&tx, &issue, &mut view)?;
         }
         tx.commit()?;
         Ok(ExternalWorkflow {
@@ -56,8 +59,9 @@ impl Store {
         }
         self.sweep_at((self.clock)())?;
         let tx = self.db.transaction()?;
-        restore::allow_work(&tx)?;
         let issue = id.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        restore::allow_work(&tx)?;
         let current = workflow(&tx, &issue, Actor::External)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
         if agent_work::actor_route(&tx, id)? != Some(body.route_decision) {
@@ -161,8 +165,9 @@ impl Store {
         }
         self.sweep_at((self.clock)())?;
         let tx = self.db.transaction()?;
-        restore::allow_work(&tx)?;
         let issue = id.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        restore::allow_work(&tx)?;
         let current = workflow(&tx, &issue, Actor::User)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
         let view = change_state(
@@ -442,4 +447,97 @@ fn write_entry(
         return Err(Error::Conflict("workflow changed; GET the workflow again"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::recovery_tests::{Fixture, issue};
+    use super::*;
+
+    #[test]
+    fn issue_workflow_inspect_and_take_require_the_configured_project() -> anyhow::Result<()> {
+        const USER: &str = "test-user";
+        const EXTERNAL: &str = "ext_test";
+
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let local = issue(&mut store);
+        let sibling = Uuid::new_v4();
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            [],
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,project_id) VALUES(1,?,'fixture','sibling')",
+            [sibling.to_string()],
+        )?;
+
+        for key in [USER, EXTERNAL] {
+            let view = store.actor_workflow(local, key)?;
+            assert_eq!(view.view.issue_id, local);
+            for outside in [sibling, Uuid::nil()] {
+                assert!(matches!(
+                    store.actor_workflow(outside, key),
+                    Err(Error::Missing)
+                ));
+            }
+        }
+
+        let routed = || ExternalAction {
+            base_version: 1,
+            workflow_revision: WORKFLOW_REVISION,
+            route_decision: Uuid::new_v4(),
+            evidence_versions: vec![],
+        };
+        let lifecycle = || LifecycleAction {
+            base_version: 1,
+            workflow_revision: WORKFLOW_REVISION,
+            evidence_versions: vec![],
+        };
+        let before = activity::high_water(&store.db)?;
+        for outside in [sibling, Uuid::nil()] {
+            assert!(matches!(
+                store.actor_action(outside, EXTERNAL, "complete", routed()),
+                Err(Error::Missing)
+            ));
+            assert!(matches!(
+                store.lifecycle_action(outside, USER, "reopen", lifecycle()),
+                Err(Error::Missing)
+            ));
+        }
+        assert!(matches!(
+            store.actor_action(local, USER, "complete", routed()),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            store.lifecycle_action(local, EXTERNAL, "reopen", lifecycle()),
+            Err(Error::Unauthorized)
+        ));
+
+        store.db.execute(
+            "UPDATE restore_control SET restore_id=?",
+            [Uuid::new_v4().to_string()],
+        )?;
+        for outside in [sibling, Uuid::nil()] {
+            assert!(matches!(
+                store.actor_action(outside, EXTERNAL, "complete", routed()),
+                Err(Error::Missing)
+            ));
+            assert!(matches!(
+                store.lifecycle_action(outside, USER, "reopen", lifecycle()),
+                Err(Error::Missing)
+            ));
+        }
+        assert!(matches!(
+            store.actor_action(local, EXTERNAL, "complete", routed()),
+            Err(Error::Conflict("dispatch held after restore"))
+        ));
+        assert!(matches!(
+            store.lifecycle_action(local, USER, "reopen", lifecycle()),
+            Err(Error::Conflict("dispatch held after restore"))
+        ));
+        assert_eq!(activity::high_water(&store.db)?, before);
+        Ok(())
+    }
 }

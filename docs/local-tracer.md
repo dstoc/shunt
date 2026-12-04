@@ -221,6 +221,8 @@ Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `
 
 A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication can be a file or folder and must match the configured kind when specified. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
 
+Owner and external workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
+
 For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
 ```bash
