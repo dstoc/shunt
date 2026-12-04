@@ -100,7 +100,10 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                 WHERE a.kind IS NOT CASE a.project_pickup_revision%2
                       WHEN 0 THEN 'project_pickup_paused' ELSE 'project_pickup_resumed' END
                 AND a.sequence IS NOT NULL)=0
+            AND count(*) FILTER (WHERE predecessor.sequence>=a.sequence)=0
          FROM configured_project p LEFT JOIN activity a ON a.project_id=p.id
+         LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
+            AND predecessor.project_pickup_revision=a.project_pickup_revision-1
          WHERE p.id=? GROUP BY p.id",
         [agent_work::PROJECT],
         |row| row.get(0),
