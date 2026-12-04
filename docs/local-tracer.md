@@ -211,7 +211,9 @@ A registered agent has five minutes to start. On expiry, `agent history` shows `
 
 The executor creates one execution ID before its first start request and reuses it across retries. Log appends and finish reports carry that ID with a `report` body. After a lost finish acknowledgement, resend the same report with the admitted ID and run key to retrieve the recorded receipt. A different execution ID cannot retrieve it.
 
-The runner renews ownership every 20 seconds. If the runner reports that the executor exited without an accepted finish, or the admitted owner misses its five-minute renewal deadline, Shunt records `interrupted` and expires outstanding claims without adding strikes. On server restart, the same admitted execution has a persisted five-minute window to renew or deliver a retained report. Another restart preserves that deadline.
+The runner renews ownership every 20 seconds. If it reports that the matching active executor exited or stopped before an accepted finish, Shunt records `interrupted` and adds one strike for each outstanding claim whose state entry is still current. A repeat report adds no strikes. If ownership lapses without a report while the execution is still active, Shunt also records `interrupted`, but expires the claims without strikes. Use the saved claim outcomes and issue strike counts to distinguish these cases.
+
+On server restart, the same admitted execution has a persisted five-minute window to renew or deliver a retained report. Another restart preserves that deadline.
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
