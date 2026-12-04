@@ -8,20 +8,6 @@ pub(super) fn declaration(sequence: u64, group: &str, pairs: &[(&str, &str)]) ->
         .collect();
     json!({"version":1,"sequence":sequence,"total_slots":1,"groups":[{"id":group,"slots":1,"pairs":pairs}]})
 }
-pub(super) fn connect_with_deadline(
-    url: &str,
-    key: &str,
-    d: &Value,
-    deadline: Duration,
-) -> Response {
-    http()
-        .post(format!("{url}/v1/assignments"))
-        .bearer_auth(key)
-        .json(d)
-        .timeout(deadline)
-        .send()
-        .unwrap()
-}
 pub(super) fn generation(r: &Response) -> Uuid {
     r.headers()["shunt-runner-generation"]
         .to_str()

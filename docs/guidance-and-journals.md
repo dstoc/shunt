@@ -1,8 +1,8 @@
 # Guidance and state journals
 
-The local tracer has one project. The server freezes guidance and the journal revision when it reserves a run. The executor receives both in its launch JSON. The assignment stream continues to carry the run ID, run key, model, and effort.
+The local tracer has one configured project. The server records an instance activity cutoff when it admits an agent. The launch combines the server's `--guidance` with prompts resolved from scoped context at that cutoff. The agent reads the live journal for its registered project and state separately.
 
-## Set a prompt
+## Inspect or edit a legacy prompt record
 
 Use the direct user key with `PUT /v1/prompts/{item}`. Choose a UUID for the item. Send a JSON object with these fields.
 
@@ -20,15 +20,21 @@ Use `GET /v1/prompts` with the direct user key to find item IDs. Each row gives 
 
 The response contains up to 32 `items` in item creation order. Pass `next_cursor` back as `cursor` to read the next page of the same snapshot. Continue until `next_cursor` is null. Begin a new listing to see edits and new items.
 
-Required guidance starts with the server's `--guidance`, then project prompts, then matching state prompts. Within each group, items keep their creation order across edits. Two newline characters separate nonempty parts. A state prompt matches the workflow and state ID across definition revisions. Prompt readback reports the workflow's current revision. When the total exceeds 8,192 bytes, the server holds the issue. Use `shunt issue show ISSUE_ID` to see the reason. Shorten or retire a prompt to retry. An edit affects future claims. The stored launch records the resolved text and ordered prompt revisions for each attempt.
+These endpoints use the legacy prompt record store. Edits here do not change an agent's scoped launch context. Use `--guidance` for the operator-configured baseline in this checkpoint.
 
-## Append and read evidence
+## Read and update the live journal
 
-The assignment-scoped journal routes were removed with the agent cutover. The current agent launch returns the persisted instance activity cutoff. The live journal and scoped context storage described below still need runtime wiring to the active workflow’s state identities.
+Use the admitted run key and execution ID on `/v1/agents/{run}/journal`. The server takes the project and state from that run. The endpoint requires a live execution and respects restore holds.
 
-## Scoped launch context and live journals (schema 23 storage)
+- `GET` takes `execution_id` in the query and reads the current journal version.
+- `POST` takes `execution_id`, `request_id`, and `entry` in the JSON body and appends an entry.
+- `PUT` takes `execution_id`, `request_id`, `base_version`, and `body` in the JSON body and replaces the live body at the observed version.
 
-Schema 23 adds internal storage and resolution for the four-scope context model and live project/state journals described in [the proposal](proposal.md#guidance-and-journals). The owner prompt and journal tracer reads above use the earlier storage. Scoped context and live journal access remain internal.
+Use the same request ID and intent to retry an append or rewrite from the same run. The owner endpoint at `/v1/journals/{revision}/{state}` reads the legacy evidence store. It does not read the agent's live journal.
+
+## Scoped launch context storage
+
+Schema 32 uses the [proposal's context and journal model](proposal.md#guidance-and-journals) for agent launches. Scoped context writes are internal. The local executor uses the server-configured checkout. A resolved scoped repository holds admission, and the local executor does not install scoped skill files or inject scoped environment variables.
 
 ### Context items and launch cutoff resolution
 
@@ -50,8 +56,6 @@ Each `(project_id, state_id)` pair has at most one live journal row in `journals
 ### Pending cutover seams
 
 - Add `projects` and live-reference delete guards in the project and workflow slices without adding foreign keys from immutable context/journal revision tables to deletable live state rows.
-- Coordinate the shared `activity` non-issue schema (`CHECK` constraints and high-water persistence) with the agent-launch branch, reusing the shared `record_instance_event` seam.
-- Wire agent admission, launch snapshots, and skill fetchers to capture `activity.sequence` cutoffs and resolve context and live journals instead of `prompt_versions` and `journal_entries`.
-- Expose authenticated HTTP and CLI interfaces, enforce member/external-actor permissions, and remove the legacy tracer tables.
+- Expose operator access to scoped context and live journals as their authority model is implemented.
 
 

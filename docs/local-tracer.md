@@ -193,7 +193,7 @@ actor take "$id" "$action" \
 
 The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
 
-Backlog and terminal issues stay outside normal route queues. A configured `User` action can move either entry to an active state. The direct-user form is API-only. Use the user key with `GET /v1/issues/{id}/workflow` to observe the current actions, issue version, and workflow revision. Post the action to `/v1/issues/{id}/workflow/{action}` with `base_version`, `workflow_revision`, and `evidence_version` when required. The new state can then enter a route queue. Reopening can block dependent issues again.
+Backlog and terminal issues stay outside normal route queues. A configured `User` action can move either entry to an active state. The direct-user form is API-only. Use the user key with `GET /v1/issues/{id}/workflow` to observe the current actions, issue version, and workflow revision. Post the action to `/v1/issues/{id}/workflow/{action}` with `base_version`, `workflow_revision`, and `evidence_version` when required. Omit `route_decision` and `state_entry_version` from this body. The new state can then enter a route queue. Reopening can block dependent issues again.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
@@ -215,7 +215,7 @@ The runner renews ownership every 20 seconds. If the runner reports that the exe
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize this checkpoint at a fresh database path. Keep the v0.2.0 binary with its existing databases and backups for inspection and recovery. This checkpoint has no migration from that format. [Offline database maintenance](offline-backup.md)
+Initialize schema 32 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -317,9 +317,9 @@ The trusted executor-side client uses `SHUNT_RUN_KEY`. It needs the run ID, admi
 "$bin" --server "$url" run inspect "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
 ```
 
-Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. The optional `--requested-state` selects a state from the parent issue’s workflow. The default is that workflow’s initial state. An exact retry returns the original child while the same execution and claim still authorize the request.
+Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. Use `--requested-state` with a state UUID from the parent issue’s workflow. The default is that workflow’s initial state. An exact retry returns the original child while the same execution and claim still authorize the request.
 
-Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. Even a proposal requesting `done` can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
+Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. A proposal requesting a terminal state can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
 
 ```bash
 issue "$decision" "$child" --base-version "$child_version"

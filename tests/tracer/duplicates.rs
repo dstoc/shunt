@@ -523,9 +523,7 @@ fn sse_deadline_expires_while_keepalives_arrive_without_data() {
     assert_stream_deadline(|url, deadline| sse_stream(url, RUNNER, deadline));
     assert_stream_deadline(|url, deadline| {
         let d = declarations::declaration(1, "local", &[("local-command", "fixed")]);
-        BufReader::new(declarations::connect_with_deadline(
-            url, RUNNER, &d, deadline,
-        ))
+        BufReader::new(declarations::connect_work(url, RUNNER, &d, deadline))
     });
 }
 
