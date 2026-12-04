@@ -1,19 +1,49 @@
+use super::declarations::{agent_history, install_agent_policy};
 use super::*;
+
+const PICK: &str = r#"
+    if test -e "$1"; then index=-1; else index=0; fi
+    candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --argjson index "$index" '.[$index]')
+    claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+    version=$(printf '%s' "$candidate" | jq -er .version)
+    complete() {
+        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+    }
+    if ! test -e "$1.$index"; then
+        printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"
+        mv "$1.$index.tmp" "$1.$index"
+    fi
+"#;
+
+fn history_after_stop(url: &str, marker: &Path, index: &str) -> Value {
+    let path = marker.with_extension(index);
+    wait_until(|| path.exists());
+    let run = fs::read_to_string(path).unwrap();
+    let run = run.trim();
+    wait_until(|| {
+        let history = agent_history(url, run);
+        history["settlement"].is_object() && history["stop_pending"] == false
+    });
+    agent_history(url, run)
+}
 
 #[test]
 fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
+    install_agent_policy(&url);
     let marker = fixture.root.path().join("background-child");
     let first = cli(&url, &["create", "--task", "leave both pipes open"]);
     let next = cli(&url, &["create", "--task", "check cleanup"]);
     let mut sibling = Process(Command::new("/bin/sleep").arg("30").spawn().unwrap());
     let runner = run_runner(
         &url,
-        r#"
+        &format!(
+            r#"{PICK}
         if test -f "$1"; then
             test ! -e "/proc/$(cat "$1")"
             echo reaped
+            complete
         else
             sleep 30 &
             echo "$!" > "$1"
@@ -23,15 +53,17 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
             head -c 262144 /dev/zero | tr '\000' x >&2
             exit 7
         fi
-        "#,
+        "#
+        ),
         &[&marker],
     );
-    let next_id = next["issue_id"].as_str().unwrap();
-    wait_until(|| cli(&url, &["show", next_id])["run"]["phase"] == "settled");
-    let view = cli(&url, &["show", first["issue_id"].as_str().unwrap()]);
-    assert_eq!(view["run"]["stop_pending"], false);
-    assert_eq!(view["run"]["result"]["process"]["code"], 7);
-    let logs = &view["run"]["logs"];
+    let next_run = history_after_stop(&url, &marker, "-1");
+    let first_run = history_after_stop(&url, &marker, "0");
+    assert_eq!(first_run["claims"][0]["issue_id"], first["issue_id"]);
+    assert_eq!(next_run["claims"][0]["issue_id"], next["issue_id"]);
+    assert_eq!(first_run["stop_pending"], false);
+    assert_eq!(first_run["settlement"]["process"]["code"], 7);
+    let logs = &first_run["logs"];
     assert_eq!(logs[0]["stream"], "stdout");
     assert_eq!(logs[0]["text"], "captured-stdout\n");
     assert_eq!(logs[1]["stream"], "stderr");
@@ -46,64 +78,84 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
     );
     assert_eq!(logs[0]["truncated"], false);
     assert_eq!(logs[1]["truncated"], true);
-    let run = &cli(&url, &["show", next_id])["run"];
-    assert_eq!(run["result"]["process"]["code"], 0);
-    assert_eq!(run["logs"][0]["text"], "reaped\n");
+    assert_eq!(next_run["settlement"]["process"]["code"], 0);
+    assert_eq!(next_run["logs"][0]["text"], "reaped\n");
     assert!(sibling.0.try_wait().unwrap().is_none());
 
     drop(runner);
     drop(server);
     let db = Connection::open(&fixture.db).unwrap();
-    let sequence = |issue_id: &str, kind: &str| {
+    let sequence = |run: &Value, kind: &str| {
         db.query_row(
-            "SELECT sequence FROM activity WHERE issue_id=? AND kind=?",
-            [issue_id, kind],
+            "SELECT sequence FROM activity WHERE run_id=? AND kind=?",
+            [run["run_id"].as_str().unwrap(), kind],
             |row| row.get::<_, i64>(0),
         )
         .unwrap()
     };
-    assert!(
-        sequence(first["issue_id"].as_str().unwrap(), "local_stop_verified")
-            < sequence(next_id, "run_assigned")
-    );
+    assert!(sequence(&first_run, "local_stop_verified") < sequence(&next_run, "agent_registered"));
 }
 
 #[test]
 fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
-    let fixture = Fixture::new();
-    // Control characters take six bytes each in JSON. Both fields fit the
-    // server limits while their wire representation exceeds a 64 KiB pipe.
+    let mut fixture = Fixture::new();
+    // JSON escapes these bytes. A deep, valid repository path and bounded
+    // guidance make the state-agent launch exceed a 64 KiB pipe.
+    let segment = "\u{1b}".repeat(200);
+    let mut repository = fixture.root.path().to_path_buf();
+    for _ in 0..15 {
+        repository.push(&segment);
+    }
+    fs::create_dir_all(repository.parent().unwrap()).unwrap();
+    fs::rename(&fixture.repo, &repository).unwrap();
+    fixture.repo = repository;
     let text = "prompt".to_owned() + &"\u{1b}".repeat(8192 - 6);
-    let (_server, url) = fixture.server(&text);
-    let first = cli(&url, &["create", "--task", &text]);
-    let next = cli(&url, &["create", "--task", &text]);
+    let (server, url) = fixture.server(&text);
+    install_agent_policy(&url);
+    let first = cli(&url, &["create", "--task", "hold stdin"]);
+    let next = cli(&url, &["create", "--task", "read the complete launch"]);
     let marker = fixture.root.path().join("stdin-holder");
-    let _runner = run_runner(
+    let runner = run_runner(
         &url,
-        r#"
+        &format!(
+            r#"{PICK}
         if test -f "$1"; then
             test ! -e "/proc/$(cat "$1")"
             sha256sum
+            complete
         else
             exec 3<&0
             sleep 30 <&3 >/dev/null 2>&1 &
             echo "$!" > "$1"
             exit 7
         fi
-        "#,
+        "#
+        ),
         &[&marker],
     );
-    let next_id = next["issue_id"].as_str().unwrap();
-    wait_until(|| cli(&url, &["show", next_id])["run"]["phase"] == "settled");
-    let former = cli(&url, &["show", first["issue_id"].as_str().unwrap()]);
-    assert_eq!(former["run"]["result"]["process"]["code"], 7);
-    assert_eq!(former["run"]["stop_pending"], false);
-    let run = &cli(&url, &["show", next_id])["run"];
-    let launch: shunt::protocol::Launch = serde_json::from_value(run["launch"].clone()).unwrap();
-    let payload = serde_json::to_vec(&launch).unwrap();
+    let run = history_after_stop(&url, &marker, "-1");
+    let former = history_after_stop(&url, &marker, "0");
+    assert_eq!(former["claims"][0]["issue_id"], first["issue_id"]);
+    assert_eq!(run["claims"][0]["issue_id"], next["issue_id"]);
+    assert_eq!(former["settlement"]["process"]["code"], 7);
+    assert_eq!(former["stop_pending"], false);
+    drop(runner);
+    drop(server);
+    let db = Connection::open(&fixture.db).unwrap();
+    let launch: String = db
+        .query_row(
+            "SELECT launch FROM runs WHERE id=?",
+            [run["run_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let payload = format!(
+        r#"{{"launch":{launch},"activity_cutoff":{}}}"#,
+        run["activity_cutoff"]
+    );
     assert!(payload.len() > 65536);
-    let digest = ring::digest::digest(&ring::digest::SHA256, &payload);
-    assert_eq!(run["result"]["process"]["code"], 0);
+    let digest = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
+    assert_eq!(run["settlement"]["process"]["code"], 0);
     assert_eq!(
         run["logs"][0]["text"],
         format!("{}  -\n", hex::encode(digest))

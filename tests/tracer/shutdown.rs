@@ -1,3 +1,4 @@
+use super::declarations::{agent_history, claim_fixture, install_agent_policy, launch_fixture};
 use super::*;
 use rustix::process::{Pid, Signal, kill_process};
 use std::io::{Read, Write};
@@ -37,22 +38,31 @@ fn sigterm_after_cli_create_closes_sqlite_before_restart() {
 fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     let f = Fixture::new();
     let (mut server, url) = f.server("");
+    install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "retain ownership"]);
     let id = created["issue_id"].as_str().unwrap();
-    let mut runner = assignments(&url);
-    let assigned = frame(&mut runner);
-    let run = assigned["run_id"].as_str().unwrap();
-    http()
-        .post(format!("{url}/v1/runs/{run}/start"))
-        .bearer_auth(assigned["run_key"].as_str().unwrap())
-        .json(&json!({"execution_id": Uuid::new_v4()}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    let (mut runner, registered) = launch_fixture(&url);
+    let run = registered["run_id"].as_str().unwrap();
+    let key = registered["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let start = |url: &str, execution_id| {
+        http()
+            .post(format!("{url}/v1/runs/{run}/start"))
+            .bearer_auth(key)
+            .json(&json!({"execution_id":execution_id}))
+            .send()
+            .unwrap()
+            .status()
+    };
+    assert_eq!(start(&url, execution), 204);
+    let claim = claim_fixture(&url, run, key, execution);
     let before = cli(&url, &["show", id]);
-    assert_eq!(before["run"]["phase"], "running");
-    assert_eq!(before["run"]["stop_pending"], true);
+    let history = agent_history(&url, run);
+    assert_eq!(before["status"], "claimed");
+    assert_eq!(before["claim"]["id"], claim);
+    assert_eq!(history["claims"][0]["issue_id"], id);
+    assert!(history["settlement"].is_null());
+    assert_eq!(history["stop_pending"], true);
     let mut activity = BufReader::new(
         http()
             .get(format!("{url}/v1/issues/{id}/activity"))
@@ -93,8 +103,11 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     let (_restarted, url) = f.server("");
     let work = cli(&url, &["show", queued]);
     assert_eq!(work["task"], task);
-    assert!(work["run"].is_null());
+    assert!(work["claim"].is_null());
     assert_eq!(cli(&url, &["show", id]), before);
+    assert_eq!(agent_history(&url, run), history);
+    assert_eq!(start(&url, execution), 204);
+    assert_eq!(start(&url, Uuid::new_v4()), 403);
 }
 
 // An interim 100 proves the request reached the body extractor before the signal.
