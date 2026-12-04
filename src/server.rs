@@ -1,10 +1,12 @@
 mod activity;
 mod artifacts;
 mod comments;
+mod context;
 mod folders;
 mod guidance;
 mod health;
 mod issues;
+mod journals;
 mod usage_export;
 
 use shunt::workflow_graph::{MAX_DEFINITION_BYTES, WorkflowDefinition};
@@ -124,10 +126,28 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let routes = Router::new()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
+        .route(crate::owner_context::ITEMS, get(context::list))
+        .route(
+            "/v1/context/items/{item}",
+            get(context::show).delete(context::delete).merge(
+                axum::routing::put(context::put)
+                    .layer(DefaultBodyLimit::max(crate::owner_context::PUT_LIMIT)),
+            ),
+        )
         .route("/v1/prompts", get(guidance::prompts))
         .route(
             "/v1/prompts/{item}",
             get(guidance::prompt).put(guidance::edit),
+        )
+        .route(
+            "/v1/journals/by-state/{state}",
+            get(journals::show)
+                .post(journals::append)
+                .put(journals::rewrite),
+        )
+        .route(
+            "/v1/journals/by-state/{state}/versions",
+            get(journals::history),
         )
         .route("/v1/journals/{revision}/{state}", get(guidance::owner))
         .route("/v1/restore", get(restore_status).post(activate_restore))

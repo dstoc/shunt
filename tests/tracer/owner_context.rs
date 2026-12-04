@@ -1,0 +1,414 @@
+use super::blockers::new_issue;
+use super::declarations::{install_agent_policy, launch_fixture};
+use super::quarantine::stop;
+use super::*;
+use reqwest::blocking::{RequestBuilder, Response};
+
+const ITEMS: &str = "/v1/context/items";
+
+fn ok(response: Response) -> Value {
+    response.error_for_status().unwrap().json().unwrap()
+}
+
+fn get(route: &str, key: &str) -> RequestBuilder {
+    http().get(route).bearer_auth(key)
+}
+
+fn prompt(scope: Value, body: &str) -> Value {
+    json!({"scope":scope,"position":0,"name":"operator guide","payload":{"kind":"prompt","body":body}})
+}
+
+fn put(route: &str, key: &str, base: i64, item: &Value) -> Response {
+    http()
+        .put(route)
+        .bearer_auth(key)
+        .json(&json!({"base_revision":base,"item":item}))
+        .send()
+        .unwrap()
+}
+
+fn delete(route: &str, key: &str, base: i64) -> Response {
+    http()
+        .delete(route)
+        .bearer_auth(key)
+        .query(&[("base_revision", base)])
+        .send()
+        .unwrap()
+}
+
+fn context_cli(url: &str, args: &[&str]) -> Value {
+    let output = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args(["--server", url, "context"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn start(url: &str, run: &str, key: &str, execution: Uuid) {
+    http()
+        .post(format!("{url}/v1/runs/{run}/start"))
+        .bearer_auth(key)
+        .json(&json!({"execution_id":execution}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+fn launch(url: &str, run: &str, key: &str, execution: Uuid) -> Value {
+    ok(get(&format!("{url}/v1/runs/{run}/launch"), key)
+        .query(&[("execution_id", execution)])
+        .send()
+        .unwrap())
+}
+
+fn finish(url: &str, run: &str, key: &str, execution: Uuid, revision: &str) {
+    ok(http()
+        .post(format!("{url}/v1/runs/{run}/finish"))
+        .bearer_auth(key)
+        .json(&json!({"execution_id":execution,"report":{
+            "process":{"status":"exited","code":0,"revision":revision},"usage":null
+        }}))
+        .send()
+        .unwrap());
+    stop(url, run, &execution.to_string());
+}
+
+#[test]
+fn owner_context_cli_controls_future_launches_and_preserves_history_under_restore_hold() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("baseline");
+    install_agent_policy(&url);
+    let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
+    let scope = json!({"scope":"project_state","project_id":"default","state_id":state});
+    let file = f.root.path().join("context.json");
+    let item = Uuid::new_v4().to_string();
+    let route = format!("{url}{ITEMS}/{item}");
+    let collection = format!("{url}{ITEMS}");
+    let first_body = "private operator instructions A";
+    let second_body = "private operator instructions B";
+    let first_item = prompt(scope.clone(), first_body);
+    fs::write(&file, first_item.to_string()).unwrap();
+    let receipt = context_cli(
+        &url,
+        &[
+            "put",
+            &item,
+            "--base-revision",
+            "0",
+            "--file",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(receipt["revision"], 1);
+    assert_eq!(receipt["scope"], scope);
+    let first = context_cli(&url, &["show", &item]);
+    assert_eq!(first["payload"]["body"], first_body);
+    let page = context_cli(&url, &["list"]);
+    assert_eq!(page["items"], json!([receipt]));
+    assert!(!page.to_string().contains(first_body));
+
+    for invalid in [
+        json!({"scope":"project","project_id":"unconfigured"}),
+        json!({"scope":"global_state","state_id":Uuid::new_v4()}),
+        json!({"scope":"global_state","state_id":Uuid::nil()}),
+    ] {
+        assert_eq!(
+            put(&route, USER, 1, &prompt(invalid, "invalid")).status(),
+            422
+        );
+    }
+    assert_eq!(context_cli(&url, &["show", &item]), first);
+    let malformed = http()
+        .put(&route)
+        .bearer_auth(USER)
+        .json(
+            &json!({"base_revision":1,"item":{"scope":scope,"position":0,"name":"guide",
+            "payload":{"kind":first_body,"body":"invalid"}}}),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(malformed.status(), 422);
+    assert!(!malformed.text().unwrap().contains(first_body));
+
+    new_issue(&url, "observe the scoped owner prompt");
+    let (stream, agent) = launch_fixture(&url);
+    let run = agent["run_id"].as_str().unwrap();
+    let key = agent["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    start(&url, run, key, execution);
+    let frozen = launch(&url, run, key, execution);
+    assert_eq!(
+        frozen["context"]["instructions"],
+        format!("baseline\n\n{first_body}")
+    );
+    for wrong in [RUNNER, EXTERNAL, key] {
+        assert_eq!(get(&collection, wrong).send().unwrap().status(), 403);
+        assert_eq!(
+            get(&route, wrong)
+                .query(&[("revision", 1)])
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(put(&route, wrong, 1, &first_item).status(), 403);
+        assert_eq!(delete(&route, wrong, 1).status(), 403);
+    }
+
+    let second_item = prompt(scope, second_body);
+    fs::write(&file, second_item.to_string()).unwrap();
+    let second = context_cli(
+        &url,
+        &[
+            "put",
+            &item,
+            "--base-revision",
+            "1",
+            "--file",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(second["revision"], 2);
+    assert_eq!(put(&route, USER, 1, &first_item).status(), 409);
+    assert_eq!(delete(&route, USER, 1).status(), 409);
+    assert_eq!(
+        context_cli(&url, &["show", &item, "--revision", "1"]),
+        first
+    );
+    assert_eq!(
+        context_cli(&url, &["show", &item])["payload"]["body"],
+        second_body
+    );
+    assert_eq!(launch(&url, run, key, execution), frozen);
+    finish(&url, run, key, execution, &f.revision);
+    drop(stream);
+
+    let (stream, next) = launch_fixture(&url);
+    let run = next["run_id"].as_str().unwrap();
+    let key = next["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    start(&url, run, key, execution);
+    let newer = launch(&url, run, key, execution);
+    assert_eq!(
+        newer["context"]["instructions"],
+        format!("baseline\n\n{second_body}")
+    );
+    assert!(
+        newer["activity_cutoff"].as_i64().unwrap() > frozen["activity_cutoff"].as_i64().unwrap()
+    );
+    finish(&url, run, key, execution, &f.revision);
+    drop(stream);
+    f.db = super::restore::restore_copy(&f, server).join("shunt.sqlite");
+
+    let (mut server, url) = f.server("baseline");
+    let restored = format!("{url}{ITEMS}/{item}");
+    assert_eq!(
+        context_cli(&url, &["show", &item, "--revision", "1"]),
+        first
+    );
+    assert_eq!(
+        context_cli(&url, &["show", &item])["payload"]["body"],
+        second_body
+    );
+    assert_eq!(put(&restored, USER, 2, &first_item).status(), 409);
+    assert_eq!(delete(&restored, USER, 2).status(), 409);
+    let status = format!("{url}/v1/restore");
+    let hold = ok(get(&status, USER).send().unwrap());
+    ok(http()
+        .post(status)
+        .bearer_auth(USER)
+        .json(&json!({"restore_id":hold["restore_id"],"original_fenced":true}))
+        .send()
+        .unwrap());
+    let deleted = context_cli(&url, &["delete", &item, "--base-revision", "2"]);
+    assert_eq!(deleted["revision"], 3);
+    assert_eq!(deleted["deleted"], true);
+    let current = context_cli(&url, &["show", &item]);
+    assert_eq!(current["revision"], 3);
+    assert!(current["payload"].is_null());
+    assert_eq!(
+        context_cli(&url, &["show", &item, "--revision", "1"]),
+        first
+    );
+    let (stream, after) = launch_fixture(&url);
+    let run = after["run_id"].as_str().unwrap();
+    let key = after["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    start(&url, run, key, execution);
+    assert_eq!(
+        launch(&url, run, key, execution)["context"]["instructions"],
+        "baseline"
+    );
+    finish(&url, run, key, execution, &f.revision);
+
+    drop(stream);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+    let db = Connection::open(&f.db).unwrap();
+    let events = db
+        .prepare(
+            "SELECT a.kind,a.actor,a.issue_id FROM context_item_versions v
+         JOIN activity a ON a.sequence=v.activity_sequence
+         WHERE v.item_id=? ORDER BY v.revision",
+        )
+        .unwrap()
+        .query_map([&item], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        events,
+        [
+            ("context_item_updated".into(), "user".into(), None),
+            ("context_item_updated".into(), "user".into(), None),
+            ("context_item_deleted".into(), "user".into(), None),
+        ]
+    );
+}
+
+#[test]
+fn owner_context_metadata_pages_share_a_revision_cutoff() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let list = format!("{url}{ITEMS}");
+    let route = |number| format!("{list}/{}", Uuid::from_u128(number));
+    let item = prompt(json!({"scope":"global"}), "private context body");
+    for number in 1..=33 {
+        assert_eq!(put(&route(number), USER, 0, &item).status(), 200);
+    }
+    let page = ok(get(&list, USER).send().unwrap());
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let entries = page["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 32);
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(entry["item_id"], json!(Uuid::from_u128(index as u128 + 1)));
+        assert!(entry.get("payload").is_none());
+    }
+
+    assert_eq!(delete(&route(33), USER, 1).status(), 200);
+    assert_eq!(put(&route(34), USER, 0, &item).status(), 200);
+    let continued = ok(get(&list, USER)
+        .query(&[("cursor", cursor)])
+        .send()
+        .unwrap());
+    assert!(continued["next_cursor"].is_null());
+    let remaining = continued["items"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["item_id"], json!(Uuid::from_u128(33)));
+    assert_eq!(remaining[0]["revision"], 1);
+    assert_eq!(remaining[0]["deleted"], false);
+    let fresh = ok(get(&list, USER).send().unwrap());
+    let after = fresh["next_cursor"].as_str().unwrap();
+    let fresh = ok(get(&list, USER).query(&[("cursor", after)]).send().unwrap());
+    assert_eq!(fresh["items"].as_array().unwrap().len(), 2);
+    assert_eq!(fresh["items"][0]["deleted"], true);
+    assert_eq!(fresh["items"][1]["item_id"], json!(Uuid::from_u128(34)));
+    for cursor in [
+        "".into(),
+        "invalid".into(),
+        format!("9999:{}", Uuid::from_u128(32)),
+    ] {
+        assert_eq!(
+            get(&list, USER)
+                .query(&[("cursor", cursor)])
+                .send()
+                .unwrap()
+                .status(),
+            422
+        );
+    }
+}
+
+#[test]
+fn context_put_accepts_the_typed_skill_maximum_and_enforces_its_wire_limit() {
+    use shunt::context::{MAX_PATH_BYTES, SKILL_MAX_FILES, SKILL_MAX_TOTAL_BYTES};
+
+    const EXISTING_JSON_LIMIT: usize = 512 * 1024;
+    const CONTEXT_JSON_LIMIT: usize = 800 * 1024;
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let item = Uuid::new_v4().to_string();
+    let route = format!("{url}{ITEMS}/{item}");
+    let scope = json!({
+        "scope":"project_state","project_id":"default",
+        "state_id":shunt::workflow::WorkflowStateId::IMPLEMENT
+    });
+    let files: Vec<_> = (0..SKILL_MAX_FILES)
+        .map(|index| {
+            let path = format!("{index:02}{}", "a".repeat(MAX_PATH_BYTES - 2));
+            let content = "\u{1}".repeat(SKILL_MAX_TOTAL_BYTES / SKILL_MAX_FILES - MAX_PATH_BYTES);
+            json!({"path":path,"content":content})
+        })
+        .collect();
+    let mut contents = json!({
+        "scope":scope,"position":i64::MIN,"name":"s".repeat(64),
+        "payload":{"kind":"skill","files":files}
+    });
+    let path = f.root.path().join("large-skill.json");
+    let encoded = serde_json::to_vec(&contents).unwrap();
+    assert!(encoded.len() > EXISTING_JSON_LIMIT);
+    fs::write(&path, encoded).unwrap();
+    let receipt = context_cli(
+        &url,
+        &[
+            "put",
+            &item,
+            "--base-revision",
+            "0",
+            "--file",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(receipt["revision"], 1);
+    assert_eq!(
+        context_cli(&url, &["show", &item])["payload"],
+        contents["payload"]
+    );
+
+    contents["position"] = json!(i64::MAX);
+    let mut body = serde_json::to_vec(&json!({"base_revision":1,"item":contents})).unwrap();
+    assert!((EXISTING_JSON_LIMIT..CONTEXT_JSON_LIMIT).contains(&body.len()));
+    body.resize(CONTEXT_JSON_LIMIT, b' ');
+    let send = |body| {
+        http()
+            .put(&route)
+            .bearer_auth(USER)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .unwrap()
+    };
+
+    body.push(b' ');
+    assert_eq!(send(body.clone()).status(), 413);
+    assert_eq!(context_cli(&url, &["show", &item])["revision"], 1);
+    body.pop();
+    assert_eq!(ok(send(body))["revision"], 2);
+
+    let unchanged_limit = http()
+        .put(format!("{url}/v1/prompts/{item}"))
+        .bearer_auth(USER)
+        .header("Content-Type", "application/json")
+        .body(format!("[{}]", " ".repeat(EXISTING_JSON_LIMIT)))
+        .send()
+        .unwrap();
+    assert_eq!(unchanged_limit.status(), 413);
+}

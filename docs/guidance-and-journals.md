@@ -2,6 +2,36 @@
 
 The local tracer has one configured project. The server records an instance activity cutoff when it admits an agent. The launch combines the server's `--guidance` with prompts resolved from scoped context at that cutoff. The agent reads the live journal for its registered project and state separately.
 
+## Maintain scoped context
+
+Use the direct user key in `SHUNT_USER_KEY`. Choose a non-nil UUID for a new context item. Save one item in a JSON file, for example:
+
+```json
+{
+  "scope": {"scope": "project", "project_id": "default"},
+  "position": 0,
+  "name": "implementation guidance",
+  "payload": {"kind": "prompt", "body": "Run the focused tests before finishing."}
+}
+```
+
+```sh
+item=fe137938-f7bf-4f72-9d00-a18e245cc144
+shunt context put "$item" --base-revision 0 --file context.json
+shunt context list
+shunt context show "$item"
+shunt context show "$item" --revision 1
+shunt context delete "$item" --base-revision 1
+```
+
+Use the observed revision for a replacement or deletion. Read the current record again after a stale write returns HTTP 409. A deletion records a new revision with a null payload. Older revisions remain readable.
+
+The API uses `GET /v1/context/items` for metadata pages and `GET /v1/context/items/{item}` for exact records. Pass `revision` to inspect a retained version. Use `PUT` on the item path with `{"base_revision":0,"item":{...}}`, where `item` has the file format above. Use `DELETE` on the same path with `base_revision` in the query. The metadata list returns up to 32 items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt context list --cursor CURSOR` to continue at the same activity cutoff.
+
+The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the configured project ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
+
+Context PUT accepts up to 800 KiB of encoded JSON. This covers six-byte JSON escapes on up to 128 KiB of decoded skill paths and contents, plus 32 KiB for the request wrapper, scope, name, and up to 16 file records. The CLI reads at most 2 MiB from the input file and sends compact JSON within the same 800 KiB request limit. The decoded payload limits are unchanged.
+
 ## Inspect or edit a legacy prompt record
 
 Use the direct user key with `PUT /v1/prompts/{item}`. Choose a UUID for the item. Send a JSON object with these fields.
@@ -20,7 +50,7 @@ Use `GET /v1/prompts` with the direct user key to find item IDs. Each row gives 
 
 The response contains up to 32 `items` in item creation order. Pass `next_cursor` back as `cursor` to read the next page of the same snapshot. Continue until `next_cursor` is null. Begin a new listing to see edits and new items.
 
-These endpoints use the legacy prompt record store. Edits here do not change an agent's scoped launch context. Use `--guidance` for the operator-configured baseline in this checkpoint.
+These endpoints use the legacy prompt record store. Edits here do not change an agent's scoped launch context. Use `shunt context` to edit scoped launch context and `--guidance` to set baseline instructions.
 
 ## Read and update the live journal
 
@@ -34,7 +64,7 @@ Use the same request ID and intent to retry an append or rewrite from the same r
 
 ## Scoped launch context storage
 
-Schema 32 uses the [proposal's context and journal model](proposal.md#guidance-and-journals) for agent launches. Scoped context writes are internal. Only resolved prompt items contribute to the launch guidance text alongside the server's `--guidance`. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor uses the server-configured checkout and leaves scoped skill files uninstalled. A resolved scoped repository holds admission.
+Schema 32 uses the [proposal's context and journal model](proposal.md#guidance-and-journals) for agent launches. Only resolved prompt items contribute to the launch guidance text alongside the server's `--guidance`. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor uses the server-configured checkout and leaves scoped skill files uninstalled. A resolved scoped repository holds admission.
 
 The executor clears the inherited environment, sets `PATH` and `SHUNT_USAGE_FILE`, and injects resolved scoped environment variables from the frozen launch. It also sets `SHUNT_SERVER`, `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, `SHUNT_AGENT_CLI`, and the run-scoped `SHUNT_RUN_KEY`. Keep the run key out of logs and untrusted subprocesses.
 
@@ -55,9 +85,27 @@ Each `(project_id, state_id)` pair has at most one live journal row in `journals
 - **First append and writer-bound retries:** Concurrent appends serialize in immediate SQLite transactions so the first append creates version `1` atomically and subsequent appends receive sequential versions. Retries deduplicate by `(project_id, state_id, request_id)` and verify the same authenticated `actor` and write intent; a different actor or changed intent receives a conflict.
 - **Version-guarded rewrites:** Rewrites require the observed `base_version` (`0` for initial creation with nonblank text, or the current live version to replace or clear the body), bind retries to the writer `actor` and intent, and retain all prior versions.
 
+### Maintain a live journal as owner
+
+Use the direct owner key in `SHUNT_USER_KEY` and the stable state UUID. The server selects the configured project.
+
+```sh
+state=b27b9e16-41d0-486a-90cf-b0681f9a0056
+shunt journal show --state "$state"
+shunt journal append --state "$state" --request-id 1b377b25-d3cc-4fd8-a735-a861ab4fb7bf --file entry.txt
+shunt journal history --state "$state"
+shunt journal show --state "$state" --version 1
+shunt journal rewrite --state "$state" --request-id e27f5a23-8f0a-4779-bcd1-e085e10b9473 --base-version 1 --file replacement.txt
+```
+
+The owner and active agents in the same scope see the same live journal. History returns up to 32 versions of metadata per page. Pass `next_cursor` as `--cursor` to continue through the version observed on the first page. Use `show --version` to read a retained body.
+
+The API uses `GET /v1/journals/by-state/{state}` for the live journal and accepts a `version` query for an exact read. Use `GET /v1/journals/by-state/{state}/versions` for history and pass `next_cursor` as the `cursor` query. Send `request_id` and `entry` to the journal path with `POST`, or `request_id`, `base_version`, and `body` with `PUT`. Keep the same request ID and text when recovering a lost response. The same ID with a different writer or intent returns HTTP 409.
+
+New writes require a current state and wait for owner activation on a held restore. Owner reads and exact retries of that owner's committed writes remain available while held.
+
 ### Pending cutover seams
 
 - Add `projects` and live-reference delete guards in the project and workflow slices without adding foreign keys from immutable context/journal revision tables to deletable live state rows.
-- Expose operator access to scoped context and live journals as their authority model is implemented.
 
 

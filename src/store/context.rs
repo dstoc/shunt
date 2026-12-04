@@ -1,5 +1,7 @@
 //! Scoped launch context storage and activity-cutoff resolution.
 
+pub(crate) mod owner;
+
 use std::collections::BTreeMap;
 
 use super::*;
@@ -32,7 +34,7 @@ pub(crate) struct DeleteContextItem {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ContextRevisionReceipt {
     pub item_id: Uuid,
     pub kind: ContextKind,
@@ -45,7 +47,7 @@ pub(crate) struct ContextRevisionReceipt {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ContextItemRecord {
     pub item_id: Uuid,
     pub kind: ContextKind,
@@ -75,6 +77,17 @@ fn parse_stored_uuid(value: &str) -> Result<Uuid> {
 pub(crate) fn upsert_context_item(
     db: &mut Connection,
     actor: &str,
+    edit: UpsertContextItem,
+) -> Result<ContextRevisionReceipt> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = upsert_in(&tx, actor, edit)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+fn upsert_in(
+    tx: &Transaction<'_>,
+    actor: &str,
     mut edit: UpsertContextItem,
 ) -> Result<ContextRevisionReceipt> {
     validate_actor(actor).map_err(Error::Invalid)?;
@@ -92,7 +105,6 @@ pub(crate) fn upsert_context_item(
     let encoded = edit.payload.to_storage_json()?;
 
     let item_id_str = canonical_uuid(edit.item_id);
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let existing_kind: Option<String> = tx
         .query_row(
             "SELECT kind FROM context_items WHERE id=?",
@@ -130,7 +142,7 @@ pub(crate) fn upsert_context_item(
         .checked_add(1)
         .ok_or(Error::Conflict("context item revision exhausted"))?;
 
-    let activity_sequence = activity::record_instance_event(&tx, "context_item_updated", actor)?;
+    let activity_sequence = activity::record_instance_event(tx, "context_item_updated", actor)?;
 
     if revision == 1 {
         tx.execute(
@@ -159,8 +171,6 @@ pub(crate) fn upsert_context_item(
             encoded,
         ],
     )?;
-    tx.commit()?;
-
     Ok(ContextRevisionReceipt {
         item_id: edit.item_id,
         kind,
@@ -179,6 +189,18 @@ pub(crate) fn delete_context_item(
     actor: &str,
     delete: DeleteContextItem,
 ) -> Result<ContextRevisionReceipt> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = delete_in(&tx, actor, delete, |_| Ok(()))?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+fn delete_in(
+    tx: &Transaction<'_>,
+    actor: &str,
+    delete: DeleteContextItem,
+    validate_scope: impl FnOnce(&ContextScope) -> Result<()>,
+) -> Result<ContextRevisionReceipt> {
     validate_actor(actor).map_err(Error::Invalid)?;
     validate_uuid(delete.item_id, "invalid context item ID").map_err(Error::Invalid)?;
     if delete.base_revision < 1 {
@@ -188,7 +210,6 @@ pub(crate) fn delete_context_item(
     }
 
     let item_id_str = canonical_uuid(delete.item_id);
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     struct CurrentItem {
         kind: String,
         revision: i64,
@@ -235,12 +256,15 @@ pub(crate) fn delete_context_item(
         .as_deref()
         .map(parse_stored_uuid)
         .transpose()?;
+    let scope = ContextScope::from_ids(current.project_id, state_uuid);
+    validate_scope(&scope)?;
+    let (project, state) = scope.as_ids();
     let revision = current
         .revision
         .checked_add(1)
         .ok_or(Error::Conflict("context item revision exhausted"))?;
 
-    let activity_sequence = activity::record_instance_event(&tx, "context_item_deleted", actor)?;
+    let activity_sequence = activity::record_instance_event(tx, "context_item_deleted", actor)?;
 
     tx.execute(
         "INSERT INTO context_item_versions(
@@ -251,18 +275,16 @@ pub(crate) fn delete_context_item(
             item_id_str,
             revision,
             activity_sequence,
-            current.project_id,
-            current.state_id,
+            project,
+            state.map(canonical_uuid),
             current.position,
             current.name,
         ],
     )?;
-    tx.commit()?;
-
     Ok(ContextRevisionReceipt {
         item_id: delete.item_id,
         kind,
-        scope: ContextScope::from_ids(current.project_id, state_uuid),
+        scope,
         position: current.position,
         name: current.name,
         revision,

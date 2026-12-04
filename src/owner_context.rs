@@ -1,0 +1,119 @@
+use std::{fs::File, io::Read, path::PathBuf};
+
+use anyhow::{Result, ensure};
+use reqwest::{Method, header::CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use shunt::context::{ContextPayload, ContextScope, SKILL_MAX_TOTAL_BYTES};
+use uuid::Uuid;
+
+use crate::{client, print_json, secret};
+
+pub(crate) const ITEMS: &str = "/v1/context/items";
+// JSON can encode one decoded byte as six bytes. The skill limit includes
+// paths and contents. The remaining 32 KiB covers bounded metadata, the
+// request envelope, and at most 16 file objects. Other context kinds are smaller.
+pub(crate) const PUT_LIMIT: usize = 6 * SKILL_MAX_TOTAL_BYTES + 32 * 1024;
+const FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Item {
+    pub scope: ContextScope,
+    pub position: i64,
+    pub name: String,
+    pub payload: ContextPayload,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Put {
+    pub base_revision: i64,
+    pub item: Item,
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// List context item metadata.
+    List {
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Read the latest or an exact retained revision.
+    Show {
+        item: Uuid,
+        #[arg(long)]
+        revision: Option<i64>,
+    },
+    /// Create or replace one context item from a JSON file.
+    Put {
+        item: Uuid,
+        #[arg(long)]
+        base_revision: i64,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Record deletion of a context item at its observed revision.
+    Delete {
+        item: Uuid,
+        #[arg(long)]
+        base_revision: i64,
+    },
+}
+
+impl Command {
+    pub fn run(self, server: &str) -> Result<()> {
+        let api = client::Api::new(server)?;
+        let key = secret("SHUNT_USER_KEY")?;
+        let request = match self {
+            Self::List { cursor } => {
+                let request = api.get(ITEMS, &key);
+                match cursor {
+                    Some(cursor) => request.query(&[("cursor", cursor)]),
+                    None => request,
+                }
+            }
+            Self::Show { item, revision } => {
+                let request = api.get(&format!("{ITEMS}/{item}"), &key);
+                match revision {
+                    Some(revision) => request.query(&[("revision", revision)]),
+                    None => request,
+                }
+            }
+            Self::Put {
+                item,
+                base_revision,
+                file,
+            } => {
+                let mut data = Vec::new();
+                File::open(file)?
+                    .take(FILE_LIMIT + 1)
+                    .read_to_end(&mut data)?;
+                ensure!(
+                    data.len() as u64 <= FILE_LIMIT,
+                    "context item file exceeds 2 MiB"
+                );
+                let data = serde_json::from_slice(&data)
+                    .map_err(|_| anyhow::anyhow!("invalid context item file"))?;
+                let body = serde_json::to_vec(&Put {
+                    base_revision,
+                    item: data,
+                })?;
+                ensure!(
+                    body.len() <= PUT_LIMIT,
+                    "encoded context request exceeds {PUT_LIMIT} bytes"
+                );
+                api.request(Method::PUT, &format!("{ITEMS}/{item}"), &key)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body)
+            }
+            Self::Delete {
+                item,
+                base_revision,
+            } => api
+                .request(Method::DELETE, &format!("{ITEMS}/{item}"), &key)
+                .query(&[("base_revision", base_revision)]),
+        };
+        print_json(&client::request_bounded(request, RESPONSE_LIMIT)?)
+    }
+}

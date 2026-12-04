@@ -1,5 +1,7 @@
 //! Live versioned journals per project and workflow state.
 
+pub(crate) mod owner;
+
 use super::*;
 use rusqlite::TransactionBehavior;
 use shunt::context::{
@@ -188,7 +190,7 @@ pub(crate) fn append_journal(
     req: JournalAppendRequest,
 ) -> Result<JournalWriteReceipt> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let receipt = append_in(&tx, req)?;
+    let receipt = append_in(&tx, req, || Ok(()))?;
     tx.commit()?;
     Ok(receipt)
 }
@@ -196,6 +198,7 @@ pub(crate) fn append_journal(
 pub(super) fn append_in(
     tx: &Transaction<'_>,
     req: JournalAppendRequest,
+    before_write: impl FnOnce() -> Result<()>,
 ) -> Result<JournalWriteReceipt> {
     validate_id(&req.project_id, "invalid project ID").map_err(Error::Invalid)?;
     validate_state_id(req.state_id).map_err(Error::Invalid)?;
@@ -247,6 +250,7 @@ pub(super) fn append_in(
         });
     }
 
+    before_write()?;
     validate_journal_entry(&req.entry).map_err(Error::Invalid)?;
 
     let current: Option<(i64, String)> = tx
@@ -332,7 +336,7 @@ pub(crate) fn rewrite_journal(
     req: JournalRewriteRequest,
 ) -> Result<JournalWriteReceipt> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let receipt = rewrite_in(&tx, req)?;
+    let receipt = rewrite_in(&tx, req, || Ok(()))?;
     tx.commit()?;
     Ok(receipt)
 }
@@ -340,6 +344,7 @@ pub(crate) fn rewrite_journal(
 pub(super) fn rewrite_in(
     tx: &Transaction<'_>,
     req: JournalRewriteRequest,
+    before_write: impl FnOnce() -> Result<()>,
 ) -> Result<JournalWriteReceipt> {
     validate_id(&req.project_id, "invalid project ID").map_err(Error::Invalid)?;
     validate_state_id(req.state_id).map_err(Error::Invalid)?;
@@ -397,6 +402,7 @@ pub(super) fn rewrite_in(
         });
     }
 
+    before_write()?;
     validate_journal_rewrite_body(&req.body, req.base_version).map_err(Error::Invalid)?;
 
     let current_version: i64 = tx
@@ -495,7 +501,8 @@ impl Store {
                     actor: run.into(),
                     request_id,
                     entry,
-                }
+                },
+                || Ok(()),
             )?))
         })
     }
@@ -521,7 +528,8 @@ impl Store {
                     request_id,
                     base_version,
                     body,
-                }
+                },
+                || Ok(()),
             )?))
         })
     }
