@@ -44,6 +44,19 @@ fn version(url: &str, id: &str) -> i64 {
     show(url, id)["version"].as_i64().unwrap()
 }
 
+fn wait_for_build_route(url: &str, issue: &str, transition: &Value) {
+    // ROUTES selects an agent for build. The owner view reports route_pending
+    // until the decision for the current entry and version has been published.
+    wait_until(|| {
+        let view = show(url, issue);
+        view["workflow_state"] == "build"
+            && view["state_entry_version"] == transition["state_entry_version"]
+            && view["version"] == transition["version"]
+            && view["claim"].is_null()
+            && view["hold_reason"].is_null()
+    });
+}
+
 const ROUTES: &str = r#"package shunt.routing
     destination := {"kind":"agent"} if { input.state.id != "check"; input.state.id != "done" }
     destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "check"
@@ -369,6 +382,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         "{}",
         String::from_utf8_lossy(&release.stderr)
     );
+    wait_for_build_route(&url, &issue, &work);
     let next = register_next(&url, &mut stream);
     assert_ne!(next.id, run.id);
     assert_eq!(next.start(&url).status(), 204);
@@ -568,6 +582,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             assert_eq!(agent_history(&url, &attempt.id)["stop_pending"], true);
             attempt.stop(&url, attempt.execution);
         } else {
+            wait_for_build_route(&url, &issue, &reopen);
             assert_eq!(attempt.start(&url).status(), 204);
             let candidates: Value = attempt
                 .queue(&url, &attempt.key)
@@ -602,6 +617,10 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         if let Some(id) = live_claim {
             assert_eq!(agent_history(&url, &attempt.id)["claims"][0]["id"], id);
         }
+        // Any buffered frame can describe the dependent before it was reblocked.
+        drop(stream);
+        wait_for_build_route(&url, &issue, &reopen);
+        let mut stream = availability_stream(&url, WAIT);
         let next = register_next(&url, &mut stream);
         assert_ne!(next.id, root.id);
         assert_eq!(next.start(&url).status(), 204);
