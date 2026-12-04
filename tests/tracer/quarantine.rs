@@ -1,5 +1,6 @@
 use super::blockers::{issue_activity, new_issue, set};
 use super::*;
+use shunt::workflow::WorkflowStateId;
 
 fn invoke(url: &str, credential: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
@@ -112,14 +113,14 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     let endpoint = claim_issue(&url, &agent, exec, &parent);
     let other_claim = claim_issue(&url, &agent, exec, &peer);
     let proposal = format!("{endpoint}/proposals");
-    let request = json!({"request_id":Uuid::new_v4(),"execution_id":exec,"task":"terminal proposed child","requested_state":"done"});
+    let request = json!({"request_id":Uuid::new_v4(),"execution_id":exec,"task":"terminal proposed child","requested_state":WorkflowStateId::DONE.as_str()});
     let unrelated = format!("{url}/v1/agents/{run}/claims/{}/proposals", Uuid::new_v4());
     assert_eq!(post(&unrelated, key, request.clone()).status(), 403);
     let mut wrong_execution = request.clone();
     wrong_execution["execution_id"] = json!(Uuid::new_v4());
     assert_eq!(post(&proposal, key, wrong_execution).status(), 403);
     let mut wrong_state = request.clone();
-    wrong_state["requested_state"] = json!("unknown");
+    wrong_state["requested_state"] = json!(Uuid::new_v4());
     assert_eq!(post(&proposal, key, wrong_state).status(), 422);
     for role in [USER, RUNNER, EXTERNAL] {
         assert_eq!(post(&proposal, role, request.clone()).status(), 403);
@@ -136,7 +137,7 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
         409
     );
     let mut changed = request.clone();
-    changed["requested_state"] = json!("implement");
+    changed["requested_state"] = json!(WorkflowStateId::IMPLEMENT.as_str());
     assert_eq!(post(&proposal, key, changed).status(), 409);
     let r = format!("{url}/v1/issues/{child}/review");
     let workflow = format!("{url}/v1/issues/{child}/workflow/complete");
@@ -152,13 +153,19 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     let held = cli(&url, &["show", &child]);
     assert_eq!(held["status"], "quarantined");
     assert!(held["state_entry_version"].is_null());
-    assert_eq!(held["proposal"]["requested_state"], "done");
+    assert_eq!(
+        held["proposal"]["requested_state"],
+        WorkflowStateId::DONE.as_str()
+    );
     assert_eq!(
         cli(&url, &["show", &parent])["version"],
         parent_before["version"]
     );
     let mut stream = sse_stream(
-        &format!("{url}/v1/issues/{child}/activity?state=done&snapshot=true"),
+        &format!(
+            "{url}/v1/issues/{child}/activity?state={}&snapshot=true",
+            WorkflowStateId::DONE.as_str()
+        ),
         EXTERNAL,
         WAIT,
     );
@@ -188,11 +195,11 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     };
     assert_eq!(entered["kind"], "proposal_approved");
     assert_eq!(entered["membership"], "entered");
-    assert_eq!(entered["workflow_state"], "done");
+    assert_eq!(entered["workflow_state"], WorkflowStateId::DONE.as_str());
     assert_eq!(entered["actor"], "user");
     let final_view = cli(&url, &["show", &child]);
     assert_eq!(final_view["state_entry_version"], 3);
-    assert_eq!(final_view["workflow_state"], "done");
+    assert_eq!(final_view["workflow_state"], WorkflowStateId::DONE.as_str());
     assert_eq!(final_view["proposal"]["reviewer"], "user");
     assert!(final_view["run"].is_null());
     assert_eq!(
@@ -283,7 +290,7 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
         cli(&url, &["show", &parent])["blockers"][0]["withdrawn"],
         true
     );
-    assert!(cli(&url, &["show", &open])["workflow_state"] == "implement");
+    assert!(cli(&url, &["show", &open])["workflow_state"] == WorkflowStateId::IMPLEMENT.as_str());
     // This retarget keeps the same root and removes the rejected issue from only the alias route.
     direct(&["issue", "duplicate", "move", &alias, &child, &open]);
     let restored = cli(&url, &["show", &peer]);
@@ -341,7 +348,10 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     assert_eq!(quarantined["status"], "quarantined");
     assert_eq!(quarantined["version"], 1);
     let mut subscription = sse_stream(
-        &format!("{url}/v1/issues/{child}/activity?state=implement&snapshot=true"),
+        &format!(
+            "{url}/v1/issues/{child}/activity?state={}&snapshot=true",
+            WorkflowStateId::IMPLEMENT.as_str()
+        ),
         EXTERNAL,
         WAIT,
     );
@@ -357,7 +367,10 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     assert_eq!(entry["event"]["membership"], "entered");
     let approved = cli(&url, &["show", child]);
     assert_eq!(approved["state_entry_version"], 2);
-    assert_eq!(approved["proposal"]["requested_state"], "implement");
+    assert_eq!(
+        approved["proposal"]["requested_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
     assert_eq!(approved["proposal"]["decision"], "approved");
     claim_issue(&url, &agent, execution, child);
     assert_eq!(cli(&url, &["show", child])["status"], "claimed");
@@ -365,13 +378,21 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
 
 #[test]
 fn proposal_uses_the_claimed_issues_workflow_for_default_and_named_destinations() {
+    const BUILD: &str = "10000000-0000-4000-8000-000000000002";
+    const SHIPPED: &str = "10000000-0000-4000-8000-000000000003";
     let f = Fixture::new();
     let definition = f.root.path().join("proposal-workflow.json");
     fs::write(
         &definition,
         json!({
-            "revision":13,"initial":"build","states":{"build":"work","shipped":"terminal"},
-            "actions":[{"id":"complete","from":"build","to":"shipped","actors":["run"]}],
+            "id": "10000000-0000-4000-8000-000000000040", "name": "Proposal fixture", "revision": 13,
+            "initial_state_id": BUILD,
+            "states": [
+                {"id":BUILD,"name":"Build","position":0,"category":"active"},
+                {"id":SHIPPED,"name":"Shipped","position":1,"category":"terminal"}
+            ],
+            "transitions": [{"id":"10000000-0000-4000-8000-000000000041","action":"complete",
+                "source_state_id":BUILD,"destination_state_id":SHIPPED,"actors":[{"kind":"agent"}]}],
         })
         .to_string(),
     )
@@ -389,8 +410,11 @@ fn proposal_uses_the_claimed_issues_workflow_for_default_and_named_destinations(
             "requested_state":requested_state}),
         )
     };
-    assert_eq!(propose(Some("implement")).status(), 422);
-    for (requested, expected) in [(None, "build"), (Some("shipped"), "shipped")] {
+    assert_eq!(
+        propose(Some(WorkflowStateId::IMPLEMENT.as_str())).status(),
+        422
+    );
+    for (requested, expected) in [(None, BUILD), (Some(SHIPPED), SHIPPED)] {
         let child = propose(requested)
             .error_for_status()
             .unwrap()
