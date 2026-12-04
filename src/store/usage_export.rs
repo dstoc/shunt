@@ -176,13 +176,15 @@ mod tests {
              WITH RECURSIVE numbers(n) AS (
                  SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<50001
              )
-             INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,runner,seed_id,launch,
+             INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,agent_project,runner,seed_id,launch,
                  assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
-             SELECT printf('run-%05d',n),printf('request-%05d',n),'default','implement',
+             SELECT printf('run-%05d',n),printf('request-%05d',n),p.default_workflow_id,d.initial,p.id,
                  'runner','fixture','{}',0,'launch_timeout',
                  CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
                  CASE WHEN n<=25000 THEN 1 WHEN n=50001 THEN 100001 ELSE n END
-             FROM numbers;
+             FROM numbers CROSS JOIN configured_project p
+             JOIN workflow_heads h ON h.id=p.default_workflow_id
+             JOIN workflow_definitions d ON (d.workflow_id,d.revision)=(h.id,h.revision);
              WITH RECURSIVE numbers(n) AS (
                  SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100001
              )

@@ -9,6 +9,8 @@ use super::restore::restore_copy;
 use super::usage_export::export;
 use super::*;
 
+const CHECK: &str = "00000000-0000-0000-0000-000000000065";
+
 fn call(url: &str, name: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
         .env(name, key)
@@ -86,12 +88,25 @@ fn installed_command_acceptance() {
     fs::write(
         &definition,
         r#"{
-        "revision":13,"initial":"work",
-        "states":{"work":"work","check":"external_wait","accepted":"terminal"},
-        "actions":[
-            {"id":"submit","from":"work","to":"check","actors":["run"]},
-            {"id":"accept","from":"check","to":"accepted","actors":["external:tracer"],
-             "evidence":{"kind":"file","name":"verification"}}
+        "id":"00000000-0000-0000-0000-000000000061",
+        "name":"Installed rehearsal",
+        "revision":13,
+        "initial_state_id":"00000000-0000-0000-0000-000000000064",
+        "states":[
+            {"id":"00000000-0000-0000-0000-000000000064","name":"Work","position":0,"category":"active"},
+            {"id":"00000000-0000-0000-0000-000000000065","name":"Check","position":1,"category":"active"},
+            {"id":"00000000-0000-0000-0000-000000000066","name":"Accepted","position":2,"category":"terminal"}
+        ],
+        "transitions":[
+            {"id":"00000000-0000-0000-0000-00000000006e","action":"submit",
+             "source_state_id":"00000000-0000-0000-0000-000000000064",
+             "destination_state_id":"00000000-0000-0000-0000-000000000065",
+             "actors":[{"kind":"agent"}],"requirements":[]},
+            {"id":"00000000-0000-0000-0000-00000000006f","action":"accept",
+             "source_state_id":"00000000-0000-0000-0000-000000000065",
+             "destination_state_id":"00000000-0000-0000-0000-000000000066",
+             "actors":[{"kind":"external","name":"tracer"}],
+             "requirements":[{"kind":"file","name":"verification"}]}
         ]
     }"#,
     )
@@ -100,10 +115,12 @@ fn installed_command_acceptance() {
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(
         &url,
-        r#"package shunt.routing
-            destination := {"kind":"agent"} if input.state.id != "check"
-            destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "check"
+        &format!(
+            r#"package shunt.routing
+            destination := {{"kind":"agent"}} if input.state.id != "{CHECK}"
+            destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{CHECK}"
         "#,
+        ),
     );
     let issue = cli(
         &url,
@@ -127,7 +144,7 @@ fn installed_command_acceptance() {
         ],
     );
     let dependent = dependent["issue_id"].as_str().unwrap();
-    let (queue, events) = actor_queue(&url, &["--snapshot", "--state", "check"]);
+    let (queue, events) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
     assert_eq!(queue_frame(&events)["issues"], json!([]));
     let (stream, offer) = launch_fixture(&url);
     let run = offer["run_id"].as_str().unwrap();
@@ -249,7 +266,7 @@ fn installed_command_acceptance() {
     let comments = cli(&url, &["comments", id]);
     assert_eq!(comments["items"].as_array().unwrap().len(), 1);
 
-    let (snapshot, current) = actor_queue(&url, &["--snapshot", "--state", "check"]);
+    let (snapshot, current) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
     let current = queue_frame(&current);
     assert_eq!(current["issues"][0]["issue_id"], id);
     let base = current["issues"][0]["version"].to_string();
