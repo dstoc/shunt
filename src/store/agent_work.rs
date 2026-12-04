@@ -229,6 +229,10 @@ impl Store {
                 RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
                 RouteView::Held(Hold::Invalid) => Some("route_invalid"),
                 RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
+                RouteView::Routed {
+                    destination: Destination::Agent,
+                    ..
+                } if project_pause::paused(&tx)? => Some("project_pickup_paused"),
                 RouteView::Routed { .. } | RouteView::Ineligible => None,
             },
         )
@@ -240,6 +244,7 @@ impl Store {
         }
         let tx = self.db.unchecked_transaction()?;
         if restore::identity(&tx)?.is_some()
+            || project_pause::paused(&tx)?
             || self.repository.is_err()
             || self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
         {
@@ -285,6 +290,7 @@ impl Store {
             .ok_or(Error::CapabilityUnavailable)?
             .to_owned();
         let run = self.register_agent(key, body.request, &workflow, &state, &group, |tx| {
+            project_pause::allow_pickup(tx)?;
             if candidates(tx, Some(&workflow), Some(&state))?.is_empty() {
                 return Err(Error::Conflict("work is no longer available"));
             }
@@ -301,6 +307,7 @@ impl Store {
     pub(crate) fn admit_registered(&mut self, id: Uuid, key: &str, execution: Uuid) -> Result<()> {
         let connection = self.connection.clone();
         self.admit_agent(id, key, execution, |tx| {
+            project_pause::allow_pickup(tx)?;
             if !dispatch::pending_can_start(tx, &connection, &id.to_string())? {
                 return Err(Error::CapabilityUnavailable);
             }
@@ -324,6 +331,9 @@ impl Store {
         execution: Uuid,
     ) -> Result<Vec<Candidate>> {
         self.with_agent_launch(run, key, execution, |tx, _, _| {
+            if project_pause::paused(tx)? {
+                return Ok(Vec::new());
+            }
             let (workflow, state): (String, String) = tx.query_row(
                 "SELECT agent_workflow,agent_state FROM runs WHERE id=?",
                 [run.to_string()],
@@ -353,6 +363,7 @@ impl Store {
                 version: c.version,
             },
             |tx, stamp| {
+                project_pause::allow_pickup(tx)?;
                 if !supported {
                     return Err(Error::CapabilityUnavailable);
                 }

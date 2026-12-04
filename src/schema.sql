@@ -47,7 +47,9 @@ CREATE INDEX workflow_edge_history ON workflow_edges(id,revision);
 
 CREATE TABLE configured_project (
     id TEXT PRIMARY KEY CHECK(id='default'),
-    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id)
+    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
+    pickup_paused INTEGER NOT NULL DEFAULT 0 CHECK(pickup_paused IN (0,1)),
+    pickup_revision INTEGER NOT NULL DEFAULT 1 CHECK(pickup_revision>=1)
 ) STRICT;
 
 CREATE TABLE issues (
@@ -231,8 +233,18 @@ CREATE TABLE activity (
     route_actor TEXT, workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
-    -- Only registered instance and run events may omit the issue.
+    project_id TEXT REFERENCES configured_project(id),
+    project_pickup_revision INTEGER,
+    -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN kind IN ('project_pickup_paused','project_pickup_resumed') THEN
+            project_id IS NOT NULL AND project_pickup_revision IS NOT NULL
+            AND project_pickup_revision>=2 AND actor='user'
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND definition_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
+            AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
+            AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN project_id IS NOT NULL OR project_pickup_revision IS NOT NULL THEN 0
         WHEN kind='workflow_definition_published' THEN
             issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL AND actor='user'
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
@@ -246,6 +258,10 @@ CREATE TABLE activity (
             THEN issue_id IS NOT NULL OR run_id IS NOT NULL
         ELSE issue_id IS NOT NULL
     END) VIRTUAL,
+    CHECK (
+        (project_id IS NULL AND project_pickup_revision IS NULL
+         AND kind NOT IN ('project_pickup_paused','project_pickup_resumed')) OR valid_subject
+    ),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
 ) STRICT;
 
@@ -255,6 +271,9 @@ WHEN NOT NEW.valid_subject
 BEGIN
     SELECT RAISE(ABORT,'invalid activity subject');
 END;
+
+CREATE UNIQUE INDEX project_pickup_activity ON activity(project_id,project_pickup_revision)
+    WHERE project_id IS NOT NULL;
 
 CREATE INDEX owner_claim_revocation ON activity(claim_id)
     WHERE kind='claim_revoked' AND actor='user';
