@@ -215,7 +215,7 @@ fn restart_after_discarded_completion_and_finish_replies() {
     drop(server);
     let (server, url) = f.server("");
     let after = cli(&url, &["show", &issue]);
-    assert_eq!(after["workflow_state"], "done");
+    assert_eq!(after["workflow_state"], WorkflowStateId::DONE.as_str());
     assert_eq!(log(&url, other, "once after replay\n").status(), 403);
     assert_eq!(log(&url, owner, "once after replay\n").status(), 204);
     assert_eq!(log(&url, owner, "different payload\n").status(), 409);
@@ -228,7 +228,7 @@ fn restart_after_discarded_completion_and_finish_replies() {
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(replay["state"], "done");
+    assert_eq!(replay["state"], WorkflowStateId::DONE.as_str());
     assert_eq!(complete(&url, owner, version + 1).status(), 409);
     let denied = complete(&url, other, version);
     assert_eq!(denied.status(), 403);

@@ -198,7 +198,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     stop(&url, run, &owner.to_string());
     let next = frame(&mut stream);
     assert_eq!(agent_history(&url, run)["stop_pending"], false);
-    assert_eq!(next["state"], "implement");
+    assert_eq!(next["state"], WorkflowStateId::IMPLEMENT.as_str());
     assert!(cli(&url, &["show", &queued])["claim"].is_null());
 }
 
