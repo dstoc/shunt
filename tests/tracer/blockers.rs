@@ -662,13 +662,19 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
         .unwrap();
     assert_eq!(r.status(), 500);
     routing(&url, &["B", "C", "D", "A"]);
-    let old_actor = actor_observation(&url, &b);
-    let old = cli(&url, &["show", &b]);
-    let stable = issue_activity(&url, &b, 0);
-    let failed_completion = actor_complete(&url, &b, &old_actor);
+    // Whichever writer won, complete the open end of that graph.
+    // The other candidate may now be blocked and cannot take a routed action.
+    let root = [&b, &d]
+        .into_iter()
+        .find(|issue| cli(&url, &["show", issue])["blockers"] == json!([]))
+        .expect("the winning graph must have a root");
+    let old_actor = actor_observation(&url, root);
+    let old = cli(&url, &["show", root]);
+    let stable = issue_activity(&url, root, 0);
+    let failed_completion = actor_complete(&url, root, &old_actor);
     assert_eq!(failed_completion.status(), 500);
-    assert_eq!(cli(&url, &["show", &b]), old);
-    assert_eq!(issue_activity(&url, &b, 0), stable);
+    assert_eq!(cli(&url, &["show", root]), old);
+    assert_eq!(issue_activity(&url, root, 0), stable);
     drop(server);
     let db = Connection::open(&f.db).unwrap();
     let after = totals(&db);
