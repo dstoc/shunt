@@ -877,3 +877,111 @@ fn late_relation_projection_failure_rolls_back_claim_edit() {
     assert_eq!(view(&url, &source), source_before);
     assert_eq!(view(&url, &peer), peer_before);
 }
+
+#[test]
+fn blocker_cli_scopes_each_edit_to_its_live_claim_and_replays_safely() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    routing(&url, &[]);
+    let issue = new_issue(&url, "first claim");
+    let sibling = new_issue(&url, "sibling claim");
+    let blocker = new_issue(&url, "blocker");
+    let agent = Agent::start(&url);
+    let claim = agent.claim(&url, &issue);
+    let sibling_claim = agent.claim(&url, &sibling);
+    agent.candidate(&url, &blocker);
+    let execution = agent.execution.to_string();
+    let auth = |claim| {
+        [
+            ("--run-id", agent.id()),
+            ("--execution-id", execution.as_str()),
+            ("--claim-id", claim),
+        ]
+    };
+    let invoke = |verb: &str, prerequisite: &str, dependent: &str, flags: &[(&str, &str)]| {
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_RUN_KEY", agent.key())
+            .args(["--server", &url, "issue", verb, prerequisite, dependent])
+            .args(flags.iter().flat_map(|&(flag, value)| [flag, value]))
+            .output()
+            .unwrap()
+    };
+    let check_ok = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    };
+    let versions =
+        || [&issue, &sibling, &blocker].map(|id| cli(&url, &["show", id])["version"].clone());
+    let relation_history = || {
+        issue_activity(&url, &issue, 0)
+            .into_iter()
+            .filter(|row| {
+                matches!(
+                    row["kind"].as_str(),
+                    Some("blocking_relations_added" | "blocking_relations_removed")
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let flags = auth(claim.as_str());
+    let before = versions();
+    for mask in 1..7 {
+        let partial: Vec<_> = flags
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, flag)| ((mask & (1 << index)) != 0).then_some(flag))
+            .collect();
+        let result = invoke("block", &blocker, &issue, &partial);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("required arguments"));
+    }
+    let number = invoke("block", "3", &issue, &flags);
+    assert!(!number.status.success());
+    assert!(String::from_utf8_lossy(&number.stderr).contains("UUID"));
+    for (target, wrong_claim) in [(&issue, &sibling_claim), (&sibling, &claim)] {
+        let result = invoke("block", &blocker, target, &auth(wrong_claim.as_str()));
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 403"));
+    }
+    assert_eq!(versions(), before);
+    assert!(relation_history().is_empty());
+
+    check_ok(invoke("block", &blocker, &issue, &flags));
+    let linked = versions();
+    assert_ne!(linked, before);
+    assert_eq!(
+        cli(&url, &["show", &issue])["blockers"][0]["issue_id"],
+        blocker
+    );
+    assert_eq!(cli(&url, &["show", &issue])["claim"]["id"], claim);
+    check_ok(invoke("block", &blocker, &issue, &flags));
+    assert_eq!(versions(), linked);
+    let history = relation_history();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["actor"], agent.id());
+
+    check_ok(invoke("unblock", &blocker, &issue, &flags));
+    let unlinked = versions();
+    assert_ne!(unlinked, linked);
+    check_ok(invoke("unblock", &blocker, &issue, &flags));
+    assert_eq!(versions(), unlinked);
+    assert_eq!(relation_history().len(), 2);
+    assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
+
+    check_ok(invoke("block", "3", "1", &[]));
+    assert_eq!(
+        cli(&url, &["show", &issue])["blockers"][0]["issue_id"],
+        blocker
+    );
+    let history = relation_history();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[2]["actor"], "user");
+    check_ok(invoke("unblock", "3", "1", &[]));
+    assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
+}

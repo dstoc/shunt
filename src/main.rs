@@ -260,11 +260,14 @@ struct BlockerArgs {
     /// Dependent issue number or UUID.
     blocked: IssueReference,
     /// Use the key for this admitted run. Both issue arguments must be UUIDs.
-    #[arg(long, requires = "execution_id")]
+    #[arg(long, requires_all = ["execution_id", "claim_id"])]
     run_id: Option<Uuid>,
     /// The ID presented at start admission.
     #[arg(long, requires = "run_id")]
     execution_id: Option<Uuid>,
+    /// The live claim for one of the two issues.
+    #[arg(long, requires = "run_id")]
+    claim_id: Option<Uuid>,
 }
 
 #[derive(Subcommand)]
@@ -540,12 +543,17 @@ fn main() -> Result<()> {
                         &format!("/v1/issues/{dependent}/blockers/{prerequisite}"),
                         &key,
                     );
-                    let request =
-                        if let (Some(run), Some(execution)) = (args.run_id, args.execution_id) {
-                            request.query(&[("run_id", run), ("execution_id", execution)])
-                        } else {
-                            request
-                        };
+                    let request = match (args.run_id, args.execution_id, args.claim_id) {
+                        (Some(run), Some(execution), Some(claim)) => request.query(&[
+                            ("run_id", run),
+                            ("execution_id", execution),
+                            ("claim_id", claim),
+                        ]),
+                        (None, None, None) => request,
+                        _ => anyhow::bail!(
+                            "provide --run-id, --execution-id, and --claim-id together"
+                        ),
+                    };
                     client::request(request)?;
                     return Ok(());
                 }
