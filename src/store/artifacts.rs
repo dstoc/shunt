@@ -12,6 +12,7 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         let meta = body.upload;
         let request = meta.request_id.to_string();
         let existing = tx.query_row(
@@ -213,13 +214,13 @@ fn version_receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
 mod tests {
     use super::super::recovery_tests::Fixture;
     use super::*;
-    use crate::artifacts::Upload;
     use crate::artifacts::folder::{CheckedFolder, Publish};
+    use crate::artifacts::{Reaffirm, Upload};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ring::digest::{SHA256, digest};
 
     #[test]
-    fn owner_artifact_reads_are_bound_to_the_configured_project() -> anyhow::Result<()> {
+    fn owner_artifact_reads_and_writes_are_bound_to_the_configured_project() -> anyhow::Result<()> {
         const USER: &str = "test-user";
         const NAME: &str = "proof";
         const MEMBER: &str = "test.txt";
@@ -230,10 +231,37 @@ mod tests {
              SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
             [],
         )?;
-        let mut seed = |project, bytes: &'static [u8]| -> anyhow::Result<_> {
+        let file_upload = |bytes: &'static [u8], base_version, request_id| {
+            Upload {
+                name: NAME.into(),
+                request_id,
+                base_version,
+                sha256: hex::encode(digest(&SHA256, bytes)),
+            }
+            .check(bytes.into())
+        };
+        let folder_body = |bytes: &[u8]| -> anyhow::Result<_> {
+            let payload = serde_json::to_vec(&json!({"files":[{
+                "entry":{"path":MEMBER,"bytes":bytes.len(),"sha256":hex::encode(digest(&SHA256, bytes))},
+                "content_base64":STANDARD.encode(bytes)
+            }]}))?;
+            CheckedFolder::validate(&payload)
+        };
+        let folder_upload = |base_version, request_id| Publish {
+            name: NAME.into(),
+            request_id,
+            base_version,
+        };
+        let reaffirm = |source_version, base_version, request_id| Reaffirm {
+            name: NAME.into(),
+            source_version,
+            base_version,
+            request_id,
+        };
+        let mut seed = |bytes: &'static [u8]| -> anyhow::Result<_> {
             let issue = store
                 .create_in_project(
-                    project,
+                    agent_work::PROJECT,
                     CreateIssue {
                         workflow_revision: None,
                         request_id: Uuid::new_v4(),
@@ -244,46 +272,131 @@ mod tests {
                     },
                 )?
                 .issue_id;
-            let sha256 = hex::encode(digest(&SHA256, bytes));
-            let file = store.publish_artifact(
-                USER,
-                issue,
-                Upload {
-                    name: NAME.into(),
-                    request_id: Uuid::new_v4(),
-                    base_version: 1,
-                    sha256: sha256.clone(),
-                }
-                .check(bytes.into())?,
-            )?;
-            let payload = serde_json::to_vec(&json!({"files":[{
-                "entry":{"path":MEMBER,"bytes":bytes.len(),"sha256":sha256},
-                "content_base64":STANDARD.encode(bytes)
-            }]}))?;
+            let requests = std::array::from_fn(|_| Uuid::new_v4());
+            let [file_request, folder_request, reaffirm_request] = requests;
+            let file = store.publish_artifact(USER, issue, file_upload(bytes, 1, file_request)?)?;
             let folder = store.publish_folder(
                 USER,
                 issue,
-                Publish {
-                    name: NAME.into(),
-                    request_id: Uuid::new_v4(),
-                    base_version: file.issue_version,
-                },
-                CheckedFolder::validate(&payload)?,
+                folder_upload(file.issue_version, folder_request),
+                folder_body(bytes)?,
             )?;
-            Ok((
+            let confirmed = store.reaffirm_artifact(
+                USER,
                 issue,
-                Uuid::parse_str(&file.version_id)?,
-                Uuid::parse_str(&folder.version_id)?,
-            ))
+                reaffirm(
+                    Uuid::parse_str(&folder.version_id)?,
+                    folder.issue_version,
+                    reaffirm_request,
+                ),
+            )?;
+            Ok((issue, requests, [file, folder, confirmed]))
         };
-        let (local, file, folder) = seed(agent_work::PROJECT, b"local")?;
-        let (foreign, foreign_file, foreign_folder) = seed("sibling", b"sibling")?;
+        let (
+            local,
+            [
+                local_file_request,
+                local_folder_request,
+                local_reaffirm_request,
+            ],
+            local_receipts,
+        ) = seed(b"local")?;
+        let (
+            foreign,
+            [
+                foreign_file_request,
+                foreign_folder_request,
+                foreign_reaffirm_request,
+            ],
+            foreign_receipts,
+        ) = seed(b"sibling")?;
+        let [file, folder, _] = local_receipts
+            .each_ref()
+            .map(|receipt| Uuid::parse_str(&receipt.version_id).unwrap());
+        let [foreign_file, foreign_folder, foreign_confirmed] = foreign_receipts
+            .each_ref()
+            .map(|receipt| Uuid::parse_str(&receipt.version_id).unwrap());
+        // Seed real receipts through the owner API, then move only the test issue.
+        assert_eq!(
+            store.db.execute(
+                "UPDATE issues SET project_id='sibling',number=1 WHERE id=?",
+                [foreign.to_string()]
+            )?,
+            1
+        );
 
         assert_eq!(store.artifact_content(USER, local, file)?, b"local");
         assert_eq!(
             store.folder_member(USER, local, folder, MEMBER.into())?,
             b"local"
         );
+
+        let before = activity::high_water(&store.db)?;
+        for (actual, expected) in [
+            store.publish_artifact(USER, local, file_upload(b"local", 1, local_file_request)?)?,
+            store.publish_folder(
+                USER,
+                local,
+                folder_upload(2, local_folder_request),
+                folder_body(b"local")?,
+            )?,
+            store.reaffirm_artifact(USER, local, reaffirm(folder, 3, local_reaffirm_request))?,
+        ]
+        .iter()
+        .zip(local_receipts.iter())
+        {
+            assert_eq!(actual.version_id, expected.version_id);
+            assert_eq!(actual.issue_version, expected.issue_version);
+        }
+        let fresh = Uuid::new_v4();
+        let sibling_snapshot = |store: &Store| -> rusqlite::Result<(i64, i64, i64, i64, i64)> {
+            store.db.query_row(
+                "SELECT version,
+                   (SELECT count(*) FROM artifact_versions WHERE issue=i.id),
+                   (SELECT count(*) FROM artifact_folders WHERE issue=i.id),
+                   (SELECT count(*) FROM artifact_reaffirmations WHERE issue=i.id),
+                   (SELECT count(*) FROM artifact_blobs)
+                 FROM issues i WHERE id=?",
+                [foreign.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+        };
+        let sibling_before = sibling_snapshot(&store)?;
+        for issue in [foreign, Uuid::nil()] {
+            for result in [
+                store.publish_artifact(
+                    USER,
+                    issue,
+                    file_upload(b"sibling", 1, foreign_file_request)?,
+                ),
+                store.publish_folder(
+                    USER,
+                    issue,
+                    folder_upload(2, foreign_folder_request),
+                    folder_body(b"sibling")?,
+                ),
+                store.reaffirm_artifact(
+                    USER,
+                    issue,
+                    reaffirm(foreign_folder, 3, foreign_reaffirm_request),
+                ),
+                store.publish_artifact(USER, issue, file_upload(b"new bytes", 4, fresh)?),
+                store.publish_folder(
+                    USER,
+                    issue,
+                    folder_upload(4, fresh),
+                    folder_body(b"new bytes")?,
+                ),
+                store.reaffirm_artifact(USER, issue, reaffirm(foreign_confirmed, 4, fresh)),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::Missing)),
+                    "write was not rejected for {issue}"
+                );
+            }
+        }
+        assert_eq!(sibling_snapshot(&store)?, sibling_before);
+        assert_eq!(activity::high_water(&store.db)?, before);
 
         let versions = || {
             Ok(ShowVersions {
