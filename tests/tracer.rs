@@ -26,6 +26,8 @@ mod health;
 mod installed_acceptance;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
+#[path = "tracer/lifecycle_actions.rs"]
+mod lifecycle_actions;
 #[path = "tracer/pending_cancel.rs"]
 mod pending_cancel;
 #[path = "tracer/policy.rs"]

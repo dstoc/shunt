@@ -31,6 +31,7 @@ pub enum Actor {
     #[serde(rename = "external:tracer")]
     External,
     Run,
+    User,
 }
 
 pub fn valid_artifact_name(name: &str) -> bool {

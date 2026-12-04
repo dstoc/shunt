@@ -898,8 +898,8 @@ fn rename_canonical_state(db_path: &Path) {
         SELECT 3,id,kind,CASE kind WHEN 'active' THEN 'Build' ELSE name END,position FROM workflow_states WHERE revision=2;
         INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
         SELECT 3,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
-        INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name)
-        SELECT 3,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name
+        INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name)
+        SELECT 3,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
         FROM workflow_edges WHERE revision=2;
         UPDATE workflow_heads SET revision=3 WHERE revision=2;
         COMMIT;",

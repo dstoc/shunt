@@ -131,6 +131,14 @@ pub struct ExternalAction {
     pub evidence_version: Option<Uuid>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleAction {
+    pub base_version: i64,
+    pub workflow_revision: u32,
+    pub evidence_version: Option<Uuid>,
+}
+
 #[derive(Serialize)]
 pub struct ExternalWorkflow {
     #[serde(flatten)]

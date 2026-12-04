@@ -126,10 +126,20 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
            WHERE (edge.evidence_kind IS NOT NULL OR e.sequence IS NOT NULL) AND
              (a.kind<>'issue_transitioned' OR edge.evidence_kind IS NULL OR e.issue IS NOT a.issue_id
               OR edge.destination IS NOT a.workflow_state
-              OR CASE WHEN a.run_id IS NULL THEN (NOT edge.external OR a.actor IS NOT 'external:tracer')
+              OR CASE WHEN a.actor='user' THEN (NOT edge.user_action OR a.run_id IS NOT NULL)
+                      WHEN a.run_id IS NULL THEN (NOT edge.external OR a.actor IS NOT 'external:tracer')
                       ELSE (NOT edge.run OR a.actor IS NOT a.run_id) END
               OR edge.evidence_kind IS NOT (CASE WHEN f.id IS NOT NULL THEN 'file' ELSE 'folder' END)
-              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT edge.evidence_name))",
+              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT edge.evidence_name))
+         AND NOT EXISTS (
+           SELECT 1 FROM activity a WHERE a.kind='issue_transitioned' AND a.actor='user'
+           AND (a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR NOT EXISTS (
+             SELECT 1 FROM workflow_edges e
+             JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
+             JOIN workflow_states destination ON (destination.revision,destination.id)=(e.revision,e.destination)
+             WHERE (e.revision,e.source,e.action,e.destination)=
+                   (a.workflow_revision,a.from_state,a.action,a.workflow_state)
+             AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active')))",
         [], |r| r.get(0))?;
     ensure!(consistent, "inconsistent configured action evidence");
     Ok(())
