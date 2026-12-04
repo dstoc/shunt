@@ -1,3 +1,5 @@
+use super::activity::{actor_queue, queue_frame};
+use super::blockers::assert_no_available_work;
 use super::declarations::{agent_history, launch_fixture};
 use super::transitions::Agent;
 use super::*;
@@ -48,11 +50,19 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
     let error = create("invalid result");
     let waiting = create("ready for actor");
     let eligible = create("eligible");
-    assert_eq!(
-        cli(&url, &["show", &eligible])["hold_reason"],
-        "missing_policy"
-    );
-    assert!(cli(&url, &["show", &eligible])["claim"].is_null());
+    for issue in [&eligible, &waiting] {
+        let view = cli(&url, &["show", issue]);
+        assert_eq!(view["status"], "ready");
+        assert_eq!(view["hold_reason"], "missing_policy");
+        assert!(view["claim"].is_null());
+    }
+    let (watch, frames) = actor_queue(&url, &["--snapshot"]);
+    let snapshot = queue_frame(&frames);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["issues"], json!([]));
+    assert_no_available_work(&url);
+    drop(watch);
+
     let installed: Value = put(USER, 1, ROUTES)
         .error_for_status()
         .unwrap()
