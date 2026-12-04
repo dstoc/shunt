@@ -176,13 +176,24 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
     fs::write(
         &definition,
         r#"{
-            "revision":13,"initial":"build",
-            "states":{"build":"work","done":"terminal"},
-            "actions":[
-                {"id":"complete","from":"build","to":"done","actors":["external:tracer"]},
-                {"id":"reopen","from":"done","to":"build","actors":["external:tracer"]}
-            ]
-        }"#,
+    "id": "00000000-0000-0000-0000-000000000061",
+    "name": "Fixture graph",
+    "description": null,
+    "revision": 13,
+    "initial_state_id": "00000000-0000-0000-0000-000000000064",
+    "states": [
+      {"id":"00000000-0000-0000-0000-000000000064","name":"Build","position":0,"category":"active"},
+      {"id":"00000000-0000-0000-0000-000000000066","name":"Done","position":1,"category":"terminal"}
+    ],
+    "transitions": [
+      {"id":"00000000-0000-0000-0000-00000000006e", "action":"complete",
+     "source_state_id":"00000000-0000-0000-0000-000000000064", "destination_state_id":"00000000-0000-0000-0000-000000000066",
+     "actors":[{"kind":"external","name":"tracer"}], "requirements":[]},
+      {"id":"00000000-0000-0000-0000-00000000006f", "action":"reopen",
+     "source_state_id":"00000000-0000-0000-0000-000000000066", "destination_state_id":"00000000-0000-0000-0000-000000000064",
+     "actors":[{"kind":"external","name":"tracer"}], "requirements":[]}
+    ]
+  }"#,
     )
     .unwrap();
     let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
@@ -212,7 +223,10 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
     .unwrap()
     .json()
     .unwrap();
-    assert_eq!(terminal["workflow_state"], "done");
+    assert_eq!(
+        terminal["workflow_state"],
+        "00000000-0000-0000-0000-000000000066"
+    );
     assert!(inspect(&url, issue)["route_decision"].is_null());
 
     let reopened: Value = post(
@@ -226,7 +240,10 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
     .unwrap()
     .json()
     .unwrap();
-    assert_eq!(reopened["workflow_state"], "build");
+    assert_eq!(
+        reopened["workflow_state"],
+        "00000000-0000-0000-0000-000000000064"
+    );
     assert_eq!(reopened["available_actions"], json!([]));
     let routed = observed(&url, issue);
     assert_eq!(routed["version"], reopened["version"]);

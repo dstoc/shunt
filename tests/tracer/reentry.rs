@@ -6,17 +6,37 @@ use super::usage_export::export;
 use super::*;
 use reqwest::blocking::Response;
 
+const BUILD: &str = "00000000-0000-0000-0000-000000000064";
+const CHECK: &str = "00000000-0000-0000-0000-000000000065";
+const DONE: &str = "00000000-0000-0000-0000-000000000066";
+
 const DEFINITION: &str = r#"{
-    "revision":13,"initial":"build",
-    "states":{"build":"work","check":"external_wait","done":"terminal"},
-    "actions":[
-        {"id":"submit","from":"build","to":"check","actors":["run"]},
-        {"id":"send","from":"build","to":"check","actors":["external:tracer"]},
-        {"id":"accept","from":"check","to":"done","actors":["external:tracer"]},
-        {"id":"rework","from":"check","to":"build","actors":["external:tracer"],
-         "evidence":{"kind":"file","name":"proof"}},
-        {"id":"reopen","from":"done","to":"build","actors":["external:tracer"],
-         "evidence":{"kind":"file","name":"proof"}}
+    "id": "00000000-0000-0000-0000-000000000061",
+    "name": "Fixture graph",
+    "description": null,
+    "revision": 13,
+    "initial_state_id": "00000000-0000-0000-0000-000000000064",
+    "states": [
+      {"id":"00000000-0000-0000-0000-000000000064","name":"Build","position":0,"category":"active"},
+      {"id":"00000000-0000-0000-0000-000000000065","name":"Check","position":1,"category":"active"},
+      {"id":"00000000-0000-0000-0000-000000000066","name":"Done","position":2,"category":"terminal"}
+    ],
+    "transitions": [
+      {"id":"00000000-0000-0000-0000-00000000006e", "action":"submit",
+       "source_state_id":"00000000-0000-0000-0000-000000000064", "destination_state_id":"00000000-0000-0000-0000-000000000065",
+       "actors":[{"kind":"agent"}], "requirements":[]},
+      {"id":"00000000-0000-0000-0000-00000000006f", "action":"send",
+       "source_state_id":"00000000-0000-0000-0000-000000000064", "destination_state_id":"00000000-0000-0000-0000-000000000065",
+       "actors":[{"kind":"external","name":"tracer"}], "requirements":[]},
+      {"id":"00000000-0000-0000-0000-000000000070", "action":"accept",
+       "source_state_id":"00000000-0000-0000-0000-000000000065", "destination_state_id":"00000000-0000-0000-0000-000000000066",
+       "actors":[{"kind":"external","name":"tracer"}], "requirements":[]},
+      {"id":"00000000-0000-0000-0000-000000000071", "action":"rework",
+       "source_state_id":"00000000-0000-0000-0000-000000000065", "destination_state_id":"00000000-0000-0000-0000-000000000064",
+       "actors":[{"kind":"external","name":"tracer"}], "requirements":[{"kind":"file","name":"proof","content_type_prefix":null}]},
+      {"id":"00000000-0000-0000-0000-000000000072", "action":"reopen",
+       "source_state_id":"00000000-0000-0000-0000-000000000066", "destination_state_id":"00000000-0000-0000-0000-000000000064",
+       "actors":[{"kind":"external","name":"tracer"}], "requirements":[{"kind":"file","name":"proof","content_type_prefix":null}]}
     ]
 }"#;
 
@@ -49,7 +69,7 @@ fn wait_for_build_route(url: &str, issue: &str, transition: &Value) {
     // until the decision for the current entry and version has been published.
     wait_until(|| {
         let view = show(url, issue);
-        view["workflow_state"] == "build"
+        view["workflow_state"] == BUILD
             && view["state_entry_version"] == transition["state_entry_version"]
             && view["version"] == transition["version"]
             && view["claim"].is_null()
@@ -58,9 +78,9 @@ fn wait_for_build_route(url: &str, issue: &str, transition: &Value) {
 }
 
 const ROUTES: &str = r#"package shunt.routing
-    destination := {"kind":"agent"} if { input.state.id != "check"; input.state.id != "done" }
-    destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "check"
-    destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "done"
+    destination := {"kind":"agent"} if { input.state.id != "00000000-0000-0000-0000-000000000065"; input.state.id != "00000000-0000-0000-0000-000000000066" }
+    destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "00000000-0000-0000-0000-000000000065"
+    destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "00000000-0000-0000-0000-000000000066"
 "#;
 const ACTOR: &str = r#"package shunt.routing
     destination := {"kind":"external_actor","actor":"tracer"}
@@ -233,7 +253,7 @@ fn old_cancel_replay_does_not_change_a_new_entry_or_claim() {
     .error_for_status()
     .unwrap();
     observed(&url, &issue);
-    let queue_url = format!("{url}/v1/activity?snapshot=true&state=check");
+    let queue_url = format!("{url}/v1/activity?snapshot=true&state={CHECK}");
     let in_check = frame(&mut activity::stream(&queue_url));
     assert_eq!(in_check["issues"][0]["issue_id"], issue);
     let work = take(&url, &issue, "rework", version(&url, &issue), &proof);
@@ -304,7 +324,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     ] {
         assert_eq!(issue_action(&url, &issue, "rework", request).status(), 409);
     }
-    let queue_url = format!("{url}/v1/activity?state=check");
+    let queue_url = format!("{url}/v1/activity?state={CHECK}");
     observed(&url, &issue);
     let mut queue = activity::stream(&format!("{queue_url}&snapshot=true"));
     let snapshot = frame(&mut queue);
@@ -312,7 +332,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(snapshot["issues"][0]["state_entry_version"], check);
     assert_eq!(snapshot["issues"][0]["version"], base);
     let work = take(&url, &issue, "rework", base, &old_proof);
-    assert_eq!(work["workflow_state"], "build");
+    assert_eq!(work["workflow_state"], BUILD);
     let entry = work["state_entry_version"].as_i64().unwrap();
     assert_eq!(entry, base + 1);
     let exit = frame(&mut queue);
@@ -405,7 +425,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         agent_history(&url, &next.id)["claims"][0]["state_entry"],
         entry
     );
-    let queue_url = format!("{url}/v1/activity?state=check");
+    let queue_url = format!("{url}/v1/activity?state={CHECK}");
     let mut queue = activity::stream(&format!("{queue_url}&snapshot=true"));
     assert_eq!(frame(&mut queue)["issues"], json!([]));
     let submitted: Value = next
@@ -533,10 +553,10 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         }
 
         let terminal = show(&url, &issue);
-        assert_eq!(terminal["workflow_state"], "done");
+        assert_eq!(terminal["workflow_state"], DONE);
         let terminal_entry = terminal["state_entry_version"].as_i64().unwrap();
         assert_eq!(terminal["version"], base);
-        let mut queue = activity::stream(&format!("{url}/v1/activity?state=check&snapshot=true"));
+        let mut queue = activity::stream(&format!("{url}/v1/activity?state={CHECK}&snapshot=true"));
         assert_eq!(frame(&mut queue)["issues"], json!([]));
         let mut dependent_activity = activity::stream(&format!(
             "{url}/v1/issues/{dependent}/activity?snapshot=true"
@@ -546,7 +566,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             prior["version"]
         );
         let reopen = take(&url, &issue, "reopen", base, &proof);
-        assert_eq!(reopen["workflow_state"], "build");
+        assert_eq!(reopen["workflow_state"], BUILD);
         assert!(reopen["state_entry_version"].as_i64().unwrap() > terminal_entry);
         let pin = show(&url, &issue)["transition_evidence"].clone();
         assert_eq!(pin["version_id"], proof);
@@ -678,7 +698,7 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
     let definition = fixture.root.path().join("terminal-evidence.json");
     let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
     // Retain an ordinary external evidence edge alongside the terminal owner edge.
-    spec["actions"][1]["evidence"] = json!({"kind":"file","name":"proof"});
+    spec["transitions"][1]["requirements"] = json!([{"kind":"file","name":"proof"}]);
     fs::write(&definition, spec.to_string()).unwrap();
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(&url, ACTOR);
@@ -788,7 +808,7 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(reopened["workflow_state"], "build");
+    assert_eq!(reopened["workflow_state"], BUILD);
     assert_eq!(owner_action(&url, "reopen", &terminal, body).status(), 409);
     let before_backup = show(&url, &issue);
     let evidence = &before_backup["transition_evidence"];
