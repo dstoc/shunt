@@ -143,6 +143,8 @@ enum RunCommand {
     Propose {
         id: Uuid,
         #[arg(long)]
+        claim_id: Uuid,
+        #[arg(long)]
         execution_id: Uuid,
         #[arg(long)]
         task: String,
@@ -155,6 +157,8 @@ enum RunCommand {
     },
     Handoff {
         id: Uuid,
+        #[arg(long)]
+        claim_id: Uuid,
         #[arg(long)]
         execution_id: Uuid,
         #[arg(long)]
@@ -377,13 +381,14 @@ fn main() -> Result<()> {
                 }
                 RunCommand::Propose {
                     id,
+                    claim_id,
                     execution_id,
                     task,
                     requested_state,
                     blocks_parent,
                     request_id,
                 } => api.post(
-                    &format!("/v1/runs/{id}/proposals"),
+                    &format!("/v1/agents/{id}/claims/{claim_id}/proposals"),
                     &key,
                     &ProposeChild {
                         task,
@@ -395,10 +400,11 @@ fn main() -> Result<()> {
                 ),
                 RunCommand::Handoff {
                     id,
+                    claim_id,
                     execution_id,
                     base_version,
                 } => api.post(
-                    &format!("/v1/runs/{id}/handoff"),
+                    &format!("/v1/agents/{id}/claims/{claim_id}/handoff"),
                     &key,
                     &ConfirmHandoff {
                         execution_id,

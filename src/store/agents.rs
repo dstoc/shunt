@@ -291,7 +291,7 @@ fn run_event(tx: &Transaction<'_>, kind: &str, actor: &str, run: &str) -> Result
     Ok(())
 }
 
-fn claim_event(tx: &Transaction<'_>, kind: &str, claim: &str) -> Result<()> {
+pub(super) fn claim_event(tx: &Transaction<'_>, kind: &str, claim: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO activity(kind, actor, issue_id, run_id, claim_id, workflow_state, issue_version)
          SELECT ?1,c.run_id,c.issue_id,c.run_id,c.id,i.workflow_state,i.version FROM claims c
@@ -561,7 +561,7 @@ impl Store {
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
         let stalled = settle_claims(&tx, &id, true)?;
         let progressed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM claims WHERE run_id=? AND outcome='transitioned')",
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE run_id=? AND outcome IN ('transitioned','handed_off'))",
             [&id],
             |row| row.get(0),
         )?;
