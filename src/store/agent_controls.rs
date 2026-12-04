@@ -57,8 +57,9 @@ impl Store {
                            AND a.issue_id=c.issue_id AND a.run_id=c.run_id
                            AND a.kind='claim_revoked' AND a.actor='user')
                  FROM claims c JOIN issues i ON i.id=c.issue_id
-                 WHERE c.id=? AND i.id=?",
-                params![id, issue.to_string()],
+                 JOIN runs r ON r.id=c.run_id AND r.agent_project=i.project_id
+                 WHERE c.id=? AND i.id=? AND i.project_id=?",
+                params![id, issue.to_string(), agent_work::PROJECT],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
