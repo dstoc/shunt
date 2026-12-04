@@ -1774,3 +1774,103 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
         .unwrap();
     assert!(hold["restore_id"].is_string());
 }
+
+#[test]
+fn backup_rejects_gated_transition_beyond_current_issue_version() {
+    let f = Fixture::new();
+    let definition = f.root.path().join("gate-cutoff.json");
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    graph["transitions"][0]["requirements"] = json!([{"kind":"file","name":"assessment"}]);
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (mut server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    route_wait_state(&url, INTAKE);
+    let issue = imported(&url, "gated cutoff");
+    let evidence = publish_gate_artifact(&url, &issue, 1, "assessment", "file", "saved");
+    let observation = actor_observation(&url, &issue);
+    let output = actor_take(
+        &url,
+        &issue,
+        "activate",
+        2,
+        &observation,
+        &["--evidence-version", &evidence],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot = cli(&url, &["show", &issue]);
+    assert_eq!(snapshot["version"], 3);
+    assert_eq!(
+        snapshot["transition_evidence"]["artifacts"][0]["version_id"],
+        evidence
+    );
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+
+    let bundle = f.root.path().join("cutoff-bundle");
+    let control = f.root.path().join("control");
+    let rejected = f.root.path().join("rejected");
+    backup("create", &[&f.db, &bundle]);
+    backup("verify", &[&bundle]);
+    backup("restore", &[&bundle, &control]);
+    let source = fs::read(&f.db).unwrap();
+    let image = bundle.join("shunt.sqlite");
+    let manifest = bundle.join("manifest.json");
+    assert_eq!(
+        Connection::open(&image)
+            .unwrap()
+            .execute(
+                "UPDATE activity SET issue_version=4
+                 WHERE issue_id=? AND issue_version=3 AND kind='issue_transitioned'",
+                [&issue],
+            )
+            .unwrap(),
+        1
+    );
+    let changed = fs::read(&image).unwrap();
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    metadata["bytes"] = json!(changed.len());
+    metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &changed
+    )));
+    let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
+    fs::write(&manifest, &manifest_bytes).unwrap();
+
+    let outputs = [
+        command()
+            .args(["backup", "verify"])
+            .arg(&bundle)
+            .output()
+            .unwrap(),
+        command()
+            .args(["backup", "restore"])
+            .args([&bundle, &rejected])
+            .output()
+            .unwrap(),
+    ];
+    assert!(
+        outputs.iter().all(|out| !out.status.success()),
+        "verify and restore must reject a future cutoff: {:?}",
+        outputs.each_ref().map(|out| out.status)
+    );
+    for output in outputs {
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("inconsistent configured action evidence"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(!rejected.exists());
+    assert_eq!(fs::read(&f.db).unwrap(), source);
+    assert_eq!(fs::read(&image).unwrap(), changed);
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+}

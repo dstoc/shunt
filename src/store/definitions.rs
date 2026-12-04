@@ -121,7 +121,7 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
     )?;
     for edge in &definition.transitions {
         // The current transition transport supports a named slug, the state
-        // agent, direct user and configured tracer, and at most one file or folder gate.
+        // agent, direct user and configured tracer, and ordered file and folder gates.
         anyhow::ensure!(
             shunt::workflow::valid_id(&edge.action),
             "unsupported startup action name"

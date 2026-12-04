@@ -149,8 +149,10 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
                 edge.destination IS a.workflow_state AND CASE
                     WHEN a.actor='user' THEN edge.user_action AND a.run_id IS NULL
                     WHEN a.run_id IS NULL THEN edge.external AND a.actor='external:tracer'
-                    ELSE edge.run AND a.actor=a.run_id END
+                    ELSE edge.run AND a.actor=a.run_id END,
+                i.version
          FROM activity a
+         LEFT JOIN issues i ON i.id=a.issue_id
          LEFT JOIN workflow_edges edge
             ON (edge.revision,edge.source,edge.action)=(a.workflow_revision,a.from_state,a.action)
          WHERE EXISTS (SELECT 1 FROM workflow_edge_gates g
@@ -171,11 +173,13 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
         let revision: u32 = event.get::<_, Option<u32>>(5)?.context(ERROR)?;
         let edge: String = event.get::<_, Option<String>>(6)?.context(ERROR)?;
         let authorized: Option<bool> = event.get(7)?;
+        let issue_version: i64 = event.get::<_, Option<i64>>(8)?.context(ERROR)?;
         ensure!(
             category == "issue_transitioned"
                 && authorized == Some(true)
                 && entry > 0
-                && version > entry,
+                && version > entry
+                && version <= issue_version,
             ERROR
         );
         let requirements = gates::requirements(db, revision, &edge).context(ERROR)?;
