@@ -193,6 +193,111 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
 }
 
 #[test]
+fn admitted_agent_advances_one_live_claim_and_hands_off_the_other() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let first = new_issue(&url, "advance with sibling");
+    let second = new_issue(&url, "hand off with sibling");
+    let (_stream, agent, execution) = admit_agent(&url);
+    let key = agent["run_key"].as_str().unwrap();
+    let run = agent["run_id"].as_str().unwrap();
+    let execution_text = execution.to_string();
+
+    let first_route = claim_issue(&url, &agent, execution, &first);
+    let second_route = claim_issue(&url, &agent, execution, &second);
+    let first_claim = first_route.rsplit('/').next().unwrap();
+    let second_claim = second_route.rsplit('/').next().unwrap();
+    assert_ne!(first_claim, second_claim);
+
+    let first_before = cli(&url, &["show", &first]);
+    let second_before = cli(&url, &["show", &second]);
+    for (view, claim) in [(&first_before, first_claim), (&second_before, second_claim)] {
+        assert_eq!(view["status"], "claimed");
+        assert_eq!(view["claim"]["id"], claim);
+        assert_eq!(view["claim"]["run_id"], run);
+    }
+
+    let first_version = first_before["version"].to_string();
+    let workflow_revision = first_before["workflow_revision"].to_string();
+    run_cli(
+        &url,
+        key,
+        &[
+            "take",
+            run,
+            "--claim-id",
+            first_claim,
+            "complete",
+            "--execution-id",
+            &execution_text,
+            "--base-version",
+            &first_version,
+            "--workflow-revision",
+            &workflow_revision,
+        ],
+    );
+
+    let advanced = cli(&url, &["show", &first]);
+    assert_eq!(advanced["workflow_state"], WorkflowStateId::DONE.as_str());
+    assert_ne!(
+        advanced["state_entry_version"],
+        first_before["state_entry_version"]
+    );
+    assert!(advanced["claim"].is_null());
+    assert_eq!(cli(&url, &["show", &second]), second_before);
+
+    let blocker = propose_blocker(&url, key, run, second_claim, &execution_text);
+    let blocker = blocker["issue_id"].as_str().unwrap();
+    let second_version = cli(&url, &["show", &second])["version"].to_string();
+    run_cli(
+        &url,
+        key,
+        &[
+            "handoff",
+            run,
+            "--claim-id",
+            second_claim,
+            "--execution-id",
+            &execution_text,
+            "--base-version",
+            &second_version,
+        ],
+    );
+
+    let blocked = cli(&url, &["show", &second]);
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["workflow_state"], second_before["workflow_state"]);
+    assert_eq!(
+        blocked["state_entry_version"],
+        second_before["state_entry_version"]
+    );
+    assert!(blocked["claim"].is_null());
+    assert_eq!(cli(&url, &["show", &first]), advanced);
+
+    let history = agent_history(&url, run);
+    let claims = history["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 2);
+    let claim_record = |claim: &str| {
+        claims
+            .iter()
+            .find(|row| row["id"] == claim)
+            .expect("recorded claim")
+    };
+    let first_record = claim_record(first_claim);
+    assert_eq!(first_record["issue_id"], first);
+    assert_eq!(first_record["outcome"], "transitioned");
+    assert!(first_record["handoff"].is_null());
+
+    let second_record = claim_record(second_claim);
+    assert_eq!(second_record["issue_id"], second);
+    assert_eq!(second_record["outcome"], "handed_off");
+    assert_eq!(
+        second_record["handoff"]["blockers"],
+        json!([{"issue_id": blocker, "canonical_issue_id": blocker}])
+    );
+}
+
+#[test]
 fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
