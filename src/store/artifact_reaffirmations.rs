@@ -19,6 +19,7 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         let request_id = request.request_id.to_string();
         let source = request.source_version.to_string();
         let previous = tx

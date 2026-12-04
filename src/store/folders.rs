@@ -16,6 +16,7 @@ impl Store {
         let hash = folder.digest();
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         let request_id = publish.request_id.to_string();
         let previous: Option<(String, String, i64, Vec<u8>)> = tx
             .query_row(
