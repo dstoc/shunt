@@ -89,15 +89,18 @@ impl Store {
         }
         let mut stmt = self.db.prepare(
             "SELECT a.sequence,a.timestamp,a.kind,a.issue_id,
-                    CASE WHEN a.kind='issue_proposed' OR peer_run.id IS NOT NULL THEN 'run' ELSE a.actor END,
-                    CASE WHEN a.kind='issue_proposed' OR peer_run.id IS NOT NULL THEN NULL ELSE a.run_id END,
+                    CASE WHEN a.kind='issue_proposed' OR private_run.id IS NOT NULL THEN 'run' ELSE a.actor END,
+                    CASE WHEN a.kind='issue_proposed' OR private_run.id IS NOT NULL THEN NULL ELSE a.run_id END,
                     a.workflow_state,a.issue_version,a.action,a.from_state,a.from_entry_version,a.workflow_revision,
-                    CASE WHEN a.kind<>'issue_proposed' AND peer_run.id IS NULL
+                    CASE WHEN a.kind<>'issue_proposed' AND private_run.id IS NULL
                               AND claimed.issue_id=a.issue_id AND claimed.run_id=a.run_id THEN a.claim_id END
              FROM activity a LEFT JOIN claims claimed ON claimed.id=a.claim_id
-             LEFT JOIN runs peer_run
-             ON a.kind IN ('blocking_relations_added','blocking_relations_removed')
-                AND a.actor=a.run_id AND peer_run.id=a.run_id AND coalesce(peer_run.issue_id,claimed.issue_id)<>a.issue_id
+             LEFT JOIN runs private_run
+             ON a.actor=a.run_id AND private_run.id=a.run_id AND (
+                 a.kind='comment_added'
+                 OR (a.kind IN ('blocking_relations_added','blocking_relations_removed')
+                     AND coalesce(private_run.issue_id,claimed.issue_id)<>a.issue_id)
+             )
              WHERE a.sequence>?1 AND a.sequence<=?2 AND a.issue_id=?3
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              UNION ALL

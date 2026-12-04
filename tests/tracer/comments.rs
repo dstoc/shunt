@@ -595,21 +595,25 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         assert!(observed.get(owner_field).is_none(), "{owner_field}");
     }
     let owner_first = checked(Uuid::new_v4(), 1, "owner observation");
-    append(&url, &peer, USER, "", &owner_first)
+    let owner_receipt: Value = append(&url, &peer, USER, "", &owner_first)
         .error_for_status()
+        .unwrap()
+        .json()
         .unwrap();
     assert_eq!(append(&url, &peer, key, &scope, &owner_first).status(), 409);
-    assert_eq!(
-        append(
-            &url,
-            &peer,
-            key,
-            &scope,
-            &checked(Uuid::new_v4(), 1, "stale version")
-        )
-        .status(),
-        409
+    let stale = append(
+        &url,
+        &peer,
+        key,
+        &scope,
+        &checked(Uuid::new_v4(), 1, "stale version"),
     );
+    assert_eq!(stale.status(), 409);
+    let hint = stale.text().unwrap();
+    assert!(hint.contains("same run_id and execution_id query parameters"));
+    for value in [key, run, &execution.to_string()] {
+        assert!(!hint.contains(value));
+    }
 
     let queue = || {
         http()
@@ -636,6 +640,18 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         .json()
         .unwrap();
     assert_eq!(receipt["issue_version"], 2);
+    for (id, receipt, actor) in [(&issue, &receipt, "run"), (&peer, &owner_receipt, "user")] {
+        let events = issue_activity(&url, id, 0);
+        let event = events
+            .iter()
+            .find(|event| event["sequence"] == receipt["sequence"])
+            .unwrap();
+        assert_eq!(event["kind"], "comment_added");
+        assert_eq!(event["actor"], actor);
+        assert!(event["run_id"].is_null());
+        assert!(event["claim_id"].is_null());
+        assert!(!event.to_string().contains(run));
+    }
     assert_eq!(append(&url, &issue, USER, "", &request).status(), 409);
     let mut changed = request.clone();
     changed["body"] = json!("changed intent");

@@ -22,11 +22,17 @@ pub(super) async fn append(
         .await
     {
         Ok(receipt) => Ok(Json(receipt).into_response()),
-        Err(ApiError::Domain(Error::Conflict("stale issue version"))) => Ok((
-            StatusCode::CONFLICT,
-            format!("stale issue version. Fetch the current issue with GET /v1/issues/{id}"),
-        )
-            .into_response()),
+        Err(ApiError::Domain(Error::Conflict("stale issue version"))) => {
+            let scope_hint = if actor.is_some() {
+                " with the same run_id and execution_id query parameters"
+            } else {
+                ""
+            };
+            Ok((
+                StatusCode::CONFLICT,
+                format!("stale issue version. Fetch the current issue with GET /v1/issues/{id}{scope_hint}"),
+            ).into_response())
+        }
         Err(error) => Err(error),
     }
 }
