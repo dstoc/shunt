@@ -12,7 +12,7 @@ use shunt::{protocol::*, workspace::Checkout};
 use uuid::Uuid;
 
 use crate::client::{Api, until_acknowledged};
-use crate::store::agents::AgentLaunch;
+use crate::store::agents::AgentInputs;
 
 pub(crate) const USAGE_PARENT: &str = "SHUNT_EXECUTOR_USAGE_PARENT";
 
@@ -54,12 +54,7 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     writeln!(std::io::stdout().lock(), "{}", start.execution_id)?;
     std::io::stdout().flush()?;
     until_acknowledged(api.post(&format!("{route}/start"), key, &start))?;
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct LaunchInputs {
-        launch: AgentLaunch,
-        activity_cutoff: i64,
-    }
-    let launch: LaunchInputs = serde_json::from_slice(&until_acknowledged(
+    let launch: AgentInputs = serde_json::from_slice(&until_acknowledged(
         api.get(&format!("{route}/launch"), key)
             .query(&[("execution_id", start.execution_id)]),
     )?)?;
@@ -126,7 +121,7 @@ fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
 fn run_command(
     config: &CommandConfig,
     checkout: &Checkout,
-    launch: &impl serde::Serialize,
+    launch: &AgentInputs,
     env: &[(&str, String)],
 ) -> Result<(ProcessResult, Vec<LogChunk>, Option<Value>)> {
     // The daemon can remove its private parent directory after verified
@@ -153,6 +148,13 @@ fn run_command(
         .env_clear()
         .env("PATH", crate::path())
         .env("SHUNT_USAGE_FILE", &usage_path)
+        .envs(
+            launch
+                .context
+                .env
+                .iter()
+                .map(|variable| (&variable.name, &variable.value)),
+        )
         .envs(env.iter().map(|(key, value)| (*key, value)))
         .stdin(stdin_reader)
         .stdout(stdout_writer)

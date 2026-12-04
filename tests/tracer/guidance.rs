@@ -851,3 +851,310 @@ fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
     );
     assert_eq!(ok(get(&format!("{route}/launch"), key)), launch);
 }
+
+#[test]
+fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() {
+    use super::declarations::{agent_history, availability_stream, install_agent_policy, register};
+    use super::quarantine::stop;
+
+    let mut f = Fixture::new();
+    let (server, _) = f.server("base");
+    drop(server);
+    let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
+    let state = state.as_str();
+    let other_state = shunt::workflow::WorkflowStateId::DONE;
+    let item = Uuid::new_v4().to_string();
+    let write_prompt = |id: &str, revision, project, state, body: &str| {
+        let mut db = Connection::open(&f.db).unwrap();
+        let tx = db.transaction().unwrap();
+        if revision == 1 {
+            tx.execute("INSERT INTO context_items VALUES (?,'prompt')", [id])
+                .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO activity(kind,actor) VALUES('context_item_updated','user')",
+            [],
+        )
+        .unwrap();
+        let sequence = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO context_item_versions(item_id,revision,activity_sequence,project_id,state_id,
+                                                position,name,required,content_bytes,payload)
+             VALUES(?,?,?,?,?,0,'fixture',1,?,?)",
+            rusqlite::params![id,revision,sequence,project,state,body.len(),json!({"body":body,"required":true}).to_string()],
+        ).unwrap();
+        tx.commit().unwrap();
+        sequence
+    };
+    let sequence_a = write_prompt(&item, 1, "default", state, "context A");
+    write_prompt(
+        &Uuid::new_v4().to_string(),
+        1,
+        "other",
+        state,
+        "other project",
+    );
+    write_prompt(
+        &Uuid::new_v4().to_string(),
+        1,
+        "default",
+        other_state.as_str(),
+        "other state",
+    );
+
+    let (server, url) = f.server("base");
+    install_agent_policy(&url);
+    let issue = new_issue(&url, "canonical context fixture");
+    let initial = cli(&url, &["show", &issue]);
+    assert_eq!(initial["workflow_state"], state);
+    assert_eq!(initial["workflow_state_name"], "Implement");
+    let mut stream = availability_stream(&url, WAIT);
+    let offer = frame(&mut stream);
+    assert_eq!(offer["state"], state);
+    let first: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run = first["run_id"].as_str().unwrap();
+    let key = first["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let start = |url: &str, run: &str, key: &str, execution| {
+        post(
+            &format!("{url}/v1/runs/{run}/start"),
+            key,
+            &json!({"execution_id":execution}),
+        )
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    };
+    let launch = |url: &str, run: &str, key: &str, execution| {
+        ok(get(&format!("{url}/v1/runs/{run}/launch"), key).query(&[("execution_id", execution)]))
+    };
+    let journal_url = |url: &str, run: &str| format!("{url}/v1/agents/{run}/journal");
+    let journal = |url: &str, run: &str, key: &str, execution| {
+        ok(get(&journal_url(url, run), key).query(&[("execution_id", execution)]))
+    };
+    start(&url, run, key, execution);
+    let a = launch(&url, run, key, execution);
+    assert_eq!(a["context"]["state_id"], state);
+    assert_eq!(a["context"]["project_id"], "default");
+    assert!(a["activity_cutoff"].as_i64().unwrap() >= sequence_a);
+    assert!(
+        a["context"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("context A")
+    );
+    assert!(!a.to_string().contains("other project"));
+    assert!(!a.to_string().contains("other state"));
+    assert_eq!(journal(&url, run, key, execution)["version"], 0);
+    let journal_write =
+        json!({"execution_id":execution,"request_id":Uuid::new_v4(),"entry":"new live journal"});
+    let mut wrong_scope = journal_write.clone();
+    wrong_scope["state_id"] = json!(other_state.as_str());
+    assert!(
+        post(&journal_url(&url, run), key, &wrong_scope)
+            .send()
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    assert_eq!(
+        post(&journal_url(&url, run), RUNNER, &journal_write)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        ok(post(&journal_url(&url, run), key, &journal_write))["version"],
+        1
+    );
+    assert_eq!(
+        journal(&url, run, key, execution)["body"],
+        "new live journal"
+    );
+
+    drop(stream);
+    drop(server);
+    let sequence_b = write_prompt(&item, 2, "default", state, "context B");
+    assert!(sequence_b > a["activity_cutoff"].as_i64().unwrap());
+    Connection::open(&f.db).unwrap().execute_batch(
+        "BEGIN;
+        INSERT INTO workflow_states(revision,id,kind,name,position)
+        SELECT 3,id,kind,CASE kind WHEN 'active' THEN 'Build' ELSE name END,position FROM workflow_states WHERE revision=2;
+        INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
+        SELECT 3,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
+        INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name)
+        SELECT 3,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name
+        FROM workflow_edges WHERE revision=2;
+        UPDATE workflow_heads SET revision=3 WHERE revision=2;
+        COMMIT;",
+    ).unwrap();
+
+    let (server, url) = f.server("base");
+    let renamed = cli(&url, &["show", &issue]);
+    assert_eq!(renamed["workflow_state"], state);
+    assert_eq!(renamed["workflow_state_name"], "Build");
+    let stream = availability_stream(&url, WAIT);
+    post(
+        &format!("{url}/v1/runs/{run}/ownership"),
+        RUNNER,
+        &json!({"execution_id":execution,"observation":"live"}),
+    )
+    .send()
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    assert_eq!(launch(&url, run, key, execution), a);
+    assert_eq!(
+        journal(&url, run, key, execution)["body"],
+        "new live journal"
+    );
+    assert_eq!(agent_history(&url, run)["launch_context"], a["context"]);
+    post(&format!("{url}/v1/runs/{run}/finish"), key,
+        &json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"},"usage":null}}))
+        .send().unwrap().error_for_status().unwrap();
+    stop(&url, run, &execution.to_string());
+    drop(stream);
+
+    let (stream, second) = super::declarations::launch_fixture(&url);
+    let next = second["run_id"].as_str().unwrap();
+    let next_key = second["run_key"].as_str().unwrap();
+    let next_execution = Uuid::new_v4();
+    start(&url, next, next_key, next_execution);
+    let b = launch(&url, next, next_key, next_execution);
+    assert_eq!(b["launch"]["workflow_revision"], 3);
+    assert_eq!(b["context"]["state_id"], state);
+    assert!(
+        b["context"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("context B")
+    );
+    assert!(
+        !b["context"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("context A")
+    );
+    assert_eq!(
+        journal(&url, next, next_key, next_execution)["body"],
+        "new live journal"
+    );
+
+    drop(stream);
+    let restored = super::restore::restore_copy(&f, server);
+    f.db = restored.join("shunt.sqlite");
+    let (_server, url) = f.server("base");
+    assert_eq!(agent_history(&url, run)["launch_context"], a["context"]);
+    assert_eq!(agent_history(&url, next)["launch_context"], b["context"]);
+    let held = post(
+        &journal_url(&url, next),
+        next_key,
+        &json!({"execution_id":next_execution,"request_id":Uuid::new_v4(),"entry":"must be held"}),
+    )
+    .send()
+    .unwrap();
+    assert_eq!(held.status(), 409);
+    assert_eq!(
+        get(&format!("{url}/v1/runs/{next}/launch"), next_key)
+            .query(&[("execution_id", next_execution)])
+            .send()
+            .unwrap()
+            .status(),
+        409
+    );
+}
+
+#[test]
+fn canonical_required_context_holds_admission_before_the_command_can_start() {
+    use super::declarations::{availability_stream, install_agent_policy, register};
+    let f = Fixture::new();
+    let definition = f.root.path().join("canonical.json");
+    let workflow = Uuid::new_v4();
+    let state = Uuid::new_v4();
+    fs::write(
+        &definition,
+        json!({
+            "id": workflow,"revision":80,"name":"Fixture graph","description":null,
+            "initial_state_id":state,
+            "states":[{"id":state,"name":"Build fixture","position":0,"category":"active"}],
+            "transitions":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (server, _) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    drop(server);
+    {
+        let db = Connection::open(&f.db).unwrap();
+        let body = "x".repeat(5000);
+        let payload = json!({"body":body,"required":true}).to_string();
+        for position in 0..2 {
+            let item = Uuid::new_v4().to_string();
+            db.execute("INSERT INTO context_items VALUES(?,'prompt')", [&item])
+                .unwrap();
+            db.execute(
+                "INSERT INTO activity(kind,actor) VALUES('context_item_updated','user')",
+                [],
+            )
+            .unwrap();
+            let sequence = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO context_item_versions(item_id,revision,activity_sequence,project_id,state_id,
+                                                  position,name,required,content_bytes,payload)
+                 VALUES(?,1,?,'default',?,?,'required',1,?,?)",
+                rusqlite::params![item,sequence,state.to_string(),position,body.len(),payload],
+            ).unwrap();
+        }
+    }
+    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_agent_policy(&url);
+    cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "required context bounds",
+            "--workflow-revision",
+            "80",
+        ],
+    );
+    let mut stream = availability_stream(&url, WAIT);
+    let offer = frame(&mut stream);
+    assert_eq!(offer["workflow"], workflow.to_string());
+    assert_eq!(offer["state"], state.to_string());
+    let agent: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run = agent["run_id"].as_str().unwrap();
+    let key = agent["run_key"].as_str().unwrap();
+    let execution_id = Uuid::new_v4();
+    let rejected = post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        &json!({"execution_id":execution_id}),
+    )
+    .send()
+    .unwrap();
+    assert_eq!(rejected.status(), 409);
+    assert!(rejected.text().unwrap().contains("required launch context"));
+    let history = super::declarations::agent_history(&url, run);
+    assert!(history["activity_cutoff"].is_null());
+    assert!(history["admitted_at"].is_null());
+    assert!(history["launch_context"].is_null());
+    assert_eq!(
+        get(&format!("{url}/v1/runs/{run}/launch"), key)
+            .query(&[("execution_id", execution_id)])
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+}

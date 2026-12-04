@@ -31,7 +31,7 @@ pub(crate) struct JournalRewriteRequest {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct JournalWriteReceipt {
     pub project_id: String,
     pub state_id: Uuid,
@@ -41,7 +41,7 @@ pub(crate) struct JournalWriteReceipt {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct LiveJournal {
     pub project_id: String,
     pub state_id: Uuid,
@@ -51,7 +51,7 @@ pub(crate) struct LiveJournal {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct JournalVersionRecord {
     pub project_id: String,
     pub state_id: Uuid,
@@ -187,6 +187,16 @@ pub(crate) fn append_journal(
     db: &mut Connection,
     req: JournalAppendRequest,
 ) -> Result<JournalWriteReceipt> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = append_in(&tx, req)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+pub(super) fn append_in(
+    tx: &Transaction<'_>,
+    req: JournalAppendRequest,
+) -> Result<JournalWriteReceipt> {
     validate_id(&req.project_id, "invalid project ID").map_err(Error::Invalid)?;
     validate_state_id(req.state_id).map_err(Error::Invalid)?;
     validate_actor(&req.actor).map_err(Error::Invalid)?;
@@ -194,7 +204,6 @@ pub(crate) fn append_journal(
 
     let state_str = canonical_uuid(req.state_id);
     let request_id_str = canonical_uuid(req.request_id);
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     struct ExistingAppend {
         version: i64,
@@ -264,7 +273,7 @@ pub(crate) fn append_journal(
     new_body.push_str(separator);
     new_body.push_str(&req.entry);
 
-    let activity_sequence = activity::record_instance_event(&tx, "journal_updated", &req.actor)?;
+    let activity_sequence = activity::record_instance_event(tx, "journal_updated", &req.actor)?;
 
     if current_version == 0 {
         tx.execute(
@@ -307,7 +316,6 @@ pub(crate) fn append_journal(
             new_body,
         ],
     )?;
-    tx.commit()?;
 
     Ok(JournalWriteReceipt {
         project_id: req.project_id,
@@ -323,6 +331,16 @@ pub(crate) fn rewrite_journal(
     db: &mut Connection,
     req: JournalRewriteRequest,
 ) -> Result<JournalWriteReceipt> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = rewrite_in(&tx, req)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+pub(super) fn rewrite_in(
+    tx: &Transaction<'_>,
+    req: JournalRewriteRequest,
+) -> Result<JournalWriteReceipt> {
     validate_id(&req.project_id, "invalid project ID").map_err(Error::Invalid)?;
     validate_state_id(req.state_id).map_err(Error::Invalid)?;
     validate_actor(&req.actor).map_err(Error::Invalid)?;
@@ -333,7 +351,6 @@ pub(crate) fn rewrite_journal(
 
     let state_str = canonical_uuid(req.state_id);
     let request_id_str = canonical_uuid(req.request_id);
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     struct ExistingRewrite {
         version: i64,
@@ -397,7 +414,7 @@ pub(crate) fn rewrite_journal(
         .checked_add(1)
         .ok_or(Error::Conflict("journal version exhausted"))?;
 
-    let activity_sequence = activity::record_instance_event(&tx, "journal_updated", &req.actor)?;
+    let activity_sequence = activity::record_instance_event(tx, "journal_updated", &req.actor)?;
 
     if current_version == 0 {
         tx.execute(
@@ -440,7 +457,6 @@ pub(crate) fn rewrite_journal(
             req.body,
         ],
     )?;
-    tx.commit()?;
 
     Ok(JournalWriteReceipt {
         project_id: req.project_id,
@@ -449,6 +465,66 @@ pub(crate) fn rewrite_journal(
         activity_sequence,
         request_id: req.request_id,
     })
+}
+
+impl Store {
+    pub(crate) fn agent_journal(&mut self, key: &str, run: Uuid, execution: Uuid) -> Result<Value> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            restore::allow_work(tx)?;
+            let (project, state) = agents::agent_scope(tx, run)?;
+            Ok(json!(read_journal(tx, &project, state)?))
+        })
+    }
+
+    pub(crate) fn agent_append_journal(
+        &mut self,
+        key: &str,
+        run: Uuid,
+        execution: Uuid,
+        request_id: Uuid,
+        entry: String,
+    ) -> Result<Value> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            restore::allow_work(tx)?;
+            let (project_id, state_id) = agents::agent_scope(tx, run)?;
+            Ok(json!(append_in(
+                tx,
+                JournalAppendRequest {
+                    project_id,
+                    state_id,
+                    actor: run.into(),
+                    request_id,
+                    entry,
+                }
+            )?))
+        })
+    }
+
+    pub(crate) fn agent_rewrite_journal(
+        &mut self,
+        key: &str,
+        run: Uuid,
+        execution: Uuid,
+        request_id: Uuid,
+        base_version: i64,
+        body: String,
+    ) -> Result<Value> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            restore::allow_work(tx)?;
+            let (project_id, state_id) = agents::agent_scope(tx, run)?;
+            Ok(json!(rewrite_in(
+                tx,
+                JournalRewriteRequest {
+                    project_id,
+                    state_id,
+                    actor: run.into(),
+                    request_id,
+                    base_version,
+                    body,
+                }
+            )?))
+        })
+    }
 }
 
 impl Store {

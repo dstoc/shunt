@@ -204,6 +204,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/agents/{id}/claims", post(agent_claim))
         .route("/v1/agents/{id}/claims/{claim}/action", post(agent_action))
         .route("/v1/agents/{id}", get(agent_history))
+        .route(
+            "/v1/agents/{id}/journal",
+            get(guidance::agent_journal)
+                .post(guidance::agent_append)
+                .put(guidance::agent_rewrite),
+        )
         .route("/v1/agents/{id}/cancel", post(cancel_agent))
         .route(
             "/v1/runner/declarations/{generation}",
@@ -770,12 +776,8 @@ async fn launch(
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
-        app.db(move |db| {
-            db.with_agent_launch(id, &key, execution.execution_id, |_, launch, cutoff| {
-                Ok(json!({"launch":launch,"activity_cutoff":cutoff}))
-            })
-        })
-        .await?,
+        app.db(move |db| Ok(json!(db.agent_inputs(id, &key, execution.execution_id)?)))
+            .await?,
     ))
 }
 async fn log(
