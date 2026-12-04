@@ -680,8 +680,13 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
             .unwrap()
             .status()
     };
-    let body = json!({"action":"complete","body":{"base_version":before["version"]}});
+    let body = json!({"action":"complete","body":{"base_version":before["version"],"workflow_revision":before["workflow_revision"]}});
     assert_eq!(action(body.clone()), 422);
+    assert_eq!(
+        action(json!({"execution_id":execution,"action":"complete",
+            "body":{"base_version":before["version"]}})),
+        422
+    );
     let mut wrong = body;
     wrong["execution_id"] = json!(losing_execution);
     assert_eq!(action(wrong), 403);
@@ -1228,7 +1233,7 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
         candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
         claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
         version=$(printf '%s' "$candidate" | jq -er .version)
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
         echo history-marker
         "#,
         &[],

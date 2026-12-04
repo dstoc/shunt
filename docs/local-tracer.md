@@ -89,7 +89,9 @@ SHUNT_RUNNER_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
     observation=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
     test "$(printf "%s" "$observation" | jq -er .task)" = "Verify the fixture checkout"
     version=$(printf "%s" "$observation" | jq -er .version)
-    "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+    revision=$(printf "%s" "$observation" | jq -er .workflow_revision)
+    "$SHUNT_AGENT_CLI" agent take "$claim" complete \
+        --base-version "$version" --workflow-revision "$revision" >/dev/null
     printf "{\"scope\":\"fixture\"}\n" > "$SHUNT_USAGE_FILE"
     echo checkout-ok
 ' sh "$id" &
@@ -180,9 +182,9 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 ## Take a workflow action
 
-Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
+Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
 
-Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version` and any required `evidence_version`. An action that changes the state ends that claim. An exact replay returns the committed result while the same execution remains authorized.
+Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version`, `workflow_revision`, and any required `evidence_version`. Both `agent take` and `run take` require `--base-version` and `--workflow-revision`. An action that changes the state ends that claim. An exact replay with the original revision returns the committed result while the same execution remains authorized.
 
 A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication can be a file or folder and must match the configured kind. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
 

@@ -227,7 +227,7 @@ fn old_cancel_replay_does_not_change_a_new_entry_or_claim() {
     assert_eq!(canceled["stop_pending"], true);
     assert_eq!(show(&url, &issue)["strikes"], 0);
     assert_eq!(
-        old.action(&url, &old_claim, "submit", version(&url, &issue))
+        old.action(&url, &old_claim, "submit", version(&url, &issue), 13)
             .status(),
         403
     );
@@ -317,7 +317,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(run.start(&url).status(), 204);
     let old_claim = claim(&url, &run, &issue);
     let submit_body = json!({"execution_id":run.execution,"action":"submit",
-        "body":{"base_version":version(&url,&issue),"evidence_version":old_proof}});
+        "body":{"base_version":version(&url,&issue),"workflow_revision":13,"evidence_version":old_proof}});
     let submit = |body: Value| {
         post(
             &format!("{url}/v1/agents/{}/claims/{old_claim}/action", run.id),
@@ -383,7 +383,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(current["transition_evidence"]["version_id"], replacement);
     assert_eq!(current["transition_evidence"]["from_entry_version"], check);
     assert_eq!(
-        run.action(&url, &old_claim, "submit", version(&url, &issue))
+        run.action(&url, &old_claim, "submit", version(&url, &issue), 13)
             .status(),
         409
     );
@@ -472,7 +472,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             &format!("{url}/v1/agents/{}/claims/{new_claim}/action", next.id),
             &next.key,
             json!({"execution_id":next.execution,"action":"submit",
-                "body":{"base_version":base_version,"evidence_version":proof}}),
+                "body":{"base_version":base_version,"workflow_revision":13,"evidence_version":proof}}),
         )
     };
     let before = show(&url, &issue);
@@ -531,7 +531,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         let root = Agent::registered(&first);
         assert_eq!(root.start(&url).status(), 204);
         let root_claim = claim(&url, &root, &issue);
-        root.action(&url, &root_claim, "submit", version(&url, &issue))
+        root.action(&url, &root_claim, "submit", version(&url, &issue), 13)
             .error_for_status()
             .unwrap();
         issue_action(
@@ -718,7 +718,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         assert_eq!(next.start(&url).status(), 204);
         let fresh = claim(&url, &next, &issue);
         let submitted: Value = next
-            .action(&url, &fresh, "submit", version(&url, &issue))
+            .action(&url, &fresh, "submit", version(&url, &issue), 13)
             .error_for_status()
             .unwrap()
             .json()

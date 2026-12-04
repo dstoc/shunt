@@ -35,7 +35,7 @@ cat >/dev/null
 candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
 claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
 version=$(printf '%s' "$candidate" | jq -er .version)
-"$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+"$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
 printf '%s' "$SHUNT_AGENT_RUN" > "$5.tmp"
 mv "$5.tmp" "$5"
 case "$(cat "$4")" in

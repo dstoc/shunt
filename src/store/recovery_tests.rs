@@ -1398,7 +1398,7 @@ fn restore_hold_invalidates_policy_work_before_the_claim_commits() {
 
 const INTAKE: &str = "00000000-0000-0000-0000-000000000013";
 
-fn advance_starter_head(store: &mut Store, initial: Option<&str>) {
+pub(super) fn advance_starter_head(store: &mut Store, initial: Option<&str>) {
     let workflow = definitions::STARTER_WORKFLOW.to_string();
     let tx = store.db.transaction().unwrap();
     // Exercise read paths without exposing a workflow-edit operation.

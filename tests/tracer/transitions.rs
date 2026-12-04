@@ -116,11 +116,18 @@ impl Agent {
         .json()
         .unwrap()
     }
-    pub fn action(&self, url: &str, claim: &str, action: &str, version: i64) -> Response {
+    pub fn action(
+        &self,
+        url: &str,
+        claim: &str,
+        action: &str,
+        version: i64,
+        workflow_revision: u32,
+    ) -> Response {
         post(
             &self.action_path(url, claim),
             &self.key,
-            json!({"execution_id":self.execution,"action":action,"body":{"base_version":version}}),
+            json!({"execution_id":self.execution,"action":action,"body":{"base_version":version,"workflow_revision":workflow_revision}}),
         )
     }
     fn action_path(&self, url: &str, claim: &str) -> String {
@@ -371,14 +378,28 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         );
         if agent_wins {
             let receipt: Value = agent
-                .action(&url, &claim, "complete", version)
+                .action(
+                    &url,
+                    &claim,
+                    "complete",
+                    version,
+                    shunt::workflow::WORKFLOW_REVISION,
+                )
                 .error_for_status()
                 .unwrap()
                 .json()
                 .unwrap();
             assert_eq!(receipt["state"], WorkflowStateId::DONE.as_str());
             assert_eq!(
-                agent.action(&url, &claim, "complete", version + 1).status(),
+                agent
+                    .action(
+                        &url,
+                        &claim,
+                        "complete",
+                        version + 1,
+                        shunt::workflow::WORKFLOW_REVISION
+                    )
+                    .status(),
                 409
             );
         } else {
@@ -396,7 +417,15 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
             .error_for_status()
             .unwrap();
             assert_eq!(
-                agent.action(&url, &claim, "complete", version).status(),
+                agent
+                    .action(
+                        &url,
+                        &claim,
+                        "complete",
+                        version,
+                        shunt::workflow::WORKFLOW_REVISION
+                    )
+                    .status(),
                 409
             );
         }
@@ -438,7 +467,15 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         assert_eq!(settled["settlement"]["process"]["code"], code);
         assert_eq!(cli(&url, &["show", &issue])["strikes"], 0);
         assert_eq!(
-            agent.action(&url, &claim, "complete", version).status(),
+            agent
+                .action(
+                    &url,
+                    &claim,
+                    "complete",
+                    version,
+                    shunt::workflow::WORKFLOW_REVISION
+                )
+                .status(),
             403
         );
         drop(stream);
@@ -533,8 +570,7 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
     let (claim, version) = picked(&url, &agent, &issue);
     let external = format!("{url}/v1/issues/{actor_issue}/workflow");
     let actor_body = json!({"base_version":observation["version"]});
-    let body =
-        json!({"execution_id":agent.execution,"action":"complete","body":{"base_version":version}});
+    let body = json!({"execution_id":agent.execution,"action":"complete","body":{"base_version":version,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}});
     let owner_view: Value = http()
         .get(&external)
         .bearer_auth(USER)
@@ -680,7 +716,13 @@ fn simultaneous_claim_action_and_stale_actor_write_commit_one_entry() {
         let run = scope.spawn(|| {
             barrier.wait();
             agent
-                .action(&url, &claim, "complete", version)
+                .action(
+                    &url,
+                    &claim,
+                    "complete",
+                    version,
+                    shunt::workflow::WORKFLOW_REVISION,
+                )
                 .status()
                 .as_u16()
         });
@@ -765,7 +807,15 @@ fn failed_claim_transition_cannot_earn_progress_at_finish() {
     fail_activity(&f.db, "issue_transitioned");
     let (_server, url) = f.server("");
     assert_eq!(
-        agent.action(&url, &claim, "complete", version).status(),
+        agent
+            .action(
+                &url,
+                &claim,
+                "complete",
+                version,
+                shunt::workflow::WORKFLOW_REVISION
+            )
+            .status(),
         500
     );
     let view = cli(&url, &["show", &issue]);

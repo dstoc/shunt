@@ -93,7 +93,7 @@ fn exact_revocation_keeps_the_agent_and_other_claim_live() {
         post(
             &format!("{url}/v1/agents/{run}/claims/{claim}/action"),
             key,
-            json!({"execution_id":execution,"action":"complete","body":{"base_version":1}}),
+            json!({"execution_id":execution,"action":"complete","body":{"base_version":1,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}),
         )
     };
     assert_eq!(act(&first_claim).status(), 409);

@@ -25,7 +25,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
     ChangeDuplicate, ConfirmHandoff, CreateIssue, ExternalAction, ProposeChild, Review,
-    ReviewDecision, TakeAction,
+    ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
 
@@ -154,6 +154,8 @@ enum RunCommand {
         execution_id: Uuid,
         #[arg(long)]
         base_version: i64,
+        #[arg(long)]
+        workflow_revision: u32,
         #[arg(long)]
         evidence_version: Option<Uuid>,
     },
@@ -398,6 +400,7 @@ fn main() -> Result<()> {
                     action,
                     execution_id,
                     base_version,
+                    workflow_revision,
                     evidence_version,
                 } => {
                     anyhow::ensure!(
@@ -410,8 +413,9 @@ fn main() -> Result<()> {
                         &store::agent_work::Act {
                             execution_id,
                             action,
-                            body: TakeAction {
+                            body: TakeClaimAction {
                                 base_version,
+                                workflow_revision,
                                 evidence_version,
                             },
                         },

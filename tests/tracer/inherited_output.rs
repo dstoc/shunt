@@ -7,7 +7,7 @@ const PICK: &str = r#"
     claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
     version=$(printf '%s' "$candidate" | jq -er .version)
     complete() {
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
     }
     if ! test -e "$1.$index"; then
         printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"

@@ -156,7 +156,7 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
     );
     assert!(!launch.to_string().contains("lost acknowledgement"));
     let complete = format!("{url}/v1/agents/{run}/claims/{claim}/action");
-    let action = json!({"execution_id":execution,"action":"complete","body":{"base_version":before["version"]}});
+    let action = json!({"execution_id":execution,"action":"complete","body":{"base_version":before["version"],"workflow_revision":before["workflow_revision"]}});
     let done = ok(post(&complete, key, &action));
     assert_eq!(ok(post(&complete, key, &action)), done);
     assert_eq!(ok(post(&journal, key, &third)), receipt);
@@ -828,7 +828,7 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
     ok(post(
         &format!("{url}/v1/agents/{next}/claims/{claim}/action"),
         next_key,
-        &json!({"execution_id":next_execution,"action":"complete","body":{"base_version":current["version"]}}),
+        &json!({"execution_id":next_execution,"action":"complete","body":{"base_version":current["version"],"workflow_revision":current["workflow_revision"]}}),
     ));
     finish_agent(&url, next, next_key, next_execution, &f.revision);
     stop(&url, next, &next_execution.to_string());

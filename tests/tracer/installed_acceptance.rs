@@ -217,12 +217,16 @@ fn installed_command_acceptance() {
     assert_eq!(candidate["issue"], id);
     let claim = agent(&["claim", "--candidate", &candidate.to_string()]);
     let claim = claim.as_str().unwrap();
+    let observation = agent(&["inspect", claim]);
+    assert_eq!(observation["issue_id"], id);
     agent(&[
         "take",
         claim,
         "submit",
         "--base-version",
-        &candidate["version"].to_string(),
+        &observation["version"].to_string(),
+        "--workflow-revision",
+        &observation["workflow_revision"].to_string(),
     ]);
     let entered = queue_event(&events, |_| true);
     assert_eq!(entered["issue_id"], id);

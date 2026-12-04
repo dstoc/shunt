@@ -60,11 +60,79 @@ fn count(store: &Store, sql: &str) -> i64 {
     store.db.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
-fn action() -> TakeAction {
-    TakeAction {
+fn action() -> TakeClaimAction {
+    TakeClaimAction {
         base_version: 1,
         evidence_version: None,
+        workflow_revision: WORKFLOW_REVISION,
     }
+}
+
+#[test]
+fn claim_action_fences_head_changes_and_replays_the_exact_receipt() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let first = issue(&mut store);
+    let second = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let first = store
+        .claim_issue(run, &key, execution, request(first), |_, _| Ok(()))
+        .unwrap();
+    let second = store
+        .claim_issue(run, &key, execution, request(second), |_, _| Ok(()))
+        .unwrap();
+    let receipt = store
+        .claim_action(run, &key, execution, first, "complete", action())
+        .unwrap();
+    let before = store
+        .claim_workflow(run, &key, execution, second)
+        .unwrap()
+        .view;
+    recovery_tests::advance_starter_head(&mut store, None);
+    let after = store
+        .claim_workflow(run, &key, execution, second)
+        .unwrap()
+        .view;
+    assert_eq!(after.version, before.version);
+    assert_eq!(
+        after.entry.unwrap().entry_version,
+        before.entry.unwrap().entry_version
+    );
+    assert_ne!(after.workflow_revision, before.workflow_revision);
+    assert!(matches!(
+        store.claim_action(run, &key, execution, second, "complete", action()),
+        Err(Error::Conflict(
+            "stale workflow_revision. GET the claim workflow again"
+        ))
+    ));
+    assert_eq!(
+        store
+            .claim_workflow(run, &key, execution, second)
+            .unwrap()
+            .view
+            .version,
+        after.version
+    );
+    assert_eq!(
+        store
+            .claim_action(run, &key, execution, first, "complete", action())
+            .unwrap(),
+        receipt
+    );
+    let current = || TakeClaimAction {
+        workflow_revision: after.workflow_revision,
+        ..action()
+    };
+    assert!(matches!(
+        store.claim_action(run, &key, execution, first, "complete", current()),
+        Err(Error::Conflict("claim action changed"))
+    ));
+    let transitions = "SELECT count(*) FROM activity WHERE kind='issue_transitioned'";
+    assert_eq!(count(&store, transitions), 1);
+    store
+        .claim_action(run, &key, execution, second, "complete", current())
+        .unwrap();
+    assert_eq!(count(&store, transitions), 2);
 }
 
 #[test]

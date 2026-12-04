@@ -169,7 +169,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
             done
             exit 97
         fi
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
         echo "$SHUNT_AGENT_RUN" > "$1.control.tmp"
         mv "$1.control.tmp" "$1.control"
     "#,
@@ -347,7 +347,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         409
     );
     let complete_url = format!("{url}/v1/agents/{run}/claims/{claim}/action");
-    let report = json!({"execution_id":owner,"action":"complete","body":body});
+    let report = json!({"execution_id":owner,"action":"complete","body":{"base_version":version,"workflow_revision":before["workflow_revision"]}});
     let mut wrong = report.clone();
     wrong["execution_id"] = json!(Uuid::new_v4());
     assert_eq!(post(&complete_url, key, wrong).status(), 403);
@@ -594,7 +594,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let terminal: Value = post(
         &format!("{url}/v1/agents/{id}/claims/{claim}/action"),
         key,
-        json!({"execution_id":fresh_owner,"action":"complete","body":{"base_version":base}}),
+        json!({"execution_id":fresh_owner,"action":"complete","body":{"base_version":base,"workflow_revision":13}}),
     )
     .error_for_status()
     .unwrap()
@@ -1187,24 +1187,28 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         post(
             &claim_action,
             key,
-            json!({"execution_id":execution,"action":"complete","body":{"base_version":base}})
+            json!({"execution_id":execution,"action":"complete","body":{"base_version":base,"workflow_revision":13}})
         )
         .status(),
         409
     );
     let submit = command()
         .env("SHUNT_RUN_KEY", key)
-        .env("SHUNT_AGENT_RUN", run)
-        .env("SHUNT_AGENT_EXECUTION", execution.to_string())
         .args([
             "--server",
             &url,
-            "agent",
+            "run",
             "take",
-            &claim,
+            run,
             "submit",
+            "--claim-id",
+            &claim,
+            "--execution-id",
+            &execution.to_string(),
             "--base-version",
             &base.to_string(),
+            "--workflow-revision",
+            "13",
         ])
         .output()
         .unwrap();
@@ -1227,7 +1231,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         post(
             &claim_action,
             key,
-            json!({"execution_id":execution,"action":"accept","body":{"base_version":exit_entry}})
+            json!({"execution_id":execution,"action":"accept","body":{"base_version":exit_entry,"workflow_revision":13}})
         )
         .status(),
         409

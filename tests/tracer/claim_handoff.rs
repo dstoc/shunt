@@ -174,7 +174,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     );
     post(
         &format!("{next_route}/action"), key,
-        json!({"execution_id":execution,"action":"complete","body":{"base_version":cleared["version"]}}),
+        json!({"execution_id":execution,"action":"complete","body":{"base_version":cleared["version"],"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}),
     ).error_for_status().unwrap();
     let done = cli(&url, &["show", &first]);
     assert_ne!(done["state_entry_version"], cleared["state_entry_version"]);
