@@ -936,6 +936,107 @@ fn registered_agent_waits_for_a_current_route_and_matching_capability_before_adm
 }
 
 #[test]
+fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Result<()> {
+    const USER: &str = "test-user";
+    const SIBLING: &str = "sibling";
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let local = issue(&mut store);
+    let moved = Uuid::new_v4();
+    let parked = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let workflow = definitions::STARTER_WORKFLOW.to_string();
+    store.db.execute(
+        "INSERT INTO projects(id,default_workflow_id) VALUES(?,?)",
+        params![SIBLING, workflow],
+    )?;
+    store.db.execute(
+        "INSERT INTO issues(number,id,task,project_id,strikes)
+         VALUES(1,?1,'Movable',?3,0),(2,?2,'Parked',?3,?4)",
+        params![
+            moved.to_string(),
+            parked.to_string(),
+            SIBLING,
+            STALL_LIMIT.get()
+        ],
+    )?;
+    store.db.execute(
+        "INSERT INTO workflow_states(revision,id,kind,name,position)
+         VALUES(?,?,'active','Move destination',2)",
+        params![WORKFLOW_REVISION, target.to_string()],
+    )?;
+    let run = store.register_agent(
+        RUNNER,
+        Uuid::new_v4(),
+        &workflow,
+        WorkflowStateId::IMPLEMENT.as_str(),
+        "local",
+        |_| Ok(()),
+    )?;
+    // The public adapter only registers for default. Seed the sibling scope before admission.
+    store.db.execute(
+        "UPDATE runs SET agent_project=? WHERE id=?",
+        params![SIBLING, run.to_string()],
+    )?;
+    let key = store.keys.issue(run);
+    let execution = Uuid::new_v4();
+    store.admit_agent(run, &key, execution, |_| Ok(()))?;
+    let claim = store.claim_issue(run, &key, execution, request(moved), |_, _| Ok(()))?;
+
+    let snapshot = |store: &Store| -> rusqlite::Result<String> {
+        store.db.query_row(
+            "SELECT json_array(
+                (SELECT json_group_array(json_array(id, version, workflow_state, state_entry_version, strikes))
+                 FROM (SELECT * FROM issues ORDER BY id)),
+                (SELECT json_array(outcome, state_entry) FROM claims WHERE id=?1),
+                (SELECT json_array(execution_id, finish, recovery, stop_pending) FROM runs WHERE id=?2),
+                (SELECT count(*) FROM activity),
+                (SELECT count(*) FROM transition_evidence))",
+            params![claim.to_string(), run.to_string()],
+            |row| row.get(0),
+        )
+    };
+    let before = snapshot(&store)?;
+    let movement = || DirectMove {
+        state: target,
+        base_version: 1,
+        workflow_revision: WORKFLOW_REVISION,
+    };
+    let reject_foreign_and_missing = |store: &mut Store| {
+        for id in [moved, Uuid::nil()] {
+            assert!(matches!(
+                store.move_issue(USER, id, movement()),
+                Err(Error::Missing)
+            ));
+        }
+        for id in [parked, Uuid::nil()] {
+            assert!(matches!(
+                store.resume_issue(USER, id, 1),
+                Err(Error::Missing)
+            ));
+        }
+    };
+
+    reject_foreign_and_missing(&mut store);
+    store.db.execute(
+        "UPDATE restore_control SET restore_id=?",
+        [Uuid::new_v4().to_string()],
+    )?;
+    reject_foreign_and_missing(&mut store);
+    assert!(matches!(
+        store.move_issue(USER, local, movement()),
+        Err(Error::Conflict("dispatch held after restore"))
+    ));
+    assert!(matches!(
+        store.resume_issue(USER, local, 1),
+        Err(Error::Conflict("dispatch held after restore"))
+    ));
+    assert_eq!(snapshot(&store)?, before);
+    Ok(())
+}
+
+#[test]
 fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
     let fixture = Fixture::new();
     let mut store = fixture.open();

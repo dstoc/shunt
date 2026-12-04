@@ -242,7 +242,7 @@ Workflow states use UUIDs. The fixture above uses the checked-in default workflo
 
 ## Move an issue directly
 
-The direct owner can move an issue between two distinct active states of its current workflow. Read `version` and `workflow_revision` from `issue show`, and choose the destination UUID from the workflow definition.
+The direct owner can move an issue in the configured project between two distinct active states of its current workflow. Read `version` and `workflow_revision` from `issue show`, and choose the destination UUID from the workflow definition.
 
 ```bash
 issue move "$id" --state "$destination" --base-version "$version" --workflow-revision "$revision"
@@ -324,7 +324,7 @@ The issue keeps its workflow entry, and the agent keeps its other claims. The AP
 
 An issue parks after three consecutive stalls and stays out of both the agent and external actor queues. An accepted finish adds a strike to each outstanding claim still on its current entry. A verified exit or crash of the matching active executor before an accepted finish also adds a strike. Lease expiry, owner cancellation, and claim revocation leave existing strikes unchanged. An agent transition or confirmed blocker handoff clears the issue's strikes.
 
-Use the direct owner key and the version you observed in `issue show`. The example assumes `id` identifies the parked issue.
+Use the direct owner key and the version you observed in `issue show`. The example assumes `id` identifies a parked issue in the configured project.
 
 ```bash
 version=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue show "$id" | jq -er .version)
