@@ -99,7 +99,7 @@ fn reject_action(response: Response) -> anyhow::Error {
         && let Ok(gates) = serde_json::to_string(&details.artifact_gates)
     {
         return anyhow::anyhow!(
-            "Shunt request rejected (HTTP 409). Attach fresh matching evidence for unmet gates, inspect again, and supply the current versions in order. {gates}"
+            "Shunt request rejected (HTTP 409). Attach or reaffirm matching evidence for unmet gates, inspect again, and supply the current versions in order. {gates}"
         );
     }
     anyhow::anyhow!("Shunt request rejected (HTTP 409)")

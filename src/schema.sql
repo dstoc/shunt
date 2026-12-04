@@ -342,7 +342,7 @@ CREATE TABLE artifact_versions (
     id TEXT PRIMARY KEY,
     issue TEXT NOT NULL REFERENCES issues(id),
     name TEXT NOT NULL,
-    request_id TEXT NOT NULL,
+    request_id TEXT,
     base_version INTEGER NOT NULL CHECK(base_version>0),
     state_entry_version INTEGER,
     sha256 BLOB NOT NULL REFERENCES artifact_blobs(sha256),
@@ -355,7 +355,7 @@ CREATE TABLE artifact_folders (
     id TEXT PRIMARY KEY,
     issue TEXT NOT NULL REFERENCES issues(id),
     name TEXT NOT NULL,
-    request_id TEXT NOT NULL,
+    request_id TEXT,
     base_version INTEGER NOT NULL CHECK(base_version>0),
     state_entry_version INTEGER,
     manifest_sha256 BLOB NOT NULL CHECK(length(manifest_sha256)=32),
@@ -370,6 +370,25 @@ CREATE TABLE artifact_folder_members (
     sha256 BLOB NOT NULL REFERENCES artifact_blobs(sha256),
     PRIMARY KEY(folder,path)
 ) STRICT;
+
+-- Reaffirmation requests are scoped to the issue and share a namespace across
+-- artifact kinds. Ordinary uploads keep their existing request namespaces.
+CREATE TABLE artifact_reaffirmations (
+    issue TEXT NOT NULL REFERENCES issues(id),
+    request_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    file_id TEXT UNIQUE REFERENCES artifact_versions(id),
+    source_file TEXT REFERENCES artifact_versions(id),
+    folder_id TEXT UNIQUE REFERENCES artifact_folders(id),
+    source_folder TEXT REFERENCES artifact_folders(id),
+    PRIMARY KEY(issue,request_id),
+    CHECK((file_id IS NOT NULL) = (source_file IS NOT NULL)),
+    CHECK((folder_id IS NOT NULL) = (source_folder IS NOT NULL)),
+    CHECK((file_id IS NOT NULL) <> (folder_id IS NOT NULL))
+) STRICT;
+
+CREATE INDEX artifact_visit_history ON activity(issue_id,issue_version)
+    WHERE kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved');
 
 CREATE TABLE transition_evidence (
     sequence INTEGER NOT NULL REFERENCES activity(sequence),

@@ -95,6 +95,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;
     crate::store::folders::verify_manifests(db)?;
+    crate::store::artifact_reaffirmations::verify(db)?;
     verify_configured_evidence(db)?;
     verify_direct_moves(db)?;
     record_activity::verify_settlements(db)?;

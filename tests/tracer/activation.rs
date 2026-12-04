@@ -1340,7 +1340,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     assert_eq!(cli(&url, &["show", &queued])["claim"]["id"], claim);
 }
 
-fn publish_gate_artifact(
+pub(super) fn publish_gate_artifact(
     url: &str,
     id: &str,
     base: i64,

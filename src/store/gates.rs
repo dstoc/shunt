@@ -47,34 +47,18 @@ pub(crate) fn evaluate(
     if gates.is_empty() {
         return Ok(Vec::new());
     }
-    // One indexed seek per kind and exact name. Both publishers advance the
-    // issue version, so a publication belongs to the snapshot iff base < observed.
-    let mut query = db.prepare_cached(
-        "SELECT id,state_entry_version,1 AS is_file,base_version FROM artifact_versions
-         WHERE issue=?1 AND name=?2 AND base_version<?3
-         UNION ALL
-         SELECT id,state_entry_version,0,base_version FROM artifact_folders
-         WHERE issue=?1 AND name=?2 AND base_version<?3
-         ORDER BY base_version DESC LIMIT 2",
-    )?;
     let mut current = HashMap::with_capacity(gates.len());
     for gate in &gates {
-        let mut rows = query.query(params![issue, gate.name, observed_version])?;
-        let Some(row) = rows.next()? else { continue };
-        let base = row.get::<_, i64>(3)?;
+        let Some(publication) = current_publication(db, issue, &gate.name, observed_version)?
+        else {
+            continue;
+        };
         let version = CurrentArtifactVersion {
-            version_id: parse_id(&row.get::<_, String>(0)?)?,
-            state_entry_version: if base >= entry { row.get(1)? } else { None },
-            kind: if row.get(2)? {
-                ArtifactKind::File
-            } else {
-                ArtifactKind::Folder
-            },
+            version_id: publication.id,
+            state_entry_version: publication.entry.filter(|_| publication.base >= entry),
+            kind: publication.kind,
             content_type: None,
         };
-        if rows.next()?.map(|row| row.get(3)).transpose()? == Some(base) {
-            return Err(Error::InvalidActivity);
-        }
         current.insert(gate.name.as_str(), version);
     }
     let statuses = evaluate_artifact_gates(&gates, entry, &current);
@@ -92,6 +76,51 @@ pub(crate) fn evaluate(
             current_kind,
         })
         .collect())
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Publication {
+    pub id: Uuid,
+    pub entry: Option<i64>,
+    pub kind: ArtifactKind,
+    pub base: i64,
+}
+
+pub(super) fn current_publication(
+    db: &Connection,
+    issue: &str,
+    name: &str,
+    observed_version: i64,
+) -> Result<Option<Publication>> {
+    // One indexed seek per kind and exact name. Both publishers advance the
+    // issue version, so a publication belongs to the snapshot iff base < observed.
+    let mut query = db.prepare_cached(
+        "SELECT id,state_entry_version,1 AS is_file,base_version FROM artifact_versions
+         WHERE issue=?1 AND name=?2 AND base_version<?3
+         UNION ALL
+         SELECT id,state_entry_version,0,base_version FROM artifact_folders
+         WHERE issue=?1 AND name=?2 AND base_version<?3
+         ORDER BY base_version DESC LIMIT 2",
+    )?;
+    let mut rows = query.query(params![issue, name, observed_version])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let base = row.get::<_, i64>(3)?;
+    let publication = Publication {
+        id: parse_id(&row.get::<_, String>(0)?)?,
+        entry: row.get(1)?,
+        kind: if row.get(2)? {
+            ArtifactKind::File
+        } else {
+            ArtifactKind::Folder
+        },
+        base,
+    };
+    if rows.next()?.map(|row| row.get(3)).transpose()? == Some(base) {
+        return Err(Error::InvalidActivity);
+    }
+    Ok(Some(publication))
 }
 
 pub(super) fn preflight(db: &Connection, issue: &str, view: &mut WorkflowView) -> Result<()> {

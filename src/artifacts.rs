@@ -60,6 +60,15 @@ pub(crate) fn check_name(name: &str) -> std::result::Result<(), Error> {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reaffirm {
+    pub name: String,
+    pub source_version: Uuid,
+    pub base_version: i64,
+    pub request_id: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
 pub struct Receipt {
     pub version_id: String,
     pub issue_version: i64,
@@ -138,6 +147,16 @@ pub enum Command {
         #[arg(long)]
         base_version: i64,
         #[arg(long, default_value_t = Uuid::new_v4())]
+        request_id: Uuid,
+    },
+    /// Reaffirm the current file or folder version for this state visit.
+    Reaffirm {
+        issue: IssueReference,
+        name: String,
+        source_version: Uuid,
+        #[arg(long)]
+        base_version: i64,
+        #[arg(long)]
         request_id: Uuid,
     },
     /// Find the current version of a named file.
@@ -256,6 +275,26 @@ impl Command {
                     .query(&meta)
                     .body(bytes);
                 crate::print_json(&client::request(req)?)
+            }
+            Self::Reaffirm {
+                issue,
+                name,
+                source_version,
+                base_version,
+                request_id,
+            } => {
+                let issue = project.resolve(issue)?;
+                let body = Reaffirm {
+                    name,
+                    source_version,
+                    base_version,
+                    request_id,
+                };
+                crate::print_json(&client::request(api.post(
+                    &format!("/v1/issues/{issue}/artifacts/reaffirm"),
+                    &key,
+                    &body,
+                ))?)
             }
             Self::Current { issue, name } => {
                 let issue = project.resolve(issue)?;

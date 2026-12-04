@@ -1,5 +1,5 @@
 use super::*;
-use crate::artifacts::{FindVersion, ListNames, Receipt, ShowVersions, Upload};
+use crate::artifacts::{FindVersion, ListNames, Reaffirm, Receipt, ShowVersions, Upload};
 use axum::extract::rejection::QueryRejection;
 
 pub(super) async fn upload(
@@ -13,6 +13,19 @@ pub(super) async fn upload(
     let checked = meta.check(bytes).map_err(ApiError::Domain)?;
     Ok(Json(
         app.change(move |db| db.publish_artifact(&key, issue, checked))
+            .await?,
+    ))
+}
+
+pub(super) async fn reaffirm(
+    State(app): State<App>,
+    Path(issue): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<Reaffirm>,
+) -> Result<Json<Receipt>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.reaffirm_artifact(&key, issue, body))
             .await?,
     ))
 }

@@ -189,6 +189,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/issues/{id}/artifacts/{version}",
             get(artifacts::download),
         )
+        .route(
+            "/v1/issues/{id}/artifacts/reaffirm",
+            post(artifacts::reaffirm).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/v1/issues/{id}/artifacts/names", get(artifacts::names))
         .route(
             "/v1/issues/{id}/artifacts/versions",
@@ -402,7 +406,7 @@ impl IntoResponse for ApiError {
             Self::Domain(Error::ArtifactGates(gates)) => {
                 return (StatusCode::CONFLICT, Json(json!({
                     "artifact_gates": gates,
-                    "next_step": "Attach fresh matching evidence for unmet gates, inspect again, and supply the current versions in order."
+                    "next_step": "Attach or reaffirm matching evidence for unmet gates, inspect again, and supply the current versions in order."
                 }))).into_response();
             }
             Self::Domain(e) => {
