@@ -2,13 +2,7 @@
 
 use std::num::NonZeroU32;
 
-/// The category supplied by the issue's workflow definition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StateCategory {
-    Terminal,
-    Backlog,
-    Active,
-}
+use crate::workflow_graph::StateCategory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueStatus {
