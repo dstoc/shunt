@@ -283,13 +283,14 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
     let (server, _) = start_server(&database, root.path())?;
     server.stop()?;
     Connection::open(&database)?.execute_batch(
-        "INSERT INTO issues(id,task,version) VALUES('i','fixture',2),('other','another issue',2);
+        "INSERT INTO issues(id,task,version) VALUES('i','fixture',2),('other','another issue',1);
          INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery)
          VALUES('run','i','runner','fingerprint','{}',10,'owner',20,'interrupted');
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version)
          VALUES(1,15,'run_started','run','i','run',1),
                (2,20,'run_finished','server','i','run',1),
-               (3,30,'comment_added','user','i',NULL,2);
+               (3,30,'comment_added','user','i',NULL,2),
+               (4,35,'issue_created','user','other',NULL,1);
          UPDATE runs SET settlement_sequence=2,settlement_timestamp=20 WHERE id='run';
          INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
          VALUES('i',2,3,'request',1,'fixture body');",
@@ -298,6 +299,10 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
         root.path(),
         &database,
         &[
+            (
+                "UPDATE activity SET issue_id=NULL WHERE kind='issue_created'",
+                "workflow activity provenance",
+            ),
             (
                 "UPDATE runs SET settlement_timestamp=21",
                 "inconsistent run settlement activity",

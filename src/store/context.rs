@@ -357,7 +357,7 @@ fn resolve_launch_context_inner(
     // Phase 1: load bounded metadata without reading payload JSON blobs.
     let mut stmt = db.prepare(
         "SELECT i.id, i.kind, v.revision, v.activity_sequence, v.project_id, v.state_id,
-                v.position, v.name, v.required, v.content_bytes, length(CAST(v.payload AS BLOB))
+                v.position, v.name, v.required, v.content_bytes, octet_length(v.payload)
          FROM context_items i
          JOIN context_item_versions v
            ON v.item_id = i.id
@@ -526,7 +526,7 @@ pub(crate) fn resolve_launch_skill(
     let Some(row) = db
         .query_row(
             "SELECT i.id, v.revision, v.activity_sequence, v.project_id, v.state_id,
-                    v.position, v.name, v.content_bytes, length(CAST(v.payload AS BLOB))
+                    v.position, v.name, v.content_bytes, octet_length(v.payload)
              FROM context_items i
              JOIN context_item_versions v
                ON v.item_id = i.id

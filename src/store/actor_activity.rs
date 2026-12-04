@@ -55,8 +55,12 @@ const TARGETS: &str = "
     )";
 
 pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
+    // Register new non-issue event kinds here when their writers are added.
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS(
+             SELECT 1 FROM activity WHERE issue_id IS NULL
+             AND kind NOT IN ('context_item_updated','context_item_deleted','journal_updated'))
+         AND NOT EXISTS(
              SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
              LEFT JOIN workflow_definitions d ON d.revision=a.definition_revision
              WHERE d.workflow_id IS NOT i.workflow_id

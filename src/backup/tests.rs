@@ -421,11 +421,6 @@ fn backup_and_restore_preserve_context_and_journals_and_reject_corrupted_provena
                 body: "compacted".into(),
             },
         )?;
-        // Unrelated non-issue activity rows owned by other slices coexist cleanly.
-        db.execute(
-            "INSERT INTO activity(kind, actor, run_id) VALUES('agent_run_launched', 'runner', 'r')",
-            [],
-        )?;
     }
 
     let report = f.backup()?;
