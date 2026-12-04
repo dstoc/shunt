@@ -26,6 +26,7 @@ pub(crate) struct ActorPage {
 
 // Bound both input branches before matching membership. Seek related rows
 // using the last projected issue rather than rescanning a large fanout.
+// Look up the project only after choosing the bounded page.
 const ACTIVITY_SQL: &str = "
     WITH primary_rows AS (
         SELECT sequence,0 AS related,issue_id,timestamp,kind,workflow_state,from_state,issue_version,
@@ -44,7 +45,9 @@ const ACTIVITY_SQL: &str = "
         SELECT * FROM primary_rows UNION ALL SELECT * FROM related_rows
         ORDER BY sequence,related,issue_id LIMIT ?5
     )
-    SELECT * FROM page ORDER BY sequence,related,issue_id";
+    SELECT page.*,i.project_id FROM page
+    LEFT JOIN issues i ON i.id=page.issue_id
+    ORDER BY page.sequence,page.related,page.issue_id";
 
 pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
     // Reuse the runtime discriminator when inspecting an offline image.
@@ -178,8 +181,12 @@ impl Store {
                     String::new()
                 },
             });
-            // Non-issue events consume cursor space without producing an issue projection.
+            // Advance the raw position even when the projection is out of scope.
             let Some(issue_id) = issue_id else { continue };
+            let project: Option<String> = row.get(10)?;
+            if project.as_deref() != Some(agent_work::PROJECT) {
+                continue;
+            }
             let timestamp: i64 = row.get(3)?;
             if since.is_some_and(|bound| timestamp < bound)
                 || until.is_some_and(|bound| timestamp >= bound)
@@ -232,6 +239,106 @@ impl Store {
 mod tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    #[test]
+    fn actor_replay_and_tail_skip_foreign_projections_without_losing_position() -> anyhow::Result<()>
+    {
+        use super::super::recovery_tests::{Fixture, issue};
+
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let local = issue(&mut store).to_string();
+        let sibling = Uuid::new_v4().to_string();
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            [],
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,project_id) VALUES(1,?,'fixture','sibling')",
+            [&sibling],
+        )?;
+        let after = activity::high_water(&store.db)?;
+        store.db.execute(
+            "WITH RECURSIVE repeated(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM repeated WHERE n<?1)
+             INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+             SELECT 'route_entered','server',?2,?3,1,?4 FROM repeated",
+            params![PAGE_LIMIT, sibling, WorkflowStateId::IMPLEMENT.as_str(), agent_work::ACTOR_NAME],
+        )?;
+        let add_related = |store: &Store, sequence, projected: &str| -> Result<()> {
+            store.db.execute(
+                "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+                 VALUES(?,?,'blocking_relations_added',?,1)",
+                params![sequence, projected, WorkflowStateId::IMPLEMENT.as_str()],
+            )?;
+            store.db.execute(
+                "INSERT INTO route_activity_related(issue_id,sequence,route_actor) VALUES(?,?,?)",
+                params![projected, sequence, agent_work::ACTOR_NAME],
+            )?;
+            Ok(())
+        };
+        let boundary = activity::high_water(&store.db)?;
+        add_related(&store, boundary, &local)?;
+        let add_primary = |store: &Store, projected: &str, actor: &str| -> Result<i64> {
+            store.db.execute(
+                "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+                 VALUES('route_entered','server',?,?,1,?)",
+                params![projected, WorkflowStateId::IMPLEMENT.as_str(), actor],
+            )?;
+            Ok(store.db.last_insert_rowid())
+        };
+        add_primary(&store, &sibling, agent_work::ACTOR_NAME)?;
+        let own_sequence = add_primary(&store, &local, agent_work::ACTOR_NAME)?;
+        add_related(&store, own_sequence, &sibling)?;
+        let replay_end = add_primary(&store, &local, "another_actor")?;
+
+        let opened = store.open_actor_activity("ext_test", false, None, None)?;
+        assert_eq!(opened.high_water, replay_end);
+        let window = store.activity_page_end(after, Some(opened.high_water))?;
+        assert_eq!(window, boundary);
+        let skipped = store.actor_activity_page(&opened, after, window, None, None, None)?;
+        assert!(skipped.events.is_empty());
+        assert_eq!(skipped.through, after);
+        assert!(skipped.more.is_some());
+        let continued =
+            store.actor_activity_page(&opened, after, window, skipped.more, None, None)?;
+        assert_eq!(continued.through, boundary);
+        assert!(continued.more.is_none());
+        assert_eq!(continued.events.len(), 1);
+        assert_eq!(continued.events[0]["issue_id"], local);
+        assert_eq!(continued.events[0]["sequence"], boundary);
+        assert_eq!(continued.events[0]["membership"], "updated");
+
+        // Reopen from a committed checkpoint, then follow a new live event.
+        let resumed = store.open_actor_activity("ext_test", false, None, None)?;
+        let replay = store.actor_activity_page(
+            &resumed,
+            continued.through,
+            resumed.high_water,
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(replay.through, replay_end);
+        assert!(replay.more.is_none());
+        assert_eq!(replay.events.len(), 1);
+        assert_eq!(replay.events[0]["issue_id"], local);
+        assert_eq!(replay.events[0]["sequence"], own_sequence);
+
+        let sibling_tail = add_primary(&store, &sibling, agent_work::ACTOR_NAME)?;
+        add_related(&store, sibling_tail, &local)?;
+        let local_tail = add_primary(&store, &local, agent_work::ACTOR_NAME)?;
+        let tail_end = store.activity_page_end(replay.through, None)?;
+        let tail =
+            store.actor_activity_page(&resumed, replay.through, tail_end, None, None, None)?;
+        assert_eq!(tail.through, local_tail);
+        assert!(tail.more.is_none());
+        assert_eq!(tail.events.len(), 2);
+        assert!(tail.events.iter().all(|event| event["issue_id"] == local));
+        assert_eq!(tail.events[0]["sequence"], sibling_tail);
+        assert_eq!(tail.events[1]["sequence"], local_tail);
+        Ok(())
+    }
 
     #[test]
     fn related_projection_seek_stays_bounded_inside_a_large_sequence() -> anyhow::Result<()> {

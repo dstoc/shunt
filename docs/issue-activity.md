@@ -58,7 +58,7 @@ A proposed child has no workflow state until approval. Its stream records `issue
 
 Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. The snapshot uses current routes for ready issues in active states. In this tracer, the destination must be `external_actor` with actor `tracer`, or `any_actor`. An action still requires the current workflow to allow it and its evidence requirements to be met.
 
-The queue uses the destination actor recorded when each primary or related activity row was committed, along with that row's recorded workflow revision. An exit retains the withdrawn route's actor. Later routing or workflow changes do not reassign historical queue activity. This recorded destination actor is separate from the issue stream's acting `actor` field. The queue uses it to select events and leaves it out of the frames.
+The queue includes only projections for issues in the configured project. It uses the destination actor recorded when each primary or related activity row was committed, along with that row's recorded workflow revision. An exit retains the withdrawn route's actor. Later routing or workflow changes do not reassign historical queue activity. This recorded destination actor is separate from the issue stream's acting `actor` field. The queue uses it to select events and leaves it out of the frames.
 
 The snapshot contains an `issues` array and the opening `high_water`. It holds at most 128 issues. If it exceeds that limit, Shunt returns HTTP 409. Use `--state STATE_UUID` if you need a subset small enough for a snapshot.
 
