@@ -231,6 +231,26 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     assert_eq!(held.text().unwrap(), "dispatch held after restore");
 }
 
+fn rejected_startup(f: &Fixture, path: &Path) -> String {
+    let mut rejected = Process(
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_RUNNER_KEY", RUNNER)
+            .env("SHUNT_SERVER_SEED", SEED)
+            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
+            .arg(&f.db)
+            .arg("--repository")
+            .arg(&f.repo)
+            .args(["--revision", "main", "--workflow-definition"])
+            .arg(path)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(!rejected.wait_for_exit().success());
+    std::io::read_to_string(rejected.0.stderr.take().unwrap()).unwrap()
+}
+
 #[test]
 fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let f = Fixture::new();
@@ -295,23 +315,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let mut startup = published;
     startup["revision"] = json!(90);
     fs::write(&path, startup.to_string()).unwrap();
-    let mut rejected = Process(
-        command()
-            .env("SHUNT_USER_KEY", USER)
-            .env("SHUNT_RUNNER_KEY", RUNNER)
-            .env("SHUNT_SERVER_SEED", SEED)
-            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-            .arg(&f.db)
-            .arg("--repository")
-            .arg(&f.repo)
-            .args(["--revision", "main", "--workflow-definition"])
-            .arg(&path)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    assert!(!rejected.wait_for_exit().success());
-    let stderr = std::io::read_to_string(rejected.0.stderr.take().unwrap()).unwrap();
+    let stderr = rejected_startup(&f, &path);
     assert!(
         stderr.contains("startup installation cannot edit an existing workflow"),
         "{stderr}"
@@ -337,4 +341,265 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
             .contains("missing or inconsistent workflow activity provenance")
     );
     assert!(!bundle.exists());
+}
+
+#[test]
+fn transition_uuid_stays_owned_after_removal_and_through_backup() {
+    let f = Fixture::new();
+    let (server, url) = activation::installed(&f);
+    install_routing_policy(&url, ROUTING);
+    let other_issue = activation::imported(&url, "unaffected");
+    let original_route = observed(&url, &other_issue);
+    let original = head(&url, STARTER);
+    let transition = original["transitions"][0]["id"].as_str().unwrap();
+    let mut removed = original.clone();
+    removed["transitions"] = json!([]);
+    let removed: Value = edit(&url, USER, &removed)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let other = head(&url, IMPORTED);
+    let put_other = |graph: &Value| {
+        http()
+            .put(format!("{url}/v1/workflows/{IMPORTED}"))
+            .bearer_auth(USER)
+            .json(graph)
+            .send()
+            .unwrap()
+    };
+    let mut reused = other.clone();
+    reused["transitions"][0]["id"] = json!(transition);
+    let rejected = put_other(&reused);
+    assert_eq!(rejected.status(), 422);
+    assert!(
+        rejected
+            .text()
+            .unwrap()
+            .contains("transition ID belongs to another workflow")
+    );
+    assert_eq!(head(&url, STARTER), removed);
+    assert_eq!(head(&url, IMPORTED), other);
+    assert_eq!(observed(&url, &other_issue), original_route);
+    assert_eq!(
+        read(&url, STARTER, Some(2), USER).json::<Value>().unwrap(),
+        original
+    );
+
+    // Leave revision 13 historical too, with a separate current edge to keep
+    // both heads valid even after the historical collision is injected.
+    let mut revised_other = other.clone();
+    revised_other["transitions"][0]["id"] = json!(Uuid::new_v4());
+    let revised_other: Value = put_other(&revised_other)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let revised_route = observed(&url, &other_issue);
+    stop_activity_server(server);
+
+    let mut imported_again = original.clone();
+    imported_again["id"] = json!(Uuid::new_v4());
+    imported_again["revision"] = json!(101);
+    imported_again["name"] = json!("Separate workflow");
+    let initial = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    imported_again["initial_state_id"] = json!(initial);
+    imported_again["states"][0]["id"] = json!(initial);
+    imported_again["states"][1]["id"] = json!(terminal);
+    imported_again["transitions"][0]["source_state_id"] = json!(initial);
+    imported_again["transitions"][0]["destination_state_id"] = json!(terminal);
+    let path = f.root.path().join("reuse.json");
+    fs::write(&path, imported_again.to_string()).unwrap();
+    let stderr = rejected_startup(&f, &path);
+    assert!(
+        stderr.contains("transition ID belongs to another workflow"),
+        "{stderr}"
+    );
+    let (server, url) = f.server("");
+    assert_eq!(head(&url, STARTER), removed);
+    assert_eq!(head(&url, IMPORTED), revised_other);
+    assert_eq!(observed(&url, &other_issue), revised_route);
+    assert_eq!(
+        read(&url, STARTER, Some(2), USER).json::<Value>().unwrap(),
+        original
+    );
+    stop_activity_server(server);
+
+    let db = Connection::open(&f.db).unwrap();
+    let stores: (u32, u32, u32) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM workflow_heads),
+         (SELECT count(*) FROM workflow_definitions),
+         (SELECT count(*) FROM activity WHERE kind='workflow_definition_published')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stores, (2, 4, 2));
+    drop(db);
+
+    let bundle = f.root.path().join("bundle");
+    let restored = f.root.path().join("restored");
+    let backup = |operation, paths: &[&Path]| {
+        command()
+            .args(["backup", operation])
+            .args(paths)
+            .output()
+            .unwrap()
+    };
+    for (op, paths) in [
+        ("create", vec![f.db.as_path(), &bundle]),
+        ("verify", vec![bundle.as_path()]),
+        ("restore", vec![bundle.as_path(), &restored]),
+    ] {
+        let result = backup(op, &paths);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let held = Connection::open(restored.join("shunt.sqlite")).unwrap();
+    assert!(
+        held.query_row(
+            "SELECT restore_id IS NOT NULL FROM restore_control",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        held.query_row("SELECT id FROM workflow_edges WHERE revision=2", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        transition
+    );
+    drop(held);
+
+    let image = bundle.join("shunt.sqlite");
+    assert_eq!(
+        Connection::open(&image)
+            .unwrap()
+            .execute(
+                "UPDATE workflow_edges SET id=? WHERE revision=13 AND action='activate'",
+                [transition],
+            )
+            .unwrap(),
+        1
+    );
+    let bytes = fs::read(&image).unwrap();
+    let manifest = bundle.join("manifest.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    metadata["bytes"] = json!(bytes.len());
+    metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &bytes
+    )));
+    fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let rejected = f.root.path().join("rejected-restore");
+    for (op, paths) in [
+        ("verify", vec![bundle.as_path()]),
+        ("restore", vec![bundle.as_path(), &rejected]),
+    ] {
+        let result = backup(op, &paths);
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("transition ID belongs to another workflow"),
+            "{stderr}"
+        );
+    }
+    assert!(!rejected.exists());
+}
+
+#[test]
+fn near_limit_workflow_round_trips_cli_and_api() {
+    use shunt::workflow_graph::{MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES};
+    let f = Fixture::new();
+    let id = Uuid::from_u128(900).simple().to_string();
+    let state_id = |position| Uuid::from_u128(1000 + position).simple().to_string();
+    let states: Vec<_> = (0..64u128)
+        .map(|i| {
+            json!({
+                "id":state_id(i),"name":format!("State {i}"),"position":i as u32,"category":"active"
+            })
+        })
+        .collect();
+    let transitions: Vec<_> = (0..245u128).map(|i| json!({
+        "id":Uuid::from_u128(2000+i).simple().to_string(), "action":format!("action-{i:03}"),
+        "source_state_id":state_id(i % 64), "destination_state_id":state_id((i + 1) % 64)
+    })).collect();
+    let mut graph = json!({
+        "id":id,"name":"Workflow at the file limit","description":"","revision":9,"initial_state_id":state_id(0),
+        "states":states,"transitions":transitions
+    });
+    let mut left = MAX_DEFINITION_BYTES - serde_json::to_vec(&graph).unwrap().len();
+    for edge in graph["transitions"].as_array_mut().unwrap() {
+        let action = edge["action"].as_str().unwrap();
+        let padding = left.min(64 - action.len());
+        edge["action"] = json!(format!("{action}{}", "x".repeat(padding)));
+        left -= padding;
+    }
+    graph["description"] = json!("x".repeat(left));
+    let path = f.root.path().join("large.json");
+    let compact = serde_json::to_vec(&graph).unwrap();
+    assert_eq!(compact.len(), MAX_DEFINITION_BYTES);
+    fs::write(&path, compact).unwrap();
+    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&path));
+    let address_id = Uuid::from_u128(900).to_string();
+    let call = |args: &[&str]| {
+        let output = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", &url, "workflow", "definition"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let original = call(&["show", &address_id]);
+    assert!(original.len() > MAX_DEFINITION_BYTES);
+    assert!(original.len() <= MAX_WORKFLOW_EDIT_BYTES);
+    let old: Value = serde_json::from_slice(&original).unwrap();
+    assert!(old["transitions"][0].get("requirements").is_none());
+    let mut changed = old.clone();
+    changed["name"] = json!("Workflow after owner edit");
+    let pretty = serde_json::to_vec_pretty(&changed).unwrap();
+    assert!(pretty.len() > MAX_WORKFLOW_EDIT_BYTES);
+    fs::write(&path, pretty).unwrap();
+    let saved = call(&["edit", &address_id, path.to_str().unwrap()]);
+    assert_eq!(saved, call(&["show", &address_id]));
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(saved["revision"], 10);
+    assert_eq!(saved["transitions"], old["transitions"]);
+    assert_eq!(saved["states"], old["states"]);
+    assert_eq!(call(&["show", &address_id, "--revision", "9"]), original);
+
+    let endpoint = format!("{url}/v1/workflows/{address_id}");
+    let mut body = read(&url, &address_id, None, USER)
+        .bytes()
+        .unwrap()
+        .to_vec();
+    let raw = |bytes: Vec<u8>| {
+        http()
+            .put(&endpoint)
+            .bearer_auth(USER)
+            .header("Content-Type", "application/json")
+            .body(bytes)
+            .send()
+            .unwrap()
+    };
+    body.resize(MAX_WORKFLOW_EDIT_BYTES + 1, b' ');
+    assert_eq!(raw(body).status(), 413);
+    assert_eq!(head(&url, &address_id), saved);
+    let fresh = raw(serde_json::to_vec(&saved).unwrap());
+    assert_eq!(fresh.status(), 200);
+    assert_eq!(fresh.json::<Value>().unwrap()["revision"], 11);
 }

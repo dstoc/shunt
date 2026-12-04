@@ -155,7 +155,8 @@ enum WorkflowDefinitionCommand {
 
 impl WorkflowDefinitionCommand {
     fn run(self, endpoint: &str) -> Result<()> {
-        use std::io::Read;
+        use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
+        use std::io::{Read, Write};
         let api = client::Api::new(endpoint)?;
         let key = secret("SHUNT_USER_KEY")?;
         let request = match self {
@@ -167,18 +168,31 @@ impl WorkflowDefinitionCommand {
                 }
             }
             Self::Edit { id, file } => {
-                let limit = shunt::workflow_graph::MAX_DEFINITION_BYTES;
+                let limit = MAX_WORKFLOW_EDIT_BYTES * 4;
                 let mut bytes = Vec::new();
                 std::fs::File::open(file)?
                     .take(limit as u64 + 1)
                     .read_to_end(&mut bytes)?;
-                anyhow::ensure!(bytes.len() <= limit, "workflow definition exceeds 64 KiB");
+                anyhow::ensure!(
+                    bytes.len() <= limit,
+                    "workflow definition file exceeds {limit} bytes"
+                );
+                let definition: WorkflowDefinition = serde_json::from_slice(&bytes)?;
+                let bytes = serde_json::to_vec(&definition)?;
+                anyhow::ensure!(
+                    bytes.len() <= MAX_WORKFLOW_EDIT_BYTES,
+                    "compact workflow definition exceeds {MAX_WORKFLOW_EDIT_BYTES} bytes"
+                );
                 api.request(reqwest::Method::PUT, &format!("/v1/workflows/{id}"), &key)
                     .header("Content-Type", "application/json")
                     .body(bytes)
             }
         };
-        print_json(&client::request(request)?)
+        let bytes = client::request_bounded(request, MAX_WORKFLOW_EDIT_BYTES as u64)?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&bytes)?;
+        stdout.write_all(b"\n")?;
+        Ok(())
     }
 }
 

@@ -6,6 +6,7 @@ use shunt::workflow_graph::{
 };
 
 pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
+const TRANSITION_OWNERSHIP: &str = "transition ID belongs to another workflow";
 
 pub(super) fn starter() -> WorkflowDefinition {
     let implement =
@@ -93,6 +94,7 @@ pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> 
     let mut definitions = current_definitions(tx)?;
     definitions.push(definition.clone());
     validate_instance_definitions(&definitions)?;
+    anyhow::ensure!(owns_transitions(tx, definition)?, TRANSITION_OWNERSHIP);
     tx.execute(
         "INSERT INTO workflow_heads(id,revision) VALUES(?,?)",
         params![id, definition.revision],
@@ -170,6 +172,29 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
     Ok(())
 }
 
+fn owns_transitions(
+    tx: &Transaction<'_>,
+    definition: &WorkflowDefinition,
+) -> rusqlite::Result<bool> {
+    let workflow = definition.id.to_string();
+    // Startup verifies that the immutable history has one owner per ID.
+    // Both writers preserve that invariant using the first indexed occurrence.
+    let mut owner = tx.prepare(
+        "SELECT d.workflow_id FROM workflow_edges e
+         JOIN workflow_definitions d USING(revision)
+         WHERE e.id=? ORDER BY e.revision LIMIT 1",
+    )?;
+    for edge in &definition.transitions {
+        let previous: Option<String> = owner
+            .query_row([edge.id.to_string()], |row| row.get(0))
+            .optional()?;
+        if previous.is_some_and(|id| id != workflow) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl Store {
     pub(crate) fn owner_workflow(
         &self,
@@ -199,7 +224,10 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        let mut definition = WorkflowDefinition::parse_json(bytes)
+        let mut definition: WorkflowDefinition = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Invalid("invalid workflow definition"))?;
+        definition
+            .validate()
             .map_err(|_| Error::Invalid("invalid workflow definition"))?;
         if definition.id != id {
             return Err(Error::Invalid(
@@ -236,6 +264,16 @@ impl Store {
         definitions.push(definition.clone());
         validate_instance_definitions(&definitions)
             .map_err(|_| Error::Invalid("workflow conflicts with another current definition"))?;
+        if !owns_transitions(&tx, &definition)? {
+            return Err(Error::Invalid(TRANSITION_OWNERSHIP));
+        }
+        // Reserve space for the revision width of future reads and edits.
+        definition.revision = u32::MAX;
+        if serde_json::to_vec(&definition)?.len() > shunt::workflow_graph::MAX_WORKFLOW_EDIT_BYTES {
+            return Err(Error::Invalid(
+                "canonical workflow definition exceeds the editor byte limit",
+            ));
+        }
         definition.revision = tx.query_row(
             "SELECT d.revision+1 FROM workflow_definitions d
              WHERE d.revision>=? AND d.revision<4294967295
@@ -262,8 +300,11 @@ impl Store {
             "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',?)",
             [definition.revision],
         )?;
+        let published = read(&tx, definition.revision)
+            .map_err(|_| Error::InvalidActivity)?
+            .ok_or(Error::InvalidActivity)?;
         tx.commit()?;
-        Ok(definition)
+        Ok(published)
     }
 }
 
@@ -390,6 +431,15 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             .validate()?;
     }
     validate_instance_definitions(&current_definitions(db)?)?;
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM workflow_edges e JOIN workflow_definitions d USING(revision)
+            GROUP BY e.id HAVING min(d.workflow_id) <> max(d.workflow_id)
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, TRANSITION_OWNERSHIP);
     Ok(())
 }
 

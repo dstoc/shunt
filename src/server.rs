@@ -9,7 +9,7 @@ mod issues;
 mod journals;
 mod usage_export;
 
-use shunt::workflow_graph::{MAX_DEFINITION_BYTES, WorkflowDefinition};
+use shunt::workflow_graph::{MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
 use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -156,7 +156,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/workflows/{id}",
             get(owner_workflow)
                 .put(edit_workflow)
-                .layer(DefaultBodyLimit::max(MAX_DEFINITION_BYTES)),
+                .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))

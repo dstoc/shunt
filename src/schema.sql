@@ -43,6 +43,8 @@ CREATE TABLE workflow_edges (
     FOREIGN KEY(revision,destination) REFERENCES workflow_states(revision,id)
 ) STRICT;
 
+CREATE INDEX workflow_edge_history ON workflow_edges(id,revision);
+
 CREATE TABLE configured_project (
     id TEXT PRIMARY KEY CHECK(id='default'),
     default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id)
