@@ -330,6 +330,56 @@ fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
 }
 
 #[test]
+fn offline_commands_require_creation_to_pin_the_bootstrap_starter_revision() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, url) = start_server(&database, root.path())?;
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let owner = "synthetic-test-user";
+    let project: Value = http
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth(owner)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let workflow = project["default_workflow_id"].as_str().unwrap();
+    let endpoint = format!("{url}/v1/workflows/{workflow}");
+    let mut starter: Value = http
+        .get(&endpoint)
+        .bearer_auth(owner)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    starter["name"] = serde_json::json!("Edited Starter");
+    let edited: Value = http
+        .put(endpoint)
+        .bearer_auth(owner)
+        .json(&starter)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    assert_ne!(edited["revision"], starter["revision"]);
+    assert_eq!(edited["id"], starter["id"]);
+    server.stop()?;
+
+    // The later Starter revision really is head at the forged sequence.
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[(
+            "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity),
+                definition_revision=(SELECT h.revision FROM workflow_heads h
+                    JOIN projects p ON p.default_workflow_id=h.id WHERE p.id='default')
+             WHERE kind='project_created'",
+            "inconsistent project default workflow history",
+        )],
+    )
+}
+
+#[test]
 fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("source.sqlite");

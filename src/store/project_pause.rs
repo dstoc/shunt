@@ -164,7 +164,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             AND p.default_workflow_revision IS max(a.project_default_workflow_revision)
             AND count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
                    (a.project_default_workflow_revision=1 AND
-                        (a.kind<>'project_created' OR target.workflow_id<>?2))
+                        (a.kind<>'project_created' OR target.workflow_id<>?2
+                         OR a.definition_revision IS NOT ?3))
                 OR (a.project_default_workflow_revision>1 AND
                         (a.kind<>'project_default_workflow_changed'
                          OR predecessor.sequence>=a.sequence OR target.workflow_id=previous.workflow_id))
@@ -177,7 +178,11 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             AND predecessor.project_default_workflow_revision=a.project_default_workflow_revision-1
          LEFT JOIN workflow_definitions previous ON previous.revision=predecessor.definition_revision
          WHERE p.id=?1 GROUP BY p.id",
-        params![agent_work::PROJECT, definitions::STARTER_WORKFLOW.to_string()],
+        params![
+            agent_work::PROJECT,
+            definitions::STARTER_WORKFLOW.to_string(),
+            WORKFLOW_REVISION
+        ],
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "inconsistent project default workflow history");
