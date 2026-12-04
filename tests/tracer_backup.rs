@@ -281,6 +281,55 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
 }
 
 #[test]
+fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("live.sqlite");
+    let (server, url) = start_server(&database, root.path())?;
+    for args in [
+        ["project", "pause", "--base-revision", "1"],
+        ["issue", "create", "--task", "interleaved activity"],
+        ["project", "resume", "--base-revision", "2"],
+    ] {
+        let output = cli()
+            .args(["--server", &url])
+            .args(args)
+            .env("SHUNT_USER_KEY", "synthetic-test-user")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    server.stop()?;
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[(
+            "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+             WHERE kind='project_pickup_paused' AND project_pickup_revision=2",
+            "inconsistent project pickup history",
+        )],
+    )?;
+    let restored = Connection::open_with_flags(
+        root.path().join("restored/shunt.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let interleaved: bool = restored.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM activity e
+             JOIN activity p ON p.kind='project_pickup_paused' AND p.project_pickup_revision=2
+             JOIN activity r ON r.kind='project_pickup_resumed' AND r.project_pickup_revision=3
+             WHERE e.kind='issue_created' AND p.sequence<e.sequence AND e.sequence<r.sequence
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(interleaved);
+    Ok(())
+}
+
+#[test]
 fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("source.sqlite");
@@ -670,7 +719,8 @@ fn assert_inconsistent_activity_rejected(
             &ring::digest::SHA256,
             &changed
         )));
-        std::fs::write(&manifest, serde_json::to_vec(&metadata)?)?;
+        let changed_manifest = serde_json::to_vec(&metadata)?;
+        std::fs::write(&manifest, &changed_manifest)?;
         let verify_paths = [bundle.as_path()];
         let restore_paths = [bundle.as_path(), destination.as_path()];
         for (action, paths) in [
@@ -685,6 +735,7 @@ fn assert_inconsistent_activity_rejected(
         }
         assert!(!destination.exists());
         assert_eq!(std::fs::read(&image)?, changed);
+        assert_eq!(std::fs::read(&manifest)?, changed_manifest);
     }
     assert_eq!(std::fs::read(database)?, source_before);
     Ok(())

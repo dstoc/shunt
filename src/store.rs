@@ -17,6 +17,7 @@ mod guidance;
 mod issues;
 pub(crate) mod journals;
 mod pending_cancel;
+pub(crate) mod project_pause;
 mod proposals;
 pub(crate) mod restore;
 mod transitions;
@@ -62,7 +63,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 33;
+pub(crate) const SCHEMA_VERSION: u32 = 34;
 
 #[cfg(test)]
 enum RunAccess {
@@ -101,7 +102,7 @@ fn bootstrap_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
     definitions::install(tx, &definitions::starter())?;
     tx.execute(
-        "INSERT INTO configured_project VALUES (?,?)",
+        "INSERT INTO configured_project(id,default_workflow_id) VALUES (?,?)",
         params![
             agent_work::PROJECT,
             definitions::STARTER_WORKFLOW.to_string()

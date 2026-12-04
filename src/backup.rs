@@ -91,6 +91,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     );
     crate::store::definitions::verify(db)?;
     crate::store::definitions::verify_heads(db)?;
+    crate::store::project_pause::verify(db)?;
     crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;
     crate::store::folders::verify_manifests(db)?;

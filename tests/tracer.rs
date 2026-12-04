@@ -36,6 +36,8 @@ mod owner_journal;
 mod pending_cancel;
 #[path = "tracer/policy.rs"]
 mod policy;
+#[path = "tracer/project_pause.rs"]
+mod project_pause;
 #[path = "tracer/proxy.rs"]
 mod proxy;
 #[path = "tracer/quarantine.rs"]

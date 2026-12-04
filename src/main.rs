@@ -11,6 +11,7 @@ mod issue_list;
 mod issue_reference;
 mod owner_context;
 mod owner_journal;
+mod project_pause;
 mod recovery;
 mod restore;
 mod server;
@@ -84,6 +85,11 @@ enum Command {
     Usage {
         #[command(subcommand)]
         command: usage_export::Command,
+    },
+    /// Inspect or control agent pickup in the configured project.
+    Project {
+        #[command(subcommand)]
+        command: project_pause::Command,
     },
     Runner(executor::CommandConfig),
     /// Receive one assignment on stdin and execute it.
@@ -416,6 +422,7 @@ fn main() -> Result<()> {
         }
         Command::Agent { command } => command.run(&cli.server),
         Command::Usage { command } => command.run(&cli.server),
+        Command::Project { command } => command.run(&cli.server),
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Execute(config) => executor::execute(&cli.server, config),
         Command::Workflow {
