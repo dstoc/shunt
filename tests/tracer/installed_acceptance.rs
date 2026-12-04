@@ -1,6 +1,6 @@
 //! Opt-in operator rehearsal using the installed binary and shared tracer fixtures.
 use super::activity::{actor_queue, queue_frame, stop_activity_server};
-use super::blockers::run_executor;
+use super::blockers::{issue_activity, run_executor};
 use super::declarations::{
     agent_history, availability_stream, install_routing_policy, launch_fixture, register,
 };
@@ -10,6 +10,7 @@ use super::usage_export::export;
 use super::*;
 
 const CHECK: &str = "00000000-0000-0000-0000-000000000065";
+const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
 
 fn call(url: &str, name: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
@@ -54,10 +55,16 @@ impl Drop for Gate {
     }
 }
 
-fn queue_event(events: &mpsc::Receiver<Value>) -> Value {
+fn queue_event(events: &mpsc::Receiver<Value>, matches: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + WAIT;
     loop {
-        let frame = queue_frame(events);
-        if let Some(event) = frame.get("event") {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("matching actor activity event deadline");
+        let frame = events
+            .recv_timeout(remaining)
+            .expect("matching actor activity event");
+        if let Some(event) = frame.get("event").filter(|event| matches(event)) {
             return event.clone();
         }
     }
@@ -217,7 +224,7 @@ fn installed_command_acceptance() {
         "--base-version",
         &candidate["version"].to_string(),
     ]);
-    let entered = queue_event(&events);
+    let entered = queue_event(&events, |_| true);
     assert_eq!(entered["issue_id"], id);
     assert_eq!(entered["membership"], "entered");
 
@@ -252,8 +259,9 @@ fn installed_command_acceptance() {
             ],
         ))
     };
-    let proof = publish();
-    let proof = proof["version_id"].as_str().unwrap();
+    let uploaded = publish();
+    let uploaded_version = uploaded["issue_version"].as_i64().unwrap();
+    let proof = uploaded["version_id"].as_str().unwrap();
     assert_eq!(cli(&url, &note), receipt);
     let mut changed = note;
     changed[7] = "Different note";
@@ -266,20 +274,33 @@ fn installed_command_acceptance() {
     let comments = cli(&url, &["comments", id]);
     assert_eq!(comments["items"].as_array().unwrap().len(), 1);
 
-    let (snapshot, current) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
-    let current = queue_frame(&current);
-    assert_eq!(current["issues"][0]["issue_id"], id);
-    let base = current["issues"][0]["version"].to_string();
-    drop(snapshot);
+    // Upload withdraws the earlier route. Wait for the actor to enter the queue at the
+    // version returned by upload, then open a new watch beyond those buffered events.
+    let republished = queue_event(&events, |event| {
+        event["issue_id"] == id
+            && event["membership"] == "entered"
+            && event["issue_version"] == uploaded_version
+    });
+    drop(queue);
     let observed = read_json(call(
         &url,
         "SHUNT_EXTERNAL_KEY",
         EXTERNAL,
         &["workflow", "inspect", id],
     ));
+    assert_eq!(observed["version"], uploaded_version);
     let revision = observed["workflow_revision"].to_string();
     let route = observed["route_decision"].as_str().unwrap();
-    read_json(call(
+
+    let (accept_watch, accept_events) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
+    let snapshot = queue_frame(&accept_events);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["issues"][0]["issue_id"], id);
+    assert_eq!(snapshot["issues"][0]["version"], uploaded_version);
+    let through = snapshot["high_water"].as_i64().unwrap();
+    assert!(through >= republished["sequence"].as_i64().unwrap());
+
+    let accepted = read_json(call(
         &url,
         "SHUNT_EXTERNAL_KEY",
         EXTERNAL,
@@ -289,7 +310,7 @@ fn installed_command_acceptance() {
             id,
             "accept",
             "--base-version",
-            &base,
+            &uploaded_version.to_string(),
             "--workflow-revision",
             &revision,
             "--route-decision",
@@ -298,14 +319,30 @@ fn installed_command_acceptance() {
             proof,
         ],
     ));
-    loop {
-        let exit = queue_event(&events);
-        if exit["membership"] == "exited" {
-            assert_eq!(exit["issue_id"], id);
-            break;
-        }
-    }
-    drop(queue);
+    let terminal_version = uploaded_version + 1;
+    assert_eq!(accepted["version"], terminal_version);
+    assert_eq!(accepted["workflow_state"], ACCEPTED);
+
+    let exit = queue_event(&accept_events, |event| event["membership"] == "exited");
+    assert_eq!(exit["issue_id"], id);
+    let exit_sequence = exit["sequence"].as_i64().unwrap();
+    assert!(exit_sequence > through);
+    // Queue exits expose only membership and sequence. Match the sequence
+    // to the durable exit for the same version as the acceptance transition.
+    let activity = issue_activity(&url, id, through);
+    assert!(activity.iter().any(|event| {
+        event["sequence"] == exit_sequence
+            && event["kind"] == "route_exited"
+            && event["issue_version"] == terminal_version
+    }));
+    assert!(activity.iter().any(|event| {
+        event["kind"] == "issue_transitioned"
+            && event["action"] == "accept"
+            && event["issue_version"] == terminal_version
+            && event["workflow_state"] == ACCEPTED
+            && event["sequence"].as_i64().unwrap() > exit_sequence
+    }));
+    drop(accept_watch);
     let pin = cli(&url, &["show", id])["transition_evidence"].clone();
     assert_eq!(pin["version_id"], proof);
     fs::write(&file, "replacement\n").unwrap();
