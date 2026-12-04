@@ -204,7 +204,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             .query_row(params![issue, issue_version], |row| row.get(0))
             .optional()?;
         anyhow::ensure!(
-            entry == Some(opened_version)
+            opened_version < issue_version
+                && entry == Some(opened_version)
                 && state.is_some()
                 && state == opened_state
                 && opened_sequence < sequence
@@ -257,6 +258,11 @@ mod tests {
         verify(&db).unwrap();
 
         for (reason, edits) in [
+            (
+                "at the opening version",
+                "UPDATE activity SET issue_version=6 WHERE sequence=20;
+                 UPDATE artifact_versions SET state_entry_version=6 WHERE request_id IS NULL;",
+            ),
             (
                 "before the opening",
                 "UPDATE activity SET sequence=35 WHERE sequence=20;",
