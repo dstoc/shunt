@@ -170,6 +170,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .put(edit_workflow)
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
+        .route("/v1/projects/{project}/issues", get(issues::list))
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))

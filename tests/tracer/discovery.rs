@@ -433,8 +433,9 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
         )
     );
     let page = cli(&url, &["list", "--json"]);
+    assert_eq!(cli(&url, &["list", "--project", "default", "--json"]), page);
     let response: Value = http()
-        .get(format!("{url}/v1/issues"))
+        .get(format!("{url}/v1/projects/default/issues"))
         .bearer_auth(USER)
         .send()
         .unwrap()
@@ -448,6 +449,15 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     let help = issue_text(&url, &["list", "--help"]);
     assert!(help.contains("--json") && help.contains("Print the page as JSON"));
     assert!(help.contains("--cursor") && help.contains("using the same filters"));
+    assert!(help.contains("--project"));
+    let wrong = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args(["--server", &url, "issue", "list", "--project", "other"])
+        .output()
+        .unwrap();
+    assert!(!wrong.status.success());
+    assert!(wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("HTTP 404"));
 }
 
 #[test]
@@ -514,7 +524,16 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     .unwrap();
     let child = proposed["issue_id"].as_str().unwrap();
     drop(work);
-    let path = format!("{url}/v1/issues");
+    let path = format!("{url}/v1/projects/default/issues");
+    assert_eq!(
+        api.get(format!("{url}/v1/projects/other/issues"))
+            .bearer_auth(USER)
+            .query(&[("cursor", cursor)])
+            .send()
+            .unwrap()
+            .status(),
+        404
+    );
     let unentered = cli(&url, &["list", "--json", "--number", "130"]);
     assert_eq!(unentered["items"][0]["issue_id"], child);
     assert!(unentered["items"][0]["workflow_state"].is_null());
