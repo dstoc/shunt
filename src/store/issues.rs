@@ -324,6 +324,19 @@ mod tests {
         let default_first = create(&mut store, default, "default first");
         let sibling_first = create(&mut store, sibling, "sibling first");
         assert_ne!(default_first, sibling_first);
+        let detail = store.show("test-user", default_first).unwrap();
+        assert_eq!(detail["issue_id"], default_first.to_string());
+        assert_eq!(detail["number"], 1);
+        assert_eq!(detail["task"], "default first");
+        for id in [sibling_first, Uuid::nil()] {
+            assert!(matches!(store.show("test-user", id), Err(Error::Missing)));
+        }
+        for id in [default_first, sibling_first, Uuid::nil()] {
+            assert!(matches!(
+                store.show("test-runner", id),
+                Err(Error::Unauthorized)
+            ));
+        }
         let default_second = create(&mut store, default, "default second");
         let sibling_second = create(&mut store, sibling, "sibling second");
 
