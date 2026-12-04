@@ -184,16 +184,28 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn verify_comments(db: &Connection) -> Result<()> {
+    // A settled run retains its execution ID. The recorded start and
+    // verified settlement delimit when it could have authored a comment.
     let consistent: bool = db.query_row(
-        "SELECT NOT EXISTS(
+        "WITH starts AS (
+            SELECT run_id,min(sequence) AS sequence
+            FROM activity WHERE kind='agent_started' AND actor=run_id
+                              AND issue_id IS NULL AND claim_id IS NULL
+            GROUP BY run_id HAVING count(*)=1
+        )
+        SELECT NOT EXISTS(
             SELECT 1 FROM issue_comments c LEFT JOIN activity a ON a.sequence=c.sequence
             JOIN issues i ON i.id=c.issue_id
             LEFT JOIN runs r ON r.id=a.run_id
+            LEFT JOIN starts s ON s.run_id=r.id
             WHERE a.kind IS NOT 'comment_added' OR a.issue_id IS NOT c.issue_id
                OR a.issue_version IS NOT c.issue_version OR a.claim_id IS NOT NULL
                OR CASE WHEN a.run_id IS NULL THEN a.actor IS NOT 'user'
                        ELSE a.actor IS NOT a.run_id OR r.id IS NULL OR r.issue_id IS NOT NULL
-                            OR r.execution_id IS NULL OR r.agent_project IS NOT i.project_id END
+                            OR r.execution_id IS NULL OR r.agent_project IS NOT i.project_id
+                            OR s.sequence IS NULL OR s.sequence>=a.sequence
+                            OR (r.settlement_sequence IS NOT NULL AND a.sequence>=r.settlement_sequence)
+                  END
         )",
         [],
         |row| row.get(0),

@@ -389,6 +389,81 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
 }
 
 #[test]
+fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+    Connection::open(&database)?.execute_batch(
+        "INSERT INTO issues(id,task,version) VALUES('i','comment target',3);
+         INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,runner,seed_id,launch,
+                          assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
+                          recovery,settlement_sequence,settlement_timestamp)
+         SELECT fixture.id,fixture.id,p.id,d.workflow_id,d.initial,'runner','fingerprint',
+                json_object('repository',json_object('path','/fixture','revision','HEAD','commit','fixture'),
+                            'model','local-command','effort','fixed','guidance','',
+                            'workflow_revision',d.revision,'admitted_at',fixture.started),
+                10,fixture.id,50,fixture.started-1,
+                CASE WHEN fixture.settled IS NOT NULL THEN 'cancelled' END,fixture.settled,fixture.settled
+         FROM configured_project p JOIN workflow_heads h ON h.id=p.default_workflow_id
+         JOIN workflow_definitions d ON d.revision=h.revision
+         CROSS JOIN (
+             SELECT 'earlier' AS id,1 AS started,2 AS settled
+             UNION ALL SELECT 'author',3,5
+             UNION ALL SELECT 'later',6,NULL
+         ) fixture;
+         INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version)
+         VALUES(1,1,'agent_started','earlier',NULL,'earlier',NULL),
+               (2,2,'agent_cancelled','user',NULL,'earlier',NULL),
+               (3,3,'agent_started','author',NULL,'author',NULL),
+               (4,4,'comment_added','author','i','author',2),
+               (5,5,'agent_cancelled','user',NULL,'author',NULL),
+               (6,6,'agent_started','later',NULL,'later',NULL),
+               (7,7,'comment_added','later','i','later',3);
+         INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
+         VALUES('i',2,4,'first',1,'archived comment'),('i',3,7,'second',2,'live comment');",
+    )?;
+    const ERROR: &str = "inconsistent comment activity";
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[
+            (
+                "UPDATE activity SET actor='later',run_id='later' WHERE sequence=4",
+                ERROR,
+            ),
+            (
+                "UPDATE activity SET actor='earlier',run_id='earlier' WHERE sequence=4",
+                ERROR,
+            ),
+        ],
+    )?;
+    let restored = Connection::open(root.path().join("restored/shunt.sqlite"))?;
+    let mut rows = restored.prepare(
+        "SELECT c.request_id,c.issue_version,c.sequence,a.run_id FROM issue_comments c
+         JOIN activity a USING(sequence) ORDER BY sequence",
+    )?;
+    let observed = rows
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        observed,
+        [
+            ("first".into(), 2, 4, "author".into()),
+            ("second".into(), 3, 7, "later".into()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("source.sqlite");
