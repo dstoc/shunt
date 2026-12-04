@@ -604,8 +604,8 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
          INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
              SELECT 13,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
          INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
-                                    run,external,evidence_kind,evidence_name)
-             SELECT 13,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name
+                                    run,external,user_action,evidence_kind,evidence_name)
+             SELECT 13,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
              FROM workflow_edges WHERE revision=2;
          UPDATE workflow_heads SET revision=13 WHERE revision=2;
          COMMIT;",

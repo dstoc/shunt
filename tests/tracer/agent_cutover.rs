@@ -36,7 +36,15 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
             .unwrap();
     };
     let source = "package shunt.routing\ndestination := {\"kind\": \"agent\"}";
+    let both_routes_published = || {
+        wait_until(|| {
+            [&first, &second]
+                .iter()
+                .all(|issue| cli(&url, &["show", issue])["hold_reason"].is_null())
+        });
+    };
     install(1, source);
+    both_routes_published();
     let harness = r#"
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(sys.argv[1])
@@ -107,7 +115,7 @@ print("agent command complete")
     fs::write(fixture.root.path().join("select"), "").unwrap();
     wait_until(|| fixture.root.path().join("old-route").exists());
     install(2, source);
-    wait_until(|| cli(&url, &["show", &second])["hold_reason"].is_null());
+    both_routes_published();
     fs::write(fixture.root.path().join("refresh"), "").unwrap();
     let path = fixture.root.path().join("agent-claim");
     wait_until(|| path.exists());
