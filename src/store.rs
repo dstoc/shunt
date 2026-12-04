@@ -13,6 +13,7 @@ pub(crate) mod context;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
 pub(crate) mod folders;
+pub(crate) mod gates;
 mod guidance;
 mod issues;
 pub(crate) mod journals;
@@ -51,6 +52,8 @@ pub enum Error {
     Conflict(&'static str),
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("artifact evidence does not satisfy this action")]
+    ArtifactGates(Vec<shunt::artifact_gate::GateCheck>),
     #[error("frozen runner capability is currently unavailable")]
     CapabilityUnavailable,
     #[error("invalid stored activity")]
@@ -63,7 +66,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 34;
+pub(crate) const SCHEMA_VERSION: u32 = 35;
 
 #[cfg(test)]
 enum RunAccess {
@@ -676,15 +679,38 @@ impl Store {
             }
         }
         let evidence = self.db.query_row(
-            "SELECT a.actor,a.action,a.from_entry_version,a.issue_version,a.workflow_revision,
-                coalesce(f.id,d.id),coalesce(f.name,d.name),CASE WHEN e.file_id IS NULL THEN 'folder' ELSE 'file' END
-             FROM activity a JOIN transition_evidence e USING(sequence)
-             LEFT JOIN artifact_versions f ON f.id=e.file_id LEFT JOIN artifact_folders d ON d.id=e.folder_id
-             WHERE e.issue=? ORDER BY e.sequence DESC LIMIT 1",
-            [&issue], |r| Ok(json!({"actor":r.get::<_,String>(0)?, "action":r.get::<_,String>(1)?,
-                "from_entry_version":r.get::<_,i64>(2)?, "issue_version":r.get::<_,i64>(3)?,
-                "workflow_revision":r.get::<_,u32>(4)?, "version_id":r.get::<_,String>(5)?,
-                "name":r.get::<_,String>(6)?, "kind":r.get::<_,String>(7)?}))).optional()?;
+            "SELECT a.sequence,a.actor,a.action,a.from_entry_version,a.issue_version,a.workflow_revision
+             FROM activity a WHERE a.sequence=(
+                 SELECT sequence FROM transition_evidence WHERE issue=? ORDER BY sequence DESC LIMIT 1
+             )",
+            [&issue], |r| Ok((r.get::<_,i64>(0)?, json!({
+                "actor":r.get::<_,String>(1)?, "action":r.get::<_,String>(2)?,
+                "from_entry_version":r.get::<_,i64>(3)?, "issue_version":r.get::<_,i64>(4)?,
+                "workflow_revision":r.get::<_,u32>(5)?
+            }))),
+        ).optional()?;
+        let evidence = if let Some((sequence, mut transition)) = evidence {
+            let mut pins = self.db.prepare(
+                "SELECT coalesce(f.id,d.id),coalesce(f.name,d.name),
+                        CASE WHEN e.file_id IS NULL THEN 'folder' ELSE 'file' END
+                 FROM transition_evidence e
+                 LEFT JOIN artifact_versions f ON f.id=e.file_id
+                 LEFT JOIN artifact_folders d ON d.id=e.folder_id
+                 WHERE e.sequence=? ORDER BY e.position",
+            )?;
+            let artifacts = pins
+                .query_map([sequence], |r| {
+                    Ok(json!({
+                        "version_id":r.get::<_,String>(0)?,
+                        "name":r.get::<_,String>(1)?, "kind":r.get::<_,String>(2)?
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            transition["artifacts"] = json!(artifacts);
+            Some(transition)
+        } else {
+            None
+        };
         let claim = self.db.query_row(
             "SELECT id,run_id,state_entry FROM claims WHERE issue_id=? AND outcome IS NULL AND state_entry=?",
             params![issue,entry],

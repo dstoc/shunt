@@ -117,16 +117,16 @@ pub struct Repository {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeAction {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub evidence_version: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_versions: Vec<Uuid>,
     pub base_version: i64,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeClaimAction {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub evidence_version: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_versions: Vec<Uuid>,
     pub base_version: i64,
     pub workflow_revision: u32,
 }
@@ -145,7 +145,8 @@ pub struct ExternalAction {
     pub base_version: i64,
     pub workflow_revision: u32,
     pub route_decision: Uuid,
-    pub evidence_version: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_versions: Vec<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -153,7 +154,8 @@ pub struct ExternalAction {
 pub struct LifecycleAction {
     pub base_version: i64,
     pub workflow_revision: u32,
-    pub evidence_version: Option<Uuid>,
+    #[serde(default)]
+    pub evidence_versions: Vec<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -171,6 +173,8 @@ pub struct WorkflowView {
     #[serde(flatten)]
     pub entry: Option<StateEntry>,
     pub available_actions: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub artifact_gates: std::collections::BTreeMap<String, Vec<crate::artifact_gate::GateCheck>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effective_blockers: Vec<HandoffBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -67,7 +67,7 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     };
     let update = |observed: &Value, evidence: Option<&Value>| {
         json!({"workflow_revision":observed["workflow_revision"],"base_version":observed["version"],
-            "evidence_version":evidence})
+            "evidence_versions":evidence.into_iter().collect::<Vec<_>>()})
     };
     assert_eq!(cli(&url, &["show", &issue])["status"], "backlog");
     let original = workflow(&issue, USER);
@@ -160,7 +160,7 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     assert_eq!(event["from_state"], backlog.to_string());
     assert_eq!(event["issue_version"], changed_version);
     assert_eq!(
-        cli(&url, &["show", &issue])["transition_evidence"]["version_id"],
+        cli(&url, &["show", &issue])["transition_evidence"]["artifacts"][0]["version_id"],
         evidence["version_id"]
     );
 
@@ -245,7 +245,7 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     assert_eq!(view["workflow_state"], active.to_string());
     assert_eq!(view["transition_evidence"]["actor"], "user");
     assert_eq!(
-        view["transition_evidence"]["version_id"],
+        view["transition_evidence"]["artifacts"][0]["version_id"],
         reopen_proof["version_id"]
     );
     let waiting = cli(&url, &["show", &waiting]);

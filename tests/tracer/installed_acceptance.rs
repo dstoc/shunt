@@ -348,7 +348,7 @@ fn installed_command_acceptance() {
     }));
     drop(accept_watch);
     let pin = cli(&url, &["show", id])["transition_evidence"].clone();
-    assert_eq!(pin["version_id"], proof);
+    assert_eq!(pin["artifacts"][0]["version_id"], proof);
     fs::write(&file, "replacement\n").unwrap();
     assert_ne!(publish()["version_id"], proof);
     fs::write(&gate.release, "").unwrap();

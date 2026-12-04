@@ -1,0 +1,130 @@
+//! Resolve named, visit-scoped artifact metadata without loading artifact bytes.
+use std::collections::{BTreeMap, HashMap};
+
+use shunt::artifact_gate::{
+    CurrentArtifactVersion, GateCheck, GateStatus, evaluate_artifact_gates,
+};
+use shunt::workflow_graph::{ArtifactKind, ArtifactRequirement, MAX_REQUIREMENTS};
+
+use super::*;
+
+pub(crate) fn requirements(
+    db: &Connection,
+    revision: u32,
+    edge: &str,
+) -> Result<Vec<ArtifactRequirement>> {
+    let mut query = db.prepare(
+        "SELECT position,name,kind FROM workflow_edge_gates WHERE revision=? AND edge_id=? ORDER BY position",
+    )?;
+    let mut rows = query.query(params![revision, edge])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        if row.get::<_, usize>(0)? != items.len() || items.len() >= MAX_REQUIREMENTS {
+            return Err(Error::InvalidActivity);
+        }
+        let kind = match row.get::<_, Option<String>>(2)?.as_deref() {
+            None => None,
+            Some("file") => Some(ArtifactKind::File),
+            Some("folder") => Some(ArtifactKind::Folder),
+            Some(_) => return Err(Error::InvalidActivity),
+        };
+        items.push(ArtifactRequirement {
+            name: row.get(1)?,
+            kind,
+            content_type_prefix: None,
+        });
+    }
+    Ok(items)
+}
+
+pub(crate) fn evaluate(
+    db: &Connection,
+    issue: &str,
+    entry: i64,
+    observed_version: i64,
+    gates: Vec<ArtifactRequirement>,
+) -> Result<Vec<GateCheck>> {
+    if gates.is_empty() {
+        return Ok(Vec::new());
+    }
+    // One indexed seek per kind and exact name. Both publishers advance the
+    // issue version, so a publication belongs to the snapshot iff base < observed.
+    let mut query = db.prepare_cached(
+        "SELECT id,state_entry_version,1 AS is_file,base_version FROM artifact_versions
+         WHERE issue=?1 AND name=?2 AND base_version<?3
+         UNION ALL
+         SELECT id,state_entry_version,0,base_version FROM artifact_folders
+         WHERE issue=?1 AND name=?2 AND base_version<?3
+         ORDER BY base_version DESC LIMIT 2",
+    )?;
+    let mut current = HashMap::with_capacity(gates.len());
+    for gate in &gates {
+        let mut rows = query.query(params![issue, gate.name, observed_version])?;
+        let Some(row) = rows.next()? else { continue };
+        let base = row.get::<_, i64>(3)?;
+        let version = CurrentArtifactVersion {
+            version_id: parse_id(&row.get::<_, String>(0)?)?,
+            state_entry_version: if base >= entry { row.get(1)? } else { None },
+            kind: if row.get(2)? {
+                ArtifactKind::File
+            } else {
+                ArtifactKind::Folder
+            },
+            content_type: None,
+        };
+        if rows.next()?.map(|row| row.get(3)).transpose()? == Some(base) {
+            return Err(Error::InvalidActivity);
+        }
+        current.insert(gate.name.as_str(), version);
+    }
+    let statuses = evaluate_artifact_gates(&gates, entry, &current);
+    let kinds: Vec<_> = gates
+        .iter()
+        .map(|gate| current.get(gate.name.as_str()).map(|v| v.kind))
+        .collect();
+    Ok(gates
+        .into_iter()
+        .zip(statuses)
+        .zip(kinds)
+        .map(|((requirement, status), current_kind)| GateCheck {
+            requirement,
+            status,
+            current_kind,
+        })
+        .collect())
+}
+
+pub(super) fn preflight(db: &Connection, issue: &str, view: &mut WorkflowView) -> Result<()> {
+    let Some(entry) = &view.entry else {
+        return Ok(());
+    };
+    let mut query = db.prepare(
+        "SELECT e.action,e.id FROM workflow_edges e
+         WHERE e.revision=? AND e.source=? AND EXISTS (
+             SELECT 1 FROM workflow_edge_gates g WHERE (g.revision,g.edge_id)=(e.revision,e.id)
+         ) ORDER BY e.action",
+    )?;
+    let mut rows = query.query(params![view.workflow_revision, entry.state.as_str()])?;
+    let mut checks = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let action: String = row.get(0)?;
+        if !view.available_actions.contains(&action) {
+            continue;
+        }
+        let edge: String = row.get(1)?;
+        let required = requirements(db, view.workflow_revision, &edge)?;
+        checks.insert(
+            action,
+            evaluate(db, issue, entry.entry_version, view.version, required)?,
+        );
+    }
+    view.artifact_gates = checks;
+    Ok(())
+}
+
+pub(crate) fn pin(check: &GateCheck) -> Option<(Uuid, ArtifactKind)> {
+    match (check.status, check.current_kind) {
+        (GateStatus::Satisfied { version_id }, Some(kind)) => Some((version_id, kind)),
+        _ => None,
+    }
+}

@@ -1,10 +1,8 @@
 //! Both credential domains commit the same versioned workflow operation.
-use std::collections::HashMap;
 
 use super::*;
-use shunt::artifact_gate::{CurrentArtifactVersion, GateStatus, evaluate_artifact_gates};
 use shunt::workflow::{Actor, StateEntry, TransitionError};
-use shunt::workflow_graph::{ArtifactKind, ArtifactRequirement};
+use shunt::workflow_graph::{ArtifactKind, MAX_REQUIREMENTS};
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
@@ -18,7 +16,11 @@ pub(super) enum ActionAuthor<'a> {
 impl Store {
     pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
         if self.keys.user(key) {
-            let view = workflow(&self.db, &id.to_string(), Actor::User)?;
+            let tx = self.db.transaction()?;
+            let issue = id.to_string();
+            let mut view = workflow(&tx, &issue, Actor::User)?;
+            gates::preflight(&tx, &issue, &mut view)?;
+            tx.commit()?;
             return Ok(ExternalWorkflow {
                 view,
                 route_decision: None,
@@ -32,6 +34,8 @@ impl Store {
         let route_decision = agent_work::actor_route(&tx, id)?;
         if route_decision.is_none() {
             view.available_actions.clear();
+        } else {
+            gates::preflight(&tx, &id.to_string(), &mut view)?;
         }
         tx.commit()?;
         Ok(ExternalWorkflow {
@@ -69,7 +73,7 @@ impl Store {
             action,
             TakeAction {
                 base_version: body.base_version,
-                evidence_version: body.evidence_version,
+                evidence_versions: body.evidence_versions,
             },
         )?;
         tx.commit()?;
@@ -169,7 +173,7 @@ impl Store {
             action,
             TakeAction {
                 base_version: body.base_version,
-                evidence_version: body.evidence_version,
+                evidence_versions: body.evidence_versions,
             },
         )?;
         tx.commit()?;
@@ -275,6 +279,7 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
         version,
         workflow_revision: revision,
         available_actions,
+        artifact_gates: Default::default(),
         effective_blockers: if actor == Actor::Run {
             proposals::effective_blockers(db, issue)?
         } else {
@@ -310,13 +315,13 @@ pub(super) fn change_state(
         .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
     let edge = if current.available_actions.iter().any(|id| id == action) {
         Some(tx.query_row(
-            "SELECT e.destination,s.kind,e.evidence_kind,e.evidence_name,source.kind
+            "SELECT e.destination,s.kind,e.id,source.kind
              FROM workflow_edges e JOIN workflow_states s ON (s.revision,s.id)=(e.revision,e.destination)
              JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
              WHERE e.revision=? AND e.source=? AND e.action=?",
             params![current.workflow_revision, entry.state.as_str(),action],
             |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
-                     r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?)),
+                     r.get::<_,String>(2)?,r.get::<_,String>(3)?)),
         )?)
     } else {
         None
@@ -324,7 +329,7 @@ pub(super) fn change_state(
     let next = entry
         .transition(
             edge.as_ref()
-                .map(|(to, _, _, _, _)| WorkflowStateId::from(to.clone())),
+                .map(|(to, _, _, _)| WorkflowStateId::from(to.clone())),
             current.version,
             body.base_version,
         )
@@ -337,26 +342,24 @@ pub(super) fn change_state(
             }
             TransitionError::VersionExhausted => Error::Conflict("issue version exhausted"),
         })?;
-    let (_, destination_kind, kind, name, source_kind) =
+    let (_, destination_kind, edge, source_kind) =
         edge.ok_or(Error::Invalid("missing workflow edge"))?;
-    let required = kind.zip(name);
-    let evidence = match (required, body.evidence_version) {
-        (None, None) => None,
-        (Some((kind, name)), Some(id)) => {
-            let kind = match kind.as_str() {
-                "file" => ArtifactKind::File,
-                "folder" => ArtifactKind::Folder,
-                _ => return Err(Error::InvalidActivity),
-            };
-            require_current_evidence(tx, issue, entry.entry_version, name, kind, id)?;
-            Some((kind == ArtifactKind::File, id.to_string()))
-        }
-        _ => {
-            return Err(Error::Conflict(
-                "action evidence does not match its requirement",
-            ));
-        }
+    if body.evidence_versions.len() > MAX_REQUIREMENTS {
+        return Err(Error::Invalid("too many observed artifact versions"));
+    }
+    let required = gates::requirements(tx, current.workflow_revision, &edge)?;
+    let checks = gates::evaluate(tx, issue, entry.entry_version, current.version, required)?;
+    let evidence = checks.iter().map(gates::pin).collect::<Option<Vec<_>>>();
+    let Some(evidence) = evidence else {
+        return Err(Error::ArtifactGates(checks));
     };
+    if !evidence
+        .iter()
+        .map(|(id, _)| *id)
+        .eq(body.evidence_versions)
+    {
+        return Err(Error::ArtifactGates(checks));
+    }
     let dependents = if source_kind == "terminal" {
         Some(blockers::affected_rows(tx, issue)?)
     } else {
@@ -391,10 +394,12 @@ pub(super) fn change_state(
     if claim.is_none() {
         agents::revoke_issue(tx, issue)?;
     }
-    if let Some((file, id)) = evidence {
+    for (position, (id, kind)) in evidence.into_iter().enumerate() {
+        let id = id.to_string();
+        let file = kind == ArtifactKind::File;
         tx.execute(
-            "INSERT INTO transition_evidence(sequence,issue,file_id,folder_id) VALUES(?,?,?,?)",
-            params![sequence, issue, file.then_some(&id), (!file).then_some(&id)],
+            "INSERT INTO transition_evidence(sequence,position,issue,file_id,folder_id) VALUES(?,?,?,?,?)",
+            params![sequence, position, issue, file.then_some(&id), (!file).then_some(&id)],
         )?;
     }
     if let Some(before) = dependents {
@@ -435,57 +440,6 @@ fn write_entry(
     )?;
     if changed != 1 {
         return Err(Error::Conflict("workflow changed; GET the workflow again"));
-    }
-    Ok(())
-}
-
-fn require_current_evidence(
-    tx: &Transaction<'_>,
-    issue: &str,
-    entry: i64,
-    name: String,
-    kind: ArtifactKind,
-    supplied: Uuid,
-) -> Result<()> {
-    const CONFLICT: &str = "artifact version does not satisfy this action";
-    // Both publishers consume the same issue version. Resolve the latest
-    // publication for this name before checking kind, visit, or supplied ID.
-    let mut query = tx.prepare(
-        "SELECT id,state_entry_version,1 AS is_file,base_version FROM artifact_versions
-         WHERE issue=?1 AND name=?2
-         UNION ALL
-         SELECT id,state_entry_version,0,base_version FROM artifact_folders
-         WHERE issue=?1 AND name=?2
-         ORDER BY base_version DESC LIMIT 2",
-    )?;
-    let mut rows = query.query(params![issue, name])?;
-    let row = rows.next()?.ok_or(Error::Conflict(CONFLICT))?;
-    let version = CurrentArtifactVersion {
-        version_id: parse_id(&row.get::<_, String>(0)?)?,
-        state_entry_version: row.get(1)?,
-        kind: if row.get(2)? {
-            ArtifactKind::File
-        } else {
-            ArtifactKind::Folder
-        },
-        content_type: None,
-    };
-    let base: i64 = row.get(3)?;
-    if rows.next()?.map(|row| row.get(3)).transpose()? == Some(base) {
-        return Err(Error::InvalidActivity);
-    }
-    let current = HashMap::from([(name.as_str(), version)]);
-    let requirement = ArtifactRequirement {
-        name: name.clone(),
-        kind: Some(kind),
-        content_type_prefix: None,
-    };
-    if evaluate_artifact_gates(&[requirement], entry, &current)
-        != [GateStatus::Satisfied {
-            version_id: supplied,
-        }]
-    {
-        return Err(Error::Conflict(CONFLICT));
     }
     Ok(())
 }

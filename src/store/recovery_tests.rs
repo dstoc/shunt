@@ -207,7 +207,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
             Uuid::new_v4(),
             "complete",
             TakeAction {
-                evidence_version: None,
+                evidence_versions: vec![],
                 base_version: version
             }
         ),
@@ -519,7 +519,7 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
         "ext_test",
         "complete",
         TakeAction {
-            evidence_version: None,
+            evidence_versions: vec![],
             base_version: 1,
         },
     )
@@ -609,7 +609,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
             "ext_test",
             "complete",
             TakeAction {
-                evidence_version: None,
+                evidence_versions: vec![],
                 base_version: 1,
             },
         )
@@ -959,7 +959,7 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
             "complete",
             TakeAction {
                 base_version: version,
-                evidence_version: None,
+                evidence_versions: vec![],
             },
         )
         .unwrap();
@@ -1257,7 +1257,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
             "ext_test",
             "activate",
             TakeAction {
-                evidence_version: None,
+                evidence_versions: vec![],
                 base_version: 1
             }
         ),
@@ -1425,8 +1425,8 @@ pub(super) fn advance_starter_head(store: &mut Store, initial: Option<&str>) {
     .unwrap();
     tx.execute(
         "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
-                                    run,external,user_action,evidence_kind,evidence_name)
-         SELECT 13,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
+                                    run,external,user_action)
+         SELECT 13,source,action,destination,id,actors_unrestricted,run,external,user_action
          FROM workflow_edges WHERE revision=2",
         [],
     )

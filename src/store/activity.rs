@@ -202,7 +202,7 @@ mod tests {
             actor,
             "complete",
             TakeAction {
-                evidence_version: None,
+                evidence_versions: vec![],
                 base_version: snapshot.version,
             },
         )?;

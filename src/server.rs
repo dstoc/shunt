@@ -399,13 +399,19 @@ enum ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (code, message) = match self {
+            Self::Domain(Error::ArtifactGates(gates)) => {
+                return (StatusCode::CONFLICT, Json(json!({
+                    "artifact_gates": gates,
+                    "next_step": "Attach fresh matching evidence for unmet gates, inspect again, and supply the current versions in order."
+                }))).into_response();
+            }
             Self::Domain(e) => {
                 let code = match e {
                     Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
                     Error::Missing | Error::MissingArtifact | Error::MissingWorkflow => {
                         StatusCode::NOT_FOUND
                     }
-                    Error::Conflict(_) => StatusCode::CONFLICT,
+                    Error::Conflict(_) | Error::ArtifactGates(_) => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
                     Error::Database(_) | Error::Json(_) | Error::InvalidActivity => {
