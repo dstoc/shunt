@@ -285,6 +285,9 @@ impl Store {
     ) -> Result<ActionReceipt> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let claim = claim.to_string();
+            if body.evidence_versions.len() > shunt::workflow_graph::MAX_REQUIREMENTS {
+                return Err(Error::Invalid("too many observed artifact versions"));
+            }
             let intent = serde_json::to_string(&(action, &body))?;
             let (issue, outcome, prior, receipt, current, revision): (String, Option<String>, Option<String>, Option<String>, bool, u32) = tx.query_row(
                 "SELECT c.issue_id,c.outcome,c.action_intent,c.action_receipt,c.state_entry IS i.state_entry_version,h.revision
@@ -306,7 +309,7 @@ impl Store {
             }
             let view = transitions::change_state(
                 tx, &issue, transitions::ActionAuthor::Agent(run), Some(&claim), action,
-                TakeAction { base_version: body.base_version, evidence_version: body.evidence_version },
+                TakeAction { base_version: body.base_version, evidence_versions: body.evidence_versions },
             )?;
             let entry = view.entry.ok_or(Error::InvalidActivity)?;
             let receipt = ActionReceipt { state: entry.state.as_str().into(), version: view.version };
@@ -331,7 +334,8 @@ impl Store {
             let task = tx.query_row("SELECT task FROM issues WHERE id=?", [&issue], |row| {
                 row.get(0)
             })?;
-            let view = transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)?;
+            let mut view = transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)?;
+            gates::preflight(tx, &issue, &mut view)?;
             Ok(ClaimWorkflow { view, task })
         })
     }

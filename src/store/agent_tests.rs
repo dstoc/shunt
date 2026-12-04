@@ -63,7 +63,7 @@ fn count(store: &Store, sql: &str) -> i64 {
 fn action() -> TakeClaimAction {
     TakeClaimAction {
         base_version: 1,
-        evidence_version: None,
+        evidence_versions: vec![],
         workflow_revision: WORKFLOW_REVISION,
     }
 }

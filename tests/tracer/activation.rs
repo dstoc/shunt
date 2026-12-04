@@ -857,31 +857,8 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         route_wait_state(&url, INTAKE);
         let issue = imported(&url, "assess");
         let other = imported(&url, "other");
-        let publish = |url: &str, id: &str, base: i64, name: &str, kind: &str| {
-            let query = [
-                ("name", name.to_string()),
-                ("base_version", base.to_string()),
-                ("request_id", Uuid::new_v4().to_string()),
-            ];
-            let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, b"a"));
-            let request = if kind == "file" {
-                http()
-                    .post(format!("{url}/v1/issues/{id}/artifacts"))
-                    .query(&[("sha256", &digest)])
-                    .body("a")
-            } else {
-                http().post(format!("{url}/v1/issues/{id}/folders")).json(&json!({"files":[{"entry":{"path":"a","bytes":1,"sha256":digest},"content_base64":"YQ=="}]}))
-            };
-            let receipt: Value = request
-                .bearer_auth(USER)
-                .query(&query)
-                .send()
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .unwrap();
-            receipt["version_id"].as_str().unwrap().to_owned()
+        let publish = |url: &str, id: &str, base, name: &str, kind: &str| {
+            publish_gate_artifact(url, id, base, name, kind, "a")
         };
         let old = publish(&url, &issue, 1, "assessment", kind);
         let fresh = publish(&url, &issue, 2, "assessment", kind);
@@ -910,7 +887,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
                 take(
                     &url,
                     EXTERNAL,
-                    json!({"base_version":5,"evidence_version":v})
+                    json!({"base_version":5,"evidence_versions":[v]})
                 ),
                 409
             );
@@ -919,12 +896,16 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             take(
                 &url,
                 EXTERNAL,
-                json!({"base_version":2,"evidence_version":old})
+                json!({"base_version":2,"evidence_versions":[old]})
             ),
             409
         );
         assert_eq!(
-            take(&url, USER, json!({"base_version":5,"evidence_version":old})),
+            take(
+                &url,
+                USER,
+                json!({"base_version":5,"evidence_versions":[old]})
+            ),
             403
         );
         assert_eq!(cli(&url, &["show", &issue])["version"], 5);
@@ -937,7 +918,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             take(
                 &url,
                 EXTERNAL,
-                json!({"base_version":6,"evidence_version":fresh})
+                json!({"base_version":6,"evidence_versions":[fresh]})
             ),
             409
         );
@@ -951,7 +932,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             take(
                 &url,
                 EXTERNAL,
-                json!({"base_version":6,"evidence_version":selected})
+                json!({"base_version":6,"evidence_versions":[selected]})
             ),
             500
         );
@@ -984,7 +965,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             "{}",
             String::from_utf8_lossy(&activated.stderr)
         );
-        let expected = json!({"action":"activate","actor":"external:tracer","kind":kind,"name":"assessment","version_id":selected,"workflow_revision":13,"issue_version":7,"from_entry_version":1});
+        let expected = json!({"action":"activate","actor":"external:tracer","artifacts":[{"kind":kind,"name":"assessment","version_id":selected}],"workflow_revision":13,"issue_version":7,"from_entry_version":1});
         assert_eq!(
             cli(&url, &["show", &issue])["transition_evidence"],
             expected
@@ -1274,7 +1255,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
             &issue_action("accept"),
             EXTERNAL,
             guarded(
-                json!({"base_version":version,"evidence_version":evidence}),
+                json!({"base_version":version,"evidence_versions":[evidence]}),
                 &observed
             )
         )
@@ -1283,7 +1264,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     );
     let current_observation = actor_observation(&url, &issue);
     let current_body =
-        json!({"base_version":current_observation["version"],"evidence_version":evidence});
+        json!({"base_version":current_observation["version"],"evidence_versions":[evidence]});
     let mut stale_route = current_observation.clone();
     stale_route["route_decision"] = observed["route_decision"].clone();
     let mut stale_revision = current_observation.clone();
@@ -1315,7 +1296,10 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     let done = cli(&url, &["show", &issue]);
     assert_eq!(done["workflow_state"], ACCEPTED);
     assert_eq!(done["transition_evidence"]["actor"], "external:tracer");
-    assert_eq!(done["transition_evidence"]["version_id"], evidence);
+    assert_eq!(
+        done["transition_evidence"]["artifacts"][0]["version_id"],
+        evidence
+    );
     assert_eq!(
         done["transition_evidence"]["from_entry_version"],
         exit_entry
@@ -1354,4 +1338,539 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     .unwrap();
     let claim = claim_fixture(&url, id, key, execution);
     assert_eq!(cli(&url, &["show", &queued])["claim"]["id"], claim);
+}
+
+fn publish_gate_artifact(
+    url: &str,
+    id: &str,
+    base: i64,
+    name: &str,
+    kind: &str,
+    text: &str,
+) -> String {
+    let query = [
+        ("name", name.to_string()),
+        ("base_version", base.to_string()),
+        ("request_id", Uuid::new_v4().to_string()),
+    ];
+    let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()));
+    let request = if kind == "file" {
+        http()
+            .post(format!("{url}/v1/issues/{id}/artifacts"))
+            .query(&[("sha256", &digest)])
+            .body(text.to_owned())
+    } else {
+        http().post(format!("{url}/v1/issues/{id}/folders")).json(&json!({"files":[{"entry":{"path":"a","bytes":text.len(),"sha256":digest},"content_base64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,text)}]}))
+    };
+    let receipt: Value = request
+        .bearer_auth(USER)
+        .query(&query)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    receipt["version_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restore() {
+    use super::blockers::issue_activity;
+    use super::quarantine::{post, stop};
+
+    let mut f = Fixture::new();
+    let definition = f.root.path().join("mixed-gates.json");
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    let both = json!([{"name":"trace","kind":"file"},{"name":"results","kind":"folder"}]);
+    graph["states"][0]["category"] = json!("backlog");
+    graph["states"].as_array_mut().unwrap().push(json!({
+        "id":CHECK,"name":"Check","position":3,"category":"active"
+    }));
+    graph["transitions"][0]["actors"] = json!([{"kind":"user"}]);
+    graph["transitions"][0]["requirements"] = both.clone();
+    graph["transitions"][1]["destination_state_id"] = json!(CHECK);
+    graph["transitions"][1]["requirements"] = both.clone();
+    graph["transitions"].as_array_mut().unwrap().push(json!({
+        "id":Uuid::new_v4(),"action":"accept","source_state_id":CHECK,"destination_state_id":SHIPPED,
+        "actors":[{"kind":"external","name":"tracer"}],"requirements":both
+    }));
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    route_wait_state(&url, CHECK);
+    let issue = imported(&url, "mixed gate trace");
+    let owner_inspect = |url: &str| -> Value {
+        http()
+            .get(format!("{url}/v1/issues/{issue}/workflow"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let show = |url: &str| cli(url, &["show", &issue]);
+    let publish = |url: &str, name: &str, kind: &str, text: &str| {
+        let version = show(url)["version"].as_i64().unwrap();
+        publish_gate_artifact(url, &issue, version, name, kind, text)
+    };
+    let publish_both = |url: &str, file: &str, folder: &str| {
+        [
+            publish(url, "trace", "file", file),
+            publish(url, "results", "folder", folder),
+        ]
+    };
+    let statuses = |view: &Value, action: &str| -> Vec<Value> {
+        view["artifact_gates"][action]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|gate| gate["status"].clone())
+            .collect()
+    };
+    assert_eq!(
+        statuses(&owner_inspect(&url), "activate"),
+        [json!("missing"), json!("missing")]
+    );
+    publish(&url, "trace", "folder", "wrong kind");
+    assert_eq!(
+        statuses(&owner_inspect(&url), "activate"),
+        [json!("type_mismatch"), json!("missing")]
+    );
+    let first = publish_both(&url, "owner file", "owner folder");
+    let before = owner_inspect(&url);
+    let workflow_id = graph["id"].as_str().unwrap();
+    let definition_route = |url: &str| format!("{url}/v1/workflows/{workflow_id}");
+    let read_definition = |url: &str, revision: u32| -> Value {
+        http()
+            .get(definition_route(url))
+            .bearer_auth(USER)
+            .query(&[("revision", revision)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let frozen_definition = read_definition(&url, 13);
+    let activate_edge = frozen_definition["transitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edge| edge["action"] == "activate")
+        .unwrap();
+    assert_eq!(activate_edge["requirements"], both);
+    let owner_action = |observation: &Value, ids: Value| {
+        post(
+            &format!("{url}/v1/issues/{issue}/workflow/activate"),
+            USER,
+            json!({
+                "base_version":observation["version"], "workflow_revision":observation["workflow_revision"],
+                "evidence_versions":ids
+            }),
+        )
+    };
+    assert_eq!(
+        owner_action(&before, json!(vec![first[0].clone(); 17])).status(),
+        422
+    );
+    let incomplete = owner_action(&before, json!([first[0]]));
+    assert_eq!(incomplete.status(), 409);
+    assert_eq!(
+        incomplete.json::<Value>().unwrap()["artifact_gates"],
+        before["artifact_gates"]["activate"]
+    );
+    assert_eq!(owner_inspect(&url), before);
+    owner_action(&before, json!(first))
+        .error_for_status()
+        .unwrap();
+    assert_eq!(show(&url)["transition_evidence"]["actor"], "user");
+
+    let (stream, launch) = launch_fixture(&url);
+    let run = launch["run_id"].as_str().unwrap();
+    let key = launch["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let claim = claim_fixture(&url, run, key, execution);
+    let claim_route = format!("{url}/v1/agents/{run}/claims/{claim}");
+    let inspect_claim = || -> Value {
+        http()
+            .get(format!("{claim_route}/workflow"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    assert_eq!(
+        statuses(&inspect_claim(), "complete"),
+        [json!("stale"), json!("stale")]
+    );
+    let second = publish_both(&url, "agent file", "agent folder");
+    let ready = inspect_claim();
+    let claim_body = json!({"execution_id":execution,"action":"complete","body":{
+        "base_version":ready["version"],"workflow_revision":ready["workflow_revision"],
+        "evidence_versions":second
+    }});
+    let mut stale = claim_body.clone();
+    stale["body"]["workflow_revision"] = json!(12);
+    assert_eq!(
+        post(&format!("{claim_route}/action"), key, stale).status(),
+        409
+    );
+    let ack = post(&format!("{claim_route}/action"), key, claim_body.clone())
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(
+        post(&format!("{claim_route}/action"), key, claim_body)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        ack
+    );
+    assert_eq!(show(&url)["transition_evidence"]["actor"], run);
+    assert_eq!(
+        finish_agent(&url, run, key, execution, &f.revision, 0)["outcome"],
+        "progress"
+    );
+    stop(&url, run, &execution.to_string());
+    drop(stream);
+
+    let before = actor_observation(&url, &issue);
+    assert_eq!(
+        statuses(&before, "accept"),
+        [json!("stale"), json!("stale")]
+    );
+    let third = publish_both(&url, "saved file", "saved folder");
+    let mut server = server;
+    let shutdown = |server: &mut Process| {
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&server.0),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        assert!(server.wait_for_exit().success());
+    };
+    shutdown(&mut server);
+    Connection::open(&f.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_second_pin BEFORE INSERT ON transition_evidence
+         WHEN NEW.position=1 BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    let (mut server, url) = f.server("");
+    let observed = actor_observation(&url, &issue);
+    let action = |url: &str, observation: &Value, base: &Value, versions: Value| {
+        post(
+            &format!("{url}/v1/issues/{issue}/workflow/accept"),
+            EXTERNAL,
+            guarded(
+                json!({"base_version":base,"evidence_versions":versions}),
+                observation,
+            ),
+        )
+    };
+    assert_eq!(
+        action(&url, &observed, &before["version"], json!(third)).status(),
+        409
+    );
+    assert_eq!(
+        action(&url, &before, &observed["version"], json!(third)).status(),
+        409
+    );
+    let duplicate = [third[0].clone(), third[0].clone()];
+    assert_eq!(
+        action(&url, &observed, &observed["version"], json!(duplicate)).status(),
+        409
+    );
+    let old_history = show(&url)["transition_evidence"].clone();
+    let old_events = issue_activity(&url, &issue, 0);
+    assert_eq!(
+        action(&url, &observed, &observed["version"], json!(third)).status(),
+        500
+    );
+    assert_eq!(show(&url)["version"], observed["version"]);
+    assert_eq!(show(&url)["transition_evidence"], old_history);
+    assert_eq!(issue_activity(&url, &issue, 0), old_events);
+    shutdown(&mut server);
+    let db = Connection::open(&f.db).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM transition_evidence", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 4);
+    db.execute_batch("DROP TRIGGER fail_second_pin;").unwrap();
+    drop(db);
+
+    let (mut server, url) = f.server("");
+    let observed = actor_observation(&url, &issue);
+    let incomplete = actor_take(
+        &url,
+        &issue,
+        "accept",
+        observed["version"].as_i64().unwrap(),
+        &observed,
+        &["--evidence-version", &third[0]],
+    );
+    assert!(!incomplete.status.success());
+    let diagnostic = String::from_utf8(incomplete.stderr).unwrap();
+    assert!(diagnostic.contains("HTTP 409"), "{diagnostic}");
+    assert!(
+        diagnostic.contains(r#""status":"satisfied""#),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains(&third[1]), "{diagnostic}");
+
+    let completed = actor_take(
+        &url,
+        &issue,
+        "accept",
+        observed["version"].as_i64().unwrap(),
+        &observed,
+        &[
+            "--evidence-version",
+            &third[0],
+            "--evidence-version",
+            &third[1],
+        ],
+    );
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    let pins = show(&url)["transition_evidence"].clone();
+    assert_eq!(pins["actor"], "external:tracer");
+    assert_eq!(
+        pins["artifacts"],
+        json!([
+            {"name":"trace","kind":"file","version_id":third[0]},
+            {"name":"results","kind":"folder","version_id":third[1]}
+        ])
+    );
+    let later = publish_both(&url, "replacement file", "replacement folder");
+    let other = imported(&url, "unrelated evidence");
+    let foreign = publish_gate_artifact(&url, &other, 1, "results", "folder", "foreign");
+    let mut edited = frozen_definition.clone();
+    let transition = edited["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|edge| edge["action"] == "accept")
+        .unwrap();
+    transition["requirements"] = json!([{"kind":"folder","name":"replacement"}]);
+    let edited: Value = http()
+        .put(definition_route(&url))
+        .bearer_auth(USER)
+        .json(&edited)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(edited["revision"].as_u64().unwrap() > 13);
+    assert_eq!(read_definition(&url, 13), frozen_definition);
+    assert_eq!(show(&url)["transition_evidence"], pins);
+    shutdown(&mut server);
+    let bundle = f.root.path().join("mixed-bundle");
+    let restored = f.root.path().join("mixed-restored");
+    backup("create", &[&f.db, &bundle]);
+    backup("verify", &[&bundle]);
+    backup("restore", &[&bundle, &restored]);
+    let image = bundle.join("shunt.sqlite");
+    let manifest = bundle.join("manifest.json");
+    let original = fs::read(&image).unwrap();
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let rejected = f.root.path().join("must-not-restore");
+    for (sql, id) in [
+        (
+            "DELETE FROM transition_evidence WHERE sequence=(SELECT max(sequence) FROM transition_evidence) AND position=1 AND issue=?1",
+            issue.as_str(),
+        ),
+        (
+            "INSERT INTO transition_evidence SELECT sequence,2,issue,file_id,folder_id FROM transition_evidence WHERE sequence=(SELECT max(sequence) FROM transition_evidence) AND position=1 AND issue=?1",
+            issue.as_str(),
+        ),
+        (
+            "UPDATE transition_evidence SET folder_id=?1 WHERE sequence=(SELECT max(sequence) FROM transition_evidence) AND position=1",
+            later[1].as_str(),
+        ),
+        (
+            "UPDATE transition_evidence SET folder_id=?1 WHERE sequence=(SELECT max(sequence) FROM transition_evidence) AND position=1",
+            foreign.as_str(),
+        ),
+    ] {
+        fs::write(&image, &original).unwrap();
+        assert_eq!(
+            Connection::open(&image)
+                .unwrap()
+                .execute(sql, [id])
+                .unwrap(),
+            1
+        );
+        let changed = fs::read(&image).unwrap();
+        metadata["bytes"] = json!(changed.len());
+        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &changed
+        )));
+        fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        for (op, args) in [
+            ("verify", vec![&bundle]),
+            ("restore", vec![&bundle, &rejected]),
+        ] {
+            let output = command().args(["backup", op]).args(args).output().unwrap();
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("inconsistent configured action evidence")
+            );
+        }
+        assert!(!rejected.exists());
+    }
+    f.db = restored.join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    assert_eq!(show(&url)["transition_evidence"], pins);
+    let read = |path: &str| {
+        http()
+            .get(format!("{url}/v1/issues/{issue}/{path}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    assert_eq!(
+        read(&format!("artifacts/{}", third[0])).bytes().unwrap(),
+        "saved file"
+    );
+    let folder = read(&format!("folders/{}/member?path=a", third[1]))
+        .bytes()
+        .unwrap();
+    assert_eq!(folder, "saved folder");
+    let hold: Value = http()
+        .get(format!("{url}/v1/restore"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(hold["restore_id"].is_string());
+}
+
+#[test]
+fn backup_rejects_gated_transition_beyond_current_issue_version() {
+    let f = Fixture::new();
+    let definition = f.root.path().join("gate-cutoff.json");
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    graph["transitions"][0]["requirements"] = json!([{"kind":"file","name":"assessment"}]);
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (mut server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    route_wait_state(&url, INTAKE);
+    let issue = imported(&url, "gated cutoff");
+    let evidence = publish_gate_artifact(&url, &issue, 1, "assessment", "file", "saved");
+    let observation = actor_observation(&url, &issue);
+    let output = actor_take(
+        &url,
+        &issue,
+        "activate",
+        2,
+        &observation,
+        &["--evidence-version", &evidence],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let snapshot = cli(&url, &["show", &issue]);
+    assert_eq!(snapshot["version"], 3);
+    assert_eq!(
+        snapshot["transition_evidence"]["artifacts"][0]["version_id"],
+        evidence
+    );
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+
+    let bundle = f.root.path().join("cutoff-bundle");
+    let control = f.root.path().join("control");
+    let rejected = f.root.path().join("rejected");
+    backup("create", &[&f.db, &bundle]);
+    backup("verify", &[&bundle]);
+    backup("restore", &[&bundle, &control]);
+    let source = fs::read(&f.db).unwrap();
+    let image = bundle.join("shunt.sqlite");
+    let manifest = bundle.join("manifest.json");
+    assert_eq!(
+        Connection::open(&image)
+            .unwrap()
+            .execute(
+                "UPDATE activity SET issue_version=4
+                 WHERE issue_id=? AND issue_version=3 AND kind='issue_transitioned'",
+                [&issue],
+            )
+            .unwrap(),
+        1
+    );
+    let changed = fs::read(&image).unwrap();
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    metadata["bytes"] = json!(changed.len());
+    metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &changed
+    )));
+    let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
+    fs::write(&manifest, &manifest_bytes).unwrap();
+
+    let outputs = [
+        command()
+            .args(["backup", "verify"])
+            .arg(&bundle)
+            .output()
+            .unwrap(),
+        command()
+            .args(["backup", "restore"])
+            .args([&bundle, &rejected])
+            .output()
+            .unwrap(),
+    ];
+    assert!(
+        outputs.iter().all(|out| !out.status.success()),
+        "verify and restore must reject a future cutoff: {:?}",
+        outputs.each_ref().map(|out| out.status)
+    );
+    for output in outputs {
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("inconsistent configured action evidence"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(!rejected.exists());
+    assert_eq!(fs::read(&f.db).unwrap(), source);
+    assert_eq!(fs::read(&image).unwrap(), changed);
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
 }

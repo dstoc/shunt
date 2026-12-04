@@ -139,37 +139,77 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
 }
 
 fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
-    // Publications advance the issue by one from their base version. The
-    // transition advanced it once more, so its observed version is the cutoff.
+    use crate::store::gates;
+    use shunt::workflow_graph::ArtifactKind;
+
+    const ERROR: &str = "inconsistent configured action evidence";
+    let mut transitions = db.prepare(
+        "SELECT a.sequence,a.issue_id,a.kind,a.issue_version,a.from_entry_version,
+                edge.revision,edge.id,
+                edge.destination IS a.workflow_state AND CASE
+                    WHEN a.actor='user' THEN edge.user_action AND a.run_id IS NULL
+                    WHEN a.run_id IS NULL THEN edge.external AND a.actor='external:tracer'
+                    ELSE edge.run AND a.actor=a.run_id END,
+                i.version
+         FROM activity a
+         LEFT JOIN issues i ON i.id=a.issue_id
+         LEFT JOIN workflow_edges edge
+            ON (edge.revision,edge.source,edge.action)=(a.workflow_revision,a.from_state,a.action)
+         WHERE EXISTS (SELECT 1 FROM workflow_edge_gates g
+            WHERE (g.revision,g.edge_id)=(edge.revision,edge.id))
+            OR EXISTS (SELECT 1 FROM transition_evidence e WHERE e.sequence=a.sequence)",
+    )?;
+    let mut pins = db.prepare(
+        "SELECT position,issue,file_id,folder_id FROM transition_evidence
+         WHERE sequence=? ORDER BY position",
+    )?;
+    let mut events = transitions.query([])?;
+    while let Some(event) = events.next()? {
+        let sequence: i64 = event.get(0)?;
+        let issue: String = event.get::<_, Option<String>>(1)?.context(ERROR)?;
+        let category: String = event.get(2)?;
+        let version: i64 = event.get::<_, Option<i64>>(3)?.context(ERROR)?;
+        let entry: i64 = event.get::<_, Option<i64>>(4)?.context(ERROR)?;
+        let revision: u32 = event.get::<_, Option<u32>>(5)?.context(ERROR)?;
+        let edge: String = event.get::<_, Option<String>>(6)?.context(ERROR)?;
+        let authorized: Option<bool> = event.get(7)?;
+        let issue_version: i64 = event.get::<_, Option<i64>>(8)?.context(ERROR)?;
+        ensure!(
+            category == "issue_transitioned"
+                && authorized == Some(true)
+                && entry > 0
+                && version > entry
+                && version <= issue_version,
+            ERROR
+        );
+        let requirements = gates::requirements(db, revision, &edge).context(ERROR)?;
+        // The event stores the resulting issue version. A publication belongs
+        // to this snapshot iff its own resulting version is at most the base.
+        let checks =
+            gates::evaluate(db, &issue, entry, version - 1, requirements).context(ERROR)?;
+        let mut stored = pins.query([sequence])?;
+        for (position, check) in checks.iter().enumerate() {
+            let (id, kind) = gates::pin(check).context(ERROR)?;
+            let pin = stored.next()?.context(ERROR)?;
+            let id = id.to_string();
+            let (file, folder) = match kind {
+                ArtifactKind::File => (Some(id), None),
+                ArtifactKind::Folder => (None, Some(id)),
+                _ => anyhow::bail!(ERROR),
+            };
+            ensure!(
+                pin.get::<_, usize>(0)? == position
+                    && pin.get::<_, String>(1)? == issue
+                    && pin.get::<_, Option<String>>(2)? == file
+                    && pin.get::<_, Option<String>>(3)? == folder,
+                ERROR
+            );
+        }
+        ensure!(stored.next()?.is_none(), ERROR);
+    }
+
     let consistent: bool = db.query_row(
-        "SELECT NOT EXISTS(
-           SELECT 1 FROM activity a
-           LEFT JOIN workflow_edges edge ON (edge.revision,edge.source,edge.action)=(a.workflow_revision,a.from_state,a.action)
-           LEFT JOIN transition_evidence e USING(sequence)
-           LEFT JOIN artifact_versions f ON f.id=e.file_id LEFT JOIN artifact_folders d ON d.id=e.folder_id
-           WHERE (edge.evidence_kind IS NOT NULL OR e.sequence IS NOT NULL) AND
-             (a.kind<>'issue_transitioned' OR edge.evidence_kind IS NULL OR e.issue IS NOT a.issue_id
-              OR edge.destination IS NOT a.workflow_state
-              OR CASE WHEN a.actor='user' THEN (NOT edge.user_action OR a.run_id IS NOT NULL)
-                      WHEN a.run_id IS NULL THEN (NOT edge.external OR a.actor IS NOT 'external:tracer')
-                      ELSE (NOT edge.run OR a.actor IS NOT a.run_id) END
-              OR edge.evidence_kind IS NOT (CASE WHEN f.id IS NOT NULL THEN 'file' ELSE 'folder' END)
-              OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT edge.evidence_name
-              OR a.from_entry_version IS NULL OR a.issue_version IS NULL
-              OR coalesce(f.state_entry_version,d.state_entry_version) IS NOT a.from_entry_version
-              OR coalesce(f.base_version,d.base_version)<a.from_entry_version
-              OR coalesce(f.base_version,d.base_version)>=a.issue_version-1
-              OR EXISTS (
-                  SELECT 1 FROM artifact_versions newer
-                  WHERE (newer.issue,newer.name)=(a.issue_id,edge.evidence_name)
-                  AND newer.base_version>=coalesce(f.base_version,d.base_version)
-                  AND newer.base_version<a.issue_version-1 AND newer.id IS NOT e.file_id)
-              OR EXISTS (
-                  SELECT 1 FROM artifact_folders newer
-                  WHERE (newer.issue,newer.name)=(a.issue_id,edge.evidence_name)
-                  AND newer.base_version>=coalesce(f.base_version,d.base_version)
-                  AND newer.base_version<a.issue_version-1 AND newer.id IS NOT e.folder_id)))
-         AND NOT EXISTS (
+        "SELECT NOT EXISTS (
            SELECT 1 FROM activity a WHERE a.kind='issue_transitioned' AND a.actor='user'
            AND (a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR NOT EXISTS (
              SELECT 1 FROM workflow_edges e
@@ -179,7 +219,7 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
                    (a.workflow_revision,a.from_state,a.action,a.workflow_state)
              AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active')))",
         [], |r| r.get(0))?;
-    ensure!(consistent, "inconsistent configured action evidence");
+    ensure!(consistent, ERROR);
     Ok(())
 }
 

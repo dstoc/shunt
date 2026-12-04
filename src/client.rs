@@ -81,6 +81,30 @@ pub(crate) fn request_bounded(request: RequestBuilder, max_bytes: u64) -> Result
     send(request, Some(4), Some(max_bytes), rejected)
 }
 
+pub(crate) fn request_action(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, Some(4), None, reject_action)
+}
+
+fn reject_action(response: Response) -> anyhow::Error {
+    if response.status() != StatusCode::CONFLICT {
+        return rejected(response);
+    }
+    #[derive(serde::Deserialize)]
+    struct GateRejection {
+        artifact_gates: Vec<shunt::artifact_gate::GateCheck>,
+    }
+    let mut body = Vec::new();
+    if response.take(16 * 1024).read_to_end(&mut body).is_ok()
+        && let Ok(details) = serde_json::from_slice::<GateRejection>(&body)
+        && let Ok(gates) = serde_json::to_string(&details.artifact_gates)
+    {
+        return anyhow::anyhow!(
+            "Shunt request rejected (HTTP 409). Attach fresh matching evidence for unmet gates, inspect again, and supply the current versions in order. {gates}"
+        );
+    }
+    anyhow::anyhow!("Shunt request rejected (HTTP 409)")
+}
+
 pub fn request_restore_activation(request: RequestBuilder) -> Result<Vec<u8>> {
     send(request, Some(4), None, |mut response| {
         if response.status() == StatusCode::CONFLICT

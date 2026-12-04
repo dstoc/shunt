@@ -26,6 +26,9 @@ pub(crate) enum Command {
         base_version: i64,
         #[arg(long)]
         workflow_revision: u32,
+        /// Current artifact version for one gate. Repeat in definition order.
+        #[arg(long = "evidence-version")]
+        evidence_versions: Vec<Uuid>,
     },
     /// Inspect an agent run as its owner.
     History { run: Uuid },
@@ -80,6 +83,7 @@ impl Command {
                 action,
                 base_version,
                 workflow_revision,
+                evidence_versions,
             } => api.post(
                 &format!("{route}/claims/{claim}/action"),
                 &key,
@@ -89,12 +93,12 @@ impl Command {
                     body: TakeClaimAction {
                         base_version,
                         workflow_revision,
-                        evidence_version: None,
+                        evidence_versions,
                     },
                 },
             ),
             Self::History { .. } | Self::Cancel { .. } => unreachable!(),
         };
-        print_json(&client::request(request)?)
+        print_json(&client::request_action(request)?)
     }
 }

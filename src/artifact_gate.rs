@@ -14,12 +14,21 @@ pub struct CurrentArtifactVersion<'a> {
     pub state_entry_version: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum GateStatus {
     Satisfied { version_id: Uuid },
     Missing,
     TypeMismatch,
     Stale,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct GateCheck {
+    pub requirement: ArtifactRequirement,
+    pub current_kind: Option<ArtifactKind>,
+    #[serde(flatten)]
+    pub status: GateStatus,
 }
 
 /// Return one status per requirement in definition order. The caller supplies

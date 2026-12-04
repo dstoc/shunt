@@ -1,8 +1,7 @@
 //! Persist the shared workflow graph in the instance workflow tables.
 use super::*;
 use shunt::workflow_graph::{
-    ActionActor, ArtifactKind, ArtifactRequirement, State, StateCategory, Transition,
-    validate_instance_definitions,
+    ActionActor, ArtifactKind, State, StateCategory, Transition, validate_instance_definitions,
 };
 
 pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
@@ -122,7 +121,7 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
     )?;
     for edge in &definition.transitions {
         // The current transition transport supports a named slug, the state
-        // agent, direct user and configured tracer, and at most one file or folder gate.
+        // agent, direct user and configured tracer, and ordered file and folder gates.
         anyhow::ensure!(
             shunt::workflow::valid_id(&edge.action),
             "unsupported startup action name"
@@ -138,22 +137,10 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
                 _ => anyhow::bail!("unsupported startup action actor"),
             }
         }
-        let (kind, name) = match edge.requirements.as_slice() {
-            [] => (None, None),
-            [gate] if gate.content_type_prefix.is_none() => {
-                let kind = match gate.kind {
-                    Some(ArtifactKind::File) => "file",
-                    Some(ArtifactKind::Folder) => "folder",
-                    _ => anyhow::bail!("unsupported startup artifact gate"),
-                };
-                (Some(kind), Some(gate.name.as_str()))
-            }
-            _ => anyhow::bail!("unsupported startup artifact gates"),
-        };
         tx.execute(
             "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
-                                        run,external,user_action,evidence_kind,evidence_name)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                        run,external,user_action)
+             VALUES(?,?,?,?,?,?,?,?,?)",
             params![
                 definition.revision,
                 edge.source_state_id.to_string(),
@@ -163,11 +150,25 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
                 edge.actors.is_none(),
                 run,
                 external,
-                user,
-                kind,
-                name
+                user
             ],
         )?;
+        for (position, gate) in edge.requirements.iter().enumerate() {
+            anyhow::ensure!(
+                gate.content_type_prefix.is_none(),
+                "unsupported artifact content-type gate"
+            );
+            let kind = match gate.kind {
+                None => None,
+                Some(ArtifactKind::File) => Some("file"),
+                Some(ArtifactKind::Folder) => Some("folder"),
+                _ => anyhow::bail!("unsupported artifact gate kind"),
+            };
+            tx.execute(
+                "INSERT INTO workflow_edge_gates(revision,edge_id,position,name,kind) VALUES(?,?,?,?,?)",
+                params![definition.revision, edge.id.to_string(), position, gate.name, kind],
+            )?;
+        }
     }
     Ok(())
 }
@@ -344,7 +345,7 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinit
     }
     let mut transitions = Vec::new();
     let mut select = db.prepare(
-        "SELECT id,source,action,destination,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
+        "SELECT id,source,action,destination,actors_unrestricted,run,external,user_action
          FROM workflow_edges WHERE revision=? ORDER BY id",
     )?;
     let mut rows = select.query([revision])?;
@@ -369,21 +370,10 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinit
             !unrestricted || (run && external && user),
             "invalid unrestricted workflow action"
         );
-        let mut requirements = Vec::new();
-        if let Some(value) = row.get::<_, Option<String>>(8)? {
-            let kind = match value.as_str() {
-                "file" => ArtifactKind::File,
-                "folder" => ArtifactKind::Folder,
-                _ => anyhow::bail!("invalid stored artifact gate"),
-            };
-            requirements.push(ArtifactRequirement {
-                name: row.get(9)?,
-                kind: Some(kind),
-                content_type_prefix: None,
-            });
-        }
+        let edge_id: String = row.get(0)?;
+        let requirements = super::gates::requirements(db, revision, &edge_id)?;
         transitions.push(Transition {
-            id: canonical(&row.get::<_, String>(0)?)?,
+            id: canonical(&edge_id)?,
             source_state_id: canonical(&row.get::<_, String>(1)?)?,
             action: row.get(2)?,
             destination_state_id: canonical(&row.get::<_, String>(3)?)?,

@@ -135,9 +135,9 @@ enum Workflow {
     Take {
         id: Uuid,
         action: String,
-        /// Immutable file or folder version required by this action.
-        #[arg(long)]
-        evidence_version: Option<Uuid>,
+        /// Current artifact version for one gate. Repeat in definition order.
+        #[arg(long = "evidence-version")]
+        evidence_versions: Vec<Uuid>,
         #[arg(long)]
         base_version: i64,
         #[arg(long)]
@@ -222,8 +222,8 @@ enum RunCommand {
         base_version: i64,
         #[arg(long)]
         workflow_revision: u32,
-        #[arg(long)]
-        evidence_version: Option<Uuid>,
+        #[arg(long = "evidence-version")]
+        evidence_versions: Vec<Uuid>,
     },
     Propose {
         id: Uuid,
@@ -443,20 +443,20 @@ fn main() -> Result<()> {
                     base_version,
                     workflow_revision,
                     route_decision,
-                    evidence_version,
+                    evidence_versions,
                 } => {
                     anyhow::ensure!(
                         shunt::workflow::valid_id(&action),
                         "invalid workflow action ID"
                     );
-                    client::request(api.post(
+                    client::request_action(api.post(
                         &format!("/v1/issues/{id}/workflow/{action}"),
                         &key,
                         &ExternalAction {
                             base_version,
                             workflow_revision,
                             route_decision,
-                            evidence_version,
+                            evidence_versions,
                         },
                     ))
                     .context("transition failed; inspect the workflow again")?
@@ -482,7 +482,7 @@ fn main() -> Result<()> {
                     execution_id,
                     base_version,
                     workflow_revision,
-                    evidence_version,
+                    evidence_versions,
                 } => {
                     anyhow::ensure!(
                         shunt::workflow::valid_id(&action),
@@ -497,7 +497,7 @@ fn main() -> Result<()> {
                             body: TakeClaimAction {
                                 base_version,
                                 workflow_revision,
-                                evidence_version,
+                                evidence_versions,
                             },
                         },
                     )
@@ -535,7 +535,7 @@ fn main() -> Result<()> {
                     },
                 ),
             };
-            print_json(&client::request(request)?)
+            print_json(&client::request_action(request)?)
         }
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;

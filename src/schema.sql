@@ -34,16 +34,24 @@ CREATE TABLE workflow_edges (
     run INTEGER NOT NULL CHECK(run IN (0,1)),
     external INTEGER NOT NULL CHECK(external IN (0,1)),
     user_action INTEGER NOT NULL CHECK(user_action IN (0,1)),
-    evidence_kind TEXT CHECK(evidence_kind IN ('file','folder')),
-    evidence_name TEXT,
     CHECK(run OR external OR user_action),
-    CHECK((evidence_kind IS NULL) = (evidence_name IS NULL)),
     PRIMARY KEY(revision,source,action), UNIQUE(revision,id),
     FOREIGN KEY(revision,source) REFERENCES workflow_states(revision,id),
     FOREIGN KEY(revision,destination) REFERENCES workflow_states(revision,id)
 ) STRICT;
 
 CREATE INDEX workflow_edge_history ON workflow_edges(id,revision);
+
+CREATE TABLE workflow_edge_gates (
+    revision INTEGER NOT NULL,
+    edge_id TEXT NOT NULL,
+    position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 15),
+    name TEXT NOT NULL,
+    kind TEXT CHECK(kind IN ('file','folder')),
+    PRIMARY KEY(revision,edge_id,position),
+    UNIQUE(revision,edge_id,name),
+    FOREIGN KEY(revision,edge_id) REFERENCES workflow_edges(revision,id)
+) STRICT;
 
 CREATE TABLE configured_project (
     id TEXT PRIMARY KEY CHECK(id='default'),
@@ -364,10 +372,12 @@ CREATE TABLE artifact_folder_members (
 ) STRICT;
 
 CREATE TABLE transition_evidence (
-    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
+    sequence INTEGER NOT NULL REFERENCES activity(sequence),
+    position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 15),
     issue TEXT NOT NULL REFERENCES issues(id),
     file_id TEXT REFERENCES artifact_versions(id),
     folder_id TEXT REFERENCES artifact_folders(id),
+    PRIMARY KEY(sequence,position),
     CHECK((file_id IS NULL) <> (folder_id IS NULL))
 ) STRICT;
 
