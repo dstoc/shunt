@@ -675,7 +675,12 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
 #[test]
 fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store() {
     let mut fixture = Fixture::new();
-    let (server, url) = server(&fixture);
+    let definition = fixture.root.path().join("terminal-evidence.json");
+    let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
+    // Retain an ordinary external evidence edge alongside the terminal owner edge.
+    spec["actions"][1]["evidence"] = json!({"kind":"file","name":"proof"});
+    fs::write(&definition, spec.to_string()).unwrap();
+    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(&url, ACTOR);
     let issue = create(&url, &["--workflow-revision", "13"]);
     let proof = publish(&url, &issue);
@@ -697,7 +702,7 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
         &url,
         &issue,
         "send",
-        json!({"base_version":working["version"]}),
+        json!({"base_version":working["version"],"evidence_version":proof}),
     )
     .error_for_status()
     .unwrap();
@@ -752,7 +757,7 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
     assert_eq!(show(&url, &issue), terminal);
 
     fixture.db = super::restore::restore_copy(&fixture, server).join("shunt.sqlite");
-    let (_server, url) = fixture.server("");
+    let (server, url) = fixture.server("");
     let held: Value = http()
         .get(format!("{url}/v1/restore"))
         .bearer_auth(USER)
@@ -785,11 +790,80 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
         .unwrap();
     assert_eq!(reopened["workflow_state"], "build");
     assert_eq!(owner_action(&url, "reopen", &terminal, body).status(), 409);
-    let evidence = &show(&url, &issue)["transition_evidence"];
+    let before_backup = show(&url, &issue);
+    let evidence = &before_backup["transition_evidence"];
     assert_eq!(evidence["actor"], "user");
     assert_eq!(evidence["version_id"], proof);
     assert_eq!(
         evidence["from_entry_version"],
         terminal["state_entry_version"]
     );
+    assert_eq!(evidence["workflow_revision"], terminal["workflow_revision"]);
+    assert_eq!(evidence["issue_version"], reopened["version"]);
+    shutdown(server);
+
+    let bundle = fixture.root.path().join("after-reopen");
+    let restored = fixture.root.path().join("restored-after-reopen");
+    for (op, args) in [
+        ("create", vec![&fixture.db, &bundle]),
+        ("verify", vec![&bundle]),
+        ("restore", vec![&bundle, &restored]),
+    ] {
+        let output = command().args(["backup", op]).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "backup {op}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Alter only the author of the earlier nonterminal evidence edge in an
+    // offline copy. A successful create would publish an invalid bundle.
+    let forged = fixture.root.path().join("forged-author.sqlite");
+    fs::copy(&fixture.db, &forged).unwrap();
+    let db = Connection::open(&forged).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE activity SET actor='user' WHERE issue_id=? AND kind='issue_transitioned'
+         AND action='send' AND actor='external:tracer' AND run_id IS NULL",
+            [&issue],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let rejected = fixture.root.path().join("rejected-author");
+    let output = command()
+        .args(["backup", "create"])
+        .args([&forged, &rejected])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("inconsistent configured action evidence")
+    );
+    assert!(!rejected.exists());
+
+    fixture.db = restored.join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    let restored_issue = show(&url, &issue);
+    for field in [
+        "workflow_state",
+        "state_entry_version",
+        "version",
+        "transition_evidence",
+    ] {
+        assert_eq!(restored_issue[field], before_backup[field], "{field}");
+    }
+    let download = fixture.root.path().join("restored-proof");
+    assert!(
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", &url, "artifact", "download", &issue, &proof])
+            .arg(&download)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::read(download).unwrap(), b"evidence");
 }
