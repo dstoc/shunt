@@ -1,6 +1,7 @@
 //! Transactions shared by the agent launch and claim entry points.
 use super::*;
 use rusqlite::TransactionBehavior;
+use shunt::context::{LaunchBounds, LaunchContextOutcome, ResolvedLaunchContext};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct AgentLaunch {
@@ -9,6 +10,45 @@ pub(crate) struct AgentLaunch {
     pub effort: String,
     pub guidance: String,
     pub workflow_revision: u32,
+    pub admitted_at: Option<i64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct AgentInputs {
+    pub launch: AgentLaunch,
+    pub activity_cutoff: i64,
+    pub context: ResolvedLaunchContext,
+}
+
+pub(super) fn agent_scope(db: &Connection, run: &str) -> Result<(String, Uuid)> {
+    let (project, state): (String, String) = db.query_row(
+        "SELECT agent_project,agent_state FROM runs WHERE id=?",
+        [run],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok((project, parse_id(&state)?))
+}
+
+fn resolve_inputs(
+    db: &Connection,
+    run: &str,
+    launch: &AgentLaunch,
+    cutoff: i64,
+) -> Result<ResolvedLaunchContext> {
+    let (project_id, state_id) = agent_scope(db, run)?;
+    let query = context::LaunchContextQuery {
+        project_id,
+        state_id,
+        activity_sequence: cutoff,
+        base_instructions: launch.guidance.clone(),
+        bounds: LaunchBounds::default(),
+    };
+    match context::resolve_launch_context(db, &query)? {
+        LaunchContextOutcome::Held(_) => Err(Error::Conflict(
+            "required launch context exceeds its supported bounds",
+        )),
+        LaunchContextOutcome::Resolved(resolved) => Ok(resolved),
+    }
 }
 
 pub(crate) struct ClaimPickup<'a> {
@@ -98,6 +138,7 @@ impl Store {
             effort: FIXED_CHOICE.effort.into(),
             guidance: self.guidance.clone(),
             workflow_revision,
+            admitted_at: None,
         })?;
         tx.execute(
             "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group)
@@ -146,11 +187,26 @@ impl Store {
         restore::allow_work(&tx)?;
         check(&tx)?;
         let cutoff = activity::high_water(&tx)?;
+        let stored: String = tx.query_row("SELECT launch FROM runs WHERE id=?", [&id], |row| {
+            row.get(0)
+        })?;
+        let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
+        let resolved = resolve_inputs(&tx, &id, &launch, cutoff)?;
+        if !resolved.repositories.is_empty() {
+            return Err(Error::Conflict(
+                "scoped repository checkout is unavailable for this runner",
+            ));
+        }
+        let admitted_at: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        launch.admitted_at = Some(admitted_at);
         tx.execute(
-            "UPDATE runs SET execution_id=?,owner_deadline=?,stop_pending=1,agent_activity_cutoff=? WHERE id=?",
-            params![execution, now + recovery::GRACE, cutoff, id],
+            "UPDATE runs SET execution_id=?,owner_deadline=?,stop_pending=1,agent_activity_cutoff=?,launch=? WHERE id=?",
+            params![execution, now + recovery::GRACE, cutoff, serde_json::to_string(&launch)?, id],
         )?;
-        run_event(&tx, "agent_started", &id, &id)?;
+        tx.execute(
+            "INSERT INTO activity(kind,actor,run_id,timestamp) VALUES('agent_started',?1,?1,?2)",
+            params![id, admitted_at],
+        )?;
         tx.commit()?;
         Ok(cutoff)
     }
@@ -501,6 +557,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn agent_inputs(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+    ) -> Result<AgentInputs> {
+        self.with_agent_launch(run, key, execution, |tx, mut launch, cutoff| {
+            let context = resolve_inputs(tx, &run.to_string(), &launch, cutoff)?;
+            launch.guidance.clone_from(&context.instructions);
+            Ok(AgentInputs {
+                launch,
+                activity_cutoff: cutoff,
+                context,
+            })
+        })
+    }
+
     pub(crate) fn agent_log(
         &mut self,
         run: Uuid,
@@ -627,14 +700,14 @@ impl Store {
             "SELECT agent_workflow,agent_state,agent_activity_cutoff,receipt,recovery,stop_pending,
                     settlement_sequence,execution_id IS NOT NULL,runner,
                     json_extract(launch,'$.model'),json_extract(launch,'$.effort'),
-                    json_extract(launch,'$.workflow_revision')
+                    json_extract(launch,'$.workflow_revision'),launch
              FROM runs WHERE id=? AND issue_id IS NULL",
             [&id],
             |row| Ok((
                 row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<i64>>(2)?,
                 row.get::<_,Option<String>>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,bool>(5)?,
                 row.get::<_,Option<i64>>(6)?, row.get::<_,bool>(7)?, row.get::<_,String>(8)?,
-                row.get::<_,String>(9)?, row.get::<_,String>(10)?, row.get::<_,u32>(11)?,
+                row.get::<_,String>(9)?, row.get::<_,String>(10)?, row.get::<_,u32>(11)?, row.get::<_,String>(12)?,
             )),
         ).optional()?.ok_or(Error::Missing)?;
         let (
@@ -650,7 +723,12 @@ impl Store {
             model,
             effort,
             workflow_revision,
+            launch,
         ) = run_record;
+        let launch: AgentLaunch = serde_json::from_str(&launch)?;
+        let launch_context = cutoff
+            .map(|cutoff| resolve_inputs(&self.db, &id, &launch, cutoff))
+            .transpose()?;
         let mut query = self.db.prepare(
             "SELECT c.id,c.issue_id,c.state_entry,c.outcome,h.base_version,h.blockers
              FROM claims c LEFT JOIN claim_handoffs h ON h.claim_id=c.id
@@ -686,6 +764,7 @@ impl Store {
         Ok(json!({
             "run_id":run, "workflow":workflow, "workflow_revision":workflow_revision, "state":state, "activity_cutoff":cutoff,
             "phase":run_phase(receipt.is_some() || recovery.is_some(), admitted),
+            "launch_context":launch_context,"admitted_at":launch.admitted_at,
             "runner":runner, "model":model, "effort":effort, "usage_scope":"agent_run",
             "claims":claims, "logs":logs, "settlement":receipt, "recovery":recovery,
             "stop_pending":stop, "settlement_sequence":sequence,

@@ -71,3 +71,78 @@ pub(super) async fn owner(
             .await?,
     ))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JournalExecution {
+    execution_id: Uuid,
+}
+
+pub(super) async fn agent_journal(
+    State(app): State<App>,
+    Path(run): Path<Uuid>,
+    h: HeaderMap,
+    Query(query): Query<JournalExecution>,
+) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.db(move |db| db.agent_journal(&key, run, query.execution_id))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentJournalAppend {
+    execution_id: Uuid,
+    request_id: Uuid,
+    entry: String,
+}
+
+pub(super) async fn agent_append(
+    State(app): State<App>,
+    Path(run): Path<Uuid>,
+    h: HeaderMap,
+    body: Result<Json<AgentJournalAppend>, JsonRejection>,
+) -> Result<Json<Value>, ErrorResponse> {
+    let key = bearer(&h)?;
+    let Json(body) = body.map_err(private_json_error)?;
+    Ok(Json(
+        app.change(move |db| {
+            db.agent_append_journal(&key, run, body.execution_id, body.request_id, body.entry)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentJournalRewrite {
+    execution_id: Uuid,
+    request_id: Uuid,
+    base_version: i64,
+    body: String,
+}
+
+pub(super) async fn agent_rewrite(
+    State(app): State<App>,
+    Path(run): Path<Uuid>,
+    h: HeaderMap,
+    body: Result<Json<AgentJournalRewrite>, JsonRejection>,
+) -> Result<Json<Value>, ErrorResponse> {
+    let key = bearer(&h)?;
+    let Json(body) = body.map_err(private_json_error)?;
+    Ok(Json(
+        app.change(move |db| {
+            db.agent_rewrite_journal(
+                &key,
+                run,
+                body.execution_id,
+                body.request_id,
+                body.base_version,
+                body.body,
+            )
+        })
+        .await?,
+    ))
+}
