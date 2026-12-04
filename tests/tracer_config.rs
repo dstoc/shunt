@@ -106,7 +106,7 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 }
 
 #[tokio::test]
-async fn project_selector_sends_one_list_request_and_rejects_mutators_before_io() {
+async fn project_selector_routes_issue_collections_and_rejects_unsupported_commands_before_io() {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -133,26 +133,34 @@ async fn project_selector_sends_one_list_request_and_rejects_mutators_before_io(
         (&[][..], "/v1/issues"),
         (&["--project", "default"][..], "/v1/projects/default/issues"),
     ] {
-        let mut list = owner();
-        list.args(selector).args(["issue", "list", "--json"]);
-        assert_eq!(
-            parse_report(bounded_output(list).await),
-            json!({"items":[],"next_cursor":null})
-        );
-        assert_eq!(requests.try_recv().unwrap(), (Method::GET, target.into()));
-        assert!(requests.try_recv().is_err());
+        for (operation, method) in [
+            (&["issue", "list", "--json"][..], Method::GET),
+            (&["issue", "create", "--task", "fixture"][..], Method::POST),
+        ] {
+            let mut request = owner();
+            request.args(selector).args(operation);
+            assert_eq!(
+                parse_report(bounded_output(request).await),
+                json!({"items":[],"next_cursor":null})
+            );
+            assert_eq!(requests.try_recv().unwrap(), (method, target.into()));
+            assert!(requests.try_recv().is_err());
+        }
     }
 
-    let mut create = owner();
-    create.args([
+    let mut unsupported = owner();
+    unsupported.args([
         "--project",
         "default",
         "issue",
-        "create",
+        "edit",
+        "1",
         "--task",
         "fixture",
+        "--base-version",
+        "1",
     ]);
-    let output = bounded_output(create).await;
+    let output = bounded_output(unsupported).await;
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--project is supported only"));

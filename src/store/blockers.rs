@@ -289,11 +289,14 @@ fn edit_blocker(
 }
 
 impl Store {
-    pub fn create(&mut self, user: &str, request: CreateIssue) -> Result<Created> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
-        self.create_in_project(agent_work::PROJECT, request)
+    pub(crate) fn create(
+        &mut self,
+        user: &str,
+        project: Option<&str>,
+        request: CreateIssue,
+    ) -> Result<Created> {
+        let project = self.owner_issue_project(user, project)?;
+        self.create_in_project(project, request)
     }
 
     pub(super) fn create_in_project(

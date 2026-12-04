@@ -53,17 +53,21 @@ pub(crate) struct IssueSummary {
     pub workflow_state: Option<String>,
 }
 
+pub(crate) fn collection_path(project: Option<&str>) -> Result<String> {
+    match project {
+        Some(project) => {
+            shunt::context::validate_id(project, "invalid project ID")
+                .map_err(anyhow::Error::msg)?;
+            Ok(format!("/v1/projects/{project}/issues"))
+        }
+        None => Ok("/v1/issues".into()),
+    }
+}
+
 impl Options {
     pub(crate) fn run(self, api: &Api, key: &str, project: Option<&str>) -> Result<()> {
-        let request = match project {
-            Some(project) => {
-                shunt::context::validate_id(project, "invalid project ID")
-                    .map_err(anyhow::Error::msg)?;
-                api.get(&format!("/v1/projects/{project}/issues"), key)
-            }
-            None => api.get("/v1/issues", key),
-        };
-        let bytes = client::request(request.query(&self.query))?;
+        let path = collection_path(project)?;
+        let bytes = client::request(api.get(&path, key).query(&self.query))?;
         if self.json {
             return crate::print_json(&bytes);
         }

@@ -44,7 +44,7 @@ struct Cli {
         global = true
     )]
     server: String,
-    /// Select a project for issue list.
+    /// Select a project for issue list or create.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -443,10 +443,10 @@ fn main() -> Result<()> {
             || matches!(
                 &cli.command,
                 Command::Issue {
-                    command: Issue::List(_)
+                    command: Issue::List(_) | Issue::Create { .. }
                 }
             ),
-        "--project is supported only by shunt issue list"
+        "--project is supported only by shunt issue list and issue create"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),
@@ -717,6 +717,7 @@ fn main() -> Result<()> {
                     blocks,
                     duplicate_of,
                 } => {
+                    let path = issue_list::collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
                         task,
                         workflow_revision,
@@ -733,7 +734,7 @@ fn main() -> Result<()> {
                             .map(|issue| project.resolve_relation("--blocks", &issue))
                             .collect::<Result<_>>()?,
                     };
-                    client::request(api.post("/v1/issues", &key, &body))?
+                    client::request(api.post(&path, &key, &body))?
                 }
                 Issue::Block(ref args) | Issue::Unblock(ref args) => {
                     let method = if matches!(command, Issue::Block(_)) {

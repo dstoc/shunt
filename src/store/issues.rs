@@ -127,14 +127,23 @@ impl Store {
         project: Option<&str>,
         query: Result<IssueList>,
     ) -> Result<IssuePage> {
+        let project = self.owner_issue_project(key, project)?;
+        self.list_project_issues(project, query?)
+    }
+
+    pub(super) fn owner_issue_project(
+        &self,
+        key: &str,
+        requested: Option<&str>,
+    ) -> Result<&'static str> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        let project = project.unwrap_or(agent_work::PROJECT);
-        if project != agent_work::PROJECT {
+        let configured = agent_work::PROJECT;
+        if requested.is_some_and(|project| project != configured) {
             return Err(Error::Missing);
         }
-        self.list_project_issues(project, query?)
+        Ok(configured)
     }
 
     pub(super) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
