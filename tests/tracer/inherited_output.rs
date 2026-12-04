@@ -27,6 +27,25 @@ fn history_after_stop(url: &str, marker: &Path, index: &str) -> Value {
     agent_history(url, run)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AdmittedLaunch {
+    repository: shunt::protocol::Repository,
+    model: String,
+    effort: String,
+    guidance: String,
+    workflow_revision: u32,
+    admitted_at: Option<i64>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchInputs {
+    launch: AdmittedLaunch,
+    activity_cutoff: i64,
+    context: shunt::context::ResolvedLaunchContext,
+}
+
 #[test]
 fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
     let fixture = Fixture::new();
@@ -121,6 +140,16 @@ fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
             r#"{PICK}
         if test -f "$1"; then
             test ! -e "/proc/$(cat "$1")"
+            /usr/bin/python3 -c '
+import os, pathlib, sys, urllib.request
+server = os.environ["SHUNT_SERVER"]
+run = os.environ["SHUNT_AGENT_RUN"]
+execution = os.environ["SHUNT_AGENT_EXECUTION"]
+request = urllib.request.Request(server + "/v1/runs/" + run + "/launch?execution_id=" + execution,
+    headers={{"Authorization": "Bearer " + os.environ["SHUNT_RUN_KEY"]}})
+with urllib.request.urlopen(request, timeout=5) as response:
+    pathlib.Path(sys.argv[1] + ".launch").write_bytes(response.read())
+' "$1"
             sha256sum
             complete
         else
@@ -149,12 +178,26 @@ fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
             |row| row.get(0),
         )
         .unwrap();
-    let payload = format!(
-        r#"{{"launch":{launch},"activity_cutoff":{}}}"#,
-        run["activity_cutoff"]
+    let response = fs::read(marker.with_extension("launch")).unwrap();
+    // The response passes through a JSON object map. The executor writes
+    // the same fields in struct order, which matters to the byte checksum.
+    let inputs: LaunchInputs = serde_json::from_slice(&response).unwrap();
+    let payload = serde_json::to_vec(&inputs).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload).unwrap(),
+        serde_json::from_slice::<Value>(&response).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&inputs.launch).unwrap(),
+        serde_json::from_str::<Value>(&launch).unwrap()
+    );
+    assert_eq!(json!(inputs.activity_cutoff), run["activity_cutoff"]);
+    assert_eq!(
+        serde_json::to_value(&inputs.context).unwrap(),
+        run["launch_context"]
     );
     assert!(payload.len() > 65536);
-    let digest = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
+    let digest = ring::digest::digest(&ring::digest::SHA256, &payload);
     assert_eq!(run["settlement"]["process"]["code"], 0);
     assert_eq!(
         run["logs"][0]["text"],
