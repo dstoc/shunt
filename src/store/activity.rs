@@ -37,11 +37,9 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let tx = self.db.transaction()?;
-        let view = transitions::workflow(
-            &tx,
-            &query.issue_id.to_string(),
-            shunt::workflow::Actor::External,
-        )?;
+        let issue_id = query.issue_id.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
+        let view = transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::External)?;
         let high_water = high_water(&tx)?;
         let issue = query
             .matches_snapshot(view.issue_id, view.entry.as_ref().map(|e| &e.state))
@@ -163,6 +161,44 @@ impl Store {
 mod tests {
     use super::*;
     use shunt::activity::Membership;
+
+    #[test]
+    fn issue_subscription_requires_the_configured_project() -> anyhow::Result<()> {
+        use super::super::recovery_tests::{Fixture, issue};
+
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let local = issue(&mut store);
+        let sibling = Uuid::new_v4();
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            [],
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,project_id) VALUES(1,?,'fixture','sibling')",
+            [sibling.to_string()],
+        )?;
+        let query = |issue_id| IssueQuery {
+            issue_id,
+            state: None,
+            kind: None,
+        };
+        for issue_id in [sibling, Uuid::nil()] {
+            assert!(matches!(
+                store.open_activity("ext_test", query(issue_id)),
+                Err(Error::Missing)
+            ));
+        }
+        assert!(matches!(
+            store.open_activity("test-user", query(local)),
+            Err(Error::Unauthorized)
+        ));
+        let subscription = store.open_activity("ext_test", query(local))?;
+        assert_eq!(subscription.issue.unwrap().issue_id, local);
+        assert_eq!(subscription.high_water, high_water(&store.db)?);
+        Ok(())
+    }
 
     #[test]
     fn first_scan_sees_a_commit_between_snapshot_and_tail() -> anyhow::Result<()> {
