@@ -48,6 +48,71 @@ impl Fixture {
 }
 
 #[test]
+fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Result<()> {
+    let db = crate::store::schema_reference()?;
+    // The offline ownership check is exercised directly. The public backup
+    // boundary still rejects any database with a second project.
+    db.execute_batch(
+        "INSERT INTO projects(id,default_workflow_id)
+         SELECT 'sibling',default_workflow_id FROM projects WHERE id='default';
+         INSERT INTO issues(number,id,task,project_id) VALUES
+             (1,'parent','local issue','default'),(1,'sibling-issue','sibling issue','sibling');
+         INSERT INTO issues(number,id,task,workflow_state,state_entry_version)
+         VALUES(2,'child','proposal',NULL,NULL);
+         INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,
+                          runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,
+                          agent_activity_cutoff)
+         SELECT 'agent','request',p.id,d.workflow_id,d.initial,'runner','fixture',
+                json_object('repository',json_object('path','/fixture','revision','HEAD','commit','fixture'),
+                            'model','local-command','effort','fixed','guidance','',
+                            'workflow_revision',d.revision,'admitted_at',10),
+                15,'execution',20,1
+         FROM projects p JOIN workflow_heads h ON h.id=p.default_workflow_id
+         JOIN workflow_definitions d ON d.revision=h.revision WHERE p.id='default';
+         INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id)
+         VALUES('claim','agent','parent',1,1,'request');
+         INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,blocks_parent)
+         SELECT 'child','agent','claim','request','proposal',workflow_state,0 FROM issues WHERE id='parent';
+         INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
+         SELECT 'issue_claimed','agent',id,'agent','claim',workflow_state,1 FROM issues WHERE id='parent';
+         INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,issue_version)
+         VALUES('issue_proposed','agent','child','agent','claim',1);",
+    )?;
+    record_activity::verify_claims(&db)?;
+
+    // Keep the proposal's parent and child internally consistent so the
+    // failed check is the claim issue's ownership by the authenticated run.
+    db.execute_batch(
+        "UPDATE issues SET number=2,project_id='sibling' WHERE id='parent';
+         UPDATE issues SET number=3,project_id='sibling' WHERE id='child';",
+    )?;
+    let reject = || {
+        assert_eq!(
+            record_activity::verify_claims(&db).unwrap_err().to_string(),
+            "inconsistent claim activity"
+        );
+    };
+    reject();
+    db.execute_batch(
+        "UPDATE runs SET recovery='cancelled' WHERE id='agent';
+         UPDATE claims SET outcome='revoked' WHERE id='claim';",
+    )?;
+    reject();
+
+    // Restore the claim's scope and leave only the proposal out of project.
+    db.execute(
+        "UPDATE issues SET number=1,project_id='default' WHERE id='parent'",
+        [],
+    )?;
+    reject();
+    db.execute(
+        "UPDATE issues SET number=2,project_id='default' WHERE id='child'",
+        [],
+    )?;
+    record_activity::verify_claims(&db)
+}
+
+#[test]
 fn snapshot_round_trip_preserves_claims_and_original_bytes() -> Result<()> {
     let f = Fixture::new()?;
     let original = fs::read(&f.source)?;

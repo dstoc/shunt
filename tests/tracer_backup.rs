@@ -675,11 +675,30 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         .send()?
         .error_for_status()?
         .json()?;
+    let execution = uuid::Uuid::new_v4();
     http.post(format!("{url}/v1/runs/{}/start", registered.run_id))
         .bearer_auth(&registered.run_key)
-        .json(&json!({"execution_id":uuid::Uuid::new_v4()}))
+        .json(&json!({"execution_id":execution}))
         .send()?
         .error_for_status()?;
+    let agent = format!("{url}/v1/agents/{}", registered.run_id);
+    let queue: Vec<Value> = http
+        .get(format!("{agent}/queue"))
+        .bearer_auth(&registered.run_key)
+        .query(&[("execution_id", execution)])
+        .send()?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(queue.len(), 1);
+    let claim: uuid::Uuid = http
+        .post(format!("{agent}/claims"))
+        .bearer_auth(&registered.run_key)
+        .json(
+            &json!({"execution_id":execution,"request":uuid::Uuid::new_v4(),"candidate":queue[0]}),
+        )
+        .send()?
+        .error_for_status()?
+        .json()?;
     let history = |url: &str| -> Result<Value> {
         Ok(http
             .get(format!("{url}/v1/agents/{}", registered.run_id))
@@ -726,6 +745,12 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
                 "UPDATE runs SET launch=json_set(launch,'$.workflow_revision',32)",
                 ERROR,
             ),
+            (
+                "UPDATE runs SET agent_workflow='c88dde44-8d27-4e9b-96f8-7f4a672c974f',
+                    agent_state='93ed62ca-73bf-4225-8cde-00f16c73264c',
+                    launch=json_set(launch,'$.workflow_revision',32)",
+                "inconsistent claim activity",
+            ),
         ],
     )?;
 
@@ -740,6 +765,9 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
     assert_eq!((current, frozen), (31, 2));
     assert!(uuid::Uuid::parse_str(&hold).is_ok());
     assert!(stop);
+    let restored_claim: String =
+        restored.query_row("SELECT id FROM claims", [], |row| row.get(0))?;
+    assert_eq!(restored_claim, claim.to_string());
     drop(restored);
     let (server, url) = start_server(&root.path().join("restored/shunt.sqlite"), &repository)?;
     let restored_history = history(&url)?;
@@ -811,11 +839,17 @@ fn assert_inconsistent_activity_rejected(
             ("verify", &verify_paths[..]),
             ("restore", &restore_paths[..]),
         ] {
-            let error = maintenance(action, paths).unwrap_err();
+            let output = cli().args(["backup", action]).args(paths).output()?;
             assert!(
-                error.to_string().contains(expected),
-                "{action} after {change}: {error}"
+                !output.status.success(),
+                "{action} after {change} succeeded"
             );
+            assert!(
+                output.stdout.is_empty(),
+                "{action} after {change} printed a report"
+            );
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(expected), "{action} after {change}: {error}");
         }
         assert!(!destination.exists());
         assert_eq!(std::fs::read(&image)?, changed);

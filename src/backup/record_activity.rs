@@ -42,10 +42,15 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn verify_claims(db: &Connection) -> Result<()> {
+    verify_agent_launch_scopes(db)?;
+    // Issue project and workflow IDs are fixed at creation. If issues can
+    // move across either boundary, verify ownership against event-time data.
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (
             SELECT 1 FROM claims c LEFT JOIN runs r ON r.id=c.run_id
+            JOIN issues i ON i.id=c.issue_id
             WHERE r.id IS NULL OR r.issue_id IS NOT NULL OR r.execution_id IS NULL
+               OR r.agent_project IS NOT i.project_id OR r.agent_workflow IS NOT i.workflow_id
                OR (c.outcome IS NULL AND (r.finish IS NOT NULL OR r.recovery IS NOT NULL))
         ) AND NOT EXISTS (
             SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
@@ -83,14 +88,14 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                 WHERE kind='issue_proposed' GROUP BY issue_id
             ) a ON a.issue_id=p.child
             WHERE c.run_id IS NOT p.creator_run OR child.workflow_id IS NOT parent.workflow_id
+               OR child.project_id IS NOT parent.project_id
                OR p.child IS c.issue_id OR a.n IS NOT 1
         )",
         [],
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent claim activity");
-    verify_handoff_blockers(db)?;
-    verify_agent_launch_scopes(db)
+    verify_handoff_blockers(db)
 }
 
 fn verify_handoff_blockers(db: &Connection) -> Result<()> {
