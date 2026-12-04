@@ -505,27 +505,52 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
         assert_eq!(current["hold_reason"], "retry_parked");
     }
     assert_no_available_work(&url);
-    let replace_policy = |base, destination: Value| {
-        http().put(format!("{url}/v1/policy")).bearer_auth(USER)
-            .json(&json!({"base_revision":base,"source":format!("package shunt.routing\ndestination := {destination}")}))
-            .send().unwrap().error_for_status().unwrap();
+    let replace_policy = |base, source: &str| {
+        http()
+            .put(format!("{url}/v1/policy"))
+            .bearer_auth(USER)
+            .json(&json!({"base_revision":base,"source":source}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
     };
-    replace_policy(2, json!({"kind":"external_actor","actor":"tracer"}));
+    let inspect = |issue: &str| -> Value {
+        http()
+            .get(format!("{url}/v1/issues/{issue}/workflow"))
+            .bearer_auth(EXTERNAL)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    replace_policy(
+        2,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}"#,
+    );
+    let sentinel = new_issue(&url, "eligible actor queue control");
+    wait_until(|| inspect(&sentinel)["route_decision"].is_string());
     let (watch, frames) = actor_queue(&url, &["--snapshot"]);
-    assert_eq!(queue_frame(&frames)["issues"], json!([]));
+    let snapshot = queue_frame(&frames);
+    let issues = snapshot["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["issue_id"], sentinel);
     drop(watch);
-    let parked_workflow: Value = http()
-        .get(format!("{url}/v1/issues/{first}/workflow"))
-        .bearer_auth(EXTERNAL)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+
+    let parked_workflow = inspect(&first);
     assert!(parked_workflow["route_decision"].is_null());
     assert_eq!(parked_workflow["available_actions"], json!([]));
-    replace_policy(3, json!({"kind":"agent"}));
+    replace_policy(
+        3,
+        &format!(
+            r#"package shunt.routing
+default destination := {{"kind":"agent"}}
+destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id == "{sentinel}""#
+        ),
+    );
     let version = show(&first)["version"].as_i64().unwrap();
     let resume = |issue: &str, key: &str, observed| {
         post(
@@ -598,5 +623,18 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
     assert_eq!(agent_history(&restored, &run), history);
     assert_eq!(cli(&restored, &["show", &second])["status"], "parked");
     assert_eq!(cli(&restored, &["show", &first])["strikes"], 0);
+    let events = issue_activity(&restored, &first, 0);
+    let resumed: Vec<_> = events
+        .iter()
+        .filter(|event| event["kind"] == "issue_retry_resumed")
+        .collect();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["issue_version"], version + 1);
+    assert_eq!(resumed[0]["actor"], "user");
+    assert!(
+        issue_activity(&restored, &second, 0)
+            .iter()
+            .all(|event| event["kind"] != "issue_retry_resumed")
+    );
     assert_no_available_work(&restored);
 }

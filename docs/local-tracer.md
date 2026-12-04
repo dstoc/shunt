@@ -241,6 +241,19 @@ issue revoke "$id" --claim "$claim"
 
 The issue keeps its workflow entry, and the agent keeps its other claims. The API operations are `POST /v1/agents/{id}/cancel` and `POST /v1/issues/{id}/claims/{claim}/revoke`. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
 
+## Resume a parked issue
+
+An issue parks after three consecutive stalls and stays out of both the agent and external actor queues. An accepted finish adds a strike to each outstanding claim still on its current entry. A verified exit or crash of the matching active executor before an accepted finish also adds a strike. Lease expiry, owner cancellation, and claim revocation leave existing strikes unchanged. An agent transition or confirmed blocker handoff clears the issue's strikes.
+
+Use the direct owner key and the version you observed in `issue show`. The example assumes `id` identifies the parked issue.
+
+```bash
+version=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue show "$id" | jq -er .version)
+SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue resume "$id" --base-version "$version"
+```
+
+Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. A stale version or a restore hold returns HTTP 409. After a lost response, read the current issue and its activity before attempting another resume.
+
 ## Declare capacity and launch an agent
 
 The daemon uses its runner key to open `POST /v1/work-availability` with a full declaration.
