@@ -9,8 +9,10 @@ fn read(db: &Connection) -> Result<ProjectView> {
          FROM configured_project JOIN projects USING(id) WHERE id=?",
         [agent_work::PROJECT],
         |row| {
+            let project_id: String = row.get(0)?;
             Ok(ProjectView {
-                project_id: row.get(0)?,
+                name: project_id.clone(),
+                project_id,
                 default_workflow_id: row.get(1)?,
                 default_workflow_revision: row.get(4)?,
                 paused: row.get(2)?,

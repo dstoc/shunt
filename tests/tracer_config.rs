@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use axum::http::{Method, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
@@ -106,18 +106,38 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 }
 
 #[tokio::test]
-async fn project_selector_routes_issue_collections_and_rejects_unsupported_commands_before_io() {
+async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests() {
+    const NAME: &str = "Ops / Night Shift";
+    const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    const METADATA: &str = "/v1/project/pickup";
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
             let observed = observed.clone();
             async move {
                 observed.send((method, uri.to_string())).unwrap();
-                Json(json!({"items":[],"next_cursor":null}))
+                match uri.path() {
+                    METADATA
+                        if headers
+                            .get("authorization")
+                            .is_some_and(|value| value == "Bearer denied") =>
+                    {
+                        (StatusCode::FORBIDDEN, Json(json!({})))
+                    }
+                    METADATA => (
+                        StatusCode::OK,
+                        Json(json!({"project_id":"ops-7","name":NAME})),
+                    ),
+                    "/v1/projects/ops-7/issues" if uri.query() == Some("number=42") => (
+                        StatusCode::OK,
+                        Json(json!({"items":[{"number":42,"issue_id":ISSUE}],"next_cursor":null})),
+                    ),
+                    _ => (StatusCode::OK, Json(json!({"items":[],"next_cursor":null}))),
+                }
             }
         });
         axum::serve(listener, app).await.unwrap();
@@ -129,29 +149,78 @@ async fn project_selector_routes_issue_collections_and_rejects_unsupported_comma
             .args(["--server", &origin]);
         command
     };
+    let mut expect = |expected: &[(Method, &str)]| {
+        for (method, target) in expected {
+            assert_eq!(
+                requests.try_recv().unwrap(),
+                (method.clone(), (*target).into())
+            );
+        }
+        assert!(requests.try_recv().is_err());
+    };
     for (selector, target) in [
-        (&[][..], "/v1/issues"),
-        (&["--project", "default"][..], "/v1/projects/default/issues"),
+        (None, "/v1/issues"),
+        (Some("ops-7"), "/v1/projects/ops-7/issues"),
+        (Some(NAME), "/v1/projects/ops-7/issues"),
     ] {
         for (operation, method) in [
             (&["issue", "list", "--json"][..], Method::GET),
             (&["issue", "create", "--task", "fixture"][..], Method::POST),
         ] {
             let mut request = owner();
-            request.args(selector).args(operation);
+            if let Some(selector) = selector {
+                request.args(["--project", selector]);
+            }
+            request.args(operation);
             assert_eq!(
                 parse_report(bounded_output(request).await),
                 json!({"items":[],"next_cursor":null})
             );
-            assert_eq!(requests.try_recv().unwrap(), (method, target.into()));
-            assert!(requests.try_recv().is_err());
+            if selector.is_some() {
+                expect(&[(Method::GET, METADATA), (method, target)]);
+            } else {
+                expect(&[(method, target)]);
+            }
         }
     }
+
+    let reference = format!("{NAME}/42");
+    let mut show = owner();
+    show.args(["issue", "show", &reference]);
+    parse_report(bounded_output(show).await);
+    expect(&[
+        (Method::GET, METADATA),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::GET, &format!("/v1/issues/{ISSUE}")),
+    ]);
+
+    for selector in ["ops / Night Shift", "Ops/Night Shift", "missing"] {
+        let mut list = owner();
+        list.args(["--project", selector, "issue", "list", "--json"]);
+        let output = bounded_output(list).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown project"));
+        expect(&[(Method::GET, METADATA)]);
+    }
+
+    let mut invalid = owner();
+    invalid.args(["issue", "show", "Ops / Night Shift/no"]);
+    assert_eq!(bounded_output(invalid).await.status.code(), Some(2));
+    expect(&[]);
+
+    let mut denied = owner();
+    denied
+        .env("SHUNT_USER_KEY", "denied")
+        .args(["issue", "show", &reference]);
+    let output = bounded_output(denied).await;
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 403"));
+    expect(&[(Method::GET, METADATA)]);
 
     let mut unsupported = owner();
     unsupported.args([
         "--project",
-        "default",
+        NAME,
         "issue",
         "edit",
         "1",
@@ -161,10 +230,9 @@ async fn project_selector_routes_issue_collections_and_rejects_unsupported_comma
         "1",
     ]);
     let output = bounded_output(unsupported).await;
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert!(!output.status.success() && output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--project is supported only"));
-    assert!(requests.try_recv().is_err());
+    expect(&[]);
     server.abort();
 }
 

@@ -1,7 +1,8 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::client::{self, Api};
+use crate::client;
+use crate::issue_reference::ConfiguredProject;
 
 const TASK_SUMMARY_CHARS: usize = 80;
 
@@ -53,21 +54,10 @@ pub(crate) struct IssueSummary {
     pub workflow_state: Option<String>,
 }
 
-pub(crate) fn collection_path(project: Option<&str>) -> Result<String> {
-    match project {
-        Some(project) => {
-            shunt::context::validate_id(project, "invalid project ID")
-                .map_err(anyhow::Error::msg)?;
-            Ok(format!("/v1/projects/{project}/issues"))
-        }
-        None => Ok("/v1/issues".into()),
-    }
-}
-
 impl Options {
-    pub(crate) fn run(self, api: &Api, key: &str, project: Option<&str>) -> Result<()> {
-        let path = collection_path(project)?;
-        let bytes = client::request(api.get(&path, key).query(&self.query))?;
+    pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
+        let path = project.collection_path(selector)?;
+        let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
         if self.json {
             return crate::print_json(&bytes);
         }

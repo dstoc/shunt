@@ -51,6 +51,9 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
     routing(&url, &["external work"]);
+    let metadata = project(&url, &["show"]);
+    assert_eq!(metadata["project_id"], "default");
+    assert_eq!(metadata["name"], metadata["project_id"]);
     let first = new_issue(&url, "first agent issue");
     let second = new_issue(&url, "second agent issue");
     let actor = new_issue(&url, "external work");

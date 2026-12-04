@@ -10,6 +10,7 @@ pub(crate) const DEFAULT_WORKFLOW_PATH: &str = "/v1/project/default-workflow";
 #[derive(Serialize)]
 pub(crate) struct ProjectView {
     pub project_id: String,
+    pub name: String,
     pub default_workflow_id: String,
     pub default_workflow_revision: i64,
     pub paused: bool,
