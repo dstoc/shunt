@@ -178,32 +178,35 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
     assert!(alias["available_actions"].as_array().unwrap().is_empty());
     assert_eq!(view(&url, &d), changed);
     complete(&url, &new_root);
+    let expected_version = changed["version"].as_i64().unwrap() + 1;
+    wait_until(|| {
+        let current = view(&url, &d);
+        let blockers = current["blockers"].as_array().unwrap();
+        current["version"] == expected_version
+            && blockers.len() == 2
+            && blockers.iter().all(|blocker| blocker["complete"] == true)
+            && current["hold_reason"].is_null()
+    });
     let done = view(&url, &d);
-    assert_eq!(
-        done["version"].as_i64().unwrap(),
-        changed["version"].as_i64().unwrap() + 1
-    );
-    assert!(matches!(done["status"].as_str(), Some("ready" | "waiting")));
-    assert!(
-        done["blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|b| b["complete"] == true)
-    );
+    assert_eq!(done["status"], "waiting");
     let events = issue_activity(&url, &d, cursor);
-    let completed: Vec<_> = events
-        .iter()
-        .filter(|event| event["kind"] == "blocker_completed")
-        .collect();
-    assert_eq!(completed.len(), 1);
-    assert_eq!(completed[0]["sequence"], last_sequence(&url, &new_root));
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["kind"], "blocker_completed");
+    assert_eq!(events[0]["sequence"], last_sequence(&url, &new_root));
+    assert_eq!(events[1]["kind"], "route_entered");
+    assert_eq!(events[1]["issue_version"], expected_version);
     assert_eq!(view(&url, &unrelated)["version"], 1);
-    drop(server);
+    super::activity::stop_activity_server(server);
     let (_server, url) = f.server("");
     assert_eq!(cli(&url, &create)["issue_id"], middle);
     let restored = view(&url, &d);
-    for key in ["blockers", "version", "state_entry_version", "status"] {
+    for key in [
+        "blockers",
+        "version",
+        "state_entry_version",
+        "status",
+        "hold_reason",
+    ] {
         assert_eq!(restored[key], done[key]);
     }
 }

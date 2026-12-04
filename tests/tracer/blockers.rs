@@ -682,6 +682,14 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
         (after.0, after.1, after.2, after.4),
         (before.0, before.1, before.2, before.4)
     );
+    let route_entries = db
+        .query_row(
+            "SELECT count(*) FROM activity WHERE kind='route_entered'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(after.3 - before.3, route_entries);
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM activity WHERE kind='issue_transitioned'",
