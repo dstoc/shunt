@@ -121,13 +121,15 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
         "SELECT NOT EXISTS(
            SELECT 1 FROM activity a
            LEFT JOIN workflow_edges edge ON (edge.revision,edge.source,edge.action)=(a.workflow_revision,a.from_state,a.action)
+           LEFT JOIN workflow_states source ON (source.revision,source.id)=(edge.revision,edge.source)
            LEFT JOIN transition_evidence e USING(sequence)
            LEFT JOIN artifact_versions f ON f.id=e.file_id LEFT JOIN artifact_folders d ON d.id=e.folder_id
            WHERE (edge.evidence_kind IS NOT NULL OR e.sequence IS NOT NULL) AND
              (a.kind<>'issue_transitioned' OR edge.evidence_kind IS NULL OR e.issue IS NOT a.issue_id
               OR edge.destination IS NOT a.workflow_state
-              OR CASE WHEN a.run_id IS NULL THEN (NOT edge.external OR a.actor IS NOT 'external:tracer')
-                      ELSE (NOT edge.run OR a.actor IS NOT a.run_id) END
+              OR CASE WHEN a.run_id IS NOT NULL THEN (NOT edge.run OR a.actor IS NOT a.run_id)
+                      WHEN a.actor IS 'user' THEN (NOT edge.external OR source.kind IS NOT 'terminal')
+                      ELSE (NOT edge.external OR a.actor IS NOT 'external:tracer') END
               OR edge.evidence_kind IS NOT (CASE WHEN f.id IS NOT NULL THEN 'file' ELSE 'folder' END)
               OR coalesce(f.issue,d.issue) IS NOT a.issue_id OR coalesce(f.name,d.name) IS NOT edge.evidence_name))",
         [], |r| r.get(0))?;
