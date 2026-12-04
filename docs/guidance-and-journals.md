@@ -24,9 +24,9 @@ shunt context show "$item" --revision 1
 shunt context delete "$item" --base-revision 1
 ```
 
-Use the observed revision for a replacement or deletion. Read the current record again after a stale write returns HTTP 409. A deletion records a new revision with a null payload. Older revisions remain readable.
+Use the observed revision for a replacement or deletion. Read the current record again after a stale write returns HTTP 409. A deletion records a new revision with a null payload. An older revision remains readable if its scope is global or belongs to the configured project.
 
-The API uses `GET /v1/context/items` for metadata pages and `GET /v1/context/items/{item}` for exact records. Pass `revision` to inspect a retained version. Use `PUT` on the item path with `{"base_revision":0,"item":{...}}`, where `item` has the file format above. Use `DELETE` on the same path with `base_revision` in the query. The metadata list returns up to 32 items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt context list --cursor CURSOR` to continue at the same activity cutoff.
+The API uses `GET /v1/context/items` for metadata pages and `GET /v1/context/items/{item}` for exact records. Pass `revision` to inspect a retained version. Use `PUT` on the item path with `{"base_revision":0,"item":{...}}`, where `item` has the file format above. Use `DELETE` on the same path with `base_revision` in the query. The metadata list returns up to 32 visible items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt context list --cursor CURSOR` to continue in the same project at the same activity cutoff.
 
 The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the configured project ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
 
