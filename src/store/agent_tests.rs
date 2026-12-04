@@ -313,6 +313,87 @@ fn expiry_and_stop_are_independent_and_wrong_execution_cannot_release_capacity()
 }
 
 #[test]
+fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
+    const USER: &str = "test-user";
+
+    for reconnect in [true, false] {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let issues = [issue(&mut store), issue(&mut store), issue(&mut store)];
+        let (run, key, execution) = launch(&mut store);
+        let claims = issues.map(|issue| {
+            store
+                .claim_issue(run, &key, execution, request(issue), |_, _| Ok(()))
+                .unwrap()
+        });
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM claims WHERE outcome IS NULL"),
+            3
+        );
+
+        // The execution sends no ownership renewals while the owner revokes one claim.
+        fixture.at(recovery::GRACE / 2);
+        store.revoke_claim(USER, issues[0], claims[0]).unwrap();
+        fixture.at(recovery::GRACE - 1);
+        store.tick().unwrap();
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM claims WHERE outcome IS NULL"),
+            2
+        );
+
+        let reconnect_execution = |store: &mut Store| {
+            store
+                .ownership(
+                    run,
+                    RUNNER,
+                    OwnershipReport {
+                        execution_id: execution,
+                        observation: Ownership::Live,
+                    },
+                )
+                .unwrap()
+                .0
+        };
+        if reconnect {
+            assert!(reconnect_execution(&mut store) == Directive::Continue);
+        }
+        fixture.at(recovery::GRACE);
+        store.tick().unwrap();
+        if !reconnect {
+            assert!(reconnect_execution(&mut store) == Directive::Stop);
+        }
+
+        let history = store.agent_history(USER, run).unwrap();
+        assert_eq!(
+            history["recovery"],
+            json!((!reconnect).then_some("interrupted"))
+        );
+        let rows = history["claims"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (index, (issue, claim)) in issues.into_iter().zip(claims).enumerate() {
+            let row = rows
+                .iter()
+                .find(|row| row["id"] == claim.to_string())
+                .unwrap();
+            let outcome = match (index, reconnect) {
+                (0, _) => Some("revoked"),
+                (_, true) => None,
+                (_, false) => Some("expired"),
+            };
+            assert_eq!(row["issue_id"], issue.to_string());
+            assert_eq!(row["outcome"], json!(outcome));
+            assert_eq!(store.show(USER, issue).unwrap()["strikes"], 0);
+            let access = store.claim_workflow(run, &key, execution, claim);
+            if outcome.is_none() {
+                assert!(access.is_ok());
+            } else {
+                assert!(matches!(access, Err(Error::Unauthorized)));
+            }
+        }
+    }
+}
+
+#[test]
 fn reentry_and_duplicate_exit_do_not_apply_a_stale_or_double_strike() {
     let fixture = Fixture::new();
     let mut store = fixture.open();
