@@ -1,4 +1,4 @@
-//! An admitted run proposes work and confirms its own handoff. The direct owner reviews.
+//! Agents propose work and hand off claimed issues. The direct owner reviews.
 use super::*;
 
 pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<HandoffBlocker>> {
@@ -49,30 +49,42 @@ pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<Value>> {
 }
 
 impl Store {
-    pub fn propose(&mut self, id: Uuid, key: &str, body: ProposeChild) -> Result<Created> {
-        self.with_run(id, key, RunAccess::Report(body.execution_id), |tx, run, _| {
-            run.running()?;
+    pub fn propose(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        claim: Uuid,
+        body: ProposeChild,
+    ) -> Result<Created> {
+        self.agent_transaction(id, key, body.execution_id, |tx, run| {
+            let claim = claim.to_string();
+            let (parent, _) = agents::current_claim(tx, run, &claim)?;
             blockers::validate_task(&body.task)?;
-            let requested = body.requested_state.unwrap_or(WorkflowStateId::IMPLEMENT);
-            if requested != WorkflowStateId::IMPLEMENT && requested != WorkflowStateId::DONE {
-                return Err(Error::Invalid("unknown requested workflow state"));
-            }
+            let requested: String = tx.query_row(
+                "SELECT s.id FROM workflow_heads h JOIN workflow_definitions d ON d.revision=h.revision
+                 JOIN workflow_states s ON s.revision=d.revision AND s.id=coalesce(?1,d.initial)
+                 WHERE h.id='default'",
+                [body.requested_state.as_ref().map(WorkflowStateId::as_str)],
+                |row| row.get(0),
+            ).optional()?.ok_or(Error::Invalid("unknown requested workflow state"))?;
             let request_id = body.request_id.to_string();
             let existing = tx.query_row(
-                "SELECT child,initial_task,requested_state,blocks_parent FROM proposals
-                 WHERE creator_run=? AND request_id=?",
-                params![run.id, request_id],
+                "SELECT child,initial_task,requested_state,blocks_parent,
+                    EXISTS(SELECT 1 FROM activity WHERE kind='issue_proposed' AND issue_id=p.child
+                           AND run_id=p.creator_run AND claim_id=?3)
+                 FROM proposals p WHERE creator_run=?1 AND request_id=?2",
+                params![run, request_id, claim],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+                        r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
             ).optional()?;
-            if let Some((child, task, state, linked)) = existing {
-                if task != body.task || state != requested.as_str() || linked != body.blocks_parent {
+            if let Some((child, task, state, linked, same_claim)) = existing {
+                if !same_claim || task != body.task || state != requested || linked != body.blocks_parent {
                     return Err(Error::Conflict("request ID already used for a different proposal"));
                 }
                 return Ok(Created { issue_id: parse_id(&child)? });
             }
 
-            run.current_entry(tx)?;
+            restore::allow_work(tx)?;
             let issue_id = Uuid::new_v4();
             let child = issue_id.to_string();
             tx.execute(
@@ -82,14 +94,18 @@ impl Store {
             tx.execute(
                 "INSERT INTO proposals(child,creator_run,request_id,initial_task,requested_state,blocks_parent)
                  VALUES(?,?,?,?,?,?)",
-                params![child, run.id, request_id, body.task, requested.as_str(), body.blocks_parent],
+                params![child, run, request_id, body.task, requested, body.blocks_parent],
             )?;
-            event(tx, "issue_proposed", &run.id, &child, Some(&run.id))?;
+            tx.execute(
+                "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,issue_version)
+                 VALUES('issue_proposed',?1,?2,?1,?3,1)",
+                params![run, child, claim],
+            )?;
             let sequence = tx.last_insert_rowid();
             if body.blocks_parent {
                 // The fresh child has no outgoing edge or duplicate pointer.
-                tx.execute("INSERT INTO issue_blockers VALUES(?,?)", params![run.issue, child])?;
-                blockers::related(tx, sequence, &run.issue, "blocking_relations_added", Some(&run.id))?;
+                tx.execute("INSERT INTO issue_blockers VALUES(?,?)", params![parent, child])?;
+                blockers::related(tx, sequence, &parent, "blocking_relations_added", Some(run))?;
             }
             Ok(Created { issue_id })
         })

@@ -271,6 +271,18 @@ impl Store {
     }
 }
 
+/// Resolve the issue and version authorized by a live claim in the write transaction.
+pub(super) fn current_claim(tx: &Transaction<'_>, run: &str, claim: &str) -> Result<(String, i64)> {
+    tx.query_row(
+        "SELECT i.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
+         WHERE c.id=? AND c.run_id=? AND c.outcome IS NULL AND c.state_entry=i.state_entry_version",
+        params![claim, run],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .ok_or(Error::Unauthorized)
+}
+
 fn run_event(tx: &Transaction<'_>, kind: &str, actor: &str, run: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO activity(kind,actor,run_id) VALUES(?,?,?)",

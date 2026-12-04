@@ -191,7 +191,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route("/v1/issues/{id}/duplicate", post(change_duplicate))
         .route("/v1/issues/{id}/review", post(review_proposal))
-        .route("/v1/runs/{id}/proposals", post(propose_child))
+        .route(
+            "/v1/agents/{id}/claims/{claim}/proposals",
+            post(propose_child),
+        )
         .route("/v1/runs/{id}/handoff", post(confirm_handoff))
         .route("/v1/activity", get(activity::subscribe_actor))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
@@ -460,12 +463,15 @@ async fn change_duplicate(
 
 async fn propose_child(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path((id, claim)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
     Json(req): Json<ProposeChild>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.change(move |db| db.propose(id, &key, req)).await?))
+    Ok(Json(
+        app.change(move |db| db.propose(id, &key, claim, req))
+            .await?,
+    ))
 }
 
 async fn confirm_handoff(
