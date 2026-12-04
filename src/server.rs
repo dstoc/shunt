@@ -154,6 +154,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             crate::project_pause::PATH,
             get(project_pickup).put(set_project_pickup),
         )
+        .route(
+            crate::project_pause::DEFAULT_WORKFLOW_PATH,
+            put(set_project_default_workflow),
+        )
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route(
@@ -599,7 +603,7 @@ async fn show_run(
 async fn project_pickup(
     State(app): State<App>,
     h: HeaderMap,
-) -> Result<Json<crate::project_pause::Pickup>, ApiError> {
+) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.project_pickup(&key)).await?))
 }
@@ -608,12 +612,31 @@ async fn set_project_pickup(
     State(app): State<App>,
     h: HeaderMap,
     Json(body): Json<crate::project_pause::SetPickup>,
-) -> Result<Json<crate::project_pause::Pickup>, ApiError> {
+) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
     let key = bearer(&h)?;
     let wake = app.wake.clone();
     Ok(Json(
         app.db(move |db| {
             let (control, changed) = db.set_project_pickup(&key, body)?;
+            if changed {
+                wake.send_replace(());
+            }
+            Ok(control)
+        })
+        .await?,
+    ))
+}
+
+async fn set_project_default_workflow(
+    State(app): State<App>,
+    h: HeaderMap,
+    Json(body): Json<crate::project_pause::SetDefaultWorkflow>,
+) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
+    let key = bearer(&h)?;
+    let wake = app.wake.clone();
+    Ok(Json(
+        app.db(move |db| {
+            let (control, changed) = db.set_project_default_workflow(&key, body)?;
             if changed {
                 wake.send_replace(());
             }

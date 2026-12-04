@@ -348,6 +348,17 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     let f = Fixture::new();
     let (server, url) = activation::installed(&f);
     install_routing_policy(&url, ROUTING);
+    let set_default = |workflow: &str, base: u32| {
+        http()
+            .put(format!("{url}/v1/project/default-workflow"))
+            .bearer_auth(USER)
+            .json(&json!({"workflow_id": workflow, "base_revision": base}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    set_default(IMPORTED, 1);
     let other_issue = activation::imported(&url, "unaffected");
     let original_route = observed(&url, &other_issue);
     let original = head(&url, STARTER);
@@ -395,6 +406,8 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
         .unwrap()
         .json()
         .unwrap();
+    set_default(STARTER, 2);
+    set_default(IMPORTED, 3);
     let revised_route = observed(&url, &other_issue);
     stop_activity_server(server);
 
@@ -437,8 +450,23 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
         )
         .unwrap();
     assert_eq!(stores, (2, 4, 2));
+    let default_revisions = db
+        .prepare(
+            "SELECT definition_revision FROM activity
+         WHERE kind='project_default_workflow_changed' ORDER BY sequence",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, u32>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        default_revisions,
+        [13, removed["revision"].as_u64().unwrap() as u32, 14]
+    );
     drop(db);
 
+    let source = fs::read(&f.db).unwrap();
     let bundle = f.root.path().join("bundle");
     let restored = f.root.path().join("restored");
     let backup = |operation, paths: &[&Path]| {
@@ -499,6 +527,16 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             None,
             "inconsistent workflow publication history",
         ),
+        (
+            "UPDATE activity SET definition_revision=14 WHERE project_default_workflow_revision=2",
+            None,
+            "project default workflow event does not match the historical head",
+        ),
+        (
+            "UPDATE activity SET definition_revision=13 WHERE project_default_workflow_revision=4",
+            None,
+            "project default workflow event does not match the historical head",
+        ),
     ] {
         fs::write(&image, &original_image).unwrap();
         let db = Connection::open(&image).unwrap();
@@ -514,7 +552,8 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             &ring::digest::SHA256,
             &bytes
         )));
-        fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
+        fs::write(&manifest, &manifest_bytes).unwrap();
         for (op, paths) in [
             ("verify", vec![bundle.as_path()]),
             ("restore", vec![bundle.as_path(), &rejected]),
@@ -525,6 +564,9 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             assert!(stderr.contains(expected), "{stderr}");
         }
         assert!(!rejected.exists());
+        assert_eq!(fs::read(&image).unwrap(), bytes);
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+        assert_eq!(fs::read(&f.db).unwrap(), source);
     }
 }
 

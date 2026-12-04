@@ -185,7 +185,7 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
     drop(server);
     let source = Connection::open(&database)?;
     source.execute(
-        "INSERT INTO issues(number,id,request_id,task) VALUES(1,'i','q','preserved')",
+        "INSERT INTO issues(number,id,request_id,task,create_task) VALUES(1,'i','q','preserved','preserved')",
         [],
     )?;
     source.execute_batch("INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline)

@@ -1,17 +1,18 @@
-//! Persist only project pickup intent. Runner ownership and restore have their own controls.
+//! Persist settings for the configured project.
 use super::*;
-use crate::project_pause::{Pickup, SetPickup};
+use crate::project_pause::{ProjectView, SetDefaultWorkflow, SetPickup};
 use rusqlite::TransactionBehavior;
 
-fn read(db: &Connection) -> Result<Pickup> {
+fn read(db: &Connection) -> Result<ProjectView> {
     Ok(db.query_row(
-        "SELECT id,default_workflow_id,pickup_paused,pickup_revision
+        "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision
          FROM configured_project JOIN projects USING(id) WHERE id=?",
         [agent_work::PROJECT],
         |row| {
-            Ok(Pickup {
+            Ok(ProjectView {
                 project_id: row.get(0)?,
                 default_workflow_id: row.get(1)?,
+                default_workflow_revision: row.get(4)?,
                 paused: row.get(2)?,
                 revision: row.get(3)?,
             })
@@ -35,18 +36,66 @@ pub(super) fn allow_pickup(db: &Connection) -> Result<()> {
 }
 
 impl Store {
-    pub(crate) fn project_pickup(&self, key: &str) -> Result<Pickup> {
+    pub(crate) fn project_pickup(&self, key: &str) -> Result<ProjectView> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
         read(&self.db)
     }
 
+    pub(crate) fn set_project_default_workflow(
+        &mut self,
+        key: &str,
+        body: SetDefaultWorkflow,
+    ) -> Result<(ProjectView, bool)> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        if body.base_revision < 1 {
+            return Err(Error::Invalid(
+                "expected a positive default workflow revision",
+            ));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut control = read(&tx)?;
+        let workflow = body.workflow_id.to_string();
+        let current = control.default_workflow_revision;
+        let next = body.base_revision.checked_add(1);
+        if control.default_workflow_id == workflow
+            && (current == body.base_revision || Some(current) == next)
+        {
+            return Ok((control, false));
+        }
+        if current != body.base_revision {
+            return Err(Error::Conflict(
+                "stale default workflow revision; inspect the project again",
+            ));
+        }
+        restore::allow_work(&tx)?;
+        let revision = definitions::workflow_head(&tx, body.workflow_id)?;
+        let next = next.ok_or(Error::Conflict("default workflow revision exhausted"))?;
+        tx.execute(
+            "UPDATE projects SET default_workflow_id=?,default_workflow_revision=? WHERE id=?",
+            params![workflow, next, control.project_id],
+        )?;
+        tx.execute(
+            "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
+             VALUES('project_default_workflow_changed','user',?,?,?)",
+            params![control.project_id, next, revision],
+        )?;
+        tx.commit()?;
+        control.default_workflow_id = workflow;
+        control.default_workflow_revision = next;
+        Ok((control, true))
+    }
+
     pub(crate) fn set_project_pickup(
         &mut self,
         key: &str,
         body: SetPickup,
-    ) -> Result<(Pickup, bool)> {
+    ) -> Result<(ProjectView, bool)> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
@@ -102,6 +151,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                 AND a.sequence IS NOT NULL)=0
             AND count(*) FILTER (WHERE predecessor.sequence>=a.sequence)=0
          FROM configured_project p LEFT JOIN activity a ON a.project_id=p.id
+            AND a.project_pickup_revision IS NOT NULL
          LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
             AND predecessor.project_pickup_revision=a.project_pickup_revision-1
          WHERE p.id=? GROUP BY p.id",
@@ -109,5 +159,25 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "inconsistent project pickup history");
+    let consistent: bool = db.query_row(
+        "SELECT p.default_workflow_revision-1=count(a.sequence)
+            AND p.default_workflow_revision=coalesce(max(a.project_default_workflow_revision),1)
+            AND count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
+                   predecessor.sequence>=a.sequence
+                OR target.workflow_id=coalesce(previous.workflow_id,?2)
+                OR (a.project_default_workflow_revision=p.default_workflow_revision
+                    AND target.workflow_id<>p.default_workflow_id)))=0
+            AND (p.default_workflow_revision<>1 OR p.default_workflow_id=?2)
+         FROM projects p LEFT JOIN activity a ON a.project_id=p.id
+            AND a.project_default_workflow_revision IS NOT NULL
+         LEFT JOIN workflow_definitions target ON target.revision=a.definition_revision
+         LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
+            AND predecessor.project_default_workflow_revision=a.project_default_workflow_revision-1
+         LEFT JOIN workflow_definitions previous ON previous.revision=predecessor.definition_revision
+         WHERE p.id=?1 GROUP BY p.id",
+        params![agent_work::PROJECT, definitions::STARTER_WORKFLOW.to_string()],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, "inconsistent project default workflow history");
     Ok(())
 }

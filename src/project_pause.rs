@@ -1,14 +1,17 @@
-//! Owner interface for the configured project's pickup control.
+//! Owner interface for the configured project.
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{client, print_json, secret};
 
 pub(crate) const PATH: &str = "/v1/project/pickup";
+pub(crate) const DEFAULT_WORKFLOW_PATH: &str = "/v1/project/default-workflow";
 
 #[derive(Serialize)]
-pub(crate) struct Pickup {
+pub(crate) struct ProjectView {
     pub project_id: String,
     pub default_workflow_id: String,
+    pub default_workflow_revision: i64,
     pub paused: bool,
     pub revision: i64,
 }
@@ -20,10 +23,23 @@ pub(crate) struct SetPickup {
     pub paused: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetDefaultWorkflow {
+    pub base_revision: i64,
+    pub workflow_id: Uuid,
+}
+
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Inspect the configured project's pickup setting.
+    /// Inspect the configured project's default workflow and pickup setting.
     Show,
+    /// Set the shared workflow used for new issues.
+    SetDefaultWorkflow {
+        workflow_id: Uuid,
+        #[arg(long)]
+        base_revision: i64,
+    },
     /// Pause fresh agent work in the configured project.
     Pause {
         #[arg(long)]
@@ -42,6 +58,15 @@ impl Command {
         let key = secret("SHUNT_USER_KEY")?;
         let request = match self {
             Self::Show => api.get(PATH, &key),
+            Self::SetDefaultWorkflow {
+                workflow_id,
+                base_revision,
+            } => api
+                .request(reqwest::Method::PUT, DEFAULT_WORKFLOW_PATH, &key)
+                .json(&SetDefaultWorkflow {
+                    base_revision,
+                    workflow_id,
+                }),
             Self::Pause { base_revision } | Self::Resume { base_revision } => api
                 .request(reqwest::Method::PUT, PATH, &key)
                 .json(&SetPickup {
