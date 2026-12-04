@@ -256,9 +256,12 @@ CREATE TABLE activity (
     project_default_workflow_revision INTEGER,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
-        WHEN kind='project_default_workflow_changed' THEN
+        WHEN kind IN ('project_created','project_default_workflow_changed') THEN
             project_id IS NOT NULL AND project_default_workflow_revision IS NOT NULL
-            AND project_default_workflow_revision>=2 AND actor='user'
+            AND (
+                (kind='project_created' AND project_default_workflow_revision=1 AND actor='server')
+                OR (kind='project_default_workflow_changed' AND project_default_workflow_revision>=2 AND actor='user')
+            )
             AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
             AND definition_revision IS NOT NULL AND project_pickup_revision IS NULL
             AND route_actor IS NULL AND workflow_state IS NULL
@@ -289,7 +292,7 @@ CREATE TABLE activity (
     CHECK (
         (project_id IS NULL AND project_pickup_revision IS NULL
          AND project_default_workflow_revision IS NULL
-         AND kind NOT IN ('project_pickup_paused','project_pickup_resumed','project_default_workflow_changed'))
+         AND kind NOT IN ('project_created','project_pickup_paused','project_pickup_resumed','project_default_workflow_changed'))
          OR valid_subject
     ),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))

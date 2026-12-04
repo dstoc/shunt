@@ -433,24 +433,30 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
               (SELECT count(*) FROM activity WHERE kind='issue_created'),
               (SELECT count(*) FROM activity WHERE kind='project_default_workflow_changed'
                  AND actor='user' AND project_id='default' AND project_default_workflow_revision=2
-                 AND definition_revision=13)",
-                [],
-                |row| Ok([row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+                 AND definition_revision=13),
+              (SELECT count(*) FROM activity created
+                 JOIN activity published USING(definition_revision)
+                 WHERE created.kind='project_created' AND created.actor='server'
+                   AND created.project_id='default' AND created.project_default_workflow_revision=1
+                   AND created.definition_revision=? AND published.kind='workflow_definition_published'
+                   AND published.sequence<created.sequence)",
+                [shunt::workflow::WORKFLOW_REVISION],
+                |row| Ok([row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?]),
             )
             .unwrap()
     };
     activity::stop_activity_server(server);
-    assert_eq!(counts(&fixture.db), [3, 3, 3, 1]);
+    assert_eq!(counts(&fixture.db), [3, 3, 3, 1, 1]);
     let (server, url) = fixture.server("");
     assert_eq!(project(&url, &["show"]), changed);
     check_replay(&url);
     let restored = restore::restore_copy(&fixture, server);
-    assert_eq!(counts(&fixture.db), [3, 3, 3, 1]);
+    assert_eq!(counts(&fixture.db), [3, 3, 3, 1, 1]);
     fixture.db = restored.join("shunt.sqlite");
     let (server, url) = fixture.server("");
     assert_eq!(project(&url, &["show"]), changed);
     assert_eq!(update(&url, USER, 2, starter).status(), 409);
     check_replay(&url);
     activity::stop_activity_server(server);
-    assert_eq!(counts(&fixture.db), [3, 3, 3, 1]);
+    assert_eq!(counts(&fixture.db), [3, 3, 3, 1, 1]);
 }

@@ -657,6 +657,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
 
     let f = Fixture::new();
     let mut store = f.open();
+    let before = activity::high_water(&store.db).unwrap();
     let item = Uuid::new_v4();
     assert!(
         store
@@ -684,7 +685,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
         )
         .unwrap()
         .activity_sequence;
-    assert_eq!(created, 2);
+    assert_eq!(created, before + 1);
     let id = issue(&mut store);
     let sub = store
         .open_activity(

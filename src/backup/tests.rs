@@ -147,7 +147,10 @@ fn snapshot_round_trip_preserves_claims_and_original_bytes() -> Result<()> {
 #[test]
 fn backup_rejects_missing_workflow_activity_provenance() -> Result<()> {
     let f = Fixture::new()?;
-    Connection::open(&f.source)?.execute("UPDATE activity SET definition_revision=NULL", [])?;
+    Connection::open(&f.source)?.execute(
+        "UPDATE activity SET definition_revision=NULL WHERE issue_id IS NOT NULL",
+        [],
+    )?;
     assert!(
         f.backup()
             .unwrap_err()

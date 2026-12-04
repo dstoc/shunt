@@ -1738,6 +1738,10 @@ mod tests {
     #[test]
     fn failed_version_insert_rolls_back_activity_and_item_creation() {
         let mut store = test_store();
+        let before: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM activity", [], |r| r.get(0))
+            .unwrap();
         store
             .db
             .execute_batch(
@@ -1769,6 +1773,6 @@ mod tests {
             .db
             .query_row("SELECT count(*) FROM activity", [], |r| r.get(0))
             .unwrap();
-        assert_eq!((items, activities), (0, 1));
+        assert_eq!((items, activities), (0, before));
     }
 }

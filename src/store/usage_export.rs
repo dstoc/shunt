@@ -290,7 +290,7 @@ mod tests {
              SELECT printf('run-%05d',n),printf('request-%05d',n),p.default_workflow_id,d.initial,p.id,
                  'runner','fixture','{}',0,'launch_timeout',
                  CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
-                 CASE WHEN n<=25000 THEN 2 WHEN n=50001 THEN 100002 ELSE n+1 END
+                 CASE WHEN n<=25000 THEN 3 WHEN n=50001 THEN 100003 ELSE n+2 END
              FROM numbers CROSS JOIN projects p
              JOIN workflow_heads h ON h.id=p.default_workflow_id
              JOIN workflow_definitions d ON (d.workflow_id,d.revision)=(h.id,h.revision);
@@ -298,15 +298,15 @@ mod tests {
                  SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100001
              )
              INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id)
-             SELECT n+1,CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
+             SELECT n+2,CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
                  CASE WHEN n<=50000 OR n=100001 THEN 'run_finished' ELSE 'log_appended' END,
                  'server',NULL,printf('run-%05d',min(n,50001))
              FROM numbers;
              INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
                  settlement_timestamp,settlement_sequence)
-             VALUES ('run-00041-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,2),
-                    ('run-25002-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,25003),
-                    ('run-50001-legacy','issue','runner','fixture','{}',0,'launch_timeout',1000,100002)",
+             VALUES ('run-00041-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,3),
+                    ('run-25002-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,25004),
+                    ('run-50001-legacy','issue','runner','fixture','{}',0,'launch_timeout',1000,100003)",
         )
         .unwrap();
         db.execute_batch(
@@ -315,7 +315,7 @@ mod tests {
                  assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
              SELECT id||'-sibling',agent_launch_request||'-sibling',agent_workflow,agent_state,'sibling',runner,seed_id,launch,
                  assignment_deadline,recovery,
-                 CASE WHEN settlement_sequence IN (2,100002) THEN settlement_timestamp ELSE 999 END,
+                 CASE WHEN settlement_sequence IN (3,100003) THEN settlement_timestamp ELSE 999 END,
                  settlement_sequence
              FROM runs WHERE issue_id IS NULL",
         ).unwrap();
@@ -329,7 +329,7 @@ mod tests {
                     0,
                     "",
                     1001,
-                    100002,
+                    100003,
                     PAGE_ROWS + 1,
                     agent_work::PROJECT
                 ],
@@ -357,7 +357,7 @@ mod tests {
                     sequence,
                     run_id,
                     until,
-                    100002,
+                    100003,
                     PAGE_ROWS + 1,
                     agent_work::PROJECT,
                 ])
@@ -375,7 +375,7 @@ mod tests {
         let same_event = [40, 24_000].map(|n| {
             check(
                 100,
-                2,
+                3,
                 &format!("run-{n:05}"),
                 101,
                 n + 1,
@@ -385,7 +385,7 @@ mod tests {
         let same_time = [25_001, 49_000].map(|n| {
             check(
                 100,
-                n + 1,
+                n + 2,
                 &format!("run-{n:05}"),
                 101,
                 n + 1,

@@ -67,7 +67,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 40;
+pub(crate) const SCHEMA_VERSION: u32 = 41;
 
 #[cfg(test)]
 enum RunAccess {
@@ -104,17 +104,20 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn bootstrap_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
-    definitions::install(tx, &definitions::starter())?;
+    let starter = definitions::starter();
+    definitions::install(tx, &starter)?;
     tx.execute(
         "INSERT INTO projects(id,default_workflow_id) VALUES (?,?)",
-        params![
-            agent_work::PROJECT,
-            definitions::STARTER_WORKFLOW.to_string()
-        ],
+        params![agent_work::PROJECT, starter.id.to_string()],
     )?;
     tx.execute(
         "INSERT INTO configured_project(id) VALUES (?)",
         [agent_work::PROJECT],
+    )?;
+    tx.execute(
+        "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
+         VALUES('project_created','server',?,1,?)",
+        params![agent_work::PROJECT, starter.revision],
     )?;
     tx.execute_batch(include_str!("store/claim_handoffs.sql"))?;
     tx.execute_batch(include_str!("store/agent_routes.sql"))?;
