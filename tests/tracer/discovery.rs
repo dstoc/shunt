@@ -1,4 +1,5 @@
-use super::blockers::{complete, new_issue};
+use super::activity::{install_policy, take};
+use super::blockers::new_issue;
 use super::*;
 
 fn issue_command(url: &str, args: &[&str]) -> std::process::Output {
@@ -281,7 +282,13 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
         .as_str()
         .unwrap()
         .to_owned();
-    complete(&url, &second);
+    install_policy(
+        &url,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#,
+    );
+    take(&url, &second, "complete");
 
     let summary = cli(&url, &["list", "--json", "--search", "rEPair %_ & +"]);
     let detail = cli(&url, &["show", &second]);
@@ -347,25 +354,7 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     );
     assert_eq!(lines.next(), None);
     let later = new_issue(&url, "Added after the first page");
-    let activate = command()
-        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-        .args([
-            "--server",
-            &url,
-            "workflow",
-            "take",
-            &third,
-            "activate",
-            "--base-version",
-            "1",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        activate.status.success(),
-        "{}",
-        String::from_utf8_lossy(&activate.stderr)
-    );
+    take(&url, &third, "activate");
     let tail = cli(
         &url,
         &["list", "--json", "--limit", "2", "--cursor", cursor],
@@ -442,7 +431,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
 #[test]
 fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let (server, url) = f.server("");
     let path = format!("{url}/v1/issues");
     let api = http();
     for i in 1..=129 {
@@ -479,31 +468,42 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
 
     // The runner credential, an admitted run key and the external
     // workflow actor credential all have narrower authority than the owner.
-    let (_stream, offer) = assignment(&url);
+    declarations::install_agent_policy(&url);
+    let (work, offer) = declarations::launch_fixture(&url);
     let key = offer["run_key"].as_str().unwrap();
     let run = offer["run_id"].as_str().unwrap();
-    let execution = Uuid::new_v4().to_string();
     quarantine::post(
         &format!("{url}/v1/runs/{run}/start"),
         key,
-        json!({"execution_id":execution}),
+        json!({"execution_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap();
-    let proposed = quarantine::run_cli(
-        &url,
-        key,
-        &[
-            "propose",
-            run,
-            "--execution-id",
-            &execution,
-            "--task",
-            "proposed issue",
-        ],
-    );
+    drop(work);
+    super::activity::stop_activity_server(server);
+
+    // Discovery must format an unentered issue even though the cutover has
+    // not wired the agent's proposal entry point yet.
+    let mut db = Connection::open(&f.db).unwrap();
+    let tx = db.transaction().unwrap();
+    let child = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO issues(id,task,workflow_state,state_entry_version)
+         VALUES(?,'proposed issue',NULL,NULL)",
+        [&child],
+    )
+    .unwrap();
+    tx.execute(
+        "INSERT INTO proposals(child,creator_run,request_id,initial_task,requested_state,blocks_parent)
+         VALUES(?,?,?,'proposed issue','implement',0)",
+        rusqlite::params![child, run, Uuid::new_v4().to_string()],
+    ).unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    let (_server, url) = f.server("");
+    let path = format!("{url}/v1/issues");
     let unentered = cli(&url, &["list", "--json", "--number", "130"]);
-    assert_eq!(unentered["items"][0]["issue_id"], proposed["issue_id"]);
+    assert_eq!(unentered["items"][0]["issue_id"], child);
     assert!(unentered["items"][0]["workflow_state"].is_null());
     assert_eq!(
         issue_text(&url, &["list", "--number", "130"]),

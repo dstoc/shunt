@@ -34,9 +34,10 @@ const ACTIVITY_SQL: &str = "
         ORDER BY sequence LIMIT ?5
     ), related_rows AS (
         SELECT r.sequence,1 AS related,r.issue_id,a.timestamp,r.kind,r.workflow_state,
-               NULL AS from_state,r.issue_version,r.definition_revision,NULL AS route_actor
+               NULL AS from_state,r.issue_version,r.definition_revision,target.route_actor
         FROM activity_related r INDEXED BY actor_activity_sequence
         JOIN activity a ON a.sequence=r.sequence AND a.issue_id IS NOT NULL
+        LEFT JOIN route_activity_related target ON (target.issue_id,target.sequence)=(r.issue_id,r.sequence)
         WHERE (r.sequence,r.issue_id)>(?2,?3) AND r.sequence<=?4
         ORDER BY r.sequence,r.issue_id LIMIT ?5
     ), page AS (
@@ -93,15 +94,10 @@ impl Store {
         let mut issues = Vec::new();
         if snapshot {
             let mut query = tx.prepare(
-                "SELECT i.id,h.revision,i.workflow_state,i.state_entry_version,i.version
-                 FROM agent_routes r JOIN issues i ON i.id=r.issue_id
-                 JOIN workflow_heads h ON h.id=i.workflow_id JOIN routing_policy p ON p.singleton=1
-                 WHERE p.source IS NOT NULL AND
-                    (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
-                    =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
-                    AND (r.outcome='any_actor' OR (r.outcome='external_actor' AND r.target=?3))
-                    AND (?1 IS NULL OR i.workflow_state=?1)
-                 ORDER BY i.number LIMIT ?2"
+                "SELECT issue_id,revision,workflow_state,state_entry_version,version
+                 FROM current_actor_routes
+                 WHERE route_actor=?3 AND (?1 IS NULL OR workflow_state=?1)
+                 ORDER BY number LIMIT ?2",
             )?;
             let mut rows = query.query(params![
                 state.as_ref().map(WorkflowStateId::as_str),
