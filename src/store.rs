@@ -3,11 +3,13 @@ pub(crate) mod actor_activity;
 mod artifacts;
 mod blockers;
 mod comments;
+pub(crate) mod context;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
 pub(crate) mod folders;
 mod guidance;
 mod issues;
+pub(crate) mod journals;
 mod pending_cancel;
 mod proposals;
 pub(crate) mod restore;
@@ -50,7 +52,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 22;
+pub(crate) const SCHEMA_VERSION: u32 = 23;
 
 enum RunAccess {
     Read,

@@ -23,6 +23,15 @@ pub(super) fn high_water(db: &Connection) -> Result<i64> {
     )
 }
 
+#[allow(dead_code)]
+pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &str) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO activity(kind, actor) VALUES(?1, ?2)",
+        params![kind, actor],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
 impl Store {
     pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
         if !self.keys.external(key) {
@@ -93,7 +102,7 @@ impl Store {
              SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
                     CASE WHEN a.run_id=a.actor AND r.run_id IS NOT a.run_id THEN 'run' ELSE a.actor END,
                     r.run_id,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL
-             FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+             FROM activity_related r JOIN activity a ON a.sequence=r.sequence AND a.issue_id IS NOT NULL
              WHERE r.sequence>?1 AND r.sequence<=?2 AND r.issue_id=?3
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              ORDER BY sequence",
