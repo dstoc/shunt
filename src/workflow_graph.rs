@@ -210,17 +210,37 @@ impl Transition {
     }
 }
 
-/// Check the names and IDs of the workflows available in one instance.
+/// Validate each workflow and enforce instance-wide IDs within each record kind.
 pub fn validate_instance_definitions(
     workflows: &[WorkflowDefinition],
 ) -> Result<(), DefinitionError> {
-    let mut ids = HashSet::new();
-    let mut names = HashSet::new();
+    let mut workflow_ids = HashSet::new();
+    let mut workflow_names = HashSet::new();
+    let mut state_ids = HashSet::new();
+    let mut transition_ids = HashSet::new();
     for workflow in workflows {
         workflow.validate()?;
-        if !ids.insert(workflow.id) || !names.insert(workflow.name.as_str()) {
+        if !workflow_ids.insert(workflow.id) || !workflow_names.insert(workflow.name.as_str()) {
             return Err(DefinitionError::Invalid(
                 "duplicate workflow ID or name in this instance",
+            ));
+        }
+        if workflow
+            .states
+            .iter()
+            .any(|state| !state_ids.insert(state.id))
+        {
+            return Err(DefinitionError::Invalid(
+                "duplicate workflow state ID in this instance",
+            ));
+        }
+        if workflow
+            .transitions
+            .iter()
+            .any(|transition| !transition_ids.insert(transition.id))
+        {
+            return Err(DefinitionError::Invalid(
+                "duplicate workflow transition ID in this instance",
             ));
         }
     }
@@ -248,10 +268,13 @@ mod tests {
     use super::*;
 
     fn fixture() -> WorkflowDefinition {
-        let id = Uuid::from_u128;
+        graph_with_ids("Delivery", Uuid::from_u128)
+    }
+
+    fn graph_with_ids(name: &str, id: impl Fn(u128) -> Uuid) -> WorkflowDefinition {
         WorkflowDefinition {
             id: id(1),
-            name: "Delivery".into(),
+            name: name.into(),
             description: Some("Shared issue delivery".into()),
             revision: 1,
             initial_state_id: id(2),
@@ -376,13 +399,47 @@ mod tests {
             "invalid or duplicate workflow transition ID",
         );
         let first = fixture();
-        let mut second = first.clone();
-        second.id = Uuid::from_u128(99);
+        let mut second = graph_with_ids("Delivery", |value| Uuid::from_u128(value + 100));
         assert!(validate_instance_definitions(&[first.clone(), second.clone()]).is_err());
         second.name = "Maintenance".into();
-        validate_instance_definitions(&[first.clone(), second.clone()]).unwrap();
         second.id = first.id;
         assert!(validate_instance_definitions(&[first, second]).is_err());
+    }
+
+    #[test]
+    fn rejects_a_shared_state_id_across_individually_valid_workflows() {
+        let second = graph_with_ids("Maintenance", |value| {
+            Uuid::from_u128(if value == 5 { value } else { value + 100 })
+        });
+        second.validate().unwrap();
+        assert!(matches!(
+            validate_instance_definitions(&[fixture(), second]),
+            Err(DefinitionError::Invalid(
+                "duplicate workflow state ID in this instance"
+            ))
+        ));
+    }
+
+    #[test]
+    fn rejects_a_shared_transition_id_across_individually_valid_workflows() {
+        let mut second = graph_with_ids("Maintenance", |value| Uuid::from_u128(value + 100));
+        let first = fixture();
+        second.transitions[0].id = first.transitions[0].id;
+        second.validate().unwrap();
+        assert!(matches!(
+            validate_instance_definitions(&[first, second]),
+            Err(DefinitionError::Invalid(
+                "duplicate workflow transition ID in this instance"
+            ))
+        ));
+    }
+
+    #[test]
+    fn accepts_workflows_with_distinct_ids_within_each_record_kind() {
+        let first = fixture();
+        let mut second = graph_with_ids("Maintenance", |value| Uuid::from_u128(value + 100));
+        second.transitions[0].id = first.states[0].id;
+        validate_instance_definitions(&[first, second]).unwrap();
     }
 
     #[test]
