@@ -1,5 +1,6 @@
 use super::blockers::new_issue;
 use super::declarations::{install_agent_policy, launch_fixture};
+use super::owner_journal::journal_cli;
 use super::quarantine::stop;
 use super::*;
 use reqwest::blocking::{RequestBuilder, Response};
@@ -69,6 +70,13 @@ fn launch(url: &str, run: &str, key: &str, execution: Uuid) -> Value {
         .unwrap())
 }
 
+fn agent_journal(url: &str, run: &str, key: &str, execution: Uuid) -> Value {
+    ok(get(&format!("{url}/v1/agents/{run}/journal"), key)
+        .query(&[("execution_id", execution)])
+        .send()
+        .unwrap())
+}
+
 fn finish(url: &str, run: &str, key: &str, execution: Uuid, revision: &str) {
     ok(http()
         .post(format!("{url}/v1/runs/{run}/finish"))
@@ -89,6 +97,7 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
     let scope = json!({"scope":"project_state","project_id":"default","state_id":state});
     let file = f.root.path().join("context.json");
+    let journal_file = f.root.path().join("journal.txt");
     let item = Uuid::new_v4().to_string();
     let route = format!("{url}{ITEMS}/{item}");
     let collection = format!("{url}{ITEMS}");
@@ -188,6 +197,36 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
         second_body
     );
     assert_eq!(launch(&url, run, key, execution), frozen);
+    let first_journal = "journal entry after first launch";
+    fs::write(&journal_file, first_journal).unwrap();
+    let first_journal_req = Uuid::new_v4().to_string();
+    let first_append = journal_cli(
+        &url,
+        state.as_str(),
+        "append",
+        &[
+            "--request-id",
+            &first_journal_req,
+            "--file",
+            journal_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(first_append["version"], 1);
+    assert!(
+        first_append["activity_sequence"].as_i64().unwrap()
+            > frozen["activity_cutoff"].as_i64().unwrap()
+    );
+    let live = agent_journal(&url, run, key, execution);
+    assert_eq!(live["version"], 1);
+    assert_eq!(live["activity_sequence"], first_append["activity_sequence"]);
+    assert_eq!(live["body"], first_journal);
+    let after_journal = launch(&url, run, key, execution);
+    assert_eq!(after_journal, frozen);
+    assert_eq!(after_journal["activity_cutoff"], frozen["activity_cutoff"]);
+    assert_eq!(
+        after_journal["context"]["activity_sequence"],
+        frozen["activity_cutoff"]
+    );
     finish(&url, run, key, execution, &f.revision);
     drop(stream);
 
@@ -203,6 +242,43 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     );
     assert!(
         newer["activity_cutoff"].as_i64().unwrap() > frozen["activity_cutoff"].as_i64().unwrap()
+    );
+    assert_eq!(
+        agent_journal(&url, run, key, execution)["body"],
+        first_journal
+    );
+    let second_journal = "journal entry after second launch";
+    fs::write(&journal_file, second_journal).unwrap();
+    let second_journal_req = Uuid::new_v4().to_string();
+    let second_append = journal_cli(
+        &url,
+        state.as_str(),
+        "append",
+        &[
+            "--request-id",
+            &second_journal_req,
+            "--file",
+            journal_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(second_append["version"], 2);
+    assert!(
+        second_append["activity_sequence"].as_i64().unwrap()
+            > newer["activity_cutoff"].as_i64().unwrap()
+    );
+    let live = agent_journal(&url, run, key, execution);
+    assert_eq!(live["version"], 2);
+    assert_eq!(
+        live["activity_sequence"],
+        second_append["activity_sequence"]
+    );
+    assert_eq!(live["body"], format!("{first_journal}\n\n{second_journal}"));
+    let after_journal = launch(&url, run, key, execution);
+    assert_eq!(after_journal, newer);
+    assert_eq!(after_journal["activity_cutoff"], newer["activity_cutoff"]);
+    assert_eq!(
+        after_journal["context"]["activity_sequence"],
+        newer["activity_cutoff"]
     );
     finish(&url, run, key, execution, &f.revision);
     drop(stream);

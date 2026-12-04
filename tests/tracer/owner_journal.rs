@@ -24,7 +24,7 @@ fn write(method: Method, url: &str, key: &str, body: &Value) -> Response {
         .unwrap()
 }
 
-fn journal_cli(url: &str, state: &str, verb: &str, args: &[&str]) -> Value {
+pub(super) fn journal_cli(url: &str, state: &str, verb: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_USER_KEY", USER)
         .args(["--server", url, "journal", verb, "--state", state])
