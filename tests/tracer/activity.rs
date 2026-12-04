@@ -851,3 +851,144 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     assert!(!received.contains(hidden));
     assert_eq!(queue_frame(&frames), checkpoint("replay", 2));
 }
+
+#[test]
+fn canonical_actor_queue_captures_active_primary_and_related_activity() {
+    let f = Fixture::new();
+    let definition = f.root.path().join("backlog-workflow.json");
+    let backlog_state = Uuid::new_v4();
+    fs::write(
+        &definition,
+        json!({
+            "id":Uuid::new_v4(),"name":"Backlog fixture","revision":31,
+            "initial_state_id":backlog_state,
+            "states":[{"id":backlog_state,"name":"Inbox","position":0,"category":"backlog"}],
+            "transitions":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_policy(
+        &url,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"other"} if input.issue.task == "foreign actor"
+destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task != "foreign actor"
+"#,
+    );
+    let primary = create(&url, "canonical primary");
+    let related = create(&url, "canonical peer");
+    let foreign = create(&url, "foreign actor");
+    let terminal = create(&url, "terminal fixture");
+    let backlog = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "backlog fixture",
+            "--workflow-revision",
+            "31",
+        ],
+    )["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    take(&url, &terminal, "complete");
+    wait_until(|| {
+        workflow_view(&url, &primary)["route_decision"].is_string()
+            && workflow_view(&url, &related)["route_decision"].is_string()
+            && cli(&url, &["show", &foreign])["hold_reason"].is_null()
+    });
+    let active = workflow_view(&url, &primary)["workflow_state"].clone();
+    assert!(Uuid::parse_str(active.as_str().unwrap()).is_ok());
+    assert_eq!(
+        workflow_view(&url, &backlog)["workflow_state"],
+        json!(backlog_state)
+    );
+    assert_eq!(
+        workflow_view(&url, &terminal)["workflow_state"],
+        shunt::workflow::WorkflowStateId::DONE.as_str()
+    );
+    stop_activity_server(server);
+
+    // Emit related facts in the live comment transaction without bumping the
+    // peers' versions. This exercises the real SQLite attribution trigger.
+    let db = Connection::open(&f.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER canonical_related_fixture AFTER INSERT ON activity
+         WHEN NEW.kind='comment_added'
+         BEGIN
+             INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+             SELECT NEW.sequence,id,'blocker_resolution_changed',workflow_state,version
+             FROM issues WHERE task IN ('canonical peer','foreign actor','backlog fixture','terminal fixture');
+         END;",
+    ).unwrap();
+    drop(db);
+
+    let (server, url) = f.server("");
+    let (client, frames) = actor_queue(&url, &["--snapshot"]);
+    let snapshot = queue_frame(&frames);
+    let after = snapshot["high_water"].as_i64().unwrap();
+    let ids: Vec<_> = snapshot["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            assert_eq!(item["workflow_state"], active);
+            item["issue_id"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(ids, [primary.as_str(), related.as_str()]);
+    let receipt: Value = write(
+        &format!("{url}/v1/issues/{primary}/comments"),
+        USER,
+        json!({"request_id":Uuid::new_v4(),"base_version":1,"body":"private fixture comment"}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let updates = read_queue_page(&frames, "tail", receipt["sequence"].as_i64().unwrap());
+    assert_eq!(updates.len(), 2);
+    for (event, issue, kind) in [
+        (&updates[0], &primary, "comment_added"),
+        (&updates[1], &related, "blocker_resolution_changed"),
+    ] {
+        assert_eq!(event["issue_id"], *issue);
+        assert_eq!(event["kind"], kind);
+        assert_eq!(event["sequence"], receipt["sequence"]);
+        assert_eq!(event["membership"], "updated");
+        assert_eq!(event["workflow_state"], active);
+    }
+
+    install_policy(&url, "");
+    let end = queue_high_water(&url);
+    let exits = read_queue_page(&frames, "tail", end);
+    assert_eq!(exits.len(), 2);
+    let mut exited = std::collections::BTreeSet::new();
+    for event in &exits {
+        let id = event["issue_id"].as_str().unwrap();
+        assert_eq!(
+            *event,
+            json!({"issue_id":id,"sequence":event["sequence"],"membership":"exited"})
+        );
+        exited.insert(id);
+    }
+    assert_eq!(
+        exited,
+        [primary.as_str(), related.as_str()].into_iter().collect()
+    );
+    for id in [&foreign, &backlog, &terminal] {
+        assert!(!json!([&updates, &exits]).to_string().contains(id));
+    }
+    drop(client);
+    stop_activity_server(server);
+
+    let (_server, url) = f.server("");
+    let (_client, frames) = actor_queue(&url, &["--snapshot", "--after", &after.to_string()]);
+    assert_eq!(queue_frame(&frames)["issues"], json!([]));
+    assert_eq!(
+        read_queue_page(&frames, "replay", end),
+        [updates, exits].concat()
+    );
+}
