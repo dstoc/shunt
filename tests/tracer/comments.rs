@@ -432,7 +432,7 @@ fn comment_bounds_and_pagination_use_issue_version_order() {
 }
 
 #[test]
-fn comments_are_owner_only_and_remain_available_under_restore_hold() {
+fn owner_comments_remain_available_under_restore_hold() {
     let mut f = Fixture::new();
     let (server, url) = f.server("");
     let issue = new_issue(&url, "restore fixture");
@@ -516,4 +516,217 @@ fn comments_are_owner_only_and_remain_available_under_restore_hold() {
     let historical = agent_history(&url, run);
     assert_eq!(historical["claims"][0]["issue_id"], issue);
     assert_eq!(historical["claims"][0]["id"], claim);
+}
+
+#[test]
+fn admitted_agent_reads_and_comments_with_exact_authority() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let issue = new_issue(&url, "agent observation target");
+    let peer = new_issue(&url, "unclaimed while held");
+    install_agent_policy(&url);
+    let (stream, offer) = launch_fixture(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let scope = format!("?run_id={run}&execution_id={execution}");
+    let read = |url: &str, issue: &str, key: &str, scope: &str| {
+        http()
+            .get(format!("{url}/v1/issues/{issue}{scope}"))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+    };
+    let append = |url: &str, issue: &str, key: &str, scope: &str, request: &Value| {
+        post(
+            &format!("{}{scope}", comments(url, issue)),
+            key,
+            request.clone(),
+        )
+    };
+    let request = checked(Uuid::new_v4(), 1, "agent observation");
+    assert_eq!(read(&url, &issue, key, &scope).status(), 403);
+    assert_eq!(append(&url, &issue, key, &scope, &request).status(), 403);
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let wrong_run = format!("?run_id={}&execution_id={execution}", Uuid::new_v4());
+    let wrong_execution = format!("?run_id={run}&execution_id={}", Uuid::new_v4());
+    for (key, scope) in [
+        (key, ""),
+        (key, wrong_run.as_str()),
+        (key, wrong_execution.as_str()),
+        (USER, scope.as_str()),
+        (RUNNER, scope.as_str()),
+        (EXTERNAL, scope.as_str()),
+    ] {
+        assert_eq!(read(&url, &issue, key, scope).status(), 403);
+        assert_eq!(append(&url, &issue, key, scope, &request).status(), 403);
+    }
+    for malformed in [
+        format!("?run_id={run}"),
+        format!("?execution_id={execution}"),
+        format!("?run_id=invalid&execution_id={execution}"),
+    ] {
+        assert_eq!(read(&url, &issue, USER, &malformed).status(), 422);
+        assert_eq!(
+            append(&url, &issue, USER, &malformed, &request).status(),
+            422
+        );
+    }
+    let missing = Uuid::new_v4().to_string();
+    assert_eq!(read(&url, &missing, key, &scope).status(), 404);
+    assert_eq!(append(&url, &missing, key, &scope, &request).status(), 404);
+    let observed: Value = read(&url, &issue, key, &scope)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(observed["issue_id"], issue);
+    assert_eq!(observed["task"], "agent observation target");
+    assert_eq!(observed["version"], 1);
+    assert_eq!(observed["claimed"], false);
+    for owner_field in ["run", "recent_claims", "previous_attempts", "hold_reason"] {
+        assert!(observed.get(owner_field).is_none(), "{owner_field}");
+    }
+    let owner_first = checked(Uuid::new_v4(), 1, "owner observation");
+    let owner_receipt: Value = append(&url, &peer, USER, "", &owner_first)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(append(&url, &peer, key, &scope, &owner_first).status(), 409);
+    let stale = append(
+        &url,
+        &peer,
+        key,
+        &scope,
+        &checked(Uuid::new_v4(), 1, "stale version"),
+    );
+    assert_eq!(stale.status(), 409);
+    let hint = stale.text().unwrap();
+    assert!(hint.contains("same run_id and execution_id query parameters"));
+    for value in [key, run, &execution.to_string()] {
+        assert!(!hint.contains(value));
+    }
+
+    let queue = || {
+        http()
+            .get(format!("{url}/v1/agents/{run}/queue"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<Value>>()
+            .unwrap()
+    };
+    let mut observed_candidate = None;
+    wait_until(|| {
+        observed_candidate = queue()
+            .into_iter()
+            .find(|candidate| candidate["issue"] == issue);
+        observed_candidate.is_some()
+    });
+    let receipt: Value = append(&url, &issue, key, &scope, &request)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(receipt["issue_version"], 2);
+    for (id, receipt, actor) in [(&issue, &receipt, "run"), (&peer, &owner_receipt, "user")] {
+        let events = issue_activity(&url, id, 0);
+        let event = events
+            .iter()
+            .find(|event| event["sequence"] == receipt["sequence"])
+            .unwrap();
+        assert_eq!(event["kind"], "comment_added");
+        assert_eq!(event["actor"], actor);
+        assert!(event["run_id"].is_null());
+        assert!(event["claim_id"].is_null());
+        assert!(!event.to_string().contains(run));
+    }
+    assert_eq!(append(&url, &issue, USER, "", &request).status(), 409);
+    let mut changed = request.clone();
+    changed["body"] = json!("changed intent");
+    assert_eq!(append(&url, &issue, key, &scope, &changed).status(), 409);
+    let stale = post(
+        &format!("{url}/v1/agents/{run}/claims"),
+        key,
+        json!({"request":Uuid::new_v4(),"execution_id":execution,"candidate":observed_candidate.unwrap()}),
+    );
+    assert_eq!(stale.status(), 409);
+
+    let claim = claim_fixture(&url, run, key, execution);
+    assert_eq!(cli(&url, &["show", &issue])["claim"]["id"], claim);
+    let fresh = json!({"request_id":Uuid::new_v4(),"blind":true,"body":"fresh on claimed issue"});
+    assert_eq!(append(&url, &issue, key, &scope, &fresh).status(), 409);
+    assert_eq!(
+        append(&url, &issue, key, &scope, &request)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(
+        read(&url, &issue, key, &scope)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()["claimed"],
+        true
+    );
+    let listed = cli(&url, &["comments", &issue]);
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["body"], "agent observation");
+    drop(stream);
+
+    let restored = restore_copy(&f, server);
+    let bundle = f.root.path().join("bundle");
+    assert!(
+        command()
+            .args(["backup", "verify"])
+            .arg(bundle)
+            .status()
+            .unwrap()
+            .success()
+    );
+    f.db = restored.join("shunt.sqlite");
+    let db = Connection::open(&f.db).unwrap();
+    let attributed: (String, Option<String>, Option<String>) = db.query_row(
+        "SELECT a.actor,a.run_id,a.claim_id FROM activity a JOIN issue_comments c USING(sequence)
+         WHERE a.kind='comment_added' AND c.issue_id=? AND a.sequence=?",
+        rusqlite::params![issue, receipt["sequence"].as_i64().unwrap()],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).unwrap();
+    assert_eq!(attributed, (run.to_owned(), Some(run.to_owned()), None));
+    drop(db);
+
+    let (_server, url) = f.server("");
+    assert_eq!(read(&url, &peer, key, &scope).status(), 200);
+    assert_eq!(
+        append(&url, &peer, key, &scope, &fresh).text().unwrap(),
+        "dispatch held after restore"
+    );
+    assert_eq!(
+        append(&url, &issue, key, &scope, &request)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(cli(&url, &["comments", &issue]), listed);
+    post(&format!("{url}/v1/agents/{run}/cancel"), USER, Value::Null)
+        .error_for_status()
+        .unwrap();
+    assert_eq!(read(&url, &issue, key, &scope).status(), 403);
+    assert_eq!(append(&url, &issue, key, &scope, &request).status(), 403);
 }

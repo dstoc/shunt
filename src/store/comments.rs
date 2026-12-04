@@ -14,70 +14,23 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let request = request?;
-        let issue = id.to_string();
-        let request_id = request.request_id.to_string();
         let tx = self.db.transaction()?;
-        let previous = tx.query_row(
-            "SELECT issue_id=?2 AND base_version IS ?3 AND body=?4 AND (base_version IS NULL)=?5,
-                    issue_version,sequence FROM issue_comments WHERE request_id=?1",
-            params![request_id, issue, request.base_version, request.body, request.blind],
-            |row| Ok((row.get::<_, bool>(0)?, CommentReceipt {
-                issue_version: row.get(1)?, sequence: row.get(2)?,
-            })),
-        ).optional()?;
-        if let Some((matches, receipt)) = previous {
-            if !matches {
-                return Err(Error::Conflict(
-                    "request ID already used for a different comment",
-                ));
-            }
-            return Ok(receipt);
-        }
-        if request.blind == request.base_version.is_some()
-            || request.base_version.is_some_and(|version| version < 1)
-        {
-            return Err(Error::Invalid(
-                "provide a positive base version or explicit blind mode",
-            ));
-        }
-        request.validate_body().map_err(Error::Invalid)?;
-        let version = issue_version(&tx, &issue)?;
-        if request.base_version.is_some_and(|base| base != version) {
-            return Err(Error::Conflict("stale issue version"));
-        }
-        let issue_version = version
-            .checked_add(1)
-            .ok_or(Error::Conflict("issue version exhausted"))?;
-        // The Rego snapshot contains no comments or issue version. Carry a
-        // current result forward so the comment event sees the existing route.
-        tx.execute(
-            "UPDATE agent_routes SET issue_version=?2
-             WHERE issue_id=?1 AND EXISTS (
-                 SELECT 1 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
-                 JOIN routing_policy p ON p.singleton=1
-                 WHERE i.id=?1 AND p.source IS NOT NULL
-                   AND (agent_routes.issue_version,agent_routes.state_entry_version,
-                        agent_routes.workflow_id,agent_routes.state_id,
-                        agent_routes.workflow_revision,agent_routes.policy_revision)
-                       = (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
-             )",
-            params![issue, issue_version],
-        )?;
-        tx.execute(
-            "UPDATE issues SET version=? WHERE id=?",
-            params![issue_version, issue],
-        )?;
-        event(&tx, "comment_added", "user", &issue, None)?;
-        let sequence = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
-             VALUES(?,?,?,?,?,?)",
-            params![issue,issue_version,sequence,request_id,request.base_version,request.body],
-        )?;
+        let receipt = append_in(&tx, &id.to_string(), None, request)?;
         tx.commit()?;
-        Ok(CommentReceipt {
-            issue_version,
-            sequence,
+        Ok(receipt)
+    }
+
+    pub(crate) fn append_agent_comment(
+        &mut self,
+        key: &str,
+        (run, execution): (Uuid, Uuid),
+        id: Uuid,
+        request: Result<AppendComment>,
+    ) -> Result<CommentReceipt> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let issue = id.to_string();
+            issues::require_agent_issue(tx, run, &issue)?;
+            append_in(tx, &issue, Some(run), request?)
         })
     }
 
@@ -123,6 +76,112 @@ impl Store {
         };
         Ok(CommentPage { items, next_after })
     }
+}
+
+fn append_in(
+    tx: &Transaction<'_>,
+    issue: &str,
+    run: Option<&str>,
+    request: AppendComment,
+) -> Result<CommentReceipt> {
+    let request_id = request.request_id.to_string();
+    let previous = tx
+        .query_row(
+            "SELECT c.issue_id=?2 AND base_version IS ?3 AND body=?4 AND (base_version IS NULL)=?5
+                    AND a.actor=?6 AND a.run_id IS ?7,
+                    c.issue_version,c.sequence FROM issue_comments c
+             JOIN activity a USING(sequence) WHERE request_id=?1",
+            params![
+                request_id,
+                issue,
+                request.base_version,
+                request.body,
+                request.blind,
+                run.unwrap_or("user"),
+                run
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    CommentReceipt {
+                        issue_version: row.get(1)?,
+                        sequence: row.get(2)?,
+                    },
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((matches, receipt)) = previous {
+        if !matches {
+            return Err(Error::Conflict(
+                "request ID already used for a different comment",
+            ));
+        }
+        return Ok(receipt);
+    }
+    if run.is_some() {
+        restore::allow_work(tx)?;
+        let claimed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE issue_id=? AND outcome IS NULL)",
+            [issue],
+            |row| row.get(0),
+        )?;
+        if claimed {
+            return Err(Error::Conflict("issue already claimed"));
+        }
+    }
+    if request.blind == request.base_version.is_some()
+        || request.base_version.is_some_and(|version| version < 1)
+    {
+        return Err(Error::Invalid(
+            "provide a positive base version or explicit blind mode",
+        ));
+    }
+    request.validate_body().map_err(Error::Invalid)?;
+    let version = issue_version(tx, issue)?;
+    if request.base_version.is_some_and(|base| base != version) {
+        return Err(Error::Conflict("stale issue version"));
+    }
+    let issue_version = version
+        .checked_add(1)
+        .ok_or(Error::Conflict("issue version exhausted"))?;
+    // The Rego snapshot contains no comments or issue version. Carry a
+    // current result forward so the comment event sees the existing route.
+    tx.execute(
+        "UPDATE agent_routes SET issue_version=?2
+             WHERE issue_id=?1 AND EXISTS (
+                 SELECT 1 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                 JOIN routing_policy p ON p.singleton=1
+                 WHERE i.id=?1 AND p.source IS NOT NULL
+                   AND (agent_routes.issue_version,agent_routes.state_entry_version,
+                        agent_routes.workflow_id,agent_routes.state_id,
+                        agent_routes.workflow_revision,agent_routes.policy_revision)
+                       = (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
+             )",
+        params![issue, issue_version],
+    )?;
+    tx.execute(
+        "UPDATE issues SET version=? WHERE id=?",
+        params![issue_version, issue],
+    )?;
+    event(tx, "comment_added", run.unwrap_or("user"), issue, run)?;
+    let sequence = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
+             VALUES(?,?,?,?,?,?)",
+        params![
+            issue,
+            issue_version,
+            sequence,
+            request_id,
+            request.base_version,
+            request.body
+        ],
+    )?;
+    Ok(CommentReceipt {
+        issue_version,
+        sequence,
+    })
 }
 
 fn issue_version(db: &Connection, issue: &str) -> Result<i64> {
