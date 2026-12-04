@@ -24,6 +24,20 @@ pub(super) async fn edit(
     }
 }
 
+pub(super) async fn move_issue(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Result<Json<DirectMove>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    let body = body
+        .map(|Json(body)| body)
+        .map_err(|_| Error::Invalid("invalid issue move"));
+    app.change(move |db| db.move_issue(&key, id, body?)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn revoke_claim(
     State(app): State<App>,
     Path((issue, claim)): Path<(Uuid, Uuid)>,

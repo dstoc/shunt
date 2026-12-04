@@ -6,7 +6,7 @@ The bundle contains `manifest.json` and `shunt.sqlite`. The database can contain
 
 Backup creation, verification, and restore require the current schema. Before 1.0.0, Shunt does not migrate older databases. Keep the original database and backup bundle if the current build cannot use them.
 
-Verification checks the manifest, SQLite integrity, foreign keys, artifact hashes, and folder manifests. It checks transition evidence against the action requirement recorded at the time. Primary and related activity retain the definition revision of the issue they describe. Verification checks each revision against its issue’s workflow and any explicit transition revision. It also checks the activity that records settlements, comments, owner cancellation, and resume.
+Verification checks the manifest, SQLite integrity, foreign keys, artifact hashes, and folder manifests. It checks transition evidence against the action requirement recorded at the time. Primary and related activity retain the definition revision of the issue they describe. Verification checks each revision against its issue’s workflow and any explicit transition revision. It also checks the activity that records settlements, comments, owner cancellation, resume, and direct issue moves.
 
 Restore sets a fresh dispatch hold in a private staged copy, validates it, and publishes the directory. The original database, bundle image, and bundle manifest retain their original bytes. The destination contains `shunt.sqlite` and `restore-manifest.json`. The restore manifest records the verified snapshot digest, restored database digest at publication, restored schema, restore ID, live claim count, and outstanding stop hold count.
 

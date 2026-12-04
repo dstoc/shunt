@@ -24,7 +24,7 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
-    ChangeDuplicate, ConfirmHandoff, CreateIssue, ExternalAction, ProposeChild, Review,
+    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, ExternalAction, ProposeChild, Review,
     ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
@@ -266,6 +266,16 @@ enum Issue {
         id: IssueReference,
         #[command(flatten)]
         edit: issue_edit::EditIssue,
+    },
+    /// Move an issue to another active state of its workflow as the direct owner.
+    Move {
+        id: IssueReference,
+        #[arg(long)]
+        state: Uuid,
+        #[arg(long)]
+        base_version: i64,
+        #[arg(long)]
+        workflow_revision: u32,
     },
     /// Resume one parked issue at an observed version as the direct owner.
     Resume {
@@ -557,6 +567,27 @@ fn main() -> Result<()> {
                     )
                     .with_context(|| {
                         format!("edit failed. Inspect with `shunt issue show {id}`")
+                    })?;
+                    return Ok(());
+                }
+                Issue::Move {
+                    id,
+                    state,
+                    base_version,
+                    workflow_revision,
+                } => {
+                    let id = project.resolve(id)?;
+                    client::request(api.post(
+                        &format!("/v1/issues/{id}/move"),
+                        &key,
+                        &DirectMove {
+                            state,
+                            base_version,
+                            workflow_revision,
+                        },
+                    ))
+                    .with_context(|| {
+                        format!("move failed. Inspect with `shunt issue show {id}`")
                     })?;
                     return Ok(());
                 }

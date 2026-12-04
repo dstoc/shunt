@@ -48,7 +48,7 @@ impl IssueQuery {
             return Ok(None);
         }
         let is_member = self.matches_state(state);
-        let was_member = if kind == "issue_transitioned" {
+        let was_member = if matches!(kind, "issue_transitioned" | "issue_directly_moved") {
             self.matches_state(Some(from_state.ok_or(MissingTransitionSource)?))
         } else if kind == "proposal_approved" {
             self.matches_state(None)

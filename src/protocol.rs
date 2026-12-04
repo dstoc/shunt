@@ -133,6 +133,14 @@ pub struct TakeClaimAction {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DirectMove {
+    pub state: Uuid,
+    pub base_version: i64,
+    pub workflow_revision: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalAction {
     pub base_version: i64,
     pub workflow_revision: u32,
