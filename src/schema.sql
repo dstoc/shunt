@@ -231,6 +231,11 @@ CREATE TABLE activity (
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
     -- Only registered instance and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN kind='workflow_definition_published' THEN
+            issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL AND actor='user'
+            AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
+            AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
+            AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
             THEN issue_id IS NULL AND run_id IS NULL
         WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
@@ -251,6 +256,9 @@ END;
 
 CREATE INDEX owner_claim_revocation ON activity(claim_id)
     WHERE kind='claim_revoked' AND actor='user';
+
+CREATE UNIQUE INDEX workflow_definition_publication ON activity(definition_revision)
+    WHERE kind='workflow_definition_published';
 
 CREATE INDEX transition_by_run ON activity(issue_id,run_id) WHERE kind='issue_transitioned';
 

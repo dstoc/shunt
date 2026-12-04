@@ -152,6 +152,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/journals/{revision}/{state}", get(guidance::owner))
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
+        .route(
+            "/v1/workflows/{id}",
+            get(owner_workflow)
+                .put(edit_workflow)
+                .layer(DefaultBodyLimit::max(MAX_DEFINITION_BYTES)),
+        )
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/resume", post(issues::resume))
@@ -391,7 +397,9 @@ impl IntoResponse for ApiError {
             Self::Domain(e) => {
                 let code = match e {
                     Error::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                    Error::Missing | Error::MissingArtifact => StatusCode::NOT_FOUND,
+                    Error::Missing | Error::MissingArtifact | Error::MissingWorkflow => {
+                        StatusCode::NOT_FOUND
+                    }
                     Error::Conflict(_) => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -570,6 +578,38 @@ async fn activate_restore(
 async fn read_policy(State(app): State<App>, h: HeaderMap) -> Result<Json<Policy>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.destination_policy(&key)).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowRevision {
+    revision: Option<u32>,
+}
+
+async fn owner_workflow(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<WorkflowRevision>,
+    h: HeaderMap,
+) -> Result<Json<WorkflowDefinition>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.db(move |db| db.owner_workflow(&key, id, query.revision))
+            .await?,
+    ))
+}
+
+async fn edit_workflow(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Json<WorkflowDefinition>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.change(move |db| db.edit_workflow(&key, id, &bytes))
+            .await?,
+    ))
 }
 
 async fn replace_policy(

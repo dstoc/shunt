@@ -205,6 +205,20 @@ Backlog and terminal issues stay outside normal route queues. A configured `User
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
+## Edit a workflow definition
+
+Use the direct user key. Read the current definition, edit the JSON, and submit the file with its original `id` and `revision`.
+
+```bash
+"$bin" --server "$url" workflow definition show "$workflow_id" > workflow.json
+"$bin" --server "$url" workflow definition edit "$workflow_id" workflow.json
+"$bin" --server "$url" workflow definition show "$workflow_id" --revision "$old_revision"
+```
+
+The edit publishes a new revision. Preserve the initial state and each existing state ID and category. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
+
+The HTTP equivalents are `GET /v1/workflows/{id}` with optional `revision` and `PUT /v1/workflows/{id}` with the edited definition as its JSON body. An owner can read definitions during a restore hold. Workflow edits resume after restore activation. Startup accepts an exact existing definition without moving the head.
+
 ## Check the server
 
 Send an unauthenticated `GET /healthz` on the loopback listener to check that the HTTP process responds. Send `GET /readyz` to check that the server can immediately read its required policy row through the application's SQLite connection. Both probes return an empty body and disable caching.
