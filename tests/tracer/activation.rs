@@ -854,7 +854,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         route_wait_state(&url, INTAKE);
         let issue = imported(&url, "assess");
         let other = imported(&url, "other");
-        let publish = |id: &str, base: i64, name: &str, kind: &str| {
+        let publish = |url: &str, id: &str, base: i64, name: &str, kind: &str| {
             let query = [
                 ("name", name.to_string()),
                 ("base_version", base.to_string()),
@@ -880,19 +880,17 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
                 .unwrap();
             receipt["version_id"].as_str().unwrap().to_owned()
         };
-        let old = publish(&issue, 1, "assessment", kind);
-        let fresh = publish(&issue, 2, "assessment", kind);
-        let wrong_name = publish(&issue, 3, "other", kind);
+        let old = publish(&url, &issue, 1, "assessment", kind);
+        let fresh = publish(&url, &issue, 2, "assessment", kind);
+        let wrong_name = publish(&url, &issue, 3, "other", kind);
         let wrong_kind = publish(
+            &url,
             &issue,
             4,
             "assessment",
             if kind == "file" { "folder" } else { "file" },
         );
-        let foreign = publish(&other, 1, "assessment", kind);
-        let before = cli(&url, &["show", &issue]);
-        assert_eq!(before["version"], 5);
-        assert_eq!(before["workflow_state"], INTAKE);
+        let foreign = publish(&url, &other, 1, "assessment", kind);
         let take = |url: &str, key: &str, body: Value| {
             let observation = actor_observation(url, &issue);
             http()
@@ -904,7 +902,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
                 .status()
         };
         assert_eq!(take(&url, EXTERNAL, json!({"base_version":5})), 409);
-        for v in [&wrong_name, &wrong_kind, &foreign] {
+        for v in [&old, &fresh, &wrong_name, &wrong_kind, &foreign] {
             assert_eq!(
                 take(
                     &url,
@@ -926,6 +924,20 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             take(&url, USER, json!({"base_version":5,"evidence_version":old})),
             403
         );
+        assert_eq!(cli(&url, &["show", &issue])["version"], 5);
+        let selected = publish(&url, &issue, 5, "assessment", kind);
+        actor_observation(&url, &issue);
+        let before = cli(&url, &["show", &issue]);
+        assert_eq!(before["workflow_state"], INTAKE);
+        assert_eq!(before["version"], 6);
+        assert_eq!(
+            take(
+                &url,
+                EXTERNAL,
+                json!({"base_version":6,"evidence_version":fresh})
+            ),
+            409
+        );
         assert_eq!(cli(&url, &["show", &issue]), before);
         drop(server);
         let db = Connection::open(&f.db).unwrap();
@@ -936,7 +948,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             take(
                 &url,
                 EXTERNAL,
-                json!({"base_version":5,"evidence_version":old})
+                json!({"base_version":6,"evidence_version":selected})
             ),
             500
         );
@@ -955,26 +967,26 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         db.execute_batch("DROP TRIGGER fail_pin").unwrap();
         drop(db);
         let (server, url) = f.server("");
-        let selected = if kind == "file" { &old } else { &fresh };
         let observation = actor_observation(&url, &issue);
         let activated = actor_take(
             &url,
             &issue,
             "activate",
-            5,
+            6,
             &observation,
-            &["--evidence-version", selected],
+            &["--evidence-version", &selected],
         );
         assert!(
             activated.status.success(),
             "{}",
             String::from_utf8_lossy(&activated.stderr)
         );
-        let expected = json!({"action":"activate","actor":"external:tracer","kind":kind,"name":"assessment","version_id":selected,"workflow_revision":13,"issue_version":6,"from_entry_version":1});
+        let expected = json!({"action":"activate","actor":"external:tracer","kind":kind,"name":"assessment","version_id":selected,"workflow_revision":13,"issue_version":7,"from_entry_version":1});
         assert_eq!(
             cli(&url, &["show", &issue])["transition_evidence"],
             expected
         );
+        assert_ne!(publish(&url, &issue, 7, "assessment", kind), selected);
         let mut server = server;
         rustix::process::kill_process(
             rustix::process::Pid::from_child(&server.0),

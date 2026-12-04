@@ -1,6 +1,10 @@
 //! Both credential domains commit the same versioned workflow operation.
+use std::collections::HashMap;
+
 use super::*;
+use shunt::artifact_gate::{CurrentArtifactVersion, GateStatus, evaluate_artifact_gates};
 use shunt::workflow::{Actor, StateEntry, TransitionError};
+use shunt::workflow_graph::{ArtifactKind, ArtifactRequirement};
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
@@ -270,19 +274,13 @@ pub(super) fn change_state(
     let evidence = match (required, body.evidence_version) {
         (None, None) => None,
         (Some((kind, name)), Some(id)) => {
-            let id = id.to_string();
-            let file = kind == "file";
-            let lookup = if file {
-                "SELECT EXISTS(SELECT 1 FROM artifact_versions WHERE id=? AND issue=? AND name=?)"
-            } else {
-                "SELECT EXISTS(SELECT 1 FROM artifact_folders WHERE id=? AND issue=? AND name=?)"
+            let kind = match kind.as_str() {
+                "file" => ArtifactKind::File,
+                "folder" => ArtifactKind::Folder,
+                _ => return Err(Error::InvalidActivity),
             };
-            if !tx.query_row(lookup, params![id, issue, name], |r| r.get::<_, bool>(0))? {
-                return Err(Error::Conflict(
-                    "artifact version does not satisfy this action",
-                ));
-            }
-            Some((file, id))
+            require_current_evidence(tx, issue, entry.entry_version, name, kind, id)?;
+            Some((kind == ArtifactKind::File, id.to_string()))
         }
         _ => {
             return Err(Error::Conflict(
@@ -351,4 +349,55 @@ pub(super) fn change_state(
         pending_cancel::record_cancellation(tx, actor, issue, &run)?;
     }
     workflow(tx, issue, role)
+}
+
+fn require_current_evidence(
+    tx: &Transaction<'_>,
+    issue: &str,
+    entry: i64,
+    name: String,
+    kind: ArtifactKind,
+    supplied: Uuid,
+) -> Result<()> {
+    const CONFLICT: &str = "artifact version does not satisfy this action";
+    // Both publishers consume the same issue version. Resolve the latest
+    // publication for this name before checking kind, visit, or supplied ID.
+    let mut query = tx.prepare(
+        "SELECT id,state_entry_version,1 AS is_file,base_version FROM artifact_versions
+         WHERE issue=?1 AND name=?2
+         UNION ALL
+         SELECT id,state_entry_version,0,base_version FROM artifact_folders
+         WHERE issue=?1 AND name=?2
+         ORDER BY base_version DESC LIMIT 2",
+    )?;
+    let mut rows = query.query(params![issue, name])?;
+    let row = rows.next()?.ok_or(Error::Conflict(CONFLICT))?;
+    let version = CurrentArtifactVersion {
+        version_id: parse_id(&row.get::<_, String>(0)?)?,
+        state_entry_version: row.get(1)?,
+        kind: if row.get(2)? {
+            ArtifactKind::File
+        } else {
+            ArtifactKind::Folder
+        },
+        content_type: None,
+    };
+    let base: i64 = row.get(3)?;
+    if rows.next()?.map(|row| row.get(3)).transpose()? == Some(base) {
+        return Err(Error::InvalidActivity);
+    }
+    let current = HashMap::from([(name.as_str(), version)]);
+    let requirement = ArtifactRequirement {
+        name: name.clone(),
+        kind: Some(kind),
+        content_type_prefix: None,
+    };
+    if evaluate_artifact_gates(&[requirement], entry, &current)
+        != [GateStatus::Satisfied {
+            version_id: supplied,
+        }]
+    {
+        return Err(Error::Conflict(CONFLICT));
+    }
+    Ok(())
 }

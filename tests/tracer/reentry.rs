@@ -215,7 +215,6 @@ fn old_cancel_replay_does_not_change_a_new_entry_or_claim() {
     let (process, url) = server(&f);
     install_routing_policy(&url, ROUTES);
     let issue = create(&url, &["--workflow-revision", "13"]);
-    let proof = publish(&url, &issue);
     let (stream, registered) = launch_fixture(&url);
     let old = Agent::registered(&registered);
     assert_eq!(old.start(&url).status(), 204);
@@ -251,6 +250,7 @@ fn old_cancel_replay_does_not_change_a_new_entry_or_claim() {
     )
     .error_for_status()
     .unwrap();
+    let proof = publish(&url, &issue);
     observed(&url, &issue);
     let queue_url = format!("{url}/v1/activity?snapshot=true&state={CHECK}");
     let in_check = frame(&mut activity::stream(&queue_url));
@@ -303,23 +303,63 @@ fn old_cancel_replay_does_not_change_a_new_entry_or_claim() {
 #[test]
 fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let mut f = Fixture::new();
-    let (process, url) = server(&f);
+    let definition = f.root.path().join("gated-submit.json");
+    let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
+    spec["transitions"][0]["requirements"] = json!([{"kind":"file","name":"proof"}]);
+    fs::write(&definition, spec.to_string()).unwrap();
+    let (process, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(&url, ROUTES);
     let issue = create(&url, &["--workflow-revision", "13"]);
+    let superseded = publish(&url, &issue);
     let old_proof = publish(&url, &issue);
     let (stream, assignment) = launch_fixture(&url);
     let run = Agent::registered(&assignment);
     assert_eq!(run.start(&url).status(), 204);
     let old_claim = claim(&url, &run, &issue);
-    run.action(&url, &old_claim, "submit", version(&url, &issue))
+    let submit_body = json!({"execution_id":run.execution,"action":"submit",
+        "body":{"base_version":version(&url,&issue),"evidence_version":old_proof}});
+    let submit = |body: Value| {
+        post(
+            &format!("{url}/v1/agents/{}/claims/{old_claim}/action", run.id),
+            &run.key,
+            body,
+        )
+    };
+    let mut stale_submit = submit_body.clone();
+    stale_submit["body"]["evidence_version"] = json!(superseded);
+    let before = show(&url, &issue);
+    assert_eq!(submit(stale_submit).status(), 409);
+    assert_eq!(show(&url, &issue), before);
+    let receipt: Value = submit(submit_body.clone())
         .error_for_status()
+        .unwrap()
+        .json()
         .unwrap();
     let check = version(&url, &issue);
-    let _replacement = publish(&url, &issue);
+    observed(&url, &issue);
+    let before = show(&url, &issue);
+    let stale = issue_action(
+        &url,
+        &issue,
+        "rework",
+        json!({"base_version":check,"evidence_version":old_proof}),
+    );
+    assert_eq!(stale.status(), 409);
+    assert_eq!(show(&url, &issue), before);
+    let replacement = publish(&url, &issue);
+    assert_eq!(
+        submit(submit_body)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        receipt
+    );
     let base = version(&url, &issue);
     for request in [
         json!({"base_version":base}),
         json!({"base_version":check,"evidence_version":old_proof}),
+        json!({"base_version":base,"evidence_version":old_proof}),
     ] {
         assert_eq!(issue_action(&url, &issue, "rework", request).status(), 409);
     }
@@ -330,7 +370,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(snapshot["issues"][0]["issue_id"], issue);
     assert_eq!(snapshot["issues"][0]["state_entry_version"], check);
     assert_eq!(snapshot["issues"][0]["version"], base);
-    let work = take(&url, &issue, "rework", base, &old_proof);
+    let work = take(&url, &issue, "rework", base, &replacement);
     assert_eq!(work["workflow_state"], BUILD);
     let entry = work["state_entry_version"].as_i64().unwrap();
     assert_eq!(entry, base + 1);
@@ -340,7 +380,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert!(exit["event"].get("workflow_state").is_none());
     drop(queue);
     let current = show(&url, &issue);
-    assert_eq!(current["transition_evidence"]["version_id"], old_proof);
+    assert_eq!(current["transition_evidence"]["version_id"], replacement);
     assert_eq!(current["transition_evidence"]["from_entry_version"], check);
     assert_eq!(
         run.action(&url, &old_claim, "submit", version(&url, &issue))
@@ -385,7 +425,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(finish(&url, &run, &f.revision), receipt);
     assert_eq!(
         show(&url, &issue)["transition_evidence"]["version_id"],
-        old_proof
+        replacement
     );
     run.stop(&url, run.execution);
     assert_eq!(agent_history(&url, &run.id)["claims"][0]["id"], old_claim);
@@ -427,8 +467,22 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let queue_url = format!("{url}/v1/activity?state={CHECK}");
     let mut queue = activity::stream(&format!("{queue_url}&snapshot=true"));
     assert_eq!(frame(&mut queue)["issues"], json!([]));
-    let submitted: Value = next
-        .action(&url, &new_claim, "submit", version(&url, &issue))
+    let submit_next = |base_version, proof: &str| {
+        post(
+            &format!("{url}/v1/agents/{}/claims/{new_claim}/action", next.id),
+            &next.key,
+            json!({"execution_id":next.execution,"action":"submit",
+                "body":{"base_version":base_version,"evidence_version":proof}}),
+        )
+    };
+    let before = show(&url, &issue);
+    assert_eq!(
+        submit_next(version(&url, &issue), &replacement).status(),
+        409
+    );
+    assert_eq!(show(&url, &issue), before);
+    let fresh = publish(&url, &issue);
+    let submitted: Value = submit_next(version(&url, &issue), &fresh)
         .error_for_status()
         .unwrap()
         .json()
@@ -520,7 +574,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
                 &url,
                 &issue,
                 "reopen",
-                json!({"base_version":base,"evidence_version":proof}),
+                json!({"base_version":base,"evidence_version":replacement}),
             );
             let status = rejected.status();
             assert_eq!(
@@ -564,11 +618,11 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             frame(&mut dependent_activity)["issue"]["version"],
             prior["version"]
         );
-        let reopen = take(&url, &issue, "reopen", base, &proof);
+        let reopen = take(&url, &issue, "reopen", base, &replacement);
         assert_eq!(reopen["workflow_state"], BUILD);
         assert!(reopen["state_entry_version"].as_i64().unwrap() > terminal_entry);
         let pin = show(&url, &issue)["transition_evidence"].clone();
-        assert_eq!(pin["version_id"], proof);
+        assert_eq!(pin["version_id"], replacement);
         assert_eq!(pin["from_entry_version"], terminal_entry);
         assert_eq!(pin["actor"], "user");
         let event = frame(&mut dependent_activity);
@@ -734,6 +788,8 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
     .error_for_status()
     .unwrap();
 
+    let old_proof = proof;
+    let proof = publish(&url, &issue);
     let terminal = show(&url, &issue);
     let body = json!({"base_version":terminal["version"],"evidence_version":proof});
     assert!(inspect(&url, &issue)["route_decision"].is_null());
@@ -763,6 +819,7 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
     );
     for invalid in [
         json!({"base_version":terminal["version"].as_i64().unwrap()-1,"evidence_version":proof}),
+        json!({"base_version":terminal["version"],"evidence_version":old_proof}),
         json!({"base_version":terminal["version"]}),
         json!({"base_version":terminal["version"],"evidence_version":Uuid::new_v4()}),
     ] {
