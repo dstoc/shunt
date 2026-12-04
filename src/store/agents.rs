@@ -54,6 +54,7 @@ fn resolve_inputs(
 
 pub(crate) struct ClaimPickup<'a> {
     pub request: ClaimRequest,
+    pub project: &'a str,
     pub workflow: &'a str,
     pub workflow_revision: i64,
     pub state: &'a str,
@@ -85,7 +86,7 @@ impl Store {
         workflow: &str,
         state: &str,
         group: &str,
-        pickup: impl FnOnce(&Transaction<'_>) -> Result<()>,
+        pickup: impl FnOnce((&Transaction<'_>, &str)) -> Result<()>,
     ) -> Result<Uuid> {
         self.runner(key)?;
         let now = (self.clock)();
@@ -93,12 +94,29 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous = tx.query_row(
-            "SELECT id, agent_workflow=?2 AND agent_state=?3, recovery IS NULL AND finish IS NULL
+        let project = agent_work::PROJECT;
+        let previous = tx
+            .query_row(
+                "SELECT id, agent_workflow=?2 AND agent_state=?3 AND agent_project=?6,
+                    recovery IS NULL AND finish IS NULL
              FROM runs WHERE runner=?4 AND agent_launch_request=?1 AND seed_id=?5",
-            params![request.to_string(), workflow, state, RUNNER_ID, self.keys.fingerprint()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)),
-        ).optional()?;
+                params![
+                    request.to_string(),
+                    workflow,
+                    state,
+                    RUNNER_ID,
+                    self.keys.fingerprint(),
+                    project
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
         if let Some((id, exact, live)) = previous {
             return if exact && live {
                 parse_id(&id)
@@ -118,7 +136,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Conflict("agent requires an active workflow state"))?;
-        pickup(&tx)?;
+        pickup((&tx, project))?;
         let available: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
                 ((recovery IS NULL AND finish IS NULL) OR stop_pending=1))",
@@ -145,7 +163,7 @@ impl Store {
             "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group)
              VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![id.to_string(), RUNNER_ID, self.keys.fingerprint(), launch, now + recovery::GRACE,
-                request.to_string(), workflow, state, agent_work::PROJECT, group],
+                request.to_string(), workflow, state, project, group],
         )?;
         run_event(&tx, "agent_registered", RUNNER_ID, &id.to_string())?;
         tx.commit()?;
@@ -245,7 +263,7 @@ impl Store {
             }
             restore::allow_work(tx)?;
             let observed = tx.query_row(
-                "SELECT i.workflow_id,h.revision,i.workflow_state,p.revision
+                "SELECT r.agent_project,i.workflow_id,h.revision,i.workflow_state,p.revision
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  JOIN runs r ON r.id=?1 CROSS JOIN routing_policy p
                  WHERE i.id=?2 AND i.state_entry_version=?3 AND i.version=?4
@@ -253,14 +271,14 @@ impl Store {
                  AND p.singleton=1
                  AND NOT EXISTS(SELECT 1 FROM claims WHERE issue_id=i.id AND outcome IS NULL)",
                 params![run, issue, request.entry, request.version],
-                |row| Ok((row.get::<_, String>(0)?,row.get(1)?,row.get::<_, String>(2)?,row.get(3)?)),
+                |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get(2)?,row.get::<_, String>(3)?,row.get(4)?)),
             ).optional()?;
-            let Some((workflow, workflow_revision, state, policy_revision)) = observed else {
+            let Some((project, workflow, workflow_revision, state, policy_revision)) = observed else {
                 return Err(Error::Conflict("issue cannot be claimed at the observed entry and version"));
             };
             // The route owner compares the caller's observed destination with the
             // persisted route for precisely these inputs, using this transaction.
-            pickup(tx, ClaimPickup { request, workflow: &workflow, workflow_revision, state: &state, policy_revision })?;
+            pickup(tx, ClaimPickup { request, project: &project, workflow: &workflow, workflow_revision, state: &state, policy_revision })?;
             let id = Uuid::new_v4();
             tx.execute(
                 "INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,route_observation) VALUES(?,?,?,?,?,?,?)",

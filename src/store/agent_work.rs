@@ -297,13 +297,20 @@ impl Store {
             .claim_group(FIXED_CHOICE, &[])
             .ok_or(Error::CapabilityUnavailable)?
             .to_owned();
-        let run = self.register_agent(key, body.request, &workflow, &state, &group, |tx| {
-            project_pause::allow_pickup(tx)?;
-            if candidates(tx, PROJECT, Some(&workflow), Some(&state))?.is_empty() {
-                return Err(Error::Conflict("work is no longer available"));
-            }
-            Ok(())
-        })?;
+        let run = self.register_agent(
+            key,
+            body.request,
+            &workflow,
+            &state,
+            &group,
+            |(tx, project)| {
+                project_pause::allow_pickup(tx)?;
+                if candidates(tx, project, Some(&workflow), Some(&state))?.is_empty() {
+                    return Err(Error::Conflict("work is no longer available"));
+                }
+                Ok(())
+            },
+        )?;
         Ok(Assignment {
             run_id: run,
             run_key: self.keys.issue(run),
@@ -384,7 +391,7 @@ impl Store {
                     agent_routes::check(
                         tx,
                         stamp.request.issue,
-                        PROJECT,
+                        stamp.project,
                         route_status(tx, stamp.request.issue)?,
                         c.decision
                     )?,
@@ -401,6 +408,98 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_replay_and_claim_route_bind_the_run_project() -> anyhow::Result<()> {
+        use shunt::runner_declaration::Declaration;
+        const RUNNER: &str = "test-runner";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let issue = recovery_tests::issue(&mut store);
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+            },
+        )?;
+        let (_, work) = store.next_destination()?.unwrap();
+        store.publish_destination(issue, work.evaluate().unwrap())?;
+        let generation = store.declare(RUNNER, None, Declaration::local_command())?;
+        let registration = Register {
+            request: Uuid::new_v4(),
+            available: store.availability(generation)?.unwrap(),
+        };
+        let assignment = store.register_available(RUNNER, registration.clone())?;
+        let run = assignment.run_id.to_string();
+
+        // Only the internal fixture can seed a sibling project. The public adapter
+        // continues to authenticate and register for the configured default.
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM projects WHERE id=?",
+            [PROJECT],
+        )?;
+        store.db.execute(
+            "UPDATE issues SET project_id='sibling' WHERE id=?",
+            [issue.to_string()],
+        )?;
+        store.db.execute(
+            "UPDATE agent_routes SET project_id='sibling' WHERE issue_id=?",
+            [issue.to_string()],
+        )?;
+        {
+            let tx = store.db.unchecked_transaction()?;
+            assert!(candidates(&tx, PROJECT, None, None)?.is_empty());
+        }
+        let replay = store.register_available(RUNNER, registration.clone())?;
+        assert_eq!(replay.run_id, assignment.run_id);
+        assert!(replay.run_key == assignment.run_key);
+
+        store
+            .db
+            .execute("UPDATE runs SET agent_project='sibling' WHERE id=?", [&run])?;
+        let before = |store: &Store| -> rusqlite::Result<(i64, i64, String, Option<String>)> {
+            store.db.query_row(
+                "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM activity),
+                        agent_project, execution_id FROM runs WHERE id=?",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+        };
+        let registered = before(&store)?;
+        let replay = store.register_available(RUNNER, registration);
+        assert!(matches!(
+            replay,
+            Err(Error::Conflict(
+                "launch request changed or is no longer live"
+            ))
+        ));
+        assert_eq!(before(&store)?, registered);
+
+        let execution = Uuid::new_v4();
+        store.admit_registered(assignment.run_id, &assignment.run_key, execution)?;
+        let candidates =
+            store.agent_candidates(&assignment.run_key, assignment.run_id, execution)?;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].issue, issue);
+        let claim = store.take_published_claim(
+            &assignment.run_key,
+            assignment.run_id,
+            Claim {
+                execution_id: execution,
+                request: Uuid::new_v4(),
+                candidate: candidates.into_iter().next().unwrap(),
+            },
+        )?;
+        let owned: bool = store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE id=? AND run_id=? AND issue_id=? AND outcome IS NULL)",
+            params![claim.to_string(), run, issue.to_string()],
+            |row| row.get(0),
+        )?;
+        assert!(owned);
+        Ok(())
+    }
 
     #[test]
     fn destination_selection_seeks_in_default_project_number_order() {
