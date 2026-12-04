@@ -165,7 +165,7 @@ The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base
 
 ## Add and read issue comments
 
-Use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list --json`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
+For owner access, use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list --json`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
 
 ```sh
 "$bin" --server "$url" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the updated checklist.'
@@ -180,7 +180,14 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 `GET /v1/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
 
-An admitted agent can use its run bearer with `GET /v1/issues/{id}` and
+Inside an admitted executor, use `"$SHUNT_AGENT_CLI" issue show "$id"` and
+`"$SHUNT_AGENT_CLI" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the checklist.'`.
+These calls use issue UUIDs. `issue show --run` remains an owner command and is unavailable in agent mode.
+For these commands, setting any of `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`,
+or `SHUNT_RUN_KEY` selects agent mode and requires all three. The executor
+sets them automatically. Owner mode requires all three variables to be unset.
+
+An admitted agent can also use its run bearer with `GET /v1/issues/{id}` and
 `POST /v1/issues/{id}/comments`. Supply `run_id` and `execution_id` together as
 query parameters. The issue UUID must belong to the run's project. The read
 returns issue fields and whether a live claim exists. New agent comments
