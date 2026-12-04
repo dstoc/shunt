@@ -65,7 +65,7 @@ WHERE r.project_id='default' AND p.source IS NOT NULL
   AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
     =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
   AND r.outcome IN ('external_actor','any_actor')
-  AND s.kind IN ('work','external_wait') AND i.duplicate_of IS NULL
+  AND s.kind='active' AND i.duplicate_of IS NULL
   AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
   AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn);
 
