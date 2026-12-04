@@ -478,10 +478,6 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     assert_eq!(rejected["status"], "rejected");
     assert_eq!(rejected["workflow_revision"], 13);
     assert!(rejected["workflow_state"].is_null());
-    let waiting = cli(&url, &["show", &wait]);
-    assert_eq!(waiting["status"], "waiting");
-    assert_eq!(waiting["state_entry_version"], 1);
-    assert!(waiting["run"].is_null());
     let rejected_event = issue_activity(&url, child, 0)
         .into_iter()
         .find(|event| event["kind"] == "proposal_rejected")
@@ -492,6 +488,13 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
         .unwrap();
     assert_eq!(related["kind"], "blocker_resolution_changed");
     assert_eq!(related["workflow_state"], INTAKE);
+    let observation = actor_observation(&url, &wait);
+    assert_eq!(observation["version"], related["issue_version"]);
+    let waiting = cli(&url, &["show", &wait]);
+    assert_eq!(waiting["status"], "waiting");
+    assert_eq!(waiting["state_entry_version"], 1);
+    assert!(waiting["run"].is_null());
+    assert_eq!(waiting["version"], observation["version"]);
     post(
         &format!("{route}/finish"),
         key,
