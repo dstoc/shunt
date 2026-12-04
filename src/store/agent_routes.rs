@@ -35,11 +35,11 @@ fn observation(row: &Row<'_>) -> Result<Observation> {
 /// The caller resolves the project and effective issue status in this transaction.
 fn current(tx: &Transaction<'_>, issue: Uuid, project: &str) -> Result<Option<Observation>> {
     tx.query_row(
-        "SELECT i.version,i.state_entry_version,?2,i.workflow_id,i.workflow_state,
+        "SELECT i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
                 h.revision,p.revision
          FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
          JOIN routing_policy p ON p.singleton=1
-         WHERE i.id=?1 AND i.state_entry_version IS NOT NULL AND p.source IS NOT NULL",
+         WHERE i.id=?1 AND i.project_id=?2 AND i.state_entry_version IS NOT NULL AND p.source IS NOT NULL",
         params![issue.to_string(), project],
         observation,
     )

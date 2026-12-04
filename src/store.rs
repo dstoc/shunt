@@ -29,7 +29,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use shunt::protocol::*;
 use shunt::runner_declaration::RunnerConnection;
-use shunt::workflow::{Definition, WORKFLOW_REVISION, WorkflowStateId};
+use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
+use shunt::workflow_graph::WorkflowDefinition;
 use uuid::Uuid;
 
 use crate::{auth::Keys, recovery};
@@ -59,7 +60,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 28;
+pub(crate) const SCHEMA_VERSION: u32 = 29;
 
 #[cfg(test)]
 enum RunAccess {
@@ -96,6 +97,14 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn bootstrap_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
+    definitions::install(tx, &definitions::starter())?;
+    tx.execute(
+        "INSERT INTO configured_project VALUES (?,?)",
+        params![
+            agent_work::PROJECT,
+            definitions::STARTER_WORKFLOW.to_string()
+        ],
+    )?;
     tx.execute_batch(include_str!("store/claim_handoffs.sql"))?;
     tx.execute_batch(include_str!("store/agent_routes.sql"))?;
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
@@ -125,7 +134,7 @@ impl Store {
         keys: Keys,
         repository: std::result::Result<Repository, String>,
         guidance: String,
-        definition: Option<&Definition>,
+        definition: Option<&WorkflowDefinition>,
     ) -> anyhow::Result<Self> {
         let origin = Instant::now();
         let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
@@ -144,7 +153,7 @@ impl Store {
         keys: Keys,
         repository: std::result::Result<Repository, String>,
         guidance: String,
-        definition: Option<&Definition>,
+        definition: Option<&WorkflowDefinition>,
         clock: Box<dyn Fn() -> i64 + Send>,
     ) -> anyhow::Result<Self> {
         let fresh = path == Path::new(":memory:") || !path.try_exists()?;
@@ -542,11 +551,11 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = id.to_string();
-        let (number, task, version, strikes, state, entry, duplicate, revision, kind) = self
+        let (number, task, version, strikes, state, entry, duplicate, revision, kind, state_name) = self
             .db
             .query_row(
                 "SELECT i.number,i.task,i.version,i.strikes,i.workflow_state,i.state_entry_version,
-                        i.duplicate_of,h.revision,s.kind
+                        i.duplicate_of,h.revision,s.kind,s.name
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=?",
@@ -562,6 +571,7 @@ impl Store {
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, u32>(7)?,
                         r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(9)?,
                     ))
                 },
             )
@@ -578,7 +588,7 @@ impl Store {
             )
             .optional()?;
         let done = kind.as_deref() == Some("terminal");
-        let work = kind.as_deref() == Some("work");
+        let work = kind.as_deref() == Some("active");
         let proposal = proposals::proposal(&self.db, &issue)?;
         let retryable = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM resumable_issues WHERE id=?)",
@@ -614,7 +624,7 @@ impl Store {
         let mut status = if done {
             "idle"
         } else if !work {
-            "external_wait"
+            "backlog"
         } else if repository_hold.is_some() {
             "repository_unavailable"
         } else {
@@ -646,7 +656,7 @@ impl Store {
                 }));
             }
             status = match run.phase() {
-                "settled" if kind.as_deref() == Some("external_wait") => "external_wait",
+                "settled" if kind.as_deref() == Some("backlog") => "backlog",
                 "settled" if !done && retryable && repository_hold.is_some() => {
                     "repository_unavailable"
                 }
@@ -732,6 +742,8 @@ impl Store {
             "strikes": strikes,
             "previous_attempts": previous,
             "workflow_state": state,
+            "workflow_state_name": state_name,
+            "workflow_state_category": kind,
             "state_entry_version": entry,
             "workflow_revision": revision,
             "status": status,

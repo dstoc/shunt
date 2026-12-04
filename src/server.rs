@@ -7,7 +7,7 @@ mod health;
 mod issues;
 mod usage_export;
 
-use shunt::workflow::Definition;
+use shunt::workflow_graph::{MAX_DEFINITION_BYTES, WorkflowDefinition};
 use std::future::IntoFuture;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -95,21 +95,11 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (shutdown, stopped) = watch::channel(());
     let definition = if let Some(file) = o.workflow_definition {
-        ensure!(
-            external.is_some(),
-            "configure SHUNT_EXTERNAL_KEY for the activation actor"
-        );
         let mut bytes = Vec::new();
         std::fs::File::open(file)?
-            .take(8193)
+            .take(MAX_DEFINITION_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= 8192,
-            "workflow definition exceeds 8192 bytes"
-        );
-        let definition: Definition = serde_json::from_slice(&bytes)?;
-        definition.validate()?;
-        Some(definition)
+        Some(WorkflowDefinition::parse_json(&bytes)?)
     } else {
         None
     };

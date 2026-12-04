@@ -4,8 +4,8 @@ use super::*;
 use shunt::claim_lifecycle::IssueStatus;
 use shunt_policy::Destination;
 
-const PROJECT: &str = "default";
-const READY: &str = "s.kind IN ('work','external_wait') AND i.duplicate_of IS NULL
+pub(super) const PROJECT: &str = "default";
+const READY: &str = "s.kind='active' AND i.duplicate_of IS NULL
     AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
     AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn)";
 
@@ -70,7 +70,7 @@ fn candidates(
         "SELECT i.id,i.number,i.version,i.state_entry_version,r.decision_id
          FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
          JOIN agent_routes r ON r.issue_id=i.id JOIN routing_policy p ON p.singleton=1
-         WHERE {READY} AND s.kind='work' AND r.outcome='agent' AND r.project_id=?1 AND p.source IS NOT NULL
+         WHERE {READY} AND r.outcome='agent' AND r.project_id=?1 AND p.source IS NOT NULL
          AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
            =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision)
          AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)
@@ -349,7 +349,7 @@ impl Store {
                     return Err(Error::CapabilityUnavailable);
                 }
                 let work: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind='work')",
+                    "SELECT EXISTS(SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind='active')",
                     params![stamp.workflow_revision,stamp.state], |row| row.get(0),
                 )?;
                 if !work { return Err(Error::Conflict("state is unavailable for agent pickup")); }
