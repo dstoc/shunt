@@ -27,15 +27,15 @@ Use the [installed fixture](../tests/tracer/installed_acceptance.rs) as the exec
 4. Release the local command. Use `agent history` to check the claim, process exit, checkout revision, log marker, and stop hold. Check the fixture's raw usage, including the reported zero, with `usage export`. A mismatched stop report leaves the slot held. The fixture's supervisor supplies the matching run and execution after the child exits. The fixture then cancels a registered agent before admission, restarts the server, and launches a fresh agent that claims the dependent. [Recovery and stop](local-tracer.md#recover-an-agent-run)
 5. Shut down the source with the dependent agent's stop hold outstanding. Create, verify, and restore the backup with the matching schema 36 binary. Start the isolated copy and check that `restore activate "$restore_id" --original-fenced` conflicts while stop is unresolved. Verify the original evidence bytes, comment replay, and usage. Submit the retained matching stop report, then activate with the owner key once the source is fenced. [Offline backup and restore](offline-backup.md)
 
-The installed fixture uses a deterministic local command and a supervising fixture for stop reports. It demonstrates one claim and routed acceptance in the configured project.
+The installed fixture uses a deterministic local command and a supervising fixture for stop reports. It demonstrates an initial claim and routed acceptance, followed by a claim on the dependent issue in the same project.
 
 ## Acceptance status and recovery evidence
 
 The planned installed Codex rehearsal was skipped by owner decision. It remains unverified, and [first-release acceptance](proposal.md#first-release-acceptance) remains open.
 
-- A local harness exit with three live claims produced one settlement and strike per claim. Exact finish replay returned the same receipt. [#97](https://github.com/dstoc/shunt/pull/97)
+- A local harness exit with three live claims produced one run settlement and one stalled outcome, one matching activity event, and one strike per claim. Exact finish replay returned the same receipt. [#97](https://github.com/dstoc/shunt/pull/97)
 - A surviving runner handled the loss of its supervised executor with three live claims. The fixture verifies per-claim settlement, matching stop replay, and slot reuse. [#98](https://github.com/dstoc/shunt/pull/98)
-- A deterministic store fixture covers owner revocation during offline grace, renewal before the deadline, and expiry without renewal. Real network reconnect is outside this fixture. [#99](https://github.com/dstoc/shunt/pull/99)
+- A deterministic store fixture covers owner revocation during offline grace, renewal before the deadline, and expiry without strikes when ownership is not renewed. Real network reconnect is outside this fixture. [#99](https://github.com/dstoc/shunt/pull/99)
 
 ## Historical linked App Server rehearsal
 
