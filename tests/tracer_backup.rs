@@ -436,6 +436,10 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
                 "UPDATE activity SET actor='earlier',run_id='earlier' WHERE sequence=4",
                 ERROR,
             ),
+            (
+                "UPDATE runs SET agent_activity_cutoff=3 WHERE id='author'",
+                ERROR,
+            ),
         ],
     )?;
     let restored = Connection::open(root.path().join("restored/shunt.sqlite"))?;

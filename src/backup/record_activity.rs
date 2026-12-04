@@ -184,8 +184,9 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn verify_comments(db: &Connection) -> Result<()> {
-    // A settled run retains its execution ID. The recorded start and
-    // verified settlement delimit when it could have authored a comment.
+    // Admission records the activity cutoff before inserting the start event.
+    // A settled run retains its execution ID, so verify the comment against
+    // that start and the verified settlement.
     let consistent: bool = db.query_row(
         "WITH starts AS (
             SELECT run_id,min(sequence) AS sequence
@@ -203,7 +204,8 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
                OR CASE WHEN a.run_id IS NULL THEN a.actor IS NOT 'user'
                        ELSE a.actor IS NOT a.run_id OR r.id IS NULL OR r.issue_id IS NOT NULL
                             OR r.execution_id IS NULL OR r.agent_project IS NOT i.project_id
-                            OR s.sequence IS NULL OR s.sequence>=a.sequence
+                            OR r.agent_activity_cutoff IS NULL OR s.sequence IS NULL
+                            OR s.sequence<=r.agent_activity_cutoff OR s.sequence>=a.sequence
                             OR (r.settlement_sequence IS NOT NULL AND a.sequence>=r.settlement_sequence)
                   END
         )",
