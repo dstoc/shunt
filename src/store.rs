@@ -569,8 +569,8 @@ impl Store {
                         i.duplicate_of,h.revision,s.kind,s.name
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
-                 WHERE i.id=?",
-                [&issue],
+                 WHERE i.id=? AND i.project_id=?",
+                params![issue, agent_work::PROJECT],
                 |r| {
                     Ok((
                         r.get::<_, u64>(0)?,
