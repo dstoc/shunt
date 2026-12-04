@@ -298,7 +298,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 39 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 40 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -448,7 +448,7 @@ Use the direct user key with `usage export` to extract usage and settlements for
 
 The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes a run ID, settlement timestamp, outcome or recovery reason, and recorded usage with `usage_scope: "agent_run"`. There is one row per settled run. Runs without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
 
-The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
+The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same project and time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
 
 ## Store one file as issue evidence
 

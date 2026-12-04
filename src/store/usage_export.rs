@@ -10,17 +10,20 @@ const PAGE_SQL: &str = "
     WITH same_event AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence=?2 AND id>?3
+        WHERE agent_project=?7 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
+          AND settlement_timestamp=?1 AND settlement_sequence=?2 AND id>?3
         ORDER BY id LIMIT ?6
     ), same_time AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence>?2 AND settlement_sequence<=?5
+        WHERE agent_project=?7 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
+          AND settlement_timestamp=?1 AND settlement_sequence>?2 AND settlement_sequence<=?5
         ORDER BY settlement_sequence,id LIMIT (?6 - (SELECT count(*) FROM same_event))
     ), later AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL AND settlement_timestamp>?1 AND settlement_timestamp<?4 AND settlement_sequence<=?5
+        WHERE agent_project=?7 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
+          AND settlement_timestamp>?1 AND settlement_timestamp<?4 AND settlement_sequence<=?5
         ORDER BY settlement_timestamp,settlement_sequence,id
         LIMIT (?6 - (SELECT count(*) FROM same_event) - (SELECT count(*) FROM same_time))
     ), page AS (
@@ -62,17 +65,16 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        let query = query?;
+        self.project_usage_page(agent_work::PROJECT, query?)
+    }
+
+    fn project_usage_page(&self, project: &str, query: ExportUsage) -> Result<UsagePage> {
         if query.since >= query.until {
             return Err(Error::Invalid("usage export requires since before until"));
         }
-        let high: i64 = self.db.query_row(
-            "SELECT coalesce(max(sequence),0) FROM activity",
-            [],
-            |row| row.get(0),
-        )?;
+        let high = activity::high_water(&self.db)?;
         let (after, through) = match query.cursor.as_deref() {
-            Some(cursor) => read_cursor(cursor, &query, high)?,
+            Some(cursor) => read_cursor(&self.db, project, cursor, &query, high)?,
             None => (
                 Position {
                     timestamp: query.since,
@@ -89,7 +91,8 @@ impl Store {
             after.run_id,
             query.until,
             through,
-            PAGE_ROWS + 1
+            PAGE_ROWS + 1,
+            project,
         ])?;
         let mut page = UsagePage {
             items: Vec::new(),
@@ -100,7 +103,7 @@ impl Store {
             let Some(row) = rows.next()? else { break };
             if examined == PAGE_ROWS {
                 page.next_cursor = Some(format!(
-                    "{}.{}.{}.{through}.{}.{}",
+                    "{project}.{}.{}.{}.{through}.{}.{}",
                     last.timestamp, last.sequence, last.run_id, query.since, query.until
                 ));
                 break;
@@ -124,8 +127,20 @@ impl Store {
     }
 }
 
-fn read_cursor(cursor: &str, query: &ExportUsage, high: i64) -> Result<(Position, i64)> {
-    let invalid = Error::Invalid("invalid usage export cursor for this time window");
+fn read_cursor(
+    db: &Connection,
+    project: &str,
+    cursor: &str,
+    query: &ExportUsage,
+    high: i64,
+) -> Result<(Position, i64)> {
+    let invalid = Error::Invalid("invalid usage export cursor for this project and time window");
+    let Some(cursor) = cursor
+        .strip_prefix(project)
+        .and_then(|tail| tail.strip_prefix('.'))
+    else {
+        return Err(invalid);
+    };
     if cursor.len() > 141 {
         return Err(invalid);
     }
@@ -153,11 +168,21 @@ fn read_cursor(cursor: &str, query: &ExportUsage, high: i64) -> Result<(Position
     {
         return Err(invalid);
     }
+    let run_id = run.to_string();
+    let anchor: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND agent_project=? AND issue_id IS NULL
+                       AND settlement_timestamp=? AND settlement_sequence=?)",
+        params![run_id, project, time, after],
+        |row| row.get(0),
+    )?;
+    if !anchor {
+        return Err(invalid);
+    }
     Ok((
         Position {
             timestamp: time,
             sequence: after,
-            run_id: run.to_string(),
+            run_id,
         },
         through,
     ))
@@ -167,6 +192,90 @@ fn read_cursor(cursor: &str, query: &ExportUsage, high: i64) -> Result<(Position
 mod tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    #[test]
+    fn export_binds_the_cursor_and_anchor_to_the_project() {
+        let fixture = super::super::recovery_tests::Fixture::new();
+        let store = fixture.open();
+        let default = agent_work::PROJECT;
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id) SELECT 'sibling',default_workflow_id FROM projects WHERE id=?",
+            [default],
+        ).unwrap();
+        let insert = |project, offset, size| {
+            store.db.execute(
+                "WITH RECURSIVE numbers(n) AS (
+                     SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<?3
+                 )
+                 INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,agent_project,runner,seed_id,launch,
+                     assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
+                 SELECT printf('00000000-0000-4000-8000-%012d',n+?2),printf('request-%d',n+?2),
+                     h.id,d.initial,p.id,'runner','fixture','{}',0,'launch_timeout',100,n+?2
+                 FROM numbers CROSS JOIN projects p
+                 JOIN workflow_heads h ON h.id=p.default_workflow_id
+                 JOIN workflow_definitions d ON d.revision=h.revision WHERE p.id=?1",
+                params![project, offset, size],
+            ).unwrap();
+            store
+                .db
+                .execute(
+                    "INSERT INTO activity(sequence,timestamp,kind,actor,run_id)
+                 SELECT settlement_sequence,settlement_timestamp,'run_finished','server',id
+                 FROM runs WHERE agent_project=?1 AND settlement_sequence>?2",
+                    params![project, offset],
+                )
+                .unwrap();
+        };
+        insert(default, 50, 33);
+        insert("sibling", 100, 33);
+
+        let query = |cursor: Option<&str>| ExportUsage {
+            since: 100,
+            until: 110,
+            cursor: cursor.map(str::to_owned),
+        };
+        let first = store.usage_page("test-user", Ok(query(None))).unwrap();
+        let foreign = store.project_usage_page("sibling", query(None)).unwrap();
+        let anchor = first.next_cursor.as_deref().unwrap();
+        let foreign = foreign.next_cursor.as_deref().unwrap();
+        let unscoped = anchor.split_once('.').unwrap().1;
+        let relabeled = foreign.replacen("sibling.", &format!("{default}."), 1);
+        let wrong_time = anchor.replacen(".100.", ".101.", 1);
+        for cursor in [foreign, &relabeled, unscoped, &wrong_time] {
+            assert!(matches!(
+                store.usage_page("test-user", Ok(query(Some(cursor)))),
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(first.items.len(), PAGE_ROWS);
+        assert_eq!(
+            first.items[0].run_id,
+            "00000000-0000-4000-8000-000000000051"
+        );
+        let tail = store
+            .usage_page("test-user", Ok(query(Some(anchor))))
+            .unwrap();
+        assert_eq!(tail.items.len(), 1);
+        assert_eq!(tail.items[0].run_id, "00000000-0000-4000-8000-000000000083");
+        assert!(tail.next_cursor.is_none());
+        insert(default, 150, 1);
+        let continued = store
+            .usage_page("test-user", Ok(query(Some(anchor))))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(continued).unwrap(),
+            serde_json::to_value(tail).unwrap()
+        );
+        let fresh = store.usage_page("test-user", Ok(query(None))).unwrap();
+        let fresh_tail = store
+            .usage_page("test-user", Ok(query(fresh.next_cursor.as_deref())))
+            .unwrap();
+        assert_eq!(fresh_tail.items.len(), 2);
+        assert_eq!(
+            fresh_tail.items[1].run_id,
+            "00000000-0000-4000-8000-000000000151"
+        );
+    }
 
     #[test]
     fn indexed_usage_pages_skip_old_activity_and_seek_through_timestamp_ties() {
@@ -200,22 +309,41 @@ mod tests {
                     ('run-50001-legacy','issue','runner','fixture','{}',0,'launch_timeout',1000,100002)",
         )
         .unwrap();
+        db.execute_batch(
+            "INSERT INTO projects(id,default_workflow_id) SELECT 'sibling',default_workflow_id FROM projects;
+             INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,agent_project,runner,seed_id,launch,
+                 assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
+             SELECT id||'-sibling',agent_launch_request||'-sibling',agent_workflow,agent_state,'sibling',runner,seed_id,launch,
+                 assignment_deadline,recovery,
+                 CASE WHEN settlement_sequence IN (2,100002) THEN settlement_timestamp ELSE 999 END,
+                 settlement_sequence
+             FROM runs WHERE issue_id IS NULL",
+        ).unwrap();
         let plan_sql = format!("EXPLAIN QUERY PLAN {PAGE_SQL}");
         let plan = db
             .prepare(&plan_sql)
             .unwrap()
-            .query_map(params![1000, 0, "", 1001, 100002, PAGE_ROWS + 1], |row| {
-                row.get::<_, String>(3)
-            })
+            .query_map(
+                params![
+                    1000,
+                    0,
+                    "",
+                    1001,
+                    100002,
+                    PAGE_ROWS + 1,
+                    agent_work::PROJECT
+                ],
+                |row| row.get::<_, String>(3),
+            )
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert!(plan.iter().any(|line| line.contains("id>?")), "{plan:?}");
         assert_eq!(
             plan.iter()
-                .filter(
-                    |line| line.contains("SEARCH runs USING COVERING INDEX usage_settlement_time")
-                )
+                .filter(|line| line.contains(
+                    "SEARCH runs USING COVERING INDEX usage_settlement_time (agent_project=?"
+                ))
                 .count(),
             3,
             "{plan:?}"
@@ -230,7 +358,8 @@ mod tests {
                     run_id,
                     until,
                     100002,
-                    PAGE_ROWS + 1
+                    PAGE_ROWS + 1,
+                    agent_work::PROJECT,
                 ])
                 .unwrap();
             for number in first..first + count {
@@ -241,7 +370,7 @@ mod tests {
             drop(rows);
             statement.get_status(StatementStatus::VmStep)
         };
-        let empty = check(999, 0, "", 1000, 50_001, 0);
+        let empty = check(998, 0, "", 1000, 50_001, 0);
         let thin = check(1000, 0, "", 1001, 50_001, 1);
         let same_event = [40, 24_000].map(|n| {
             check(
