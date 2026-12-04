@@ -178,11 +178,11 @@ CREATE VIEW resumable_issues AS
         ORDER BY r.rowid DESC LIMIT 1
     ),1);
 
--- Issue activity and receipts.
+-- Instance activity and issue receipts.
 
 CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
-    kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT NOT NULL REFERENCES issues(id),
+    kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
     run_id TEXT REFERENCES runs(id), workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
     definition_revision INTEGER REFERENCES workflow_definitions(revision)
@@ -205,6 +205,7 @@ CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_seque
 
 CREATE TRIGGER capture_activity_definition
 AFTER INSERT ON activity
+WHEN NEW.issue_id IS NOT NULL
 BEGIN
     UPDATE activity SET definition_revision=
         (SELECT h.revision FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=NEW.issue_id)
@@ -292,6 +293,87 @@ CREATE TABLE journal_entries (
     revision INTEGER NOT NULL CHECK(revision > 0),
     run_id TEXT NOT NULL REFERENCES runs(id), request_id TEXT NOT NULL, body TEXT NOT NULL,
     PRIMARY KEY(workflow_id,state,revision), UNIQUE(run_id,request_id)
+) STRICT;
+
+-- Scoped launch context and live project/state journals.
+
+CREATE TABLE context_items (
+    id TEXT PRIMARY KEY CHECK (
+        length(id) = 36
+        AND id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+        AND id != '00000000-0000-0000-0000-000000000000'
+    ),
+    kind TEXT NOT NULL CHECK (kind IN ('prompt', 'skill', 'repository', 'env'))
+) STRICT;
+
+CREATE TABLE context_item_versions (
+    item_id TEXT NOT NULL REFERENCES context_items(id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    activity_sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    project_id TEXT CHECK (
+        project_id IS NULL OR (length(project_id) BETWEEN 1 AND 64 AND project_id NOT GLOB '*[^a-z0-9_-]*')
+    ),
+    state_id TEXT CHECK (
+        state_id IS NULL OR (
+            length(state_id) = 36
+            AND state_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+            AND state_id != '00000000-0000-0000-0000-000000000000'
+        )
+    ),
+    position INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL CHECK (length(trim(name)) > 0 AND length(CAST(name AS BLOB)) <= 128),
+    required INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0, 1)),
+    content_bytes INTEGER CHECK (content_bytes IS NULL OR content_bytes >= 0),
+    payload TEXT,
+    CHECK (revision > 1 OR payload IS NOT NULL),
+    CHECK ((payload IS NULL) = (content_bytes IS NULL)),
+    CHECK (payload IS NOT NULL OR required = 1),
+    PRIMARY KEY (item_id, revision)
+) STRICT;
+
+CREATE INDEX context_versions_cutoff ON context_item_versions(item_id, activity_sequence, revision);
+CREATE INDEX context_versions_scope ON context_item_versions(project_id, state_id, activity_sequence);
+
+CREATE TABLE journals (
+    project_id TEXT NOT NULL CHECK (length(project_id) BETWEEN 1 AND 64 AND project_id NOT GLOB '*[^a-z0-9_-]*'),
+    state_id TEXT NOT NULL CHECK (
+        length(state_id) = 36
+        AND state_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+        AND state_id != '00000000-0000-0000-0000-000000000000'
+    ),
+    version INTEGER NOT NULL CHECK (version > 0),
+    activity_sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 65536),
+    PRIMARY KEY (project_id, state_id)
+) STRICT;
+
+CREATE TABLE journal_versions (
+    project_id TEXT NOT NULL CHECK (length(project_id) BETWEEN 1 AND 64 AND project_id NOT GLOB '*[^a-z0-9_-]*'),
+    state_id TEXT NOT NULL CHECK (
+        length(state_id) = 36
+        AND state_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+        AND state_id != '00000000-0000-0000-0000-000000000000'
+    ),
+    version INTEGER NOT NULL CHECK (version > 0),
+    activity_sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    operation TEXT NOT NULL CHECK (operation IN ('append', 'rewrite')),
+    actor TEXT NOT NULL CHECK (length(trim(actor)) > 0 AND length(CAST(actor AS BLOB)) <= 128),
+    request_id TEXT NOT NULL CHECK (
+        length(request_id) = 36
+        AND request_id GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+        AND request_id != '00000000-0000-0000-0000-000000000000'
+    ),
+    base_version INTEGER CHECK (base_version IS NULL OR base_version >= 0),
+    appended_entry TEXT CHECK (
+        appended_entry IS NULL OR (length(trim(appended_entry)) > 0 AND length(CAST(appended_entry AS BLOB)) <= 8192)
+    ),
+    body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) <= 65536),
+    CHECK ((operation = 'append') = (appended_entry IS NOT NULL)),
+    CHECK ((operation = 'append') = (base_version IS NULL)),
+    CHECK (base_version IS NULL OR version = base_version + 1),
+    PRIMARY KEY (project_id, state_id, version),
+    UNIQUE (project_id, state_id, request_id),
+    FOREIGN KEY (project_id, state_id) REFERENCES journals(project_id, state_id)
 ) STRICT;
 
 -- Starter workflow and instance control rows.

@@ -98,3 +98,243 @@ pub(super) fn verify_pending_cancellations(db: &Connection) -> Result<()> {
     ensure!(consistent, "inconsistent pending cancellation activity");
     Ok(())
 }
+
+pub(super) fn verify_context_and_journals(db: &Connection) -> Result<()> {
+    use anyhow::Context;
+    use shunt::context::{
+        ContextKind, ContextPayload, ContextScope, JOURNAL_BODY_LIMIT, parse_canonical_uuid,
+        validate_actor, validate_and_canonicalize_payload, validate_id, validate_item_name,
+        validate_journal_entry, validate_journal_rewrite_body,
+    };
+
+    let context_ok: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM context_items i
+            LEFT JOIN context_item_versions v ON v.item_id = i.id AND v.revision = 1
+            WHERE v.item_id IS NULL
+        ) AND NOT EXISTS(
+            SELECT 1 FROM context_item_versions v
+            LEFT JOIN context_item_versions prev
+              ON prev.item_id = v.item_id AND prev.revision = v.revision - 1
+            WHERE v.revision > 1
+              AND (
+                  prev.item_id IS NULL
+                  OR prev.activity_sequence >= v.activity_sequence
+                  OR prev.payload IS NULL
+              )
+        ) AND NOT EXISTS(
+            SELECT 1 FROM context_item_versions v
+            LEFT JOIN activity a ON a.sequence = v.activity_sequence
+            WHERE a.sequence IS NULL
+               OR a.issue_id IS NOT NULL
+               OR a.kind IS NOT (CASE WHEN v.payload IS NULL THEN 'context_item_deleted' ELSE 'context_item_updated' END)
+               OR a.run_id IS NOT NULL
+               OR a.workflow_state IS NOT NULL
+               OR a.issue_version IS NOT NULL
+               OR a.action IS NOT NULL
+               OR a.from_state IS NOT NULL
+               OR a.from_entry_version IS NOT NULL
+               OR a.workflow_revision IS NOT NULL
+               OR a.definition_revision IS NOT NULL
+        ) AND NOT EXISTS(
+            SELECT 1 FROM activity a
+            LEFT JOIN context_item_versions v ON v.activity_sequence = a.sequence
+            WHERE a.kind IN ('context_item_updated', 'context_item_deleted')
+              AND (
+                  v.activity_sequence IS NULL
+                  OR a.issue_id IS NOT NULL
+                  OR a.kind IS NOT (CASE WHEN v.payload IS NULL THEN 'context_item_deleted' ELSE 'context_item_updated' END)
+              )
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(context_ok, "inconsistent context activity");
+
+    struct ContextRow {
+        item_id: String,
+        kind: String,
+        project_id: Option<String>,
+        state_id: Option<String>,
+        name: String,
+        required: bool,
+        content_bytes: Option<i64>,
+        payload: Option<String>,
+        actor: String,
+    }
+    let mut context_stmt = db.prepare(
+        "SELECT v.item_id, i.kind, v.project_id, v.state_id, v.name, v.required,
+                v.content_bytes, v.payload, a.actor
+         FROM context_item_versions v
+         JOIN context_items i ON i.id = v.item_id
+         JOIN activity a ON a.sequence = v.activity_sequence",
+    )?;
+    let mut context_rows = context_stmt.query([])?;
+    while let Some(row) = context_rows.next()? {
+        let row = ContextRow {
+            item_id: row.get(0)?,
+            kind: row.get(1)?,
+            project_id: row.get(2)?,
+            state_id: row.get(3)?,
+            name: row.get(4)?,
+            required: row.get(5)?,
+            content_bytes: row.get(6)?,
+            payload: row.get(7)?,
+            actor: row.get(8)?,
+        };
+        ensure!(
+            parse_canonical_uuid(&row.item_id).is_some(),
+            "non-canonical context item ID"
+        );
+        let kind = ContextKind::parse(&row.kind).context("invalid stored context kind")?;
+        validate_actor(&row.actor).map_err(anyhow::Error::msg)?;
+        let state_uuid = row
+            .state_id
+            .as_deref()
+            .map(|raw| parse_canonical_uuid(raw).context("non-canonical context state ID"))
+            .transpose()?;
+        ContextScope::from_ids(row.project_id, state_uuid)
+            .validate()
+            .map_err(anyhow::Error::msg)?;
+        validate_item_name(kind, &row.name).map_err(anyhow::Error::msg)?;
+        match row.payload.as_deref() {
+            Some(raw) => {
+                let decoded = ContextPayload::from_storage_json(kind, raw)
+                    .context("invalid stored context payload JSON")?;
+                let mut canonical = decoded.clone();
+                validate_and_canonicalize_payload(&mut canonical).map_err(anyhow::Error::msg)?;
+                ensure!(canonical == decoded, "non-canonical stored context payload");
+                let (expected_required, expected_bytes) = canonical.metadata(&row.name);
+                ensure!(
+                    row.required == expected_required
+                        && row.content_bytes == Some(i64::try_from(expected_bytes)?),
+                    "inconsistent context payload metadata"
+                );
+            }
+            None => {
+                ensure!(
+                    row.required && row.content_bytes.is_none(),
+                    "inconsistent deleted context metadata"
+                );
+            }
+        }
+    }
+
+    let journals_ok: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM journals j
+            LEFT JOIN journal_versions v
+              ON v.project_id = j.project_id
+             AND v.state_id = j.state_id
+             AND v.version = (
+                 SELECT max(m.version) FROM journal_versions m
+                 WHERE m.project_id = j.project_id AND m.state_id = j.state_id
+             )
+            WHERE v.version IS NULL
+               OR v.version IS NOT j.version
+               OR v.activity_sequence IS NOT j.activity_sequence
+               OR v.body IS NOT j.body
+        ) AND NOT EXISTS(
+            SELECT 1 FROM journal_versions v
+            LEFT JOIN journal_versions prev
+              ON prev.project_id = v.project_id
+             AND prev.state_id = v.state_id
+             AND prev.version = v.version - 1
+            WHERE v.version > 1
+              AND (
+                  prev.version IS NULL
+                  OR prev.activity_sequence >= v.activity_sequence
+              )
+        ) AND NOT EXISTS(
+            SELECT 1 FROM journal_versions v
+            LEFT JOIN activity a ON a.sequence = v.activity_sequence
+            WHERE a.sequence IS NULL
+               OR a.issue_id IS NOT NULL
+               OR a.kind IS NOT 'journal_updated'
+               OR a.actor IS NOT v.actor
+               OR a.run_id IS NOT NULL
+               OR a.workflow_state IS NOT NULL
+               OR a.issue_version IS NOT NULL
+               OR a.action IS NOT NULL
+               OR a.from_state IS NOT NULL
+               OR a.from_entry_version IS NOT NULL
+               OR a.workflow_revision IS NOT NULL
+               OR a.definition_revision IS NOT NULL
+        ) AND NOT EXISTS(
+            SELECT 1 FROM activity a
+            LEFT JOIN journal_versions v ON v.activity_sequence = a.sequence
+            WHERE a.kind = 'journal_updated'
+              AND (v.activity_sequence IS NULL OR a.issue_id IS NOT NULL)
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(journals_ok, "inconsistent journal activity");
+
+    struct JournalRow {
+        project_id: String,
+        state_id: String,
+        operation: String,
+        actor: String,
+        request_id: String,
+        base_version: Option<i64>,
+        appended_entry: Option<String>,
+        body: String,
+    }
+    let mut journal_stmt = db.prepare(
+        "SELECT project_id, state_id, operation, actor, request_id, base_version, appended_entry, body
+         FROM journal_versions",
+    )?;
+    let mut journal_rows = journal_stmt.query([])?;
+    while let Some(row) = journal_rows.next()? {
+        let row = JournalRow {
+            project_id: row.get(0)?,
+            state_id: row.get(1)?,
+            operation: row.get(2)?,
+            actor: row.get(3)?,
+            request_id: row.get(4)?,
+            base_version: row.get(5)?,
+            appended_entry: row.get(6)?,
+            body: row.get(7)?,
+        };
+        validate_id(&row.project_id, "invalid journal project ID").map_err(anyhow::Error::msg)?;
+        ensure!(
+            parse_canonical_uuid(&row.state_id).is_some(),
+            "non-canonical journal state ID"
+        );
+        ensure!(
+            parse_canonical_uuid(&row.request_id).is_some(),
+            "non-canonical journal request ID"
+        );
+        validate_actor(&row.actor).map_err(anyhow::Error::msg)?;
+        match row.operation.as_str() {
+            "append" => {
+                let entry = row
+                    .appended_entry
+                    .as_deref()
+                    .context("missing journal append entry")?;
+                validate_journal_entry(entry).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    row.base_version.is_none()
+                        && !row.body.contains('\0')
+                        && !row.body.trim().is_empty()
+                        && row.body.len() <= JOURNAL_BODY_LIMIT,
+                    "invalid journal append body"
+                );
+            }
+            "rewrite" => {
+                let base_version = row
+                    .base_version
+                    .context("missing journal rewrite base_version")?;
+                ensure!(
+                    row.appended_entry.is_none() && base_version >= 0,
+                    "invalid journal rewrite metadata"
+                );
+                validate_journal_rewrite_body(&row.body, base_version)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            _ => anyhow::bail!("invalid stored journal operation"),
+        }
+    }
+    Ok(())
+}

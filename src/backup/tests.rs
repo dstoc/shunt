@@ -347,3 +347,300 @@ fn missing_dispatch_control_never_publishes_a_restored_directory() -> Result<()>
     assert!(!f.restored.exists());
     Ok(())
 }
+
+#[test]
+fn backup_and_restore_preserve_context_and_journals_and_reject_corrupted_provenance() -> Result<()>
+{
+    let f = Fixture::new()?;
+    let state_id = uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    {
+        let mut db = Connection::open(&f.source)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        crate::store::context::upsert_context_item(
+            &mut db,
+            "user",
+            crate::store::context::UpsertContextItem {
+                item_id: uuid::Uuid::from_u128(10),
+                base_revision: 0,
+                scope: shunt::context::ContextScope::Global,
+                position: 0,
+                name: "guide".into(),
+                payload: shunt::context::ContextPayload::Prompt(shunt::context::PromptSpec {
+                    body: "hello".into(),
+                    required: true,
+                }),
+            },
+        )?;
+        crate::store::context::delete_context_item(
+            &mut db,
+            "user",
+            crate::store::context::DeleteContextItem {
+                item_id: uuid::Uuid::from_u128(10),
+                base_revision: 1,
+            },
+        )?;
+        crate::store::context::upsert_context_item(
+            &mut db,
+            "user",
+            crate::store::context::UpsertContextItem {
+                item_id: uuid::Uuid::from_u128(11),
+                base_revision: 0,
+                scope: shunt::context::ContextScope::ProjectState {
+                    project_id: "proj-a".into(),
+                    state_id,
+                },
+                position: 0,
+                name: "repo".into(),
+                payload: shunt::context::ContextPayload::Repository(
+                    shunt::context::RepositorySpec {
+                        source: "https://github.com/dstoc/shunt.git".into(),
+                        reference: Some("main".into()),
+                        checkout_dir: "work/shunt".into(),
+                    },
+                ),
+            },
+        )?;
+        crate::store::journals::append_journal(
+            &mut db,
+            crate::store::journals::JournalAppendRequest {
+                project_id: "proj-a".into(),
+                state_id,
+                actor: "run:1".into(),
+                request_id: uuid::Uuid::from_u128(20),
+                entry: "entry one".into(),
+            },
+        )?;
+        crate::store::journals::rewrite_journal(
+            &mut db,
+            crate::store::journals::JournalRewriteRequest {
+                project_id: "proj-a".into(),
+                state_id,
+                actor: "user".into(),
+                request_id: uuid::Uuid::from_u128(21),
+                base_version: 1,
+                body: "compacted".into(),
+            },
+        )?;
+        // Unrelated non-issue activity rows owned by other slices coexist cleanly.
+        db.execute(
+            "INSERT INTO activity(kind, actor, run_id) VALUES('agent_run_launched', 'runner', 'r')",
+            [],
+        )?;
+    }
+
+    let report = f.backup()?;
+    assert_eq!(verify(&f.bundle, &f.reference)?, report);
+    f.restore()?;
+    let restored = readonly(&f.restored.join(DATABASE))?;
+    let live = crate::store::journals::read_journal(&restored, "proj-a", state_id)?;
+    assert_eq!(live.version, 2);
+    assert_eq!(live.body, "compacted");
+    let deleted =
+        crate::store::context::get_context_item(&restored, uuid::Uuid::from_u128(10), None)?;
+    assert_eq!(deleted.revision, 2);
+    assert!(deleted.payload.is_none());
+
+    // Corrupting context, journal, or related non-issue activity fails verify & restore.
+    let image = f.bundle.join(DATABASE);
+    let clean = fs::read(&image)?;
+    let bad_restore = f.root.path().join("bad-restore");
+    for (sql, expected) in [
+        (
+            "UPDATE activity SET kind='context_item_updated' WHERE kind='context_item_deleted'",
+            "inconsistent context activity",
+        ),
+        (
+            "UPDATE journals SET body='tampered' WHERE project_id='proj-a'",
+            "inconsistent journal activity",
+        ),
+        (
+            "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+             SELECT sequence,'i','blocker_completed','implement',1 FROM activity WHERE kind='journal_updated' LIMIT 1",
+            "workflow activity provenance",
+        ),
+    ] {
+        fs::write(&image, &clean)?;
+        Connection::open(&image)?.execute_batch(sql)?;
+        let (bytes, sha256) = fingerprint(regular(&image)?)?;
+        let manifest_path = f.bundle.join(MANIFEST);
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        manifest.bytes = bytes;
+        manifest.sha256 = sha256;
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        for result in [
+            verify(&f.bundle, &f.reference),
+            restore(&f.bundle, &bad_restore, &f.reference),
+        ] {
+            assert!(
+                result.unwrap_err().to_string().contains(expected),
+                "{sql}"
+            );
+        }
+        assert!(!bad_restore.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn backup_verify_and_restore_reject_invalid_context_payloads_even_with_valid_manifest_digest()
+-> Result<()> {
+    let f = Fixture::new()?;
+    let state_id = uuid::Uuid::from_u128(0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_1111);
+    let prompt_id = uuid::Uuid::from_u128(101);
+    let skill_id = uuid::Uuid::from_u128(102);
+    let repo_id = uuid::Uuid::from_u128(103);
+    let env_id = uuid::Uuid::from_u128(104);
+    {
+        let mut db = Connection::open(&f.source)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        crate::store::context::upsert_context_item(
+            &mut db,
+            "user",
+            crate::store::context::UpsertContextItem {
+                item_id: prompt_id,
+                base_revision: 0,
+                scope: shunt::context::ContextScope::Global,
+                position: 0,
+                name: "guide".into(),
+                payload: shunt::context::ContextPayload::Prompt(shunt::context::PromptSpec {
+                    body: "valid prompt".into(),
+                    required: true,
+                }),
+            },
+        )?;
+        crate::store::context::upsert_context_item(
+            &mut db,
+            "user",
+            crate::store::context::UpsertContextItem {
+                item_id: skill_id,
+                base_revision: 0,
+                scope: shunt::context::ContextScope::GlobalState { state_id },
+                position: 0,
+                name: "lint-skill".into(),
+                payload: shunt::context::ContextPayload::Skill(shunt::context::SkillSpec {
+                    files: vec![shunt::context::SkillFile {
+                        path: "SKILL.md".into(),
+                        content: "valid skill".into(),
+                    }],
+                }),
+            },
+        )?;
+        crate::store::context::upsert_context_item(
+            &mut db,
+            "user",
+            crate::store::context::UpsertContextItem {
+                item_id: repo_id,
+                base_revision: 0,
+                scope: shunt::context::ContextScope::Project {
+                    project_id: "proj-a".into(),
+                },
+                position: 0,
+                name: "main-repo".into(),
+                payload: shunt::context::ContextPayload::Repository(
+                    shunt::context::RepositorySpec {
+                        source: "https://github.com/dstoc/shunt.git".into(),
+                        reference: Some("main".into()),
+                        checkout_dir: "repos/shunt".into(),
+                    },
+                ),
+            },
+        )?;
+        crate::store::context::upsert_context_item(
+            &mut db,
+            "user",
+            crate::store::context::UpsertContextItem {
+                item_id: env_id,
+                base_revision: 0,
+                scope: shunt::context::ContextScope::ProjectState {
+                    project_id: "proj-a".into(),
+                    state_id,
+                },
+                position: 0,
+                name: "RUST_LOG".into(),
+                payload: shunt::context::ContextPayload::Env(shunt::context::EnvSpec {
+                    value: "info".into(),
+                }),
+            },
+        )?;
+    }
+
+    f.backup()?;
+    let image = f.bundle.join(DATABASE);
+    let clean = fs::read(&image)?;
+    let bad_restore = f.root.path().join("rejected-payload-restore");
+
+    let malformed_json = "not json";
+    let unknown_secret_field = r#"{"value":"plain","secret":true}"#;
+    let unsafe_repo_source = r#"{"source":"ext::sh -c evil","checkout_dir":"repos/shunt"}"#;
+    let escaping_skill_path = r#"{"files":[{"path":"../escape","content":"x"}]}"#;
+    let blank_prompt = r#"{"body":"   ","required":true}"#;
+
+    let prompt_str = shunt::context::canonical_uuid(prompt_id);
+    let skill_str = shunt::context::canonical_uuid(skill_id);
+    let repo_str = shunt::context::canonical_uuid(repo_id);
+    let env_str = shunt::context::canonical_uuid(env_id);
+
+    for (sql, expected) in [
+        (
+            format!(
+                "UPDATE context_item_versions SET payload='{malformed_json}' WHERE item_id='{prompt_str}'"
+            ),
+            "invalid stored context payload JSON",
+        ),
+        (
+            format!(
+                "UPDATE context_item_versions SET payload='{unknown_secret_field}' WHERE item_id='{env_str}'"
+            ),
+            "invalid stored context payload JSON",
+        ),
+        (
+            format!(
+                "UPDATE context_item_versions SET payload='{unsafe_repo_source}' WHERE item_id='{repo_str}'"
+            ),
+            "invalid repository source",
+        ),
+        (
+            format!(
+                "UPDATE context_item_versions SET payload='{escaping_skill_path}' WHERE item_id='{skill_str}'"
+            ),
+            "invalid workspace path",
+        ),
+        (
+            format!(
+                "UPDATE context_item_versions SET payload='{blank_prompt}' WHERE item_id='{prompt_str}'"
+            ),
+            "prompt body must be nonblank",
+        ),
+        (
+            format!(
+                "UPDATE context_item_versions SET content_bytes=999 WHERE item_id='{prompt_str}'"
+            ),
+            "inconsistent context payload metadata",
+        ),
+        (
+            format!(
+                "UPDATE context_item_versions SET name='SHUNT_RUN_KEY' WHERE item_id='{env_str}'"
+            ),
+            "reserved environment variable name",
+        ),
+    ] {
+        fs::write(&image, &clean)?;
+        Connection::open(&image)?.execute_batch(&sql)?;
+        let (bytes, sha256) = fingerprint(regular(&image)?)?;
+        let manifest_path = f.bundle.join(MANIFEST);
+        let mut manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        manifest.bytes = bytes;
+        manifest.sha256 = sha256;
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+
+        for result in [
+            verify(&f.bundle, &f.reference),
+            restore(&f.bundle, &bad_restore, &f.reference),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains(expected), "{sql}: {err}");
+        }
+        assert!(!bad_restore.exists());
+    }
+    Ok(())
+}
