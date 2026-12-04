@@ -861,8 +861,8 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     // Store many related issues in the same canonical actor-routed state.
     db.execute(
         "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<130)
-         INSERT INTO issues(id,task,workflow_id,workflow_state,project_id)
-         SELECT printf('00000000-0000-4000-8000-%012d',n),'fanout fixture',
+         INSERT INTO issues(number,id,task,workflow_id,workflow_state,project_id)
+         SELECT n+seed.number,printf('00000000-0000-4000-8000-%012d',n),'fanout fixture',
                 seed.workflow_id,seed.workflow_state,seed.project_id
          FROM ids CROSS JOIN issues seed WHERE seed.id=?",
         [&issue],

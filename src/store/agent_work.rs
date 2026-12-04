@@ -67,8 +67,21 @@ fn route_status(tx: &Transaction<'_>, issue: Uuid) -> Result<IssueStatus> {
     })
 }
 
+fn next_destination_sql() -> String {
+    format!(
+        "SELECT i.id FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+        JOIN routing_policy p ON p.singleton=1 LEFT JOIN agent_routes r ON r.issue_id=i.id
+        WHERE i.project_id=?1 AND {} AND p.source IS NOT NULL AND (r.issue_id IS NULL OR
+        (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
+        IS NOT (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision))
+        ORDER BY i.number LIMIT 1",
+        ready_predicate()
+    )
+}
+
 fn candidates(
     tx: &Transaction<'_>,
+    project: &str,
     workflow: Option<&str>,
     state: Option<&str>,
 ) -> Result<Vec<Candidate>> {
@@ -76,7 +89,8 @@ fn candidates(
         "SELECT i.id,i.number,i.version,i.state_entry_version,r.decision_id
          FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
          JOIN agent_routes r ON r.issue_id=i.id JOIN routing_policy p ON p.singleton=1
-         WHERE {} AND r.outcome='agent' AND r.project_id=?1 AND p.source IS NOT NULL
+         WHERE {} AND i.project_id=?1 AND r.project_id=i.project_id
+         AND r.outcome='agent' AND p.source IS NOT NULL
          AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
            =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision)
          AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)
@@ -84,7 +98,7 @@ fn candidates(
          ready_predicate()
     );
     let mut query = tx.prepare(&sql)?;
-    let rows = query.query_map(params![PROJECT, workflow, state], |row| {
+    let rows = query.query_map(params![project, workflow, state], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get(1)?,
@@ -152,15 +166,9 @@ impl Store {
 
     pub(crate) fn next_destination(&mut self) -> Result<Option<(Uuid, Evaluation)>> {
         let tx = self.db.transaction()?;
-        let next: Option<String> = tx.query_row(&format!(
-            "SELECT i.id FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
-            JOIN routing_policy p ON p.singleton=1 LEFT JOIN agent_routes r ON r.issue_id=i.id
-            WHERE {} AND p.source IS NOT NULL AND (r.issue_id IS NULL OR
-            (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
-            IS NOT (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision))
-            ORDER BY i.number LIMIT 1",
-            ready_predicate()
-        ), [], |row| row.get(0)).optional()?;
+        let next: Option<String> = tx
+            .query_row(&next_destination_sql(), [PROJECT], |row| row.get(0))
+            .optional()?;
         let Some(issue) = next else { return Ok(None) };
         let issue = parse_id(&issue)?;
         Ok(
@@ -258,7 +266,7 @@ impl Store {
         )? {
             return Ok(None);
         }
-        let Some(next) = candidates(&tx, None, None)?.into_iter().next() else {
+        let Some(next) = candidates(&tx, PROJECT, None, None)?.into_iter().next() else {
             return Ok(None);
         };
         Ok(Some(tx.query_row(
@@ -291,7 +299,7 @@ impl Store {
             .to_owned();
         let run = self.register_agent(key, body.request, &workflow, &state, &group, |tx| {
             project_pause::allow_pickup(tx)?;
-            if candidates(tx, Some(&workflow), Some(&state))?.is_empty() {
+            if candidates(tx, PROJECT, Some(&workflow), Some(&state))?.is_empty() {
                 return Err(Error::Conflict("work is no longer available"));
             }
             Ok(())
@@ -311,12 +319,12 @@ impl Store {
             if !dispatch::pending_can_start(tx, &connection, &id.to_string())? {
                 return Err(Error::CapabilityUnavailable);
             }
-            let (workflow, state): (String, String) = tx.query_row(
-                "SELECT agent_workflow,agent_state FROM runs WHERE id=?",
+            let (project, workflow, state): (String, String, String) = tx.query_row(
+                "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
                 [id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            if candidates(tx, Some(&workflow), Some(&state))?.is_empty() {
+            if candidates(tx, &project, Some(&workflow), Some(&state))?.is_empty() {
                 return Err(Error::CapabilityUnavailable);
             }
             Ok(())
@@ -334,12 +342,12 @@ impl Store {
             if project_pause::paused(tx)? {
                 return Ok(Vec::new());
             }
-            let (workflow, state): (String, String) = tx.query_row(
-                "SELECT agent_workflow,agent_state FROM runs WHERE id=?",
+            let (project, workflow, state): (String, String, String) = tx.query_row(
+                "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
                 [run.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            candidates(tx, Some(&workflow), Some(&state))
+            candidates(tx, &project, Some(&workflow), Some(&state))
         })
     }
 
@@ -387,5 +395,61 @@ impl Store {
                 Ok(())
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_selection_seeks_in_default_project_number_order() {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let first = Uuid::from_u128(2);
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO projects(id,default_workflow_id)
+                 SELECT 'sibling',default_workflow_id FROM projects WHERE id='default';
+                 INSERT INTO issues(project_id,number,id,task)
+                 VALUES('sibling',1,'00000000-0000-0000-0000-000000000001','other project');
+                 WITH RECURSIVE numbers(n) AS (
+                     VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<8192
+                 )
+                 INSERT INTO issues(project_id,number,id,task)
+                 SELECT 'default',n,printf('00000000-0000-0000-0000-%012d',n),'default work'
+                 FROM numbers;",
+            )
+            .unwrap();
+        assert_eq!(store.next_destination().unwrap().unwrap().0, first);
+        let mut statement = store.db.prepare(&next_destination_sql()).unwrap();
+        assert_eq!(
+            statement
+                .query_row([PROJECT], |row| row.get::<_, String>(0))
+                .unwrap(),
+            first.to_string()
+        );
+        assert_eq!(statement.get_status(rusqlite::StatementStatus::Sort), 0);
+        let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 1024, "destination selection used {steps} VM steps");
+        drop(statement);
+
+        let tx = store.db.transaction().unwrap();
+        // A stale route stamp must not pull a sibling issue into the default queue.
+        tx.execute_batch(
+            "INSERT INTO agent_routes(
+                 issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                 workflow_revision,policy_revision,decision_id,outcome
+             )
+             SELECT i.id,i.version,i.state_entry_version,'default',i.workflow_id,i.workflow_state,
+                    h.revision,p.revision,i.id,'agent'
+             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+             CROSS JOIN routing_policy p WHERE i.number<=2",
+        )
+        .unwrap();
+        let queue = candidates(&tx, PROJECT, None, None).unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].issue, first);
     }
 }

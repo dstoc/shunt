@@ -238,7 +238,7 @@ mod tests {
         let db = schema_reference()?;
         db.execute_batch(
             "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<10000)
-             INSERT INTO issues(id,task) SELECT printf('fixture-%05d',n),'fixture' FROM ids;
+             INSERT INTO issues(number,id,task) SELECT n,printf('fixture-%05d',n),'fixture' FROM ids;
              INSERT INTO activity(sequence,kind,actor,issue_id,workflow_state,issue_version)
              VALUES(1,'issue_transitioned','user','fixture-00001','done',2);
              INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)

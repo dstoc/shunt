@@ -71,20 +71,22 @@ impl Store {
 
             let (parent, _) = agents::current_claim(tx, run, &claim)?;
             blockers::validate_task(&body.task)?;
-            let (workflow, requested): (String, String) = tx.query_row(
-                "SELECT h.id,s.id FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+            let (project, workflow, requested): (String, String, String) = tx.query_row(
+                "SELECT i.project_id,h.id,s.id FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  JOIN workflow_definitions d ON d.revision=h.revision
                  JOIN workflow_states s ON s.revision=d.revision AND s.id=coalesce(?1,d.initial)
                  WHERE i.id=?2",
                 params![requested_input, parent],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?.ok_or(Error::Invalid("unknown requested workflow state"))?;
             restore::allow_work(tx)?;
             let issue_id = Uuid::new_v4();
             let child = issue_id.to_string();
+            let number = issues::next_issue_number(tx, &project)?;
             tx.execute(
-                "INSERT INTO issues(id,task,workflow_id,workflow_state,state_entry_version) VALUES(?,?,?,NULL,NULL)",
-                params![child, body.task, workflow],
+                "INSERT INTO issues(project_id,number,id,task,workflow_id,workflow_state,state_entry_version)
+                 VALUES(?,?,?,?,?,NULL,NULL)",
+                params![project, number, child, body.task, workflow],
             )?;
             tx.execute(
                 "INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,

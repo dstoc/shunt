@@ -434,9 +434,19 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
 }
 
 pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
+    let configured_only: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM configured_project JOIN projects USING(id) WHERE id='default')
+         AND NOT EXISTS(SELECT 1 FROM projects WHERE id<>'default')",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        configured_only,
+        "expected only the configured default project"
+    );
+
     let valid: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM configured_project WHERE id='default')
-         AND NOT EXISTS(
+        "SELECT NOT EXISTS(
              SELECT 1 FROM workflow_heads h
              LEFT JOIN workflow_definitions d ON (d.workflow_id,d.revision)=(h.id,h.revision)
              WHERE d.revision IS NULL

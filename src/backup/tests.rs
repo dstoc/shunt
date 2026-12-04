@@ -24,7 +24,7 @@ impl Fixture {
             ),
             "fixture copy incomplete"
         );
-        db.execute_batch("INSERT INTO issues(id,request_id,task) VALUES('i','q','fixture');
+        db.execute_batch("INSERT INTO issues(number,id,request_id,task) VALUES(1,'i','q','fixture');
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES('r','i','runner','fingerprint','{}',15);
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
         VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);
@@ -108,8 +108,8 @@ fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Resu
              INSERT INTO workflow_heads VALUES('00000000-0000-0000-0000-000000000014',13);
              INSERT INTO workflow_definitions(revision,initial,workflow_id,name)
              VALUES(13,'00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000014','Other');
-             INSERT INTO issues(id,task,workflow_id,workflow_state)
-             SELECT 'related','fixture',workflow_id,initial FROM workflow_definitions WHERE revision=13;
+             INSERT INTO issues(number,id,task,workflow_id,workflow_state)
+             SELECT 2,'related','fixture',workflow_id,initial FROM workflow_definitions WHERE revision=13;
              INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
              SELECT a.sequence,i.id,'blocker_completed',i.workflow_state,i.version
              FROM activity a CROSS JOIN issues i WHERE i.id='related';

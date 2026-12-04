@@ -6,7 +6,7 @@ use rusqlite::TransactionBehavior;
 fn read(db: &Connection) -> Result<Pickup> {
     Ok(db.query_row(
         "SELECT id,default_workflow_id,pickup_paused,pickup_revision
-         FROM configured_project WHERE id=?",
+         FROM configured_project JOIN projects USING(id) WHERE id=?",
         [agent_work::PROJECT],
         |row| {
             Ok(Pickup {

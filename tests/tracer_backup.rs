@@ -133,8 +133,8 @@ fn restart_recovers_an_interrupted_sqlite_transaction() -> Result<()> {
     server.stop()?;
     Connection::open(&database)?.execute_batch(
         "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<96)
-         INSERT INTO issues(id,task)
-         SELECT printf('fixture-%d',n),'committed '||hex(zeroblob(1500)) FROM ids;",
+         INSERT INTO issues(number,id,task)
+         SELECT n,printf('fixture-%d',n),'committed '||hex(zeroblob(1500)) FROM ids;",
     )?;
     let committed = std::fs::read(&database)?;
     let mut writer = Process(
@@ -185,7 +185,7 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
     drop(server);
     let source = Connection::open(&database)?;
     source.execute(
-        "INSERT INTO issues(id,request_id,task) VALUES('i','q','preserved')",
+        "INSERT INTO issues(number,id,request_id,task) VALUES(1,'i','q','preserved')",
         [],
     )?;
     source.execute_batch("INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline)
@@ -336,7 +336,7 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
     let (server, _) = start_server(&database, root.path())?;
     server.stop()?;
     Connection::open(&database)?.execute_batch(
-        "INSERT INTO issues(id,task,version) VALUES('i','fixture',2),('other','another issue',1);
+        "INSERT INTO issues(number,id,task,version) VALUES(1,'i','fixture',2),(2,'other','another issue',1);
          INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery)
          VALUES('run','i','runner','fingerprint','{}',10,'owner',20,'interrupted');
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version)
@@ -395,7 +395,7 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
     let (server, _) = start_server(&database, root.path())?;
     server.stop()?;
     Connection::open(&database)?.execute_batch(
-        "INSERT INTO issues(id,task,version) VALUES('i','comment target',3);
+        "INSERT INTO issues(number,id,task,version) VALUES(1,'i','comment target',3);
          INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,runner,seed_id,launch,
                           assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
                           recovery,settlement_sequence,settlement_timestamp)
@@ -405,7 +405,7 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
                             'workflow_revision',d.revision,'admitted_at',fixture.started),
                 10,fixture.id,50,fixture.started-1,
                 CASE WHEN fixture.settled IS NOT NULL THEN 'cancelled' END,fixture.settled,fixture.settled
-         FROM configured_project p JOIN workflow_heads h ON h.id=p.default_workflow_id
+         FROM projects p JOIN workflow_heads h ON h.id=p.default_workflow_id
          JOIN workflow_definitions d ON d.revision=h.revision
          CROSS JOIN (
              SELECT 'earlier' AS id,1 AS started,2 AS settled
@@ -474,7 +474,7 @@ fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Res
     let (server, _) = start_server(&database, root.path())?;
     server.stop()?;
     Connection::open(&database)?.execute_batch(
-        r#"INSERT INTO issues(id,task,version) VALUES('resumed','resumed fixture',5),('parked','parked fixture',3);
+        r#"INSERT INTO issues(number,id,task,version) VALUES(1,'resumed','resumed fixture',5),(2,'parked','parked fixture',3);
          INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
                           settlement_sequence,settlement_timestamp)
          VALUES('resumed-run','resumed','runner','fingerprint','{"workflow_state":"implement"}',10,'cancelled_before_start',10,20),
@@ -514,11 +514,11 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
     let (server, _) = start_server(&database, root.path())?;
     server.stop()?;
     Connection::open(&database)?.execute_batch(
-        r#"INSERT INTO issues(id,task) VALUES('claimed','fixture'),('peer','related fixture'),('handed','handed off');
-         INSERT INTO issues(id,task,workflow_state) VALUES
-               ('aaaaaaaa-0000-0000-0000-000000000001','former blocker alias','b27b9e16-41d0-486a-90cf-b0681f9a0056'),
-               ('bbbbbbbb-0000-0000-0000-000000000002','former root now terminal','93bb59f3-2088-4d63-adb0-ffc27db7fc25');
-         INSERT INTO issues(id,task,workflow_state,state_entry_version) VALUES('child','proposal',NULL,NULL);
+        r#"INSERT INTO issues(number,id,task) VALUES(1,'claimed','fixture'),(2,'peer','related fixture'),(3,'handed','handed off');
+         INSERT INTO issues(number,id,task,workflow_state) VALUES
+               (4,'aaaaaaaa-0000-0000-0000-000000000001','former blocker alias','b27b9e16-41d0-486a-90cf-b0681f9a0056'),
+               (5,'bbbbbbbb-0000-0000-0000-000000000002','former root now terminal','93bb59f3-2088-4d63-adb0-ffc27db7fc25');
+         INSERT INTO issues(number,id,task,workflow_state,state_entry_version) VALUES(6,'child','proposal',NULL,NULL);
          INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,runner,seed_id,launch,
                           assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
                           recovery,settlement_sequence,settlement_timestamp)
@@ -528,7 +528,7 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
                             'workflow_revision',d.revision,'admitted_at',fixture.admitted_at),
                 10,fixture.execution,fixture.owner_deadline,fixture.cutoff,
                 fixture.recovery,fixture.sequence,fixture.settled_at
-         FROM configured_project p JOIN workflow_definitions d ON d.workflow_id=p.default_workflow_id
+         FROM projects p JOIN workflow_definitions d ON d.workflow_id=p.default_workflow_id
          CROSS JOIN (
              SELECT 'agent' AS id,'first' AS request,10 AS admitted_at,'execution' AS execution,
                     20 AS owner_deadline,0 AS cutoff,'cancelled' AS recovery,10 AS sequence,30 AS settled_at
