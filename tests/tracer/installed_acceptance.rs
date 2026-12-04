@@ -1,6 +1,6 @@
 //! Opt-in operator rehearsal using the installed binary and shared tracer fixtures.
 use super::activity::{actor_queue, queue_frame, stop_activity_server};
-use super::blockers::{issue_activity, run_executor};
+use super::blockers::{assert_no_available_work, issue_activity, new_issue, run_executor};
 use super::declarations::{
     agent_history, availability_stream, install_routing_policy, launch_fixture, register,
 };
@@ -478,6 +478,12 @@ fn installed_command_acceptance() {
     assert_eq!(resumed["stop_pending"], true);
     drop(stream);
 
+    let witness = new_issue(&url, "Complete after held restore");
+    let stop_hold = format!("awaiting verified local stop for run {resumed_id}");
+    wait_until(|| {
+        let issue = cli(&url, &["show", &witness]);
+        issue["status"] == "waiting" && issue["hold_reason"] == stop_hold
+    });
     fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
     let (_server, url) = fixture.server("");
     let restore = call(&url, "SHUNT_USER_KEY", USER, &["restore", "status"]);
@@ -511,11 +517,51 @@ fn installed_command_acceptance() {
     assert_eq!(fs::read(dest).unwrap(), b"verified fixture bytes\n");
     stop(&url, resumed_id, &resumed_owner);
     assert_eq!(agent_history(&url, resumed_id)["stop_pending"], false);
+    assert_eq!(cli(&url, &["show", &witness])["claim"], Value::Null);
+    assert_no_available_work(&url);
     assert_eq!(
         read_json(call(&url, "SHUNT_USER_KEY", USER, &activate))["restore_id"],
         Value::Null
     );
+
+    let (_stream, restored_offer) = launch_fixture(&url);
+    let restored_run = restored_offer["run_id"].as_str().unwrap();
+    assert!(![run, canceled, resumed_id].contains(&restored_run));
+    let mut executor = run_executor(
+        &url,
+        &restored_offer,
+        r#"
+        cat >/dev/null
+        test "$(cat fixture)" = "$2"
+        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
+        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        observation=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+        version=$(printf '%s' "$observation" | jq -er .version)
+        revision=$(printf '%s' "$observation" | jq -er .workflow_revision)
+        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision "$revision" >/dev/null
+        echo restored-checkout-ok
+        "#,
+        &[Path::new(&witness), Path::new(&expected)],
+    );
+    let restored_owner = executor.execution_id();
+    assert!(executor.wait_for_exit().success());
+    let completed = agent_history(&url, restored_run);
+    assert_eq!(completed["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(completed["claims"][0]["issue_id"], witness);
+    assert_eq!(completed["settlement"]["outcome"], "progress");
+    assert_eq!(completed["settlement"]["process"]["code"], 0);
+    assert_eq!(
+        completed["settlement"]["process"]["revision"],
+        fixture.revision
+    );
+    assert_eq!(completed["logs"][0]["text"], "restored-checkout-ok\n");
+    assert_eq!(
+        cli(&url, &["show", &witness])["workflow_state"],
+        WorkflowStateId::DONE.as_str()
+    );
+    stop(&url, restored_run, &restored_owner);
+    assert_eq!(agent_history(&url, restored_run)["stop_pending"], false);
     println!(
-        "Installed command executor: queue/evidence, comment replay, cancel/fresh claim, usage window, verified stop, and held restore passed"
+        "Installed command executor: queue/evidence, comment replay, cancel/fresh claim, usage window, verified stop, and held restore with fresh completion passed"
     );
 }
