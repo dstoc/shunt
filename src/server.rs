@@ -128,7 +128,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route(crate::owner_context::ITEMS, get(context::list))
         .route(
             "/v1/context/items/{item}",
-            get(context::show).put(context::put).delete(context::delete),
+            get(context::show).delete(context::delete).merge(
+                axum::routing::put(context::put)
+                    .layer(DefaultBodyLimit::max(crate::owner_context::PUT_LIMIT)),
+            ),
         )
         .route("/v1/prompts", get(guidance::prompts))
         .route(

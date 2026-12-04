@@ -30,6 +30,8 @@ The API uses `GET /v1/context/items` for metadata pages and `GET /v1/context/ite
 
 The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the configured project ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
 
+Context PUT accepts up to 800 KiB of encoded JSON. This covers six-byte JSON escapes on up to 128 KiB of decoded skill paths and contents, plus 32 KiB for the request wrapper, scope, name, and up to 16 file records. The CLI reads at most 2 MiB from the input file and sends compact JSON within the same 800 KiB request limit. The decoded payload limits are unchanged.
+
 ## Inspect or edit a legacy prompt record
 
 Use the direct user key with `PUT /v1/prompts/{item}`. Choose a UUID for the item. Send a JSON object with these fields.

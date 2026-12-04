@@ -1,15 +1,20 @@
 use std::{fs::File, io::Read, path::PathBuf};
 
 use anyhow::{Result, ensure};
-use reqwest::Method;
+use reqwest::{Method, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
-use shunt::context::{ContextPayload, ContextScope};
+use shunt::context::{ContextPayload, ContextScope, SKILL_MAX_TOTAL_BYTES};
 use uuid::Uuid;
 
 use crate::{client, print_json, secret};
 
 pub(crate) const ITEMS: &str = "/v1/context/items";
-const INPUT_LIMIT: u64 = 2 * 1024 * 1024;
+// JSON can encode one decoded byte as six bytes. The skill limit includes
+// paths and contents. The remaining 32 KiB covers bounded metadata, the
+// request envelope, and at most 16 file objects. Other context kinds are smaller.
+pub(crate) const PUT_LIMIT: usize = 6 * SKILL_MAX_TOTAL_BYTES + 32 * 1024;
+const FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -82,19 +87,25 @@ impl Command {
             } => {
                 let mut data = Vec::new();
                 File::open(file)?
-                    .take(INPUT_LIMIT + 1)
+                    .take(FILE_LIMIT + 1)
                     .read_to_end(&mut data)?;
                 ensure!(
-                    data.len() as u64 <= INPUT_LIMIT,
+                    data.len() as u64 <= FILE_LIMIT,
                     "context item file exceeds 2 MiB"
                 );
                 let data = serde_json::from_slice(&data)
                     .map_err(|_| anyhow::anyhow!("invalid context item file"))?;
+                let body = serde_json::to_vec(&Put {
+                    base_revision,
+                    item: data,
+                })?;
+                ensure!(
+                    body.len() <= PUT_LIMIT,
+                    "encoded context request exceeds {PUT_LIMIT} bytes"
+                );
                 api.request(Method::PUT, &format!("{ITEMS}/{item}"), &key)
-                    .json(&Put {
-                        base_revision,
-                        item: data,
-                    })
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body)
             }
             Self::Delete {
                 item,
@@ -103,6 +114,6 @@ impl Command {
                 .request(Method::DELETE, &format!("{ITEMS}/{item}"), &key)
                 .query(&[("base_revision", base_revision)]),
         };
-        print_json(&client::request_bounded(request, INPUT_LIMIT)?)
+        print_json(&client::request_bounded(request, RESPONSE_LIMIT)?)
     }
 }

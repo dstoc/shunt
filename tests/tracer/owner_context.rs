@@ -336,3 +336,79 @@ fn owner_context_metadata_pages_share_a_revision_cutoff() {
         );
     }
 }
+
+#[test]
+fn context_put_accepts_the_typed_skill_maximum_and_enforces_its_wire_limit() {
+    use shunt::context::{MAX_PATH_BYTES, SKILL_MAX_FILES, SKILL_MAX_TOTAL_BYTES};
+
+    const EXISTING_JSON_LIMIT: usize = 512 * 1024;
+    const CONTEXT_JSON_LIMIT: usize = 800 * 1024;
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let item = Uuid::new_v4().to_string();
+    let route = format!("{url}{ITEMS}/{item}");
+    let scope = json!({
+        "scope":"project_state","project_id":"default",
+        "state_id":shunt::workflow::WorkflowStateId::IMPLEMENT
+    });
+    let files: Vec<_> = (0..SKILL_MAX_FILES)
+        .map(|index| {
+            let path = format!("{index:02}{}", "a".repeat(MAX_PATH_BYTES - 2));
+            let content = "\u{1}".repeat(SKILL_MAX_TOTAL_BYTES / SKILL_MAX_FILES - MAX_PATH_BYTES);
+            json!({"path":path,"content":content})
+        })
+        .collect();
+    let mut contents = json!({
+        "scope":scope,"position":i64::MIN,"name":"s".repeat(64),
+        "payload":{"kind":"skill","files":files}
+    });
+    let path = f.root.path().join("large-skill.json");
+    let encoded = serde_json::to_vec(&contents).unwrap();
+    assert!(encoded.len() > EXISTING_JSON_LIMIT);
+    fs::write(&path, encoded).unwrap();
+    let receipt = context_cli(
+        &url,
+        &[
+            "put",
+            &item,
+            "--base-revision",
+            "0",
+            "--file",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(receipt["revision"], 1);
+    assert_eq!(
+        context_cli(&url, &["show", &item])["payload"],
+        contents["payload"]
+    );
+
+    contents["position"] = json!(i64::MAX);
+    let mut body = serde_json::to_vec(&json!({"base_revision":1,"item":contents})).unwrap();
+    assert!((EXISTING_JSON_LIMIT..CONTEXT_JSON_LIMIT).contains(&body.len()));
+    body.resize(CONTEXT_JSON_LIMIT, b' ');
+    let send = |body| {
+        http()
+            .put(&route)
+            .bearer_auth(USER)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .unwrap()
+    };
+
+    body.push(b' ');
+    assert_eq!(send(body.clone()).status(), 413);
+    assert_eq!(context_cli(&url, &["show", &item])["revision"], 1);
+    body.pop();
+    assert_eq!(ok(send(body))["revision"], 2);
+
+    let unchanged_limit = http()
+        .put(format!("{url}/v1/prompts/{item}"))
+        .bearer_auth(USER)
+        .header("Content-Type", "application/json")
+        .body(format!("[{}]", " ".repeat(EXISTING_JSON_LIMIT)))
+        .send()
+        .unwrap();
+    assert_eq!(unchanged_limit.status(), 413);
+}
