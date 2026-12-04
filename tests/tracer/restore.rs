@@ -194,7 +194,7 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         post(
             &format!("{url}/v1/agents/{run}/claims/{claim}/action"),
             key,
-            json!({"execution_id":execution,"action":"complete","body":{"base_version":queue[0]["version"]}}),
+            json!({"execution_id":execution,"action":"complete","body":{"base_version":queue[0]["version"],"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}),
         )
     };
     assert_eq!(complete(&other).status(), 403);

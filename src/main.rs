@@ -25,7 +25,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
     ChangeDuplicate, ConfirmHandoff, CreateIssue, ExternalAction, ProposeChild, Review,
-    ReviewDecision, TakeAction,
+    ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
 
@@ -116,6 +116,11 @@ enum Restore {
 
 #[derive(Subcommand)]
 enum Workflow {
+    /// Read or edit a workflow definition with the direct user key.
+    Definition {
+        #[command(subcommand)]
+        command: WorkflowDefinitionCommand,
+    },
     /// Follow one issue as newline-delimited JSON.
     Watch(workflow_watch::Watch),
     Inspect {
@@ -137,6 +142,61 @@ enum Workflow {
 }
 
 #[derive(Subcommand)]
+enum WorkflowDefinitionCommand {
+    /// Show the current definition, or one historical revision.
+    Show {
+        id: Uuid,
+        #[arg(long)]
+        revision: Option<u32>,
+    },
+    /// Publish an edited JSON definition at its observed revision.
+    Edit { id: Uuid, file: std::path::PathBuf },
+}
+
+impl WorkflowDefinitionCommand {
+    fn run(self, endpoint: &str) -> Result<()> {
+        use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
+        use std::io::{Read, Write};
+        let api = client::Api::new(endpoint)?;
+        let key = secret("SHUNT_USER_KEY")?;
+        let request = match self {
+            Self::Show { id, revision } => {
+                let request = api.get(&format!("/v1/workflows/{id}"), &key);
+                match revision {
+                    Some(revision) => request.query(&[("revision", revision)]),
+                    None => request,
+                }
+            }
+            Self::Edit { id, file } => {
+                let limit = MAX_WORKFLOW_EDIT_BYTES * 4;
+                let mut bytes = Vec::new();
+                std::fs::File::open(file)?
+                    .take(limit as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                anyhow::ensure!(
+                    bytes.len() <= limit,
+                    "workflow definition file exceeds {limit} bytes"
+                );
+                let definition: WorkflowDefinition = serde_json::from_slice(&bytes)?;
+                let bytes = serde_json::to_vec(&definition)?;
+                anyhow::ensure!(
+                    bytes.len() <= MAX_WORKFLOW_EDIT_BYTES,
+                    "compact workflow definition exceeds {MAX_WORKFLOW_EDIT_BYTES} bytes"
+                );
+                api.request(reqwest::Method::PUT, &format!("/v1/workflows/{id}"), &key)
+                    .header("Content-Type", "application/json")
+                    .body(bytes)
+            }
+        };
+        let bytes = client::request_bounded(request, MAX_WORKFLOW_EDIT_BYTES as u64)?;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&bytes)?;
+        stdout.write_all(b"\n")?;
+        Ok(())
+    }
+}
+
+#[derive(Subcommand)]
 enum RunCommand {
     Inspect {
         id: Uuid,
@@ -154,6 +214,8 @@ enum RunCommand {
         execution_id: Uuid,
         #[arg(long)]
         base_version: i64,
+        #[arg(long)]
+        workflow_revision: u32,
         #[arg(long)]
         evidence_version: Option<Uuid>,
     },
@@ -346,11 +408,15 @@ fn main() -> Result<()> {
         Command::Usage { command } => command.run(&cli.server),
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Execute(config) => executor::execute(&cli.server, config),
+        Command::Workflow {
+            command: Workflow::Definition { command },
+        } => command.run(&cli.server),
         Command::Workflow { command } => {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_EXTERNAL_KEY")?;
             let bytes = match command {
                 Workflow::Watch(watch) => return watch.run(&api, &key),
+                Workflow::Definition { .. } => unreachable!(),
                 Workflow::Inspect { id } => {
                     client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
                 }
@@ -398,6 +464,7 @@ fn main() -> Result<()> {
                     action,
                     execution_id,
                     base_version,
+                    workflow_revision,
                     evidence_version,
                 } => {
                     anyhow::ensure!(
@@ -410,8 +477,9 @@ fn main() -> Result<()> {
                         &store::agent_work::Act {
                             execution_id,
                             action,
-                            body: TakeAction {
+                            body: TakeClaimAction {
                                 base_version,
+                                workflow_revision,
                                 evidence_version,
                             },
                         },

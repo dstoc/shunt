@@ -118,6 +118,7 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
             &claim,
             "complete",
             queue[0]["version"].as_i64().unwrap(),
+            shunt::workflow::WORKFLOW_REVISION,
         )
         .error_for_status()
         .unwrap()

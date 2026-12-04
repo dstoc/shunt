@@ -43,6 +43,8 @@ CREATE TABLE workflow_edges (
     FOREIGN KEY(revision,destination) REFERENCES workflow_states(revision,id)
 ) STRICT;
 
+CREATE INDEX workflow_edge_history ON workflow_edges(id,revision);
+
 CREATE TABLE configured_project (
     id TEXT PRIMARY KEY CHECK(id='default'),
     default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id)
@@ -231,6 +233,11 @@ CREATE TABLE activity (
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
     -- Only registered instance and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN kind='workflow_definition_published' THEN
+            issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL AND actor='user'
+            AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
+            AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
+            AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
             THEN issue_id IS NULL AND run_id IS NULL
         WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
@@ -251,6 +258,9 @@ END;
 
 CREATE INDEX owner_claim_revocation ON activity(claim_id)
     WHERE kind='claim_revoked' AND actor='user';
+
+CREATE UNIQUE INDEX workflow_definition_publication ON activity(definition_revision)
+    WHERE kind='workflow_definition_published';
 
 CREATE INDEX transition_by_run ON activity(issue_id,run_id) WHERE kind='issue_transitioned';
 

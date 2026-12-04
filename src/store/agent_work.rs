@@ -47,7 +47,7 @@ pub(crate) struct Claim {
 pub(crate) struct Act {
     pub execution_id: Uuid,
     pub action: String,
-    pub body: TakeAction,
+    pub body: TakeClaimAction,
 }
 
 fn route_status(tx: &Transaction<'_>, issue: Uuid) -> Result<IssueStatus> {

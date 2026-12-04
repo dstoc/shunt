@@ -27,7 +27,7 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
         echo "$3" >> "$1"
         for i in $(seq 1 600); do
             if test -f "$2"; then
-                "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+                "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
                 echo owner-result
                 exit 0
             fi
@@ -187,7 +187,7 @@ fn restart_after_discarded_completion_and_finish_replies() {
     let complete = |url: &str, id, v| {
         api.post(format!("{url}/v1/agents/{run}/claims/{claim}/action"))
             .bearer_auth(key)
-            .json(&json!({"execution_id":id,"action":"complete","body":{"base_version":v}}))
+            .json(&json!({"execution_id":id,"action":"complete","body":{"base_version":v,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}))
             .send()
             .unwrap()
     };

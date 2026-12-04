@@ -214,7 +214,7 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     post(
         &format!("{endpoint}/action"),
         key,
-        json!({"execution_id":exec,"action":"complete","body":{"base_version":current}}),
+        json!({"execution_id":exec,"action":"complete","body":{"base_version":current,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}),
     )
     .error_for_status()
     .unwrap();

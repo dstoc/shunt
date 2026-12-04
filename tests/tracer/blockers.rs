@@ -168,7 +168,7 @@ impl Agent {
         quarantine::post(
             &format!("{url}/v1/agents/{}/claims/{claim}/action", self.id()),
             self.key(),
-            json!({"execution_id":self.execution,"action":action,"body":{"base_version":version}}),
+            json!({"execution_id":self.execution,"action":action,"body":{"base_version":version,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}),
         )
         .error_for_status()
         .unwrap()

@@ -190,7 +190,7 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     assert_ne!(queue[0]["issue"], waiting);
     let claim = claim_fixture(&url, run, key, execution);
     post(&format!("{url}/v1/agents/{run}/claims/{claim}/action"),key,
-        json!({"execution_id":execution,"action":"complete","body":{"base_version":changed_version}}))
+        json!({"execution_id":execution,"action":"complete","body":{"base_version":changed_version,"workflow_revision":80}}))
         .error_for_status().unwrap();
     let done = workflow(&issue, USER);
     assert_eq!(done["workflow_state"], terminal.to_string());

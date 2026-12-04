@@ -570,6 +570,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
          INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
              SELECT 31,initial,workflow_id,name || ' renamed',description FROM workflow_definitions WHERE revision=2;
          UPDATE workflow_heads SET revision=31 WHERE revision=2;
+         INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',31);
          INSERT INTO workflow_states VALUES
              (31,'f59cb73e-330c-4df6-a39d-32debf57b775','active','New state',2),
              (32,'93ed62ca-73bf-4225-8cde-00f16c73264c','active','Other state',0);

@@ -6,6 +6,7 @@ use shunt::workflow_graph::{
 };
 
 pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
+const TRANSITION_OWNERSHIP: &str = "transition ID belongs to another workflow";
 
 pub(super) fn starter() -> WorkflowDefinition {
     let implement =
@@ -93,10 +94,16 @@ pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> 
     let mut definitions = current_definitions(tx)?;
     definitions.push(definition.clone());
     validate_instance_definitions(&definitions)?;
+    anyhow::ensure!(owns_transitions(tx, definition)?, TRANSITION_OWNERSHIP);
     tx.execute(
         "INSERT INTO workflow_heads(id,revision) VALUES(?,?)",
         params![id, definition.revision],
     )?;
+    insert_revision(tx, definition)
+}
+
+fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> anyhow::Result<()> {
+    let id = definition.id.to_string();
     for state in &definition.states {
         tx.execute(
             "INSERT INTO workflow_states(revision,id,kind,name,position) VALUES(?,?,?,?,?)",
@@ -163,6 +170,152 @@ pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> 
         )?;
     }
     Ok(())
+}
+
+fn owns_transitions(
+    tx: &Transaction<'_>,
+    definition: &WorkflowDefinition,
+) -> rusqlite::Result<bool> {
+    let workflow = definition.id.to_string();
+    // Startup verifies that the immutable history has one owner per ID.
+    // Both writers preserve that invariant using the first indexed occurrence.
+    let mut owner = tx.prepare(
+        "SELECT d.workflow_id FROM workflow_edges e
+         JOIN workflow_definitions d USING(revision)
+         WHERE e.id=? ORDER BY e.revision LIMIT 1",
+    )?;
+    for edge in &definition.transitions {
+        let previous: Option<String> = owner
+            .query_row([edge.id.to_string()], |row| row.get(0))
+            .optional()?;
+        if previous.is_some_and(|id| id != workflow) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl Store {
+    pub(crate) fn owner_workflow(
+        &self,
+        key: &str,
+        id: Uuid,
+        revision: Option<u32>,
+    ) -> Result<WorkflowDefinition> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let revision = match revision {
+            Some(revision) => revision,
+            None => workflow_head(&self.db, id)?,
+        };
+        read(&self.db, revision)
+            .map_err(|_| Error::InvalidActivity)?
+            .filter(|definition| definition.id == id)
+            .ok_or(Error::MissingWorkflow)
+    }
+
+    pub(crate) fn edit_workflow(
+        &mut self,
+        key: &str,
+        id: Uuid,
+        bytes: &[u8],
+    ) -> Result<WorkflowDefinition> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let mut definition: WorkflowDefinition = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Invalid("invalid workflow definition"))?;
+        definition
+            .validate()
+            .map_err(|_| Error::Invalid("invalid workflow definition"))?;
+        if definition.id != id {
+            return Err(Error::Invalid(
+                "workflow ID does not match the request path",
+            ));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        restore::allow_work(&tx)?;
+        let base = workflow_head(&tx, id)?;
+        if definition.revision != base {
+            return Err(Error::Conflict(
+                "stale workflow revision. Read the workflow again",
+            ));
+        }
+        let current = read(&tx, base)
+            .map_err(|_| Error::InvalidActivity)?
+            .ok_or(Error::InvalidActivity)?;
+        if definition.initial_state_id != current.initial_state_id
+            || current.states.iter().any(|old| {
+                !definition
+                    .states
+                    .iter()
+                    .any(|state| state.id == old.id && state.category == old.category)
+            })
+        {
+            return Err(Error::Invalid(
+                "edits must preserve existing state IDs, categories, and the initial state",
+            ));
+        }
+        let mut definitions = current_definitions(&tx).map_err(|_| Error::InvalidActivity)?;
+        definitions.retain(|workflow| workflow.id != id);
+        definitions.push(definition.clone());
+        validate_instance_definitions(&definitions)
+            .map_err(|_| Error::Invalid("workflow conflicts with another current definition"))?;
+        if !owns_transitions(&tx, &definition)? {
+            return Err(Error::Invalid(TRANSITION_OWNERSHIP));
+        }
+        // Reserve space for the revision width of future reads and edits.
+        definition.revision = u32::MAX;
+        if serde_json::to_vec(&definition)?.len() > shunt::workflow_graph::MAX_WORKFLOW_EDIT_BYTES {
+            return Err(Error::Invalid(
+                "canonical workflow definition exceeds the editor byte limit",
+            ));
+        }
+        definition.revision = tx.query_row(
+            "SELECT d.revision+1 FROM workflow_definitions d
+             WHERE d.revision>=? AND d.revision<4294967295
+             AND NOT EXISTS(SELECT 1 FROM workflow_definitions next WHERE next.revision=d.revision+1)
+             ORDER BY d.revision LIMIT 1",
+            [base], |row| row.get(0),
+        ).optional()?.ok_or(Error::Conflict("workflow revisions exhausted"))?;
+        insert_revision(&tx, &definition).map_err(|error| {
+            match error.downcast::<rusqlite::Error>() {
+                Ok(database) => Error::Database(database),
+                Err(_) => Error::Invalid("unsupported workflow action, actor, or artifact gate"),
+            }
+        })?;
+        let changed = tx.execute(
+            "UPDATE workflow_heads SET revision=? WHERE id=? AND revision=?",
+            params![definition.revision, id.to_string(), base],
+        )?;
+        if changed != 1 {
+            return Err(Error::Conflict(
+                "stale workflow revision. Read the workflow again",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',?)",
+            [definition.revision],
+        )?;
+        let published = read(&tx, definition.revision)
+            .map_err(|_| Error::InvalidActivity)?
+            .ok_or(Error::InvalidActivity)?;
+        tx.commit()?;
+        Ok(published)
+    }
+}
+
+fn workflow_head(db: &Connection, id: Uuid) -> Result<u32> {
+    db.query_row(
+        "SELECT revision FROM workflow_heads WHERE id=?",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(Error::MissingWorkflow)
 }
 
 fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinition>> {
@@ -278,6 +431,15 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             .validate()?;
     }
     validate_instance_definitions(&current_definitions(db)?)?;
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM workflow_edges e JOIN workflow_definitions d USING(revision)
+            GROUP BY e.id HAVING min(d.workflow_id) <> max(d.workflow_id)
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, TRANSITION_OWNERSHIP);
     Ok(())
 }
 

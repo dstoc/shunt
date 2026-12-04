@@ -42,6 +42,8 @@ pub enum Error {
     Unauthorized,
     #[error("issue not found")]
     Missing,
+    #[error("workflow or revision not found")]
+    MissingWorkflow,
     #[error("artifact version or name not found for this issue")]
     MissingArtifact,
     #[error("{0}")]
@@ -60,7 +62,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 32;
+pub(crate) const SCHEMA_VERSION: u32 = 33;
 
 #[cfg(test)]
 enum RunAccess {

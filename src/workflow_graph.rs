@@ -15,11 +15,17 @@ const MAX_ACTORS: usize = 16;
 const MAX_REQUIREMENTS: usize = 16;
 const MAX_DESCRIPTION_BYTES: usize = 4096;
 
+// A startup file can spell UUIDs without hyphens and use a one-digit revision.
+// Budget the extra bytes needed by its compact, canonical editor response.
+pub const MAX_WORKFLOW_EDIT_BYTES: usize =
+    MAX_DEFINITION_BYTES + 4 * (2 + MAX_STATES + 3 * MAX_TRANSITIONS) + 9;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
     pub id: Uuid,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub revision: u32,
     pub initial_state_id: Uuid,
@@ -51,8 +57,9 @@ pub struct Transition {
     pub action: String,
     pub source_state_id: Uuid,
     pub destination_state_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub actors: Option<Vec<ActionActor>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<ArtifactRequirement>,
 }
 
@@ -68,7 +75,9 @@ pub enum ActionActor {
 #[serde(deny_unknown_fields)]
 pub struct ArtifactRequirement {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<ArtifactKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type_prefix: Option<String>,
 }
 

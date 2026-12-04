@@ -1,5 +1,5 @@
 use anyhow::Result;
-use shunt::protocol::TakeAction;
+use shunt::protocol::TakeClaimAction;
 use uuid::Uuid;
 
 use crate::store::agent_work::{Act, Claim};
@@ -24,6 +24,8 @@ pub(crate) enum Command {
         action: String,
         #[arg(long)]
         base_version: i64,
+        #[arg(long)]
+        workflow_revision: u32,
     },
     /// Inspect an agent run as its owner.
     History { run: Uuid },
@@ -77,14 +79,16 @@ impl Command {
                 claim,
                 action,
                 base_version,
+                workflow_revision,
             } => api.post(
                 &format!("{route}/claims/{claim}/action"),
                 &key,
                 &Act {
                     execution_id,
                     action,
-                    body: TakeAction {
+                    body: TakeClaimAction {
                         base_version,
+                        workflow_revision,
                         evidence_version: None,
                     },
                 },

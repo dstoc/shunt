@@ -97,7 +97,8 @@ assert observation["state_entry_version"] == before["state_entry_version"]
 assert observation["version"] == before["version"] + 1
 instruction = json.loads(observation["task"])
 assert instruction["action"] in observation["available_actions"]
-args = ("take", claim, instruction["action"], "--base-version", str(observation["version"]))
+args = ("take", claim, instruction["action"], "--base-version", str(observation["version"]),
+        "--workflow-revision", str(observation["workflow_revision"]))
 receipt = agent(*args)
 assert receipt == agent(*args)
 denied_inspection(claim)

@@ -281,15 +281,16 @@ impl Store {
         execution: Uuid,
         claim: Uuid,
         action: &str,
-        body: TakeAction,
+        body: TakeClaimAction,
     ) -> Result<ActionReceipt> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let claim = claim.to_string();
             let intent = serde_json::to_string(&(action, &body))?;
-            let (issue, outcome, prior, receipt, current): (String, Option<String>, Option<String>, Option<String>, bool) = tx.query_row(
-                "SELECT c.issue_id,c.outcome,c.action_intent,c.action_receipt,c.state_entry IS i.state_entry_version
-                 FROM claims c JOIN issues i ON i.id=c.issue_id WHERE c.id=? AND c.run_id=?",
-                params![claim, run], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+            let (issue, outcome, prior, receipt, current, revision): (String, Option<String>, Option<String>, Option<String>, bool, u32) = tx.query_row(
+                "SELECT c.issue_id,c.outcome,c.action_intent,c.action_receipt,c.state_entry IS i.state_entry_version,h.revision
+                 FROM claims c JOIN issues i ON i.id=c.issue_id
+                 JOIN workflow_heads h ON h.id=i.workflow_id WHERE c.id=? AND c.run_id=?",
+                params![claim, run], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
             ).optional()?.ok_or(Error::Unauthorized)?;
             if let (Some(prior), Some(receipt)) = (prior, receipt) {
                 return if prior == intent { Ok(serde_json::from_str(&receipt)?) } else {
@@ -300,7 +301,13 @@ impl Store {
             if !current || outcome.is_some() {
                 return Err(Error::Conflict("claim is no longer current"));
             }
-            let view = transitions::change_state(tx, &issue, transitions::ActionAuthor::Agent(run), Some(&claim), action, body)?;
+            if revision != body.workflow_revision {
+                return Err(Error::Conflict("stale workflow_revision. GET the claim workflow again"));
+            }
+            let view = transitions::change_state(
+                tx, &issue, transitions::ActionAuthor::Agent(run), Some(&claim), action,
+                TakeAction { base_version: body.base_version, evidence_version: body.evidence_version },
+            )?;
             let entry = view.entry.ok_or(Error::InvalidActivity)?;
             let receipt = ActionReceipt { state: entry.state.as_str().into(), version: view.version };
             tx.execute("UPDATE issues SET strikes=0 WHERE id=?", [issue])?;

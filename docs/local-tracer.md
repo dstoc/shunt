@@ -89,7 +89,9 @@ SHUNT_RUNNER_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
     observation=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
     test "$(printf "%s" "$observation" | jq -er .task)" = "Verify the fixture checkout"
     version=$(printf "%s" "$observation" | jq -er .version)
-    "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+    revision=$(printf "%s" "$observation" | jq -er .workflow_revision)
+    "$SHUNT_AGENT_CLI" agent take "$claim" complete \
+        --base-version "$version" --workflow-revision "$revision" >/dev/null
     printf "{\"scope\":\"fixture\"}\n" > "$SHUNT_USAGE_FILE"
     echo checkout-ok
 ' sh "$id" &
@@ -180,9 +182,9 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 ## Take a workflow action
 
-Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
+Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
 
-Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version` and any required `evidence_version`. An action that changes the state ends that claim. An exact replay returns the committed result while the same execution remains authorized.
+Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version`, `workflow_revision`, and any required `evidence_version`. Both `agent take` and `run take` require `--base-version` and `--workflow-revision`. An action that changes the state ends that claim. An exact replay with the original revision returns the committed result while the same execution remains authorized.
 
 A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication can be a file or folder and must match the configured kind. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
 
@@ -202,6 +204,22 @@ The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{ac
 Backlog and terminal issues stay outside normal route queues. A configured `User` action can move either entry to an active state. The direct-user form is API-only. Use the user key with `GET /v1/issues/{id}/workflow` to observe the current actions, issue version, and workflow revision. Post the action to `/v1/issues/{id}/workflow/{action}` with `base_version`, `workflow_revision`, and `evidence_version` when required. Omit `route_decision` and `state_entry_version` from this body. The new state can then enter a route queue. Reopening can block dependent issues again.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
+
+## Edit a workflow definition
+
+Use the direct user key. Read the current definition, edit the JSON, and submit the file with its original `id` and `revision`.
+
+```bash
+"$bin" --server "$url" workflow definition show "$workflow_id" > workflow.json
+"$bin" --server "$url" workflow definition edit "$workflow_id" workflow.json
+"$bin" --server "$url" workflow definition show "$workflow_id" --revision "$old_revision"
+```
+
+The edit publishes a new revision. Preserve the initial state and each existing state ID and category. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
+
+The CLI writes compact JSON. The edit endpoint allows up to 68,881 bytes for a complete definition, including the space required to canonicalize UUIDs from a 64 KiB startup file. The CLI also accepts formatted files up to 275,524 bytes and compacts them before sending. Startup still requires a workflow definition of 64 KiB or less.
+
+The HTTP equivalents are `GET /v1/workflows/{id}` with optional `revision` and `PUT /v1/workflows/{id}` with the edited definition as its JSON body. An owner can read definitions during a restore hold. Workflow edits resume after restore activation. Startup accepts an exact existing definition without moving the head.
 
 ## Check the server
 
@@ -223,7 +241,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 32 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 33 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
