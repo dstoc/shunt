@@ -103,12 +103,15 @@ fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Resu
         let f = Fixture::new()?;
         Connection::open(&f.source)?.execute_batch(
             "BEGIN;
-             INSERT INTO workflow_states VALUES(13,'implement','work');
-             INSERT INTO workflow_heads VALUES('workflow-13',13);
-             INSERT INTO workflow_definitions VALUES(13,'implement','workflow-13');
-             INSERT INTO issues(id,task,workflow_id) VALUES('related','fixture','workflow-13');
+             INSERT INTO workflow_states VALUES(13,'32590aab-d445-4d18-8d00-f7234f6db57c','active','Run',0);
+             INSERT INTO workflow_heads VALUES('0234e130-c4a3-4cf7-8e97-2ca3943dcd42',13);
+             INSERT INTO workflow_definitions
+             VALUES(13,'32590aab-d445-4d18-8d00-f7234f6db57c','0234e130-c4a3-4cf7-8e97-2ca3943dcd42','Alternate',NULL);
+             INSERT INTO issues(id,task,workflow_id,workflow_state)
+             SELECT 'related','fixture',workflow_id,initial FROM workflow_definitions WHERE revision=13;
              INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-             SELECT sequence,'related','blocker_completed','implement',1 FROM activity;
+             SELECT sequence,'related','blocker_completed',i.workflow_state,1
+             FROM activity a CROSS JOIN issues i WHERE i.id='related';
              COMMIT;",
         )?;
         f.backup()?;
