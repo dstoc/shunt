@@ -1,5 +1,6 @@
 use super::*;
 use reqwest::blocking::Response;
+use shunt::workflow::WorkflowStateId;
 
 fn read(url: &str, key: &str) -> Response {
     http().get(url).bearer_auth(key).send().unwrap()
@@ -201,8 +202,8 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     for id in std::iter::repeat_n(&b, 64).chain([&a, &a]) {
         db.execute(
             "INSERT INTO activity(timestamp,kind,actor,issue_id,workflow_state)
-            VALUES(20,'log_appended','fixture',?,'implement')",
-            [id],
+            VALUES(20,'log_appended','fixture',?,?)",
+            rusqlite::params![id, WorkflowStateId::IMPLEMENT.as_str()],
         )
         .unwrap();
     }
@@ -341,7 +342,11 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
         workflow_view(&url, &issue)["route_decision"].is_string()
             && workflow_view(&url, &other)["route_decision"].is_string()
     });
-    let (mut follower, frames) = watch(&url, &issue, &["--snapshot", "--state", "implement"]);
+    let (mut follower, frames) = watch(
+        &url,
+        &issue,
+        &["--snapshot", "--state", WorkflowStateId::IMPLEMENT.as_str()],
+    );
     let first = next(&frames);
     assert_eq!(first["type"], "snapshot");
     assert_eq!(first["issue"]["issue_id"], issue);
@@ -368,7 +373,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
         &[
             "--snapshot",
             "--state",
-            "implement",
+            WorkflowStateId::IMPLEMENT.as_str(),
             "--kind",
             "run_assigned",
             "--after",
@@ -594,16 +599,21 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
     let db = Connection::open(&f.db).unwrap();
     db.execute_batch(
         "BEGIN;
-         INSERT INTO workflow_states SELECT 13,id,kind FROM workflow_states WHERE revision=2;
-         INSERT INTO workflow_definitions VALUES(13,'implement','default');
-         INSERT INTO workflow_edges SELECT 13,source,action,destination,run,external,evidence_kind,evidence_name
+         INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT 13,id,kind,name,position FROM workflow_states WHERE revision=2;
+         INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
+             SELECT 13,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
+         INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
+                                    run,external,evidence_kind,evidence_name)
+             SELECT 13,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name
              FROM workflow_edges WHERE revision=2;
-         UPDATE workflow_heads SET revision=13 WHERE id='default';
+         UPDATE workflow_heads SET revision=13 WHERE revision=2;
          COMMIT;",
     ).unwrap();
     drop(db);
 
     let (_server, url) = f.server("");
+    assert_eq!(workflow_view(&url, &issue)["workflow_revision"], 13);
     let (_client, frames) = actor_queue(&url, &["--snapshot", "--after", "0"]);
     assert_eq!(queue_frame(&frames)["issues"], json!([]));
     let events = read_queue_page(&frames, "replay", end);
@@ -669,14 +679,32 @@ destination := {"kind":"external_actor","actor":"other"} if {
     );
 }
 
-fn queue_workflow(f: &Fixture) -> PathBuf {
+pub(super) const QUEUE_INITIAL: &str = "013fb7dd-9618-4ddd-90d2-1d66e8dd37a1";
+pub(super) const QUEUE_BUILD: &str = "3b9c46dd-26ec-47b5-9bdb-a980d13a2d6e";
+
+pub(super) fn queue_workflow(f: &Fixture) -> PathBuf {
     let definition = f.root.path().join("target.json");
+    let terminal = "44934cfd-f589-4a68-bc3b-e586ddb742d2";
     fs::write(
         &definition,
-        r#"{"revision":13,"initial":"queue",
-        "states":{"queue":"external_wait","work":"work","done":"terminal"},
-        "actions":[{"id":"activate","from":"queue","to":"work","actors":["external:tracer"]},
-                   {"id":"complete","from":"work","to":"done","actors":["run"]}]}"#,
+        json!({
+            "id":"771d1df4-3589-4c62-8cee-5eb68f0ca3e4",
+            "name":"Queue fixture","revision":13,"initial_state_id":QUEUE_INITIAL,
+            "states":[
+                {"id":QUEUE_INITIAL,"name":"Done","position":0,"category":"active"},
+                {"id":QUEUE_BUILD,"name":"Build","position":1,"category":"active"},
+                {"id":terminal,"name":"Shipped","position":2,"category":"terminal"}
+            ],
+            "transitions":[
+                {"id":"8af2dc68-d387-4bd6-867f-6ff796c940b8","action":"activate",
+                 "source_state_id":QUEUE_INITIAL,"destination_state_id":QUEUE_BUILD,
+                 "actors":[{"kind":"external","name":"tracer"}]},
+                {"id":"29eff6dd-a410-464c-a9cf-8bb4e77fd071","action":"complete",
+                 "source_state_id":QUEUE_BUILD,"destination_state_id":terminal,
+                 "actors":[{"kind":"agent"}]}
+            ]
+        })
+        .to_string(),
     )
     .unwrap();
     definition
@@ -689,9 +717,11 @@ fn actor_queue_explains_how_to_replay_an_oversized_same_state_snapshot() {
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_policy(
         &url,
-        r#"package shunt.routing
-destination := {"kind":"any_actor"} if input.state.id == "queue"
-"#,
+        &format!(
+            r#"package shunt.routing
+destination := {{"kind":"any_actor"}} if input.state.id == "{QUEUE_INITIAL}"
+"#
+        ),
     );
     create(&url, "ordinary work outside the queue");
     let api = http();
@@ -735,7 +765,14 @@ destination := {"kind":"any_actor"} if input.state.id == "queue"
     assert!(!limit.contains("actor activity snapshot exceeds 128 issues"));
     assert!(!limit.contains(EXTERNAL));
     assert_eq!(
-        reject(&["--snapshot", "--state", "done", "--after", "9999"]).trim(),
+        reject(&[
+            "--snapshot",
+            "--state",
+            WorkflowStateId::DONE.as_str(),
+            "--after",
+            "9999"
+        ])
+        .trim(),
         "Error: Shunt activity request rejected (HTTP 409)"
     );
 
@@ -761,7 +798,7 @@ destination := {"kind":"any_actor"} if input.state.id == "queue"
             assert!(members.remove(issue));
         } else {
             assert_eq!(event["membership"], "entered");
-            assert_eq!(event["workflow_state"], "queue");
+            assert_eq!(event["workflow_state"], QUEUE_INITIAL);
             assert!(members.insert(issue.to_owned()));
         }
     }
@@ -788,20 +825,23 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
         .to_owned();
     stop_activity_server(server);
     let db = Connection::open(&f.db).unwrap();
-    // Populate a large single-sequence fanout without injecting state into an
-    // active service. All of these issues are in the actor’s external-wait state.
-    db.execute_batch(
+    // Store many related issues in the same canonical actor-routed state.
+    db.execute(
         "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<130)
-         INSERT INTO issues(id,task,workflow_id,workflow_state)
-         SELECT printf('00000000-0000-4000-8000-%012d',n), 'fanout fixture','workflow-13','queue' FROM ids;",
+         INSERT INTO issues(id,task,workflow_id,workflow_state,project_id)
+         SELECT printf('00000000-0000-4000-8000-%012d',n),'fanout fixture',
+                seed.workflow_id,seed.workflow_state,seed.project_id
+         FROM ids CROSS JOIN issues seed WHERE seed.id=?",
+        [&issue],
     )
     .unwrap();
     db.execute_batch(
         "UPDATE routing_policy SET source='package shunt.routing
          destination := {\"kind\":\"any_actor\"}';
          INSERT INTO agent_routes
-         SELECT i.id,i.version,i.state_entry_version,'default',i.workflow_id,i.workflow_state,13,
-                p.revision,i.id,'any_actor',NULL FROM issues i CROSS JOIN routing_policy p;",
+         SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,h.revision,
+                p.revision,i.id,'any_actor',NULL FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+         CROSS JOIN routing_policy p;",
     )
     .unwrap();
     let hidden = "00000000-0000-4000-8000-000000000130";
@@ -812,13 +852,13 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     .unwrap();
     db.execute(
         "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version)
-         VALUES('blocking_relations_added','user',?,'queue',1)",
-        [&issue],
+         VALUES('blocking_relations_added','user',?,?,1)",
+        rusqlite::params![issue, QUEUE_INITIAL],
     )
     .unwrap();
     db.execute(
         "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-         SELECT 2,id,'blocking_relations_added','queue',1 FROM issues WHERE id<>?",
+         SELECT 2,id,'blocking_relations_added',workflow_state,version FROM issues WHERE id<>?",
         [&issue],
     )
     .unwrap();
