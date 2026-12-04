@@ -6,15 +6,22 @@ const RUNNER: &str = "test-runner";
 fn launch(store: &mut Store) -> (Uuid, String, Uuid) {
     let request = Uuid::new_v4();
     let run = store
-        .register_agent(RUNNER, request, "default", "implement", "local", |_| Ok(()))
+        .register_agent(
+            RUNNER,
+            request,
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::IMPLEMENT.as_str(),
+            "local",
+            |_| Ok(()),
+        )
         .unwrap();
     assert_eq!(
         store
             .register_agent(
                 RUNNER,
                 request,
-                "default",
-                "implement",
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str(),
                 "local",
                 |_| panic!("replay reevaluated")
             )
@@ -22,7 +29,14 @@ fn launch(store: &mut Store) -> (Uuid, String, Uuid) {
         run
     );
     assert!(matches!(
-        store.register_agent(RUNNER, request, "default", "done", "local", |_| Ok(())),
+        store.register_agent(
+            RUNNER,
+            request,
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::DONE.as_str(),
+            "local",
+            |_| Ok(())
+        ),
         Err(Error::Conflict(_))
     ));
     let key = store.keys.issue(run);
@@ -107,8 +121,8 @@ fn one_agent_slot_and_one_claim_winner_under_concurrent_attempts() {
         store.register_agent(
             RUNNER,
             Uuid::new_v4(),
-            "default",
-            "implement",
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::IMPLEMENT.as_str(),
             "local",
             |_| Ok(())
         ),
@@ -300,7 +314,6 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
     let f = Fixture::new();
     let mut store = f.open();
     let item = Uuid::new_v4();
-    let state = Uuid::new_v4();
     assert!(
         store
             .db
@@ -343,6 +356,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
         .open_actor_activity("ext_test", false, None, None)
         .unwrap();
     let (run, key, execution) = launch(&mut store);
+    let (project, state) = agents::agent_scope(&store.db, &run.to_string()).unwrap();
     for (kind, issue_id) in [
         ("issue_transitioned", None),
         ("context_item_updated", Some(id.to_string())),
@@ -383,7 +397,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
     let journal = journals::append_journal(
         &mut store.db,
         journals::JournalAppendRequest {
-            project_id: "default".into(),
+            project_id: project.clone(),
             state_id: state,
             actor: "user".into(),
             request_id: Uuid::new_v4(),
@@ -415,7 +429,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
         let LaunchContextOutcome::Resolved(context) = context::resolve_launch_context(
             tx,
             &context::LaunchContextQuery {
-                project_id: "default".into(),
+                project_id: project.clone(),
                 state_id: state,
                 activity_sequence: cutoff,
                 base_instructions: String::new(),
@@ -425,7 +439,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
         else {
             panic!("context did not resolve")
         };
-        let live = journals::read_journal(tx, "default", state)?;
+        let live = journals::read_journal(tx, &project, state)?;
         assert!(live.body.contains("live journal"));
         Ok(context.prompts.len())
     };
@@ -446,7 +460,12 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
                     stamp.workflow_revision,
                     stamp.policy_revision
                 ),
-                ("default", "implement", 2, 1)
+                (
+                    definitions::STARTER_WORKFLOW.to_string().as_str(),
+                    WorkflowStateId::IMPLEMENT.as_str(),
+                    2,
+                    1
+                )
             );
             assert_eq!(activity::high_water(tx)?, journal);
             Ok(())
@@ -577,8 +596,8 @@ fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
         store.register_agent(
             RUNNER,
             Uuid::new_v4(),
-            "default",
-            "implement",
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::IMPLEMENT.as_str(),
             "local",
             |_| Ok(())
         ),

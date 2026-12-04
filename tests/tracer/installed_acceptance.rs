@@ -9,6 +9,8 @@ use super::restore::restore_copy;
 use super::usage_export::export;
 use super::*;
 
+const CHECK: &str = "00000000-0000-0000-0000-000000000065";
+
 fn call(url: &str, name: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
         .env(name, key)
@@ -72,7 +74,6 @@ impl Drop for InstalledBinary {
 #[test]
 #[ignore = "operator release check using SHUNT_ACCEPTANCE_BIN"]
 fn installed_command_acceptance() {
-    const CHECK: &str = "20000000-0000-4000-8000-000000000003";
     let path =
         PathBuf::from(std::env::var_os("SHUNT_ACCEPTANCE_BIN").expect("set SHUNT_ACCEPTANCE_BIN"));
     assert!(
@@ -87,20 +88,24 @@ fn installed_command_acceptance() {
     fs::write(
         &definition,
         r#"{
-        "id":"20000000-0000-4000-8000-000000000001","name":"Installed acceptance","revision":13,
-        "initial_state_id":"20000000-0000-4000-8000-000000000002",
+        "id":"00000000-0000-0000-0000-000000000061",
+        "name":"Installed rehearsal",
+        "revision":13,
+        "initial_state_id":"00000000-0000-0000-0000-000000000064",
         "states":[
-            {"id":"20000000-0000-4000-8000-000000000002","name":"Work","position":0,"category":"active"},
-            {"id":"20000000-0000-4000-8000-000000000003","name":"Check","position":1,"category":"active"},
-            {"id":"20000000-0000-4000-8000-000000000004","name":"Accepted","position":2,"category":"terminal"}
+            {"id":"00000000-0000-0000-0000-000000000064","name":"Work","position":0,"category":"active"},
+            {"id":"00000000-0000-0000-0000-000000000065","name":"Check","position":1,"category":"active"},
+            {"id":"00000000-0000-0000-0000-000000000066","name":"Accepted","position":2,"category":"terminal"}
         ],
         "transitions":[
-            {"id":"20000000-0000-4000-8000-000000000005","action":"submit",
-             "source_state_id":"20000000-0000-4000-8000-000000000002",
-             "destination_state_id":"20000000-0000-4000-8000-000000000003","actors":[{"kind":"agent"}]},
-            {"id":"20000000-0000-4000-8000-000000000006","action":"accept",
-             "source_state_id":"20000000-0000-4000-8000-000000000003",
-             "destination_state_id":"20000000-0000-4000-8000-000000000004","actors":[{"kind":"external","name":"tracer"}],
+            {"id":"00000000-0000-0000-0000-00000000006e","action":"submit",
+             "source_state_id":"00000000-0000-0000-0000-000000000064",
+             "destination_state_id":"00000000-0000-0000-0000-000000000065",
+             "actors":[{"kind":"agent"}],"requirements":[]},
+            {"id":"00000000-0000-0000-0000-00000000006f","action":"accept",
+             "source_state_id":"00000000-0000-0000-0000-000000000065",
+             "destination_state_id":"00000000-0000-0000-0000-000000000066",
+             "actors":[{"kind":"external","name":"tracer"}],
              "requirements":[{"kind":"file","name":"verification"}]}
         ]
     }"#,
@@ -114,7 +119,7 @@ fn installed_command_acceptance() {
             r#"package shunt.routing
             destination := {{"kind":"agent"}} if input.state.id != "{CHECK}"
             destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{CHECK}"
-        "#
+        "#,
         ),
     );
     let issue = cli(
