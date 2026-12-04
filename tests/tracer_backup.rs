@@ -216,6 +216,10 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
     assert_eq!(restored_report["live_claims"], report["live_claims"]);
     assert_eq!(restored_report["stop_holds"], report["stop_holds"]);
     let restored = Connection::open(destination.join("shunt.sqlite"))?;
+    let restored_schema: u32 =
+        restored.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    assert_eq!(restored_schema, schema);
+    assert_eq!(restored_report["schema"], restored_schema);
     let task: String =
         restored.query_row("SELECT task FROM issues WHERE id='i'", [], |r| r.get(0))?;
     assert_eq!(task, "preserved");

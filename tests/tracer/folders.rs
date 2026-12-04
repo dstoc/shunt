@@ -265,8 +265,10 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
 
     let bundle = root.join("bundle");
     let restored = root.join("restored");
+    let schema: u32 =
+        Connection::open(&db)?.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let report = maintenance("create", &[&db, &bundle])?;
-    assert_eq!(report["schema"], 28);
+    assert_eq!(report["schema"], schema);
     assert_eq!(maintenance("verify", &[&bundle])?, report);
     let restored_report = maintenance("restore", &[&bundle, &restored])?;
     assert_eq!(restored_report["schema"], report["schema"]);
