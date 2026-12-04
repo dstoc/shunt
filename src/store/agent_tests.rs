@@ -853,3 +853,154 @@ fn registered_agent_waits_for_a_current_route_and_matching_capability_before_adm
         1
     );
 }
+
+#[test]
+fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let moved = issue(&mut store);
+    let blocker = issue(&mut store);
+    let parked = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let claim = store
+        .claim_issue(run, &key, execution, request(moved), |_, _| Ok(()))
+        .unwrap();
+    let target = Uuid::from_u128(0x1234);
+    store
+        .db
+        .execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+         VALUES(?1,?2,'active','Move destination',2)",
+            params![WORKFLOW_REVISION, target.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO issue_blockers(dependent,prerequisite) VALUES(?,?)",
+            params![moved.to_string(), blocker.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE issues SET strikes=? WHERE id=?",
+            params![STALL_LIMIT.get(), parked.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER fail_move BEFORE INSERT ON activity WHEN NEW.kind='claim_revoked'
+         BEGIN SELECT RAISE(ABORT,'move rollback fixture'); END;",
+        )
+        .unwrap();
+
+    let before = store.show("test-user", moved).unwrap();
+    let body = || DirectMove {
+        state: target,
+        base_version: 1,
+        workflow_revision: WORKFLOW_REVISION,
+    };
+    assert!(store.move_issue("test-user", moved, body()).is_err());
+    assert_eq!(store.show("test-user", moved).unwrap(), before);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='issue_directly_moved'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='claim_revoked'"
+        ),
+        0
+    );
+
+    store.db.execute_batch("DROP TRIGGER fail_move").unwrap();
+    store.move_issue("test-user", moved, body()).unwrap();
+    store.move_issue("test-user", parked, body()).unwrap();
+    let after = store.show("test-user", moved).unwrap();
+    assert_eq!(after["status"], "blocked");
+    assert_eq!(after["blockers"], before["blockers"]);
+    assert_eq!(after["strikes"], before["strikes"]);
+    assert!(after["claim"].is_null());
+    assert_eq!(store.show("test-user", parked).unwrap()["status"], "parked");
+    assert_eq!(
+        count(
+            &store,
+            &format!("SELECT count(*) FROM claims WHERE id='{claim}' AND outcome='revoked'")
+        ),
+        1
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM runs WHERE stop_pending=1"),
+        1
+    );
+}
+
+#[test]
+fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let id = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let claim = store
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .unwrap();
+    let target = Uuid::from_u128(0x1234);
+    store
+        .db
+        .execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             VALUES(?1,?2,'active','Move destination',2)",
+            params![WORKFLOW_REVISION, target.to_string()],
+        )
+        .unwrap();
+
+    fixture.at(recovery::GRACE + 1);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM claims WHERE outcome IS NULL"),
+        1
+    );
+    store
+        .move_issue(
+            "test-user",
+            id,
+            DirectMove {
+                state: target,
+                base_version: 1,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )
+        .unwrap();
+
+    let view = store.show("test-user", id).unwrap();
+    assert_eq!(view["state_entry_version"], 2);
+    assert_eq!(view["version"], 2);
+    assert_eq!(view["workflow_state"], target.to_string());
+    assert_eq!(view["strikes"], 0);
+    assert!(view["claim"].is_null());
+    let history = store.agent_history("test-user", run).unwrap();
+    assert_eq!(history["recovery"], "interrupted");
+    assert_eq!(history["stop_pending"], true);
+    assert_eq!(history["claims"][0]["id"], claim.to_string());
+    assert_eq!(history["claims"][0]["outcome"], "expired");
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='claim_revoked'"
+        ),
+        0
+    );
+    let events: Vec<String> = store.db
+        .prepare("SELECT kind FROM activity WHERE kind IN ('claim_expired','issue_directly_moved') ORDER BY sequence")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(events, ["claim_expired", "issue_directly_moved"]);
+}

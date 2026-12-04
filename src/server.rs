@@ -160,6 +160,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
+        .route("/v1/issues/{id}/move", post(issues::move_issue))
         .route("/v1/issues/{id}/resume", post(issues::resume))
         .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
         .route(crate::usage_export::PATH, get(usage_export::page))

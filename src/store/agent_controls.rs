@@ -79,7 +79,7 @@ impl Store {
     }
 }
 
-fn revoke(tx: &Transaction<'_>, claim: &str) -> Result<()> {
+pub(super) fn revoke(tx: &Transaction<'_>, claim: &str) -> Result<()> {
     tx.execute(
         "UPDATE claims SET outcome='revoked' WHERE id=? AND outcome IS NULL",
         [claim],

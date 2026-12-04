@@ -205,6 +205,18 @@ Backlog and terminal issues stay outside normal route queues. A configured `User
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
+## Move an issue directly
+
+The direct owner can move an issue between two distinct active states of its current workflow. Read `version` and `workflow_revision` from `issue show`, and choose the destination UUID from the workflow definition.
+
+```bash
+issue move "$id" --state "$destination" --base-version "$version" --workflow-revision "$revision"
+```
+
+The HTTP form is `POST /v1/issues/{id}/move` with `state`, `base_version`, and `workflow_revision`. A successful move starts a new state entry and records `issue_directly_moved` with the source, destination, and workflow revision. This action bypasses normal artifact gates. Earlier transition evidence remains historical. Any current claim on the moved issue ends without a strike. Other claims, blockers, strikes, and the runner's stop obligation remain in effect. Shunt reevaluates ordinary routing for the new entry.
+
+On conflict, inspect the issue and destination definition again before retrying. A restore hold or an issue without an approved active entry prevents the move.
+
 ## Edit a workflow definition
 
 Use the direct user key. Read the current definition, edit the JSON, and submit the file with its original `id` and `revision`.

@@ -95,6 +95,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     verify_artifact_blobs(db)?;
     crate::store::folders::verify_manifests(db)?;
     verify_configured_evidence(db)?;
+    verify_direct_moves(db)?;
     record_activity::verify_settlements(db)?;
     record_activity::verify_claims(db)?;
     record_activity::verify_comments(db)?;
@@ -178,6 +179,30 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
              AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active')))",
         [], |r| r.get(0))?;
     ensure!(consistent, "inconsistent configured action evidence");
+    Ok(())
+}
+
+fn verify_direct_moves(db: &Connection) -> Result<()> {
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS (
+           SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
+           LEFT JOIN workflow_states source ON (source.revision,source.id)=(a.workflow_revision,a.from_state)
+           LEFT JOIN workflow_states target ON (target.revision,target.id)=(a.workflow_revision,a.workflow_state)
+           WHERE a.kind='issue_directly_moved' AND (
+               a.actor IS NOT 'user' OR a.action IS NOT NULL
+               OR a.route_actor IS NOT NULL
+               OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
+               OR source.kind IS NOT 'active' OR target.kind IS NOT 'active'
+               OR a.from_state IS a.workflow_state
+               OR a.from_entry_version IS NULL OR a.from_entry_version<1
+               OR a.issue_version IS NULL OR a.issue_version<=a.from_entry_version
+               OR a.issue_version>i.version
+           )
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent direct issue move activity");
     Ok(())
 }
 

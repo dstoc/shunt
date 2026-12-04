@@ -76,6 +76,75 @@ impl Store {
         Ok(result)
     }
 
+    pub(crate) fn move_issue(&mut self, key: &str, id: Uuid, body: DirectMove) -> Result<()> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        self.sweep_at((self.clock)())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        restore::allow_work(&tx)?;
+        let issue = id.to_string();
+        let current = workflow(&tx, &issue, Actor::User)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
+        let entry = current
+            .entry
+            .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
+        let destination = body.state.to_string();
+        let valid: bool = tx.query_row(
+            "SELECT count(*)=2 FROM workflow_states
+             WHERE revision=? AND kind='active' AND id IN (?,?)",
+            params![current.workflow_revision, entry.state.as_str(), destination],
+            |row| row.get(0),
+        )?;
+        if !valid {
+            return Err(Error::Conflict(
+                "direct move requires two distinct active states in the current workflow",
+            ));
+        }
+        let next = StateEntry {
+            state: WorkflowStateId::from(destination),
+            entry_version: current
+                .version
+                .checked_add(1)
+                .ok_or(Error::Conflict("issue version exhausted"))?,
+        };
+        let claim: Option<String> = tx
+            .query_row(
+                "SELECT id FROM claims WHERE issue_id=? AND state_entry=? AND outcome IS NULL",
+                params![issue, entry.entry_version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        write_entry(
+            &tx,
+            &issue,
+            &entry,
+            &next,
+            body.base_version,
+            current.workflow_revision,
+        )?;
+        tx.execute(
+            "INSERT INTO activity(kind,issue_id,actor,workflow_state,issue_version,
+                from_state,from_entry_version,workflow_revision)
+             VALUES('issue_directly_moved',?,'user',?,?,?,?,?)",
+            params![
+                issue,
+                next.state.as_str(),
+                next.entry_version,
+                entry.state.as_str(),
+                entry.entry_version,
+                current.workflow_revision
+            ],
+        )?;
+        if let Some(claim) = claim {
+            super::agent_controls::revoke(&tx, &claim)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn lifecycle_action(
         &mut self,
         id: Uuid,
@@ -293,23 +362,14 @@ pub(super) fn change_state(
     } else {
         None
     };
-    let changed = tx.execute(
-        "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
-         WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6
-         AND EXISTS(SELECT 1 FROM workflow_heads h WHERE h.id=issues.workflow_id AND h.revision=?7)",
-        params![
-            next.entry_version,
-            next.state.as_str(),
-            issue,
-            body.base_version,
-            entry.state.as_str(),
-            entry.entry_version,
-            current.workflow_revision
-        ],
+    write_entry(
+        tx,
+        issue,
+        entry,
+        &next,
+        body.base_version,
+        current.workflow_revision,
     )?;
-    if changed != 1 {
-        return Err(Error::Conflict("workflow changed; GET the workflow again"));
-    }
     tx.execute(
         "INSERT INTO activity(kind,issue_id,actor,run_id,claim_id,workflow_state,issue_version,
             action,from_state,from_entry_version,workflow_revision)
@@ -349,6 +409,34 @@ pub(super) fn change_state(
         pending_cancel::record_cancellation(tx, actor, issue, &run)?;
     }
     workflow(tx, issue, role)
+}
+
+fn write_entry(
+    tx: &Transaction<'_>,
+    issue: &str,
+    entry: &StateEntry,
+    next: &StateEntry,
+    base_version: i64,
+    workflow_revision: u32,
+) -> Result<()> {
+    let changed = tx.execute(
+        "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
+         WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6
+         AND EXISTS(SELECT 1 FROM workflow_heads h WHERE h.id=issues.workflow_id AND h.revision=?7)",
+        params![
+            next.entry_version,
+            next.state.as_str(),
+            issue,
+            base_version,
+            entry.state.as_str(),
+            entry.entry_version,
+            workflow_revision
+        ],
+    )?;
+    if changed != 1 {
+        return Err(Error::Conflict("workflow changed; GET the workflow again"));
+    }
+    Ok(())
 }
 
 fn require_current_evidence(

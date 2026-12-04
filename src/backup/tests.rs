@@ -643,3 +643,63 @@ fn backup_verify_and_restore_reject_invalid_context_payloads_even_with_valid_man
     }
     Ok(())
 }
+
+#[test]
+fn backup_verifies_direct_move_endpoints_and_owner_attribution() -> Result<()> {
+    let f = Fixture::new()?;
+    let source = Connection::open(&f.source)?;
+    let target = "00000000-0000-4000-8000-000000000012";
+    source.execute(
+        "INSERT INTO workflow_states(revision,id,kind,name,position)
+         VALUES(?1,?2,'active','Move destination',2)",
+        rusqlite::params![shunt::workflow::WORKFLOW_REVISION, target],
+    )?;
+    source.execute(
+        "INSERT INTO activity(kind,issue_id,actor,workflow_state,issue_version,
+            from_state,from_entry_version,workflow_revision)
+         SELECT 'issue_directly_moved',id,'user',?1,2,workflow_state,1,?2 FROM issues WHERE id='i'",
+        rusqlite::params![target, shunt::workflow::WORKFLOW_REVISION],
+    )?;
+    source.execute(
+        "UPDATE issues SET workflow_state=?,version=2,state_entry_version=2 WHERE id='i'",
+        [target],
+    )?;
+    drop(source);
+    f.backup()?;
+    verify(&f.bundle, &f.reference)?;
+
+    let image = f.bundle.join(DATABASE);
+    let original = fs::read(&image)?;
+    let path = f.bundle.join(MANIFEST);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+    for corruption in [
+        "actor='external:tracer'",
+        "route_actor='tracer'",
+        "from_state=workflow_state",
+        "workflow_state='93bb59f3-2088-4d63-adb0-ffc27db7fc25'",
+        "from_entry_version=issue_version",
+        "action='complete'",
+    ] {
+        fs::write(&image, &original)?;
+        assert_eq!(
+            Connection::open(&image)?.execute(
+                &format!("UPDATE activity SET {corruption} WHERE kind='issue_directly_moved'"),
+                [],
+            )?,
+            1
+        );
+        (manifest.bytes, manifest.sha256) = fingerprint(regular(&image)?)?;
+        fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        for result in [verify(&f.bundle, &f.reference), f.restore()] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("inconsistent direct issue move activity"),
+                "{corruption}"
+            );
+        }
+        assert!(!f.restored.exists());
+    }
+    Ok(())
+}
