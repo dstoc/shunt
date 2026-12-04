@@ -1,4 +1,5 @@
 use super::*;
+use shunt::workflow::WorkflowStateId;
 
 #[test]
 fn real_runner_selects_second_issue_and_releases_exact_claim() {
@@ -118,8 +119,14 @@ print("agent command complete")
         let view = history(&url);
         view["settlement"]["outcome"] == "progress" && view["stop_pending"] == false
     });
-    assert_eq!(cli(&url, &["show", &first])["workflow_state"], "implement");
-    assert_eq!(cli(&url, &["show", &second])["workflow_state"], "done");
+    assert_eq!(
+        cli(&url, &["show", &first])["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
+    assert_eq!(
+        cli(&url, &["show", &second])["workflow_state"],
+        WorkflowStateId::DONE.as_str()
+    );
     drop(runner);
     let recorded = history(&url);
     assert_eq!(recorded["claims"].as_array().unwrap().len(), 1);
@@ -256,6 +263,6 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(inspect()["workflow_state"], "done");
+    assert_eq!(inspect()["workflow_state"], WorkflowStateId::DONE.as_str());
     assert_eq!(event(&mut queue)["membership"], "exited");
 }

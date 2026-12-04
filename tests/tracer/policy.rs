@@ -1,6 +1,7 @@
 use super::declarations::{agent_history, launch_fixture};
 use super::transitions::Agent;
 use super::*;
+use shunt::workflow::WorkflowStateId;
 
 const ROUTES: &str = r#"package shunt.routing
 destination := {"kind":"unrecognized"} if input.issue.task == "invalid result"
@@ -122,7 +123,7 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(receipt["state"], "done");
+    assert_eq!(receipt["state"], WorkflowStateId::DONE.as_str());
     let report = json!({"process":{"status":"exited","code":0,"revision":f.revision},"usage":null});
     assert_eq!(agent.finish(&url, &report)["outcome"], "progress");
     agent.stop(&url, agent.execution);
