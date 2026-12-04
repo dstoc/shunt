@@ -89,6 +89,47 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent claim activity");
+    verify_agent_launch_scopes(db)
+}
+
+fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
+    use crate::store::agents::AgentLaunch;
+    use shunt::context::parse_canonical_uuid;
+
+    let mut runs = db.prepare(
+        "SELECT agent_project,agent_workflow,agent_state,launch,execution_id IS NOT NULL
+         FROM runs WHERE issue_id IS NULL",
+    )?;
+    // The workflow head can advance after registration or admission. Resolve
+    // the scope against the archived definition identified by the launch.
+    let mut scope = db.prepare(
+        "SELECT EXISTS(
+            SELECT 1 FROM configured_project p CROSS JOIN workflow_definitions d
+            JOIN workflow_states s ON s.revision=d.revision
+            WHERE p.id=?1 AND d.workflow_id=?2 AND s.id=?3 AND d.revision=?4 AND s.kind='active'
+         )",
+    )?;
+    let mut rows = runs.query([])?;
+    while let Some(row) = rows.next()? {
+        let project: String = row.get(0)?;
+        let workflow: String = row.get(1)?;
+        let state: String = row.get(2)?;
+        let launch: String = row.get(3)?;
+        let admitted: bool = row.get(4)?;
+        let launch: AgentLaunch = serde_json::from_str(&launch)
+            .map_err(|_| anyhow::anyhow!("invalid stored agent launch"))?;
+        let matches_graph: bool = scope.query_row(
+            rusqlite::params![project, workflow, state, launch.workflow_revision],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            matches_graph
+                && parse_canonical_uuid(&workflow).is_some()
+                && parse_canonical_uuid(&state).is_some()
+                && launch.admitted_at.is_some() == admitted,
+            "inconsistent frozen agent launch scope"
+        );
+    }
     Ok(())
 }
 
