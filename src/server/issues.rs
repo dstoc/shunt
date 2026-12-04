@@ -35,6 +35,25 @@ pub(super) async fn revoke_claim(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResumeIssue {
+    base_version: i64,
+}
+
+pub(super) async fn resume(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Result<Json<ResumeIssue>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    let body = body.map_err(|_| Error::Invalid("invalid issue resume"));
+    app.change(move |db| db.resume_issue(&key, id, body?.base_version))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn list(
     State(app): State<App>,
     headers: HeaderMap,

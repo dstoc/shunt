@@ -1,13 +1,18 @@
 //! Store adapter for the one-project state-agent cutover.
 use super::agent_routes::{self, Evaluated, Evaluation, Hold, Published, RouteView};
 use super::*;
-use shunt::claim_lifecycle::IssueStatus;
+use shunt::claim_lifecycle::{IssueStatus, STALL_LIMIT};
 use shunt_policy::Destination;
 
 pub(super) const PROJECT: &str = "default";
-const READY: &str = "s.kind='active' AND i.duplicate_of IS NULL
+// Agent pickup, actor route validity and retry resume share these gates.
+pub(super) const ACTIVE_UNHELD: &str = "s.kind='active' AND i.duplicate_of IS NULL
     AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
     AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn)";
+
+pub(super) fn ready_predicate() -> String {
+    format!("{ACTIVE_UNHELD} AND i.strikes<{}", STALL_LIMIT.get())
+}
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Candidate {
@@ -45,11 +50,12 @@ pub(crate) struct Act {
     pub body: TakeAction,
 }
 
-fn status(tx: &Transaction<'_>, issue: Uuid) -> Result<IssueStatus> {
+fn route_status(tx: &Transaction<'_>, issue: Uuid) -> Result<IssueStatus> {
     let ready: bool = tx.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM issues i JOIN current_workflow_states s
-         ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state) WHERE i.id=? AND {READY})"
+         ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state) WHERE i.id=? AND {})",
+            ready_predicate()
         ),
         [issue.to_string()],
         |row| row.get(0),
@@ -70,11 +76,12 @@ fn candidates(
         "SELECT i.id,i.number,i.version,i.state_entry_version,r.decision_id
          FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
          JOIN agent_routes r ON r.issue_id=i.id JOIN routing_policy p ON p.singleton=1
-         WHERE {READY} AND r.outcome='agent' AND r.project_id=?1 AND p.source IS NOT NULL
+         WHERE {} AND r.outcome='agent' AND r.project_id=?1 AND p.source IS NOT NULL
          AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
            =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision)
          AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)
-         ORDER BY i.number LIMIT 32"
+         ORDER BY i.number LIMIT 32",
+         ready_predicate()
     );
     let mut query = tx.prepare(&sql)?;
     let rows = query.query_map(params![PROJECT, workflow, state], |row| {
@@ -103,7 +110,7 @@ pub(super) const ACTOR_NAME: &str = "tracer";
 
 pub(super) fn actor_route(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Uuid>> {
     Ok(
-        match agent_routes::inspect(tx, issue, PROJECT, status(tx, issue)?)? {
+        match agent_routes::inspect(tx, issue, PROJECT, route_status(tx, issue)?)? {
             RouteView::Routed {
                 decision,
                 destination: Destination::ExternalActor { actor },
@@ -148,10 +155,11 @@ impl Store {
         let next: Option<String> = tx.query_row(&format!(
             "SELECT i.id FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
             JOIN routing_policy p ON p.singleton=1 LEFT JOIN agent_routes r ON r.issue_id=i.id
-            WHERE {READY} AND p.source IS NOT NULL AND (r.issue_id IS NULL OR
+            WHERE {} AND p.source IS NOT NULL AND (r.issue_id IS NULL OR
             (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
             IS NOT (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision))
-            ORDER BY i.number LIMIT 1"
+            ORDER BY i.number LIMIT 1",
+            ready_predicate()
         ), [], |row| row.get(0)).optional()?;
         let Some(issue) = next else { return Ok(None) };
         let issue = parse_id(&issue)?;
@@ -164,7 +172,7 @@ impl Store {
     pub(crate) fn publish_destination(&mut self, issue: Uuid, evaluated: Evaluated) -> Result<()> {
         let tx = self.db.transaction()?;
         if let Published::Current(Some(change)) =
-            agent_routes::publish(&tx, PROJECT, status(&tx, issue)?, evaluated)?
+            agent_routes::publish(&tx, PROJECT, route_status(&tx, issue)?, evaluated)?
         {
             if let Some(before) = change.before {
                 route_event(&tx, issue, "route_exited", before)?;
@@ -214,7 +222,7 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         let issue = parse_id(issue)?;
         Ok(
-            match agent_routes::inspect(&tx, issue, PROJECT, status(&tx, issue)?)? {
+            match agent_routes::inspect(&tx, issue, PROJECT, route_status(&tx, issue)?)? {
                 RouteView::Held(Hold::MissingPolicy) => Some("missing_policy"),
                 RouteView::Held(Hold::Pending) => Some("route_pending"),
                 RouteView::Held(Hold::Undefined) => Some("route_undefined"),
@@ -358,7 +366,7 @@ impl Store {
                         tx,
                         stamp.request.issue,
                         PROJECT,
-                        status(tx, stamp.request.issue)?,
+                        route_status(tx, stamp.request.issue)?,
                         c.decision
                     )?,
                     Some(Destination::Agent)

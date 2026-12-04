@@ -193,6 +193,12 @@ enum Issue {
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
+    /// Resume one parked issue at an observed version as the direct owner.
+    Resume {
+        id: IssueReference,
+        #[arg(long)]
+        base_version: i64,
+    },
     /// Revoke one exact issue claim as the direct owner.
     Revoke {
         id: IssueReference,
@@ -470,6 +476,15 @@ fn main() -> Result<()> {
                     .with_context(|| {
                         format!("edit failed. Inspect with `shunt issue show {id}`")
                     })?;
+                    return Ok(());
+                }
+                Issue::Resume { id, base_version } => {
+                    let id = project.resolve(id)?;
+                    client::request(api.post(
+                        &format!("/v1/issues/{id}/resume"),
+                        &key,
+                        &serde_json::json!({"base_version": base_version}),
+                    ))?;
                     return Ok(());
                 }
                 Issue::Revoke { id, claim } => {

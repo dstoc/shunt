@@ -353,3 +353,250 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     assert_eq!(inspect()["workflow_state"], WorkflowStateId::DONE.as_str());
     assert_eq!(event(&mut queue)["membership"], "exited");
 }
+
+#[test]
+fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() {
+    use super::activity::{actor_queue, queue_frame};
+    use super::blockers::{
+        Agent, assert_no_available_work, issue_activity, new_issue, run_executor, set,
+    };
+    use super::declarations::{agent_history, install_agent_policy, launch_fixture};
+    use super::quarantine::{post, stop};
+    use reqwest::Method;
+
+    let mut fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    install_agent_policy(&url);
+    let first = new_issue(&url, "first stalled claim");
+    let second = new_issue(&url, "second stalled claim");
+    let show = |issue: &str| cli(&url, &["show", issue]);
+    let mut last = None;
+
+    for strike in 1..=3 {
+        let peer = (strike == 3).then(|| new_issue(&url, "explicitly revoked claim"));
+        let expected = if peer.is_some() { "3" } else { "2" };
+        let mut targets = vec![first.as_str(), second.as_str()];
+        targets.extend(peer.as_deref());
+        wait_until(|| {
+            targets
+                .iter()
+                .all(|issue| show(issue)["hold_reason"].is_null())
+        });
+
+        let (stream, offer) = launch_fixture(&url);
+        let run = offer["run_id"].as_str().unwrap();
+        let key = offer["run_key"].as_str().unwrap();
+        let picked = fixture.root.path().join(format!("picked-{strike}.json"));
+        let release = fixture.root.path().join(format!("release-{strike}"));
+        let mut executor = run_executor(
+            &url,
+            &offer,
+            r#"
+            cat >/dev/null
+            queue=$("$SHUNT_AGENT_CLI" agent queue)
+            test "$(printf '%s' "$queue" | jq 'length')" = "$3"
+            for candidate in $(printf '%s' "$queue" | jq -c '.[]'); do
+                "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
+            done
+            printf '%s' "$queue" > "$1.tmp"
+            mv "$1.tmp" "$1"
+            for attempt in $(seq 1 200); do
+                if test -f "$2"; then
+                    if test "$3" = 3; then kill -TERM "$$"; fi
+                    exit 7
+                fi
+                sleep 0.05
+            done
+            exit 9
+            "#,
+            &[&picked, &release, Path::new(expected)],
+        );
+        let execution = executor.execution_id();
+        wait_until(|| picked.is_file());
+        let candidates: Value = serde_json::from_slice(&fs::read(&picked).unwrap()).unwrap();
+
+        if let Some(peer) = &peer {
+            for (dependent, prerequisite) in [(peer, &first), (&second, peer)] {
+                assert_eq!(set(&url, Method::PUT, dependent, prerequisite, USER), 204);
+                assert_eq!(show(dependent)["status"], "claimed");
+            }
+            let claim = show(peer)["claim"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                post(
+                    &format!("{url}/v1/issues/{peer}/claims/{claim}/revoke"),
+                    USER,
+                    json!(null)
+                )
+                .status(),
+                204
+            );
+            assert_eq!(show(peer)["status"], "blocked");
+        }
+
+        fs::write(release, "").unwrap();
+        assert!(executor.wait_for_exit().success());
+        let history = agent_history(&url, run);
+        assert_eq!(history["settlement"]["outcome"], "stalled");
+        if peer.is_some() {
+            assert_eq!(history["settlement"]["process"]["status"], "interrupted");
+        } else {
+            assert_eq!(history["settlement"]["process"]["code"], 7);
+        }
+        let claims = history["claims"].as_array().unwrap();
+        assert_eq!(claims.len(), targets.len());
+        let outcome = |issue: &str| {
+            &claims
+                .iter()
+                .find(|claim| claim["issue_id"] == issue)
+                .unwrap()["outcome"]
+        };
+        for issue in [&first, &second] {
+            assert_eq!(outcome(issue), "stalled");
+        }
+        if let Some(peer) = &peer {
+            assert_eq!(outcome(peer), "revoked");
+            assert_eq!(show(peer)["strikes"], 0);
+        }
+        let finish = json!({"execution_id":execution,"report":{
+            "process":history["settlement"]["process"], "usage":null
+        }});
+        let replay: Value = post(&format!("{url}/v1/runs/{run}/finish"), key, finish)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(replay, history["settlement"]);
+        for issue in [&first, &second] {
+            let current = show(issue);
+            assert_eq!(current["strikes"], strike);
+            assert!(current["claim"].is_null());
+        }
+        assert_eq!(history["stop_pending"], true);
+        if let Some(peer) = peer {
+            let blocked = show(&second);
+            assert_eq!(blocked["status"], "blocked");
+            assert_eq!(
+                post(
+                    &format!("{url}/v1/issues/{second}/resume"),
+                    USER,
+                    json!({"base_version":blocked["version"]}),
+                )
+                .status(),
+                409
+            );
+            assert_eq!(set(&url, Method::DELETE, &second, &peer, USER), 204);
+            last = Some((
+                run.to_owned(),
+                key.to_owned(),
+                history,
+                candidates[0].clone(),
+                peer,
+            ));
+        }
+        stop(&url, run, &execution);
+        drop(stream);
+    }
+
+    let (run, retired_key, mut history, stale, peer) = last.unwrap();
+    history["stop_pending"] = json!(false);
+    for issue in [&first, &second] {
+        let current = show(issue);
+        assert_eq!(current["status"], "parked");
+        assert_eq!(current["hold_reason"], "retry_parked");
+    }
+    assert_no_available_work(&url);
+    let replace_policy = |base, destination: Value| {
+        http().put(format!("{url}/v1/policy")).bearer_auth(USER)
+            .json(&json!({"base_revision":base,"source":format!("package shunt.routing\ndestination := {destination}")}))
+            .send().unwrap().error_for_status().unwrap();
+    };
+    replace_policy(2, json!({"kind":"external_actor","actor":"tracer"}));
+    let (watch, frames) = actor_queue(&url, &["--snapshot"]);
+    assert_eq!(queue_frame(&frames)["issues"], json!([]));
+    drop(watch);
+    let parked_workflow: Value = http()
+        .get(format!("{url}/v1/issues/{first}/workflow"))
+        .bearer_auth(EXTERNAL)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(parked_workflow["route_decision"].is_null());
+    assert_eq!(parked_workflow["available_actions"], json!([]));
+    replace_policy(3, json!({"kind":"agent"}));
+    let version = show(&first)["version"].as_i64().unwrap();
+    let resume = |issue: &str, key: &str, observed| {
+        post(
+            &format!("{url}/v1/issues/{issue}/resume"),
+            key,
+            json!({"base_version":observed}),
+        )
+        .status()
+    };
+    for key in [RUNNER, EXTERNAL, &retired_key] {
+        assert_eq!(resume(&first, key, version), 403);
+    }
+    assert_eq!(resume(&first, USER, version - 1), 409);
+    assert_eq!(
+        resume(&peer, USER, show(&peer)["version"].as_i64().unwrap()),
+        409
+    );
+    let resumed = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server",
+            &url,
+            "issue",
+            "resume",
+            &first,
+            "--base-version",
+            &version.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(resume(&first, USER, version), 409);
+    assert_eq!(show(&first)["version"], version + 1);
+    assert_eq!(show(&first)["strikes"], 0);
+    assert_eq!(show(&second)["status"], "parked");
+
+    let next = Agent::start(&url);
+    assert_eq!(next.pickup(&url, next.request(stale)).status(), 409);
+    assert_eq!(next.queue(&url).len(), 1);
+    let claim = next.claim(&url, &first);
+    assert_eq!(
+        post(
+            &format!("{url}/v1/issues/{first}/claims/{claim}/revoke"),
+            USER,
+            json!(null)
+        )
+        .status(),
+        204
+    );
+    assert_eq!(
+        next.finish(&url, &fixture.revision, 0)["outcome"],
+        "completed"
+    );
+    next.stop(&url);
+    assert_eq!(show(&first)["strikes"], 0);
+    assert_eq!(
+        issue_activity(&url, &first, 0)
+            .iter()
+            .filter(|event| event["kind"] == "claim_stalled")
+            .count(),
+        3
+    );
+
+    fixture.db = super::restore::restore_copy(&fixture, server).join("shunt.sqlite");
+    let (_server, restored) = fixture.server("");
+    assert_eq!(agent_history(&restored, &run), history);
+    assert_eq!(cli(&restored, &["show", &second])["status"], "parked");
+    assert_eq!(cli(&restored, &["show", &first])["strikes"], 0);
+    assert_no_available_work(&restored);
+}

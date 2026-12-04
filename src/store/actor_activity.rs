@@ -94,15 +94,17 @@ impl Store {
         let mut issues = Vec::new();
         if snapshot {
             let mut query = tx.prepare(
-                "SELECT issue_id,revision,workflow_state,state_entry_version,version
-                 FROM current_actor_routes
-                 WHERE route_actor=?3 AND (?1 IS NULL OR workflow_state=?1)
-                 ORDER BY number LIMIT ?2",
+                "SELECT r.issue_id,r.revision,r.workflow_state,r.state_entry_version,r.version
+                 FROM current_actor_routes r JOIN issues i ON i.id=r.issue_id
+                 WHERE r.route_actor=?3 AND (?1 IS NULL OR r.workflow_state=?1)
+                   AND i.strikes<?4
+                 ORDER BY r.number LIMIT ?2",
             )?;
             let mut rows = query.query(params![
                 state.as_ref().map(WorkflowStateId::as_str),
                 SNAPSHOT_LIMIT + 1,
                 agent_work::ACTOR_NAME,
+                STALL_LIMIT.get(),
             ])?;
             while let Some(row) = rows.next()? {
                 if issues.len() == SNAPSHOT_LIMIT {

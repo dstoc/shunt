@@ -26,10 +26,11 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use shunt::claim_lifecycle::{IssueStatus, IssueStatusInput, STALL_LIMIT};
 use shunt::protocol::*;
 use shunt::runner_declaration::RunnerConnection;
 use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
-use shunt::workflow_graph::WorkflowDefinition;
+use shunt::workflow_graph::{StateCategory, WorkflowDefinition};
 use uuid::Uuid;
 
 use crate::{auth::Keys, recovery};
@@ -671,32 +672,6 @@ impl Store {
                 hold = Some(reason.into());
             }
         }
-        if status != "running" && blockers.iter().any(blockers::Blocker::holds) {
-            status = "blocked";
-            if hold.is_none() {
-                hold = Some("open direct prerequisite".into());
-            }
-        }
-        if status != "running"
-            && let Some(target) = &duplicate
-        {
-            status = "duplicate";
-            hold = Some(format!("duplicate of {target}"));
-        }
-        if state.is_none() {
-            let rejected = proposal
-                .as_ref()
-                .is_some_and(|p| p["decision"] == "rejected");
-            status = if rejected { "rejected" } else { "quarantined" };
-            hold = Some(
-                if rejected {
-                    "proposal rejected"
-                } else {
-                    "pending supervisor review"
-                }
-                .into(),
-            );
-        }
         let evidence = self.db.query_row(
             "SELECT a.actor,a.action,a.from_entry_version,a.issue_version,a.workflow_revision,
                 coalesce(f.id,d.id),coalesce(f.name,d.name),CASE WHEN e.file_id IS NULL THEN 'folder' ELSE 'file' END
@@ -712,8 +687,42 @@ impl Store {
             params![issue,entry],
             |row| Ok(json!({"id":row.get::<_,String>(0)?,"run_id":row.get::<_,String>(1)?,"state_entry":row.get::<_,i64>(2)?})),
         ).optional()?;
-        if claim.is_some() {
-            status = "claimed";
+        let rejected = proposal
+            .as_ref()
+            .is_some_and(|p| p["decision"] == "rejected");
+        let effective = IssueStatusInput {
+            quarantined: state.is_none(),
+            category: match kind.as_deref() {
+                Some("terminal") => StateCategory::Terminal,
+                Some("active") => StateCategory::Active,
+                _ => StateCategory::Backlog,
+            },
+            has_live_claim: claim.is_some(),
+            has_effective_blocker: blockers.iter().any(blockers::Blocker::holds),
+            parked: strikes >= STALL_LIMIT.get(),
+        }
+        .effective_status();
+        match effective {
+            IssueStatus::Quarantined => {
+                (status, hold) = if rejected {
+                    ("rejected", Some("proposal rejected".into()))
+                } else {
+                    ("quarantined", Some("pending supervisor review".into()))
+                };
+            }
+            IssueStatus::Claimed => (status, hold) = ("claimed", None),
+            _ if duplicate.is_some() && status != "running" => {
+                status = "duplicate";
+                hold = duplicate
+                    .as_ref()
+                    .map(|target| format!("duplicate of {target}"));
+            }
+            IssueStatus::Blocked if status != "running" => {
+                status = "blocked";
+                hold = Some("open direct prerequisite".into());
+            }
+            IssueStatus::Parked => (status, hold) = ("parked", Some("retry_parked".into())),
+            _ => {}
         }
         let recent_claims = self
             .db

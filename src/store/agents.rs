@@ -1,6 +1,7 @@
 //! Transactions shared by the agent launch and claim entry points.
 use super::*;
 use rusqlite::TransactionBehavior;
+use shunt::claim_lifecycle::{Claim, ClaimEnd, ClaimOutcome, StrikeChange};
 use shunt::context::{LaunchBounds, LaunchContextOutcome, ResolvedLaunchContext};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -396,50 +397,56 @@ pub(super) fn claim_event_as(
     Ok(())
 }
 
-fn settle_claims(tx: &Transaction<'_>, run: &str, stalled: bool) -> Result<bool> {
-    let mut any_stalled = false;
+fn settle_claims(tx: &Transaction<'_>, run: &str, end: ClaimEnd) -> Result<bool> {
     let claims = tx
-        .prepare("SELECT id FROM claims WHERE run_id=? AND outcome IS NULL")?
-        .query_map([run], |row| row.get::<_, String>(0))?
+        .prepare(
+            "SELECT c.id,i.id,i.strikes,c.state_entry IS i.state_entry_version
+             FROM claims c JOIN issues i ON i.id=c.issue_id
+             WHERE c.run_id=? AND c.outcome IS NULL",
+        )?
+        .query_map([run], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for claim in claims {
-        let struck = if stalled {
-            tx.execute(
-                "UPDATE issues SET strikes=strikes+1, version=version+1 WHERE EXISTS(
-                 SELECT 1 FROM claims c WHERE c.id=? AND c.issue_id=issues.id
-                 AND c.state_entry=issues.state_entry_version)",
-                [&claim],
-            )? == 1
+    let mut any_stalled = false;
+    for (claim, issue, strikes, current) in claims {
+        let end = if !current && end != ClaimEnd::OfflineGraceExpired {
+            ClaimEnd::Revoked
         } else {
-            false
+            end
         };
-        any_stalled |= struck;
-        let kind = if struck {
-            "stalled"
-        } else if stalled {
-            "revoked"
-        } else {
-            "expired"
+        let settlement = Claim::live()
+            .settle(end, strikes, STALL_LIMIT)
+            .ok_or(Error::InvalidActivity)?;
+        if let StrikeChange::Add { consecutive, .. } = settlement.strikes {
+            tx.execute(
+                "UPDATE issues SET strikes=?,version=version+1 WHERE id=?",
+                params![consecutive, issue],
+            )?;
+            any_stalled = true;
+        }
+        let (outcome, event) = match settlement.outcome {
+            ClaimOutcome::Stalled => ("stalled", "claim_stalled"),
+            ClaimOutcome::Revoked => ("revoked", "claim_revoked"),
+            ClaimOutcome::Expired => ("expired", "claim_expired"),
+            _ => return Err(Error::InvalidActivity),
         };
         tx.execute(
             "UPDATE claims SET outcome=? WHERE id=?",
-            params![kind, claim],
+            params![outcome, claim],
         )?;
-        claim_event(
-            tx,
-            match kind {
-                "stalled" => "claim_stalled",
-                "revoked" => "claim_revoked",
-                _ => "claim_expired",
-            },
-            &claim,
-        )?;
+        claim_event(tx, event, &claim)?;
     }
     Ok(any_stalled)
 }
 
-fn terminate(tx: &Transaction<'_>, run: &str, started: bool, stalled: bool) -> Result<()> {
-    settle_claims(tx, run, stalled)?;
+fn terminate(tx: &Transaction<'_>, run: &str, started: bool, end: ClaimEnd) -> Result<()> {
+    settle_claims(tx, run, end)?;
     tx.execute(
         "UPDATE runs SET recovery=? WHERE id=?",
         params![
@@ -461,7 +468,7 @@ pub(crate) fn expire(tx: &Transaction<'_>, now: i64) -> Result<bool> {
     )?.query_map([now], |row| Ok((row.get::<_, String>(0)?,row.get::<_, bool>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (run, started) in &due {
-        terminate(tx, run, *started, false)?;
+        terminate(tx, run, *started, ClaimEnd::OfflineGraceExpired)?;
     }
     Ok(!due.is_empty())
 }
@@ -515,7 +522,7 @@ pub(super) fn observe(
         return Ok(Some((Directive::Continue, expired)));
     }
     if active {
-        terminate(tx, &run, true, true)?;
+        terminate(tx, &run, true, ClaimEnd::AgentCrashed)?;
     }
     let stopped = matches!(report.observation, Ownership::Stopped);
     if stopped {
@@ -672,7 +679,11 @@ impl Store {
             return Err(Error::Invalid("usage report exceeds the limit"));
         }
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
-        let stalled = settle_claims(&tx, &id, true)?;
+        let end = match report.process {
+            ProcessResult::Interrupted { .. } => ClaimEnd::AgentCrashed,
+            _ => ClaimEnd::AgentExited,
+        };
+        let stalled = settle_claims(&tx, &id, end)?;
         let progressed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE run_id=? AND outcome IN ('transitioned','handed_off'))",
             [&id],
