@@ -2,6 +2,10 @@
 
 Use one owner, one configured project, disposable data, and a local fixture repository. Run the [locked checks](verification.md#executable-checks), then [build and install Shunt from source](installed-server.md#build-from-source) at the commit under test. Record the Shunt commit and the fixture repository commit. Start with a fresh schema 36 database. Shunt provides no migration from earlier schemas. Use the matching binary for backup, verification, and restore, including inspection of older evidence.
 
+## First-release controls
+
+The direct owner can use [`shunt issue move`](local-tracer.md#move-an-issue-directly) between distinct active states in the issue's current workflow. The move records a new state entry and revokes the live claim atomically. External actors take configured actions on issues routed to them. The owner can [pause project pickup](local-tracer.md#pause-project-pickup), [revoke a claim or cancel an agent](local-tracer.md#cancel-an-agent-or-revoke-a-claim), and inspect verified process stop. Scoped external direct moves, per-runner pause, and execution-access withdrawal remain [later delivery gates](proposal.md#later-delivery-gates).
+
 ## Run the installed command check
 
 From the source checkout used to install Shunt, run this opt-in tracer test. It uses the installed executable for all Shunt processes, a temporary Git repository and database, and synthetic keys.
@@ -23,9 +27,15 @@ Use the [installed fixture](../tests/tracer/installed_acceptance.rs) as the exec
 4. Release the local command. Use `agent history` to check the claim, process exit, checkout revision, log marker, and stop hold. Check the fixture's raw usage, including the reported zero, with `usage export`. A mismatched stop report leaves the slot held. The fixture's supervisor supplies the matching run and execution after the child exits. The fixture then cancels a registered agent before admission, restarts the server, and launches a fresh agent that claims the dependent. [Recovery and stop](local-tracer.md#recover-an-agent-run)
 5. Shut down the source with the dependent agent's stop hold outstanding. Create, verify, and restore the backup with the matching schema 36 binary. Start the isolated copy and check that `restore activate "$restore_id" --original-fenced` conflicts while stop is unresolved. Verify the original evidence bytes, comment replay, and usage. Submit the retained matching stop report, then activate with the owner key once the source is fenced. [Offline backup and restore](offline-backup.md)
 
-For real daemon reconnect, lost registration and claim responses, and exact callback replay after restart, run the focused tests in [Verification](verification.md#first-end-to-end-milestone). The installed fixture uses a deterministic local command and a supervising fixture for stop reports.
+The installed fixture uses a deterministic local command and a supervising fixture for stop reports. It demonstrates one claim and routed acceptance in the configured project.
 
-The [revised first-release acceptance](proposal.md#first-release-acceptance) remains open. This installed check demonstrates one agent claim and routed acceptance in the configured project. The full rehearsal still needs a supported harness exercising multiple claims and handoff, scoped actor and evidence controls, revocation and recovery, execution holds, and resumed work after held restore as specified there.
+## Acceptance status and recovery evidence
+
+The planned installed Codex rehearsal was skipped by owner decision. It remains unverified, and [first-release acceptance](proposal.md#first-release-acceptance) remains open.
+
+- A local harness exit with three live claims produced one settlement and strike per claim. Exact finish replay returned the same receipt. [#97](https://github.com/dstoc/shunt/pull/97)
+- A surviving runner handled the loss of its supervised executor with three live claims. The fixture verifies per-claim settlement, matching stop replay, and slot reuse. [#98](https://github.com/dstoc/shunt/pull/98)
+- A deterministic store fixture covers owner revocation during offline grace, renewal before the deadline, and expiry without renewal. Real network reconnect is outside this fixture. [#99](https://github.com/dstoc/shunt/pull/99)
 
 ## Historical linked App Server rehearsal
 
@@ -46,4 +56,4 @@ The trusted client performed the edit requested by real Codex App Server. Built-
 
 ## Record the outcome
 
-For each check, record pass, fail, or pending, with the exact invocation or test selector. Keep the fixture revision, issue and run IDs, state entry and issue versions, actor event or cursor, artifact ID and hash, process outcome and reported usage, stop disposition, and backup digest and restore status. Redact bearer values and keep disposable data out of release artifacts. The [proposal](proposal.md#first-release-acceptance) defines the acceptance gates.
+For each check, record pass, fail, skipped, or pending, with the exact invocation or test selector. Keep the fixture revision, issue and run IDs, state entry and issue versions, actor event or cursor, artifact ID and hash, process outcome and reported usage, stop disposition, and backup digest and restore status. Redact bearer values and keep disposable data out of release artifacts. The [proposal](proposal.md#first-release-acceptance) defines the acceptance gates.
