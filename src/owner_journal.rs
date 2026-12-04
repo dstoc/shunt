@@ -1,0 +1,121 @@
+use std::{fs::File, io::Read, path::PathBuf};
+
+use anyhow::{Result, ensure};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use shunt::context::{JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT};
+use uuid::Uuid;
+
+use crate::{client, print_json, secret};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Append {
+    pub request_id: Uuid,
+    pub entry: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rewrite {
+    pub request_id: Uuid,
+    pub base_version: i64,
+    pub body: String,
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// Read the live journal or an exact retained version.
+    Show {
+        #[arg(long)]
+        state: Uuid,
+        #[arg(long)]
+        version: Option<i64>,
+    },
+    /// List version metadata without journal text.
+    History {
+        #[arg(long)]
+        state: Uuid,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Append a UTF-8 entry and record a new version.
+    Append {
+        #[arg(long)]
+        state: Uuid,
+        #[arg(long)]
+        request_id: Uuid,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Replace the live journal body at an observed version.
+    Rewrite {
+        #[arg(long)]
+        state: Uuid,
+        #[arg(long)]
+        request_id: Uuid,
+        #[arg(long)]
+        base_version: i64,
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+fn path(state: Uuid) -> String {
+    format!("/v1/journals/by-state/{state}")
+}
+
+fn read_text(file: PathBuf, limit: usize) -> Result<String> {
+    let mut text = String::new();
+    File::open(file)?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut text)?;
+    ensure!(text.len() <= limit, "journal input exceeds {limit} bytes");
+    Ok(text)
+}
+
+impl Command {
+    pub fn run(self, server: &str) -> Result<()> {
+        let api = client::Api::new(server)?;
+        let key = secret("SHUNT_USER_KEY")?;
+        let request = match self {
+            Self::Show { state, version } => {
+                let request = api.get(&path(state), &key);
+                match version {
+                    Some(version) => request.query(&[("version", version)]),
+                    None => request,
+                }
+            }
+            Self::History { state, cursor } => {
+                let request = api.get(&format!("{}/versions", path(state)), &key);
+                match cursor {
+                    Some(cursor) => request.query(&[("cursor", cursor)]),
+                    None => request,
+                }
+            }
+            Self::Append {
+                state,
+                request_id,
+                file,
+            } => api.post(
+                &path(state),
+                &key,
+                &Append {
+                    request_id,
+                    entry: read_text(file, JOURNAL_ENTRY_LIMIT)?,
+                },
+            ),
+            Self::Rewrite {
+                state,
+                request_id,
+                base_version,
+                file,
+            } => api.request(Method::PUT, &path(state), &key).json(&Rewrite {
+                request_id,
+                base_version,
+                body: read_text(file, JOURNAL_BODY_LIMIT)?,
+            }),
+        };
+        print_json(&client::request_bounded(request, 512 * 1024)?)
+    }
+}

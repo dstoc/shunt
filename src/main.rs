@@ -10,6 +10,7 @@ mod issue_edit;
 mod issue_list;
 mod issue_reference;
 mod owner_context;
+mod owner_journal;
 mod recovery;
 mod restore;
 mod server;
@@ -59,6 +60,11 @@ enum Command {
     Context {
         #[command(subcommand)]
         command: owner_context::Command,
+    },
+    /// Maintain the live state journal with the direct user key.
+    Journal {
+        #[command(subcommand)]
+        command: owner_journal::Command,
     },
     /// Inspect or release the restored copy's dispatch hold.
     Restore {
@@ -314,6 +320,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),
         Command::Context { command } => command.run(&cli.server),
+        Command::Journal { command } => command.run(&cli.server),
         Command::Artifact { command } => command.run(&cli.server),
         Command::Backup { command } => command.run(),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()

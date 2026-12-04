@@ -30,6 +30,8 @@ mod issue_edit;
 mod lifecycle_actions;
 #[path = "tracer/owner_context.rs"]
 mod owner_context;
+#[path = "tracer/owner_journal.rs"]
+mod owner_journal;
 #[path = "tracer/pending_cancel.rs"]
 mod pending_cancel;
 #[path = "tracer/policy.rs"]

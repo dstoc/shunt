@@ -85,9 +85,27 @@ Each `(project_id, state_id)` pair has at most one live journal row in `journals
 - **First append and writer-bound retries:** Concurrent appends serialize in immediate SQLite transactions so the first append creates version `1` atomically and subsequent appends receive sequential versions. Retries deduplicate by `(project_id, state_id, request_id)` and verify the same authenticated `actor` and write intent; a different actor or changed intent receives a conflict.
 - **Version-guarded rewrites:** Rewrites require the observed `base_version` (`0` for initial creation with nonblank text, or the current live version to replace or clear the body), bind retries to the writer `actor` and intent, and retain all prior versions.
 
+### Maintain a live journal as owner
+
+Use the direct owner key in `SHUNT_USER_KEY` and the stable state UUID. The server selects the configured project.
+
+```sh
+state=b27b9e16-41d0-486a-90cf-b0681f9a0056
+shunt journal show --state "$state"
+shunt journal append --state "$state" --request-id 1b377b25-d3cc-4fd8-a735-a861ab4fb7bf --file entry.txt
+shunt journal history --state "$state"
+shunt journal show --state "$state" --version 1
+shunt journal rewrite --state "$state" --request-id e27f5a23-8f0a-4779-bcd1-e085e10b9473 --base-version 1 --file replacement.txt
+```
+
+The owner and active agents in the same scope see the same live journal. History returns up to 32 versions of metadata per page. Pass `next_cursor` as `--cursor` to continue through the version observed on the first page. Use `show --version` to read a retained body.
+
+The API uses `GET /v1/journals/by-state/{state}` for the live journal and accepts a `version` query for an exact read. Use `GET /v1/journals/by-state/{state}/versions` for history and pass `next_cursor` as the `cursor` query. Send `request_id` and `entry` to the journal path with `POST`, or `request_id`, `base_version`, and `body` with `PUT`. Keep the same request ID and text when recovering a lost response. The same ID with a different writer or intent returns HTTP 409.
+
+New writes require a current state and wait for owner activation on a held restore. Owner reads and exact retries of that owner's committed writes remain available while held.
+
 ### Pending cutover seams
 
 - Add `projects` and live-reference delete guards in the project and workflow slices without adding foreign keys from immutable context/journal revision tables to deletable live state rows.
-- Expose operator access to live journals.
 
 
