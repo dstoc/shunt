@@ -152,6 +152,24 @@ fn abandoned_response_replays_original_comment_after_later_write_and_restart() {
     let (server, url) = installed(&f);
     let issue = imported(&url, "commented issue");
     let other = new_issue(&url, "unrelated issue");
+    super::activity::install_policy(
+        &url,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "intake"
+"#,
+    );
+    wait_until(|| {
+        let view: Value = http()
+            .get(format!("{url}/v1/issues/{issue}/workflow"))
+            .bearer_auth(EXTERNAL)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        view["route_decision"].is_string()
+    });
     let request = Uuid::new_v4();
     let marker = "First note\nwith private text";
     let body = checked(request, 1, marker).to_string();

@@ -455,6 +455,111 @@ fn queue_high_water(url: &str) -> i64 {
 }
 
 #[test]
+fn comment_replays_at_its_causal_sequence_without_changing_queue_membership() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    install_policy(
+        &url,
+        r#"package shunt.routing
+
+destination := {"kind":"external_actor","actor":"tracer"} if {
+    input.issue.task == "commented queue issue"
+}
+
+destination := {"kind":"external_actor","actor":"other"} if {
+    input.issue.task != "commented queue issue"
+}
+"#,
+    );
+    let issue = create(&url, "commented queue issue");
+    wait_until(|| workflow_view(&url, &issue)["route_decision"].is_string());
+    let before = workflow_view(&url, &issue);
+    let (_client, frames) = actor_queue(&url, &["--snapshot"]);
+    let snapshot = queue_frame(&frames);
+    assert_eq!(snapshot["issues"][0]["issue_id"], issue);
+    let after = snapshot["high_water"].as_i64().unwrap();
+
+    let body = json!({"request_id":Uuid::new_v4(),"base_version":before["version"],
+                      "body":"comment body stays private"});
+    let append = |url: &str| -> Value {
+        write(
+            &format!("{url}/v1/issues/{issue}/comments"),
+            USER,
+            body.clone(),
+        )
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+    };
+    let receipt = append(&url);
+    assert_eq!(append(&url), receipt);
+    wait_until(|| workflow_view(&url, &issue)["route_decision"].is_string());
+    let through = queue_high_water(&url);
+    let events = read_queue_page(&frames, "tail", through);
+    assert_eq!(
+        events.len(),
+        1,
+        "expected only the comment, observed {events:?}"
+    );
+    let updated = &events[0];
+    assert_eq!(updated["sequence"], receipt["sequence"]);
+    assert_eq!(updated["issue_version"], receipt["issue_version"]);
+    assert_eq!(updated["issue_id"], issue);
+    assert_eq!(updated["kind"], "comment_added");
+    assert_eq!(updated["membership"], "updated");
+    assert!(!updated.to_string().contains("comment body stays private"));
+    let current = workflow_view(&url, &issue);
+    assert_eq!(current["route_decision"], before["route_decision"]);
+    assert_eq!(current["version"], receipt["issue_version"]);
+    assert_eq!(
+        write(
+            &format!("{url}/v1/issues/{issue}/workflow/complete"),
+            EXTERNAL,
+            action_body(&before)
+        )
+        .status(),
+        409
+    );
+    stop_activity_server(server);
+
+    let (_server, url) = f.server("");
+    let (_client, frames) = actor_queue(&url, &["--after", &after.to_string()]);
+    assert_eq!(queue_frame(&frames)["high_water"], through);
+    assert_eq!(read_queue_page(&frames, "replay", through), events);
+
+    // A task edit changes a Rego input and must still invalidate the route.
+    assert!(
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server",
+                &url,
+                "issue",
+                "edit",
+                &issue,
+                "--task",
+                "retargeted",
+                "--base-version",
+                &receipt["issue_version"].to_string()
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_until(|| {
+        let owner = cli(&url, &["show", &issue]);
+        owner["version"] == 3 && owner["hold_reason"].is_null()
+    });
+    let end = queue_high_water(&url);
+    let tail = read_queue_page(&frames, "tail", end);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0]["membership"], "exited");
+    assert_eq!(tail[0]["issue_id"], issue);
+    assert!(workflow_view(&url, &issue)["route_decision"].is_null());
+}
+
+#[test]
 fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
     let f = Fixture::new();
     let (server, url) = f.server("");
@@ -541,7 +646,12 @@ destination := {"kind":"external_actor","actor":"other"} if {
     assert_eq!(queue_frame(&frames)["issues"].as_array().unwrap().len(), 1);
     take(&url, &blocker, "complete");
     wait_until(|| {
-        workflow_view(&url, &visible)["route_decision"].is_string() && queue_high_water(&url) >= 8
+        [&visible, &hidden].into_iter().all(|issue| {
+            let view = cli(&url, &["show", issue]);
+            view["version"] == 2
+                && view["hold_reason"].is_null()
+                && view["blockers"][0]["complete"] == true
+        })
     });
     let end = queue_high_water(&url);
     let events = read_queue_page(&frames, "tail", end);

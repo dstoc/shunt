@@ -48,6 +48,21 @@ impl Store {
         let issue_version = version
             .checked_add(1)
             .ok_or(Error::Conflict("issue version exhausted"))?;
+        // The Rego snapshot contains no comments or issue version. Carry a
+        // current result forward so the comment event sees the existing route.
+        tx.execute(
+            "UPDATE agent_routes SET issue_version=?2
+             WHERE issue_id=?1 AND EXISTS (
+                 SELECT 1 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                 JOIN routing_policy p ON p.singleton=1
+                 WHERE i.id=?1 AND p.source IS NOT NULL
+                   AND (agent_routes.issue_version,agent_routes.state_entry_version,
+                        agent_routes.workflow_id,agent_routes.state_id,
+                        agent_routes.workflow_revision,agent_routes.policy_revision)
+                       = (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
+             )",
+            params![issue, issue_version],
+        )?;
         tx.execute(
             "UPDATE issues SET version=? WHERE id=?",
             params![issue_version, issue],

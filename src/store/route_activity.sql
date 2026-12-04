@@ -1,7 +1,14 @@
 -- Keep queue exits in the same transaction as issue, workflow or policy changes.
-CREATE TRIGGER withdraw_changed_issue_route AFTER UPDATE OF version,workflow_id,workflow_state,state_entry_version ON issues
-WHEN (OLD.version,OLD.workflow_id,OLD.workflow_state,OLD.state_entry_version)
-    IS NOT (NEW.version,NEW.workflow_id,NEW.workflow_state,NEW.state_entry_version)
+-- Comment append can advance a fresh route before its version-only write.
+CREATE TRIGGER withdraw_changed_issue_route
+AFTER UPDATE OF version,task,workflow_id,workflow_state,state_entry_version ON issues
+WHEN (OLD.version,OLD.task,OLD.workflow_id,OLD.workflow_state,OLD.state_entry_version)
+    IS NOT (NEW.version,NEW.task,NEW.workflow_id,NEW.workflow_state,NEW.state_entry_version)
+  AND (
+     (OLD.task,OLD.workflow_id,OLD.workflow_state,OLD.state_entry_version)
+       IS NOT (NEW.task,NEW.workflow_id,NEW.workflow_state,NEW.state_entry_version)
+     OR NOT EXISTS(SELECT 1 FROM agent_routes WHERE issue_id=NEW.id AND issue_version=NEW.version)
+  )
 BEGIN
     INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
     SELECT 'route_exited','server',NEW.id,OLD.workflow_state,NEW.version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END FROM agent_routes
