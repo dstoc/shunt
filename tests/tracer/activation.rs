@@ -986,7 +986,8 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             cli(&url, &["show", &issue])["transition_evidence"],
             expected
         );
-        assert_ne!(publish(&url, &issue, 7, "assessment", kind), selected);
+        let later = publish(&url, &issue, 7, "assessment", kind);
+        assert_ne!(later, selected);
         let mut server = server;
         rustix::process::kill_process(
             rustix::process::Pid::from_child(&server.0),
@@ -996,9 +997,105 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         assert!(server.wait_for_exit().success());
         let bundle = f.root.path().join("bundle");
         let restore = f.root.path().join("restored");
+        let source = fs::read(&f.db).unwrap();
         backup("create", &[&f.db, &bundle]);
         backup("verify", &[&bundle]);
         backup("restore", &[&bundle, &restore]);
+        let image = bundle.join("shunt.sqlite");
+        let pristine = fs::read(&image).unwrap();
+        let manifest = bundle.join("manifest.json");
+        let (table, pin) = if kind == "file" {
+            ("artifact_versions", "file_id")
+        } else {
+            ("artifact_folders", "folder_id")
+        };
+        let rejected = f.root.path().join("rejected-restore");
+        for defect in [
+            "superseded",
+            "wrong entry",
+            "published later",
+            "opposite kind supersedes",
+        ] {
+            fs::write(&image, &pristine).unwrap();
+            let mut db = Connection::open(&image).unwrap();
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+            let tx = db.transaction().unwrap();
+            match defect {
+                "superseded" | "published later" => {
+                    let wrong = if defect == "superseded" { &old } else { &later };
+                    assert_eq!(
+                        tx.execute(
+                            &format!("UPDATE transition_evidence SET {pin}=? WHERE issue=?"),
+                            rusqlite::params![wrong, issue]
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    if defect == "published later" {
+                        // Isolate the publication cutoff from the source-entry check.
+                        assert_eq!(
+                            tx.execute(
+                                &format!("UPDATE {table} SET state_entry_version=1 WHERE id=?"),
+                                [&later]
+                            )
+                            .unwrap(),
+                            1
+                        );
+                    }
+                }
+                "wrong entry" => {
+                    assert_eq!(
+                        tx.execute(
+                            &format!("UPDATE {table} SET state_entry_version=NULL WHERE id=?"),
+                            [&selected]
+                        )
+                        .unwrap(),
+                        1
+                    );
+                }
+                "opposite kind supersedes" => {
+                    assert_eq!(
+                        tx.execute(
+                            &format!("UPDATE {table} SET base_version=3 WHERE id=?"),
+                            [&selected]
+                        )
+                        .unwrap(),
+                        1
+                    );
+                }
+                _ => unreachable!(),
+            }
+            tx.commit().unwrap();
+            drop(db);
+
+            let changed = fs::read(&image).unwrap();
+            let mut metadata: Value =
+                serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+            metadata["bytes"] = json!(changed.len());
+            metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &changed
+            )));
+            let metadata = serde_json::to_vec(&metadata).unwrap();
+            fs::write(&manifest, &metadata).unwrap();
+            for (op, args) in [
+                ("verify", vec![&bundle]),
+                ("restore", vec![&bundle, &rejected]),
+            ] {
+                let result = command().args(["backup", op]).args(args).output().unwrap();
+                assert!(!result.status.success(), "{kind} {defect}: {op} succeeded");
+                assert!(
+                    String::from_utf8_lossy(&result.stderr)
+                        .contains("inconsistent configured action evidence"),
+                    "{kind} {defect}: {op}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            assert!(!rejected.exists());
+            assert_eq!(fs::read(&image).unwrap(), changed);
+            assert_eq!(fs::read(&manifest).unwrap(), metadata);
+        }
+        assert_eq!(fs::read(&f.db).unwrap(), source);
         f.db = restore.join("shunt.sqlite");
         let (_server, url) = f.server("");
         let restored = cli(&url, &["show", &issue]);
