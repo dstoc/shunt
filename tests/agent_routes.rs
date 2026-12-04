@@ -56,17 +56,19 @@ fn fixture() -> (Connection, Uuid, Uuid) {
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO configured_project(id,default_workflow_id) VALUES (?1,?2)",
+        "INSERT INTO projects(id,default_workflow_id) VALUES (?1,?2)",
         (PROJECT, WORKFLOW),
     )
     .unwrap();
+    tx.execute("INSERT INTO configured_project(id) VALUES (?)", [PROJECT])
+        .unwrap();
     let a = Uuid::from_u128(1);
     let b = Uuid::from_u128(2);
-    for id in [a, b] {
+    for (index, id) in [a, b].into_iter().enumerate() {
         tx.execute(
-            "INSERT INTO issues(id,task,version,project_id,workflow_id,workflow_state)
-             VALUES (?1,'fixture',2,?2,?3,?4)",
-            (id.to_string(), PROJECT, WORKFLOW, STATE),
+            "INSERT INTO issues(id,task,version,project_id,workflow_id,workflow_state,number)
+             VALUES (?1,'fixture',2,?2,?3,?4,?5)",
+            (id.to_string(), PROJECT, WORKFLOW, STATE, index + 1),
         )
         .unwrap();
     }

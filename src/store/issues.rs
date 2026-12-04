@@ -9,7 +9,7 @@ const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflo
             (?3 IS NULL OR instr(lower(task),lower(?3))>0)
             AND (?4 IS NULL OR workflow_state IS ?4)
             AND (?5 IS NULL OR h.revision=?5)
-     FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE number BETWEEN ?1 AND ?2
+     FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
      ORDER BY number LIMIT ?6";
 
 impl Store {
@@ -122,7 +122,10 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        let query = query?;
+        self.list_project_issues(agent_work::PROJECT, query?)
+    }
+
+    pub(super) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
         let limit = query.limit.unwrap_or(PAGE_LIMIT);
         if !(1..=PAGE_LIMIT).contains(&limit) {
             return Err(Error::Invalid("issue list limit must be 1 to 32"));
@@ -151,7 +154,7 @@ impl Store {
             ));
         }
 
-        let (after, through) = self.issue_list_window(query.cursor.as_deref())?;
+        let (after, through) = self.issue_list_window(project, query.cursor.as_deref())?;
         // Intersect the cursor and number filter before SQLite chooses its seek bounds.
         let start = after + 1;
         let lower = query.number.unwrap_or(start).max(start);
@@ -165,7 +168,8 @@ impl Store {
             query.search,
             query.state,
             query.workflow_revision,
-            SCAN_LIMIT + 1
+            SCAN_LIMIT + 1,
+            project
         ])?;
         let mut page = IssuePage {
             items: Vec::with_capacity(limit),
@@ -177,7 +181,7 @@ impl Store {
                 break;
             };
             if examined == SCAN_LIMIT || page.items.len() == limit {
-                page.next_cursor = Some(format!("{last}.{through}"));
+                page.next_cursor = Some(format!("{project}.{last}.{through}"));
                 break;
             }
             last = row.get(0)?;
@@ -195,16 +199,16 @@ impl Store {
         Ok(page)
     }
 
-    fn issue_list_window(&self, cursor: Option<&str>) -> Result<(i64, i64)> {
+    fn issue_list_window(&self, project: &str, cursor: Option<&str>) -> Result<(i64, i64)> {
         let Some(cursor) = cursor else {
-            let through =
-                self.db
-                    .query_row("SELECT coalesce(max(number),0) FROM issues", [], |row| {
-                        row.get(0)
-                    })?;
+            let through = issue_number_high_water(&self.db, project)?;
             return Ok((0, through));
         };
-        let (after, through) = cursor
+        let bounds = cursor
+            .strip_prefix(project)
+            .and_then(|cursor| cursor.strip_prefix('.'))
+            .ok_or(Error::Invalid("issue list cursor outside this project"))?;
+        let (after, through) = bounds
             .split_once('.')
             .filter(|(after, through)| {
                 [after, through].iter().all(|part| {
@@ -217,9 +221,9 @@ impl Store {
             .filter(|&(after, through)| after > 0 && after < through)
             .ok_or(Error::Invalid("invalid issue list cursor"))?;
         let valid: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issues WHERE number=?1)
-                 AND EXISTS(SELECT 1 FROM issues WHERE number=?2)",
-            params![after, through],
+            "SELECT EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?1)
+                 AND EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?2)",
+            params![after, through, project],
             |row| row.get(0),
         )?;
         if !valid {
@@ -229,8 +233,25 @@ impl Store {
     }
 }
 
-pub(super) fn require_agent_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<()> {
-    let project = agents::agent_scope(tx, run)?.0;
+fn issue_number_high_water(db: &Connection, project: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(number),0) FROM issues WHERE project_id=?",
+        [project],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn next_issue_number(tx: &Transaction<'_>, project: &str) -> Result<i64> {
+    issue_number_high_water(tx, project)?
+        .checked_add(1)
+        .ok_or(Error::Conflict("project issue numbers exhausted"))
+}
+
+pub(super) fn require_project_issue(
+    tx: &Transaction<'_>,
+    project: &str,
+    issue: &str,
+) -> Result<()> {
     let visible: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM issues WHERE id=? AND project_id=?)",
         params![issue, project],
@@ -242,10 +263,161 @@ pub(super) fn require_agent_issue(tx: &Transaction<'_>, run: &str, issue: &str) 
     Ok(())
 }
 
+pub(super) fn require_agent_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<()> {
+    let project = agents::agent_scope(tx, run)?.0;
+    require_project_issue(tx, &project, issue)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    #[test]
+    fn project_numbers_lookup_cursors_and_proposals_stay_in_scope() {
+        use super::super::recovery_tests::Fixture;
+
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        let default = agent_work::PROJECT;
+        let sibling = "sibling";
+        store
+            .db
+            .execute(
+                "INSERT INTO projects(id,default_workflow_id) VALUES (?,?)",
+                params![sibling, workflow],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM configured_project", [], |r| r
+                    .get::<_, u32>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            definitions::verify_heads(&store.db)
+                .unwrap_err()
+                .to_string(),
+            "expected only the configured default project"
+        );
+
+        let create = |store: &mut Store, project, label: &str| {
+            let request = Uuid::new_v4();
+            let body = || CreateIssue {
+                workflow_revision: None,
+                request_id: request,
+                task: label.into(),
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            };
+            let id = store.create_in_project(project, body()).unwrap().issue_id;
+            assert_eq!(
+                store.create_in_project(project, body()).unwrap().issue_id,
+                id
+            );
+            id
+        };
+        let default_first = create(&mut store, default, "default first");
+        let sibling_first = create(&mut store, sibling, "sibling first");
+        assert_ne!(default_first, sibling_first);
+        let default_second = create(&mut store, default, "default second");
+        let sibling_second = create(&mut store, sibling, "sibling second");
+
+        let page = |store: &Store, project, query| {
+            store.list_project_issues(project, serde_json::from_value(query).unwrap())
+        };
+        let owner_lookup = store
+            .list_issues(
+                "test-user",
+                Ok(serde_json::from_value(json!({"number":1})).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(owner_lookup.items.len(), 1);
+        assert_eq!(owner_lookup.items[0].issue_id, default_first.to_string());
+        for (project, first, second, other) in [
+            (default, default_first, default_second, sibling),
+            (sibling, sibling_first, sibling_second, default),
+        ] {
+            let list = page(&store, project, json!({"limit":1})).unwrap();
+            assert_eq!(list.items.len(), 1);
+            assert_eq!(list.items[0].number, 1);
+            assert_eq!(list.items[0].issue_id, first.to_string());
+            let lookup = page(&store, project, json!({"number":1})).unwrap();
+            assert_eq!(lookup.items.len(), 1);
+            assert_eq!(lookup.items[0].issue_id, first.to_string());
+            let next = json!({"cursor":list.next_cursor.unwrap()});
+            assert!(matches!(
+                page(&store, other, next.clone()),
+                Err(Error::Invalid(_))
+            ));
+            let continued = page(&store, project, next).unwrap();
+            assert_eq!(continued.items.len(), 1);
+            assert_eq!(continued.items[0].issue_id, second.to_string());
+        }
+
+        let run = store
+            .register_agent(
+                "test-runner",
+                Uuid::new_v4(),
+                &workflow,
+                WorkflowStateId::IMPLEMENT.as_str(),
+                "local",
+                |_| Ok(()),
+            )
+            .unwrap();
+        // Seed the run scope before admission. The public runner adapter still selects default.
+        store
+            .db
+            .execute(
+                "UPDATE runs SET agent_project=? WHERE id=?",
+                params![sibling, run.to_string()],
+            )
+            .unwrap();
+        let key = store.keys.issue(run);
+        let execution = Uuid::new_v4();
+        store.admit_agent(run, &key, execution, |_| Ok(())).unwrap();
+        let claim = store
+            .claim_issue(
+                run,
+                &key,
+                execution,
+                agents::ClaimRequest {
+                    issue: sibling_first,
+                    request: Uuid::new_v4(),
+                    route: None,
+                    entry: 1,
+                    version: 1,
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let request_id = Uuid::new_v4();
+        let body = || ProposeChild {
+            execution_id: execution,
+            request_id,
+            task: "scoped child".into(),
+            requested_state: None,
+            blocks_parent: true,
+        };
+        let child = store.propose(run, &key, claim, body()).unwrap().issue_id;
+        assert_eq!(
+            store.propose(run, &key, claim, body()).unwrap().issue_id,
+            child
+        );
+        let lookup = page(&store, sibling, json!({"number":3})).unwrap();
+        assert_eq!(lookup.items.len(), 1);
+        assert_eq!(lookup.items[0].issue_id, child.to_string());
+        assert!(
+            page(&store, default, json!({"number":3}))
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
 
     #[test]
     fn sparse_page_vm_work_stays_bounded_at_distant_cursors() {
@@ -269,7 +441,8 @@ mod tests {
                     "rare",
                     "implement",
                     2,
-                    SCAN_LIMIT + 1
+                    SCAN_LIMIT + 1,
+                    agent_work::PROJECT
                 ])
                 .unwrap();
             for number in (after + 1)..=(after + SCAN_LIMIT as i64 + 1) {

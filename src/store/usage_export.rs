@@ -172,7 +172,7 @@ mod tests {
     fn indexed_usage_pages_skip_old_activity_and_seek_through_timestamp_ties() {
         let db = schema_reference().unwrap();
         db.execute_batch(
-            "INSERT INTO issues(id,task) VALUES('issue','fixture');
+            "INSERT INTO issues(number,id,task) VALUES(1,'issue','fixture');
              WITH RECURSIVE numbers(n) AS (
                  SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<50001
              )
@@ -182,7 +182,7 @@ mod tests {
                  'runner','fixture','{}',0,'launch_timeout',
                  CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
                  CASE WHEN n<=25000 THEN 1 WHEN n=50001 THEN 100001 ELSE n END
-             FROM numbers CROSS JOIN configured_project p
+             FROM numbers CROSS JOIN projects p
              JOIN workflow_heads h ON h.id=p.default_workflow_id
              JOIN workflow_definitions d ON (d.workflow_id,d.revision)=(h.id,h.revision);
              WITH RECURSIVE numbers(n) AS (

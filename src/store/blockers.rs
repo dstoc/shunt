@@ -271,6 +271,14 @@ impl Store {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
+        self.create_in_project(agent_work::PROJECT, request)
+    }
+
+    pub(super) fn create_in_project(
+        &mut self,
+        project: &str,
+        request: CreateIssue,
+    ) -> Result<Created> {
         validate_task(&request.task)?;
         let intention =
             serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
@@ -287,15 +295,15 @@ impl Store {
                 .optional()?
                 .ok_or(Error::Invalid("unknown workflow revision"))?,
             None => tx.query_row(
-                "SELECT default_workflow_id FROM configured_project WHERE id=?",
-                [agent_work::PROJECT],
+                "SELECT default_workflow_id FROM projects WHERE id=?",
+                [project],
                 |row| row.get(0),
             )?,
         };
         let existing = tx
             .query_row(
-                "SELECT id,task,initial_links,workflow_id FROM issues WHERE request_id=?",
-                [request.request_id.to_string()],
+                "SELECT id,task,initial_links,workflow_id FROM issues WHERE project_id=? AND request_id=?",
+                params![project, request.request_id.to_string()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -321,7 +329,7 @@ impl Store {
         let issue = issue_id.to_string();
         let duplicate = request.duplicate_of.map(|id| id.to_string());
         if let Some(target) = &duplicate {
-            require_issue(&tx, target)?;
+            issues::require_project_issue(&tx, project, target)?;
         }
         let initial: String = tx
             .query_row(
@@ -332,10 +340,12 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Invalid("unknown current workflow revision"))?;
+        let number = issues::next_issue_number(&tx, project)?;
         tx.execute(
-            "INSERT INTO issues(id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state) VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO issues(project_id,number,id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state)
+             VALUES (?,?,?,?,?,?,?,?,?)",
             params![
-                issue,
+                project, number, issue,
                 request.request_id.to_string(),
                 request.task,
                 intention,
@@ -344,12 +354,12 @@ impl Store {
         )?;
         for prerequisite in &request.blocked_by {
             let peer = prerequisite.to_string();
-            require_issue(&tx, &peer)?;
+            issues::require_project_issue(&tx, project, &peer)?;
             insert(&tx, &issue, &peer)?;
         }
         for dependent in &request.blocks {
             let peer = dependent.to_string();
-            require_issue(&tx, &peer)?;
+            issues::require_project_issue(&tx, project, &peer)?;
             insert(&tx, &peer, &issue)?;
         }
         if !request.blocked_by.is_empty() || !request.blocks.is_empty() {

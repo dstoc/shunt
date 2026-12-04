@@ -53,17 +53,21 @@ CREATE TABLE workflow_edge_gates (
     FOREIGN KEY(revision,edge_id) REFERENCES workflow_edges(revision,id)
 ) STRICT;
 
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9_-]*'),
+    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id)
+) STRICT;
+
 CREATE TABLE configured_project (
-    id TEXT PRIMARY KEY CHECK(id='default'),
-    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
+    id TEXT PRIMARY KEY CHECK(id='default') REFERENCES projects(id),
     pickup_paused INTEGER NOT NULL DEFAULT 0 CHECK(pickup_paused IN (0,1)),
     pickup_revision INTEGER NOT NULL DEFAULT 1 CHECK(pickup_revision>=1)
 ) STRICT;
 
 CREATE TABLE issues (
-    number INTEGER PRIMARY KEY,
-    id TEXT NOT NULL UNIQUE,
-    request_id TEXT UNIQUE,
+    number INTEGER NOT NULL CHECK(number>0),
+    id TEXT PRIMARY KEY,
+    request_id TEXT,
     task TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     strikes INTEGER NOT NULL DEFAULT 0,
@@ -72,7 +76,9 @@ CREATE TABLE issues (
     initial_links TEXT NOT NULL DEFAULT '[[],[],null]',
     duplicate_of TEXT REFERENCES issues(id) CHECK(duplicate_of != id),
     workflow_id TEXT NOT NULL DEFAULT '66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d' REFERENCES workflow_heads(id),
-    project_id TEXT NOT NULL DEFAULT 'default' REFERENCES configured_project(id),
+    project_id TEXT NOT NULL DEFAULT 'default' REFERENCES projects(id),
+    UNIQUE(project_id,number),
+    UNIQUE(project_id,request_id),
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
 
@@ -116,7 +122,7 @@ CREATE TABLE runs (
     agent_launch_request TEXT,
     agent_workflow TEXT REFERENCES workflow_heads(id),
     agent_state TEXT,
-    agent_project TEXT REFERENCES configured_project(id),
+    agent_project TEXT REFERENCES projects(id),
     agent_activity_cutoff INTEGER CHECK(agent_activity_cutoff >= 0),
     runner TEXT NOT NULL,
     seed_id TEXT NOT NULL,

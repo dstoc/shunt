@@ -240,8 +240,8 @@ mod tests {
     fn reaffirmation_sequence_must_be_inside_the_visit_selected_by_version() {
         let db = schema_reference().unwrap();
         db.execute_batch(
-            "INSERT INTO issues(id,task,version,state_entry_version,workflow_state)
-                 VALUES('i','fixture',8,8,'later');
+            "INSERT INTO issues(number,id,task,version,state_entry_version,workflow_state)
+                 VALUES(1,'i','fixture',8,8,'later');
              INSERT INTO activity(sequence,kind,actor,issue_id,issue_version,workflow_state)
                  VALUES(10,'issue_created','user','i',1,'earlier'),
                        (20,'issue_transitioned','user','i',4,'current'),
