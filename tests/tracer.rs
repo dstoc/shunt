@@ -265,25 +265,6 @@ fn run_runner(url: &str, shell: &str, args: &[&Path]) -> Process {
     )
 }
 
-fn assignment(url: &str) -> (BufReader<reqwest::blocking::Response>, Value) {
-    let mut stream = assignments(url);
-    let data = frame(&mut stream);
-    (stream, data)
-}
-
-fn assignments(url: &str) -> BufReader<reqwest::blocking::Response> {
-    let response = http()
-        .post(format!("{url}/v1/assignments"))
-        .json(&shunt::runner_declaration::Declaration::local_command())
-        .bearer_auth(RUNNER)
-        .timeout(WAIT)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    BufReader::new(response)
-}
-
 fn sse_stream(
     route: &str,
     key: &str,
