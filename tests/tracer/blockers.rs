@@ -539,7 +539,10 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert_eq!(related["kind"], "blocker_completed");
     assert_eq!(related["membership"], "updated");
     assert_eq!(related["issue_id"], d);
-    assert_eq!(related["workflow_state"], "implement");
+    assert_eq!(
+        related["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
     assert_eq!(related["issue_version"], 3);
     assert_eq!(related["actor"], "run");
     for private in [p.as_str(), q.as_str(), run, key] {

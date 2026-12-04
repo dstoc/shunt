@@ -60,6 +60,7 @@ use std::time::{Duration, Instant};
 use reqwest::blocking::Client;
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use shunt::workflow::WorkflowStateId;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -416,8 +417,8 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         json!({"status":"exited","code":7,"revision":fixture.revision})
     );
     assert_eq!(run["settlement"]["outcome"], "stalled");
-    assert_eq!(view["workflow_state"], "implement");
-    assert_eq!(run["state"], "implement");
+    assert_eq!(view["workflow_state"], WorkflowStateId::IMPLEMENT.as_str());
+    assert_eq!(run["state"], WorkflowStateId::IMPLEMENT.as_str());
     let usage = &run["settlement"]["usage"];
     assert_eq!(usage["raw"], fixture_usage);
     assert_eq!(usage["input_tokens"], 13);
@@ -565,7 +566,10 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
         .unwrap();
     let id = assigned["run_id"].as_str().unwrap();
     let before_restart = cli(&url, &["show", issue]);
-    assert_eq!(before_restart["workflow_state"], "implement");
+    assert_eq!(
+        before_restart["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
     assert!(before_restart["claim"].is_null());
     let registration = agent_history(&url, id);
     assert_eq!(registration["claims"], json!([]));
@@ -1161,7 +1165,10 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     };
     let first_run = recorded("0");
     let running = cli(&url, &["show", first_id]);
-    assert_eq!(running["workflow_state"], "implement");
+    assert_eq!(
+        running["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
     assert_eq!(running["status"], "claimed");
     assert_eq!(running["claim"]["run_id"], first_run);
     let running_agent = agent_history(&url, &first_run);
@@ -1202,7 +1209,7 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     assert_eq!(first["settlement"]["usage"]["input_tokens"], 11);
     assert_eq!(second["settlement"]["usage"]["input_tokens"], 19);
     for (view, issue) in [(&first, first_id), (&second, second_id)] {
-        assert_eq!(view["state"], "implement");
+        assert_eq!(view["state"], WorkflowStateId::IMPLEMENT.as_str());
         assert!(cli(&url, &["show", issue])["claim"].is_null());
         assert_eq!(view["claims"][0]["outcome"], "stalled");
         assert_eq!(view["settlement"]["outcome"], "stalled");

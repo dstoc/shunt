@@ -163,8 +163,8 @@ fn owner_replay_requires_revoked_outcome_and_same_issue_run_event() {
     let db = Connection::open(&f.db).unwrap();
     db.execute(
         "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
-         VALUES('claim_revoked','user',?,?,?,'implement',1)",
-        rusqlite::params![issue, run, claim],
+         VALUES('claim_revoked','user',?,?,?,?,1)",
+        rusqlite::params![issue, run, claim, WorkflowStateId::IMPLEMENT.as_str()],
     )
     .unwrap();
     drop(db);
@@ -187,12 +187,18 @@ fn owner_replay_requires_revoked_outcome_and_same_issue_run_event() {
     drop(server);
 
     let db = Connection::open(&f.db).unwrap();
-    db.execute(
-        "INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,runner,seed_id,launch,
-                          assignment_deadline,recovery)
-         VALUES('other','second','default','implement','runner','fingerprint','{}',10,'launch_timeout')",
-        [],
-    ).unwrap();
+    assert_eq!(
+        db.execute(
+            "INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,agent_project,
+                              runner,seed_id,launch,assignment_deadline,recovery)
+             SELECT 'other','second',agent_workflow,agent_state,agent_project,
+                    runner,seed_id,launch,assignment_deadline,'launch_timeout'
+             FROM runs WHERE id=?",
+            [run],
+        )
+        .unwrap(),
+        1
+    );
     db.execute(
         "UPDATE activity SET issue_id=?,run_id='other' WHERE kind='claim_revoked'",
         [&issue],
@@ -236,7 +242,10 @@ fn cancelled_agent_requires_exact_stop_after_restart_and_held_restore() {
     for issue in [&first, &second] {
         let current = cli(&url, &["show", issue]);
         assert_eq!(current["strikes"], 0);
-        assert_eq!(current["workflow_state"], "implement");
+        assert_eq!(
+            current["workflow_state"],
+            WorkflowStateId::IMPLEMENT.as_str()
+        );
         let events = issue_activity(&url, issue, 0);
         assert_eq!(
             events
