@@ -71,7 +71,7 @@ impl Store {
         let workflow_revision = tx
             .query_row(
                 "SELECT revision FROM current_workflow_states
-                 WHERE workflow_id=? AND id=? AND kind='work'",
+                 WHERE workflow_id=? AND id=? AND kind='active'",
                 params![workflow, state],
                 |row| row.get::<_, u32>(0),
             )
@@ -100,10 +100,10 @@ impl Store {
             workflow_revision,
         })?;
         tx.execute(
-            "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,capacity_group)
-             VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![id.to_string(), RUNNER_ID, self.keys.fingerprint(), launch, now + recovery::GRACE,
-                request.to_string(), workflow, state, group],
+                request.to_string(), workflow, state, agent_work::PROJECT, group],
         )?;
         run_event(&tx, "agent_registered", RUNNER_ID, &id.to_string())?;
         tx.commit()?;
@@ -180,7 +180,7 @@ impl Store {
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  JOIN runs r ON r.id=?1 CROSS JOIN routing_policy p
                  WHERE i.id=?2 AND i.state_entry_version=?3 AND i.version=?4
-                 AND (i.workflow_id,i.workflow_state)=(r.agent_workflow,r.agent_state)
+                 AND (i.project_id,i.workflow_id,i.workflow_state)=(r.agent_project,r.agent_workflow,r.agent_state)
                  AND p.singleton=1
                  AND NOT EXISTS(SELECT 1 FROM claims WHERE issue_id=i.id AND outcome IS NULL)",
                 params![run, issue, request.entry, request.version],

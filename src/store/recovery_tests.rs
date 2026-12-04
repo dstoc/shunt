@@ -1191,8 +1191,10 @@ fn withdrawn_claim_expires_at_original_deadline_and_replacement_fences_evaluatio
 
 #[test]
 fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
-    use shunt::workflow::Definition;
-    fn install(store: &mut Store, definition: &Definition) -> anyhow::Result<()> {
+    use shunt::workflow_graph::{
+        ActionActor, State, StateCategory, Transition, WorkflowDefinition,
+    };
+    fn install(store: &mut Store, definition: &WorkflowDefinition) -> anyhow::Result<()> {
         let tx = store.db.transaction()?;
         definitions::install(&tx, definition)?;
         tx.commit()?;
@@ -1200,13 +1202,44 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     }
     let f = Fixture::new();
     let mut store = f.open();
-    let mut definition:Definition=serde_json::from_str(r#"{"revision": 12, "initial": "intake", "states": {"intake": "external_wait", "work": "work", "retired": "terminal"}, "actions": [{"id": "activate", "from": "intake", "to": "work", "actors": ["external:tracer"]}, {"id": "complete", "from": "work", "to": "retired", "actors": ["run"]}]}"#).unwrap();
+    let intake = Uuid::new_v4();
+    let active = Uuid::new_v4();
+    let mut definition = WorkflowDefinition {
+        revision: 12,
+        id: Uuid::new_v4(),
+        name: "Imported fixture".into(),
+        description: None,
+        initial_state_id: intake,
+        states: vec![
+            State {
+                id: intake,
+                name: "Intake".into(),
+                position: 0,
+                category: StateCategory::Backlog,
+            },
+            State {
+                id: active,
+                name: "Build".into(),
+                position: 1,
+                category: StateCategory::Active,
+            },
+        ],
+        transitions: vec![Transition {
+            id: Uuid::new_v4(),
+            action: "activate".into(),
+            source_state_id: intake,
+            destination_state_id: active,
+            actors: Some(vec![ActionActor::External {
+                name: "tracer".into(),
+            }]),
+            requirements: vec![],
+        }],
+    };
     install(&mut store, &definition).unwrap();
     install(&mut store, &definition).unwrap();
-    definition.actions[1].to = "changed".into();
+    definition.states[1].name = "Changed".into();
     assert!(install(&mut store, &definition).is_err());
     definition.revision = 13;
-    definition.actions[1].to = "work".into();
     assert!(install(&mut store, &definition).is_err());
     let request = Uuid::new_v4();
     let create = |revision| CreateIssue {
@@ -1243,7 +1276,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     let view = store.show(USER, id).unwrap();
     assert_eq!(view["state_entry_version"], 1);
     assert_eq!(view["version"], 1);
-    assert_eq!(view["workflow_state"], "intake");
+    assert_eq!(view["workflow_state"], intake.to_string());
     assert_eq!(events(&store, "issue_transitioned"), 0);
     assert!(store.next_work().unwrap().is_none());
 }

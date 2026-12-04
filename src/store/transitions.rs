@@ -277,7 +277,7 @@ pub(super) fn change_state(
     if destination_kind == "terminal" {
         blockers::completed(tx, sequence, issue)?;
     }
-    if destination_kind != "work"
+    if destination_kind != "active"
         && let Some(run) = recovery::cancel_before_start(tx, issue)?
     {
         pending_cancel::record_cancellation(tx, actor, issue, &run)?;

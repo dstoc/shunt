@@ -1,9 +1,10 @@
 -- Workflow definitions and issue relationships.
 
 CREATE TABLE workflow_states (
-    revision INTEGER NOT NULL CHECK (revision BETWEEN 2 AND 4294967295),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 4294967295),
     id TEXT NOT NULL CHECK (length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9_-]*'),
-    kind TEXT NOT NULL CHECK (kind IN ('external_wait','work','terminal')),
+    kind TEXT NOT NULL CHECK (kind IN ('backlog','active','terminal')),
+    name TEXT NOT NULL, position INTEGER NOT NULL CHECK(position>=0),
     PRIMARY KEY(revision,id)
 ) STRICT;
 
@@ -18,6 +19,7 @@ CREATE TABLE workflow_definitions (
     revision INTEGER PRIMARY KEY,
     initial TEXT NOT NULL,
     workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
+    name TEXT NOT NULL, description TEXT,
     UNIQUE(workflow_id,revision),
     FOREIGN KEY(revision,initial) REFERENCES workflow_states(revision,id)
 ) STRICT;
@@ -27,15 +29,22 @@ CREATE TABLE workflow_edges (
     source TEXT NOT NULL,
     action TEXT NOT NULL CHECK(length(action) BETWEEN 1 AND 64 AND action NOT GLOB '*[^a-z0-9_-]*'),
     destination TEXT NOT NULL,
+    id TEXT NOT NULL,
+    actors_unrestricted INTEGER NOT NULL CHECK(actors_unrestricted IN (0,1)),
     run INTEGER NOT NULL CHECK(run IN (0,1)),
     external INTEGER NOT NULL CHECK(external IN (0,1)),
     evidence_kind TEXT CHECK(evidence_kind IN ('file','folder')),
     evidence_name TEXT,
     CHECK(run OR external),
     CHECK((evidence_kind IS NULL) = (evidence_name IS NULL)),
-    PRIMARY KEY(revision,source,action),
+    PRIMARY KEY(revision,source,action), UNIQUE(revision,id),
     FOREIGN KEY(revision,source) REFERENCES workflow_states(revision,id),
     FOREIGN KEY(revision,destination) REFERENCES workflow_states(revision,id)
+) STRICT;
+
+CREATE TABLE configured_project (
+    id TEXT PRIMARY KEY CHECK(id='default'),
+    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id)
 ) STRICT;
 
 CREATE TABLE issues (
@@ -45,11 +54,12 @@ CREATE TABLE issues (
     task TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     strikes INTEGER NOT NULL DEFAULT 0,
-    workflow_state TEXT DEFAULT 'implement',
+    workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
     initial_links TEXT NOT NULL DEFAULT '[[],[],null]',
     duplicate_of TEXT REFERENCES issues(id) CHECK(duplicate_of != id),
-    workflow_id TEXT NOT NULL DEFAULT 'default' REFERENCES workflow_heads(id),
+    workflow_id TEXT NOT NULL DEFAULT '66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d' REFERENCES workflow_heads(id),
+    project_id TEXT NOT NULL DEFAULT 'default' REFERENCES configured_project(id),
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
 
@@ -93,6 +103,7 @@ CREATE TABLE runs (
     agent_launch_request TEXT,
     agent_workflow TEXT REFERENCES workflow_heads(id),
     agent_state TEXT,
+    agent_project TEXT REFERENCES configured_project(id),
     agent_activity_cutoff INTEGER CHECK(agent_activity_cutoff >= 0),
     runner TEXT NOT NULL,
     seed_id TEXT NOT NULL,
@@ -112,6 +123,7 @@ CREATE TABLE runs (
     CHECK ((issue_id IS NULL) = (agent_launch_request IS NOT NULL)),
     CHECK ((issue_id IS NULL) = (agent_workflow IS NOT NULL)),
     CHECK ((issue_id IS NULL) = (agent_state IS NOT NULL)),
+    CHECK ((issue_id IS NULL) = (agent_project IS NOT NULL)),
     UNIQUE(runner,agent_launch_request),
     CHECK ((agent_activity_cutoff IS NOT NULL) = (agent_launch_request IS NOT NULL AND execution_id IS NOT NULL)),
     CHECK ((settlement_timestamp IS NULL) = (settlement_sequence IS NULL)),
@@ -428,9 +440,5 @@ CREATE TABLE journal_versions (
 ) STRICT;
 
 -- Starter workflow and instance control rows.
-INSERT INTO workflow_states VALUES (2,'implement','work'), (2,'done','terminal');
-INSERT INTO workflow_heads VALUES ('default',2);
-INSERT INTO workflow_definitions VALUES (2,'implement','default');
-INSERT INTO workflow_edges VALUES (2,'implement','complete','done',1,1,NULL,NULL);
 INSERT INTO recovery_clock VALUES (1,0);
 INSERT INTO restore_control VALUES (1,NULL);

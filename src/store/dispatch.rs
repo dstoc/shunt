@@ -212,7 +212,7 @@ fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> 
         .query_row(
             "SELECT i.number,i.id,i.task,i.version,i.state_entry_version,i.workflow_state,s.revision,i.workflow_id
          FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
-         WHERE s.kind='work' AND i.duplicate_of IS NULL
+         WHERE s.kind='active' AND i.duplicate_of IS NULL
          AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn)
          AND EXISTS(SELECT 1 FROM resumable_issues ready WHERE ready.id=i.id)
          AND NOT EXISTS(SELECT 1 FROM routing_holds h WHERE h.issue=i.id AND h.version=i.version

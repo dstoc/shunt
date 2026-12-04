@@ -286,7 +286,11 @@ impl Store {
                 )
                 .optional()?
                 .ok_or(Error::Invalid("unknown workflow revision"))?,
-            None => "default".into(),
+            None => tx.query_row(
+                "SELECT default_workflow_id FROM configured_project WHERE id=?",
+                [agent_work::PROJECT],
+                |row| row.get(0),
+            )?,
         };
         let existing = tx
             .query_row(
