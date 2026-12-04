@@ -92,8 +92,9 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        restore::allow_work(&tx)?;
         let issue = id.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        restore::allow_work(&tx)?;
         let current = workflow(&tx, &issue, Actor::User)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
         let entry = current

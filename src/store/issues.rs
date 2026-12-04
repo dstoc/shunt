@@ -49,8 +49,9 @@ impl Store {
             return Err(Error::Invalid("expected a positive issue version"));
         }
         let tx = self.db.transaction()?;
-        restore::allow_work(&tx)?;
         let issue = id.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        restore::allow_work(&tx)?;
         let version: i64 = tx
             .query_row("SELECT version FROM issues WHERE id=?", [&issue], |r| {
                 r.get(0)
