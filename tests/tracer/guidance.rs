@@ -96,8 +96,10 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         post(&journal, key, &wrong_scope).send().unwrap().status(),
         422
     );
+    let wrong = Uuid::new_v4();
     let mut wrong_execution = one.clone();
-    wrong_execution["execution_id"] = json!(Uuid::new_v4());
+    wrong_execution["execution_id"] = json!(wrong);
+    assert_journal_denied(&journal, key, wrong);
     for (credential, body) in [
         (key, &wrong_execution),
         (RUNNER, &one),
@@ -166,6 +168,59 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         ))["version"],
         4
     );
+    let mut follower = super::activity::stream(&format!(
+        "{url}/v1/issues/{issue}/activity?snapshot=true&after=0"
+    ));
+    let assert_private = |packet: &Value| {
+        let encoded = packet.to_string();
+        for (label, value) in [
+            ("project prompt", "broad"),
+            ("state prompt", "state one"),
+            ("first journal entry", "first contender"),
+            ("second journal entry", "second contender"),
+            ("retried journal entry", "lost acknowledgement"),
+            (
+                "post-release journal entry",
+                "state agent after claim release",
+            ),
+            ("run bearer", key),
+        ] {
+            assert!(
+                !encoded.contains(value),
+                "external issue feed exposed {label}"
+            );
+        }
+    };
+    let snapshot = frame(&mut follower);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["issue"]["issue_id"], issue);
+    assert_eq!(snapshot["issue"]["version"], done["version"]);
+    assert_private(&snapshot);
+    let mut saw_transition = false;
+    let mut replay_complete = false;
+    for _ in 0..20 {
+        let packet = frame(&mut follower);
+        assert_private(&packet);
+        if packet["event"]["kind"] == "issue_transitioned" {
+            assert_eq!(packet["type"], "replay");
+            assert_eq!(packet["event"]["issue_id"], issue);
+            assert_eq!(packet["event"]["issue_version"], done["version"]);
+            saw_transition = true;
+        }
+        if packet["type"] == "checkpoint" && packet["through"] == snapshot["high_water"] {
+            replay_complete = true;
+            break;
+        }
+    }
+    assert!(
+        saw_transition,
+        "external issue feed omitted the committed transition"
+    );
+    assert!(
+        replay_complete,
+        "external issue feed did not reach its snapshot cursor"
+    );
+    drop(follower);
     drop(proxy);
     drop(stream);
     let restored = super::restore::restore_copy(&f, server);
@@ -206,6 +261,102 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
     assert_eq!(finish["outcome"], "progress");
     assert_eq!(finish_agent(&url, run, key, execution, &f.revision), finish);
     assert_eq!(post(&journal, key, &third).send().unwrap().status(), 403);
+    assert_journal_denied(&journal, key, execution);
+    stop(&url, run, &execution.to_string());
+
+    let restore = format!("{url}/v1/restore");
+    let hold = ok(get(&restore, USER));
+    ok(post(
+        &restore,
+        USER,
+        &json!({"restore_id":hold["restore_id"],"original_fenced":true}),
+    ));
+    new_issue(&url, "fresh work after restore");
+    let (_stream, next) = launch_fixture(&url);
+    let next_run = next["run_id"].as_str().unwrap();
+    let next_key = next["run_key"].as_str().unwrap();
+    let next_execution = Uuid::new_v4();
+    assert_ne!(next_run, run);
+    start_agent(&url, next_run, next_key, next_execution)
+        .error_for_status()
+        .unwrap();
+    let next_launch = ok(launch_inputs(&url, next_run, next_key, next_execution));
+    assert_eq!(
+        next_launch["context"]["activity_sequence"],
+        next_launch["activity_cutoff"]
+    );
+    assert!(
+        next_launch["activity_cutoff"].as_i64().unwrap()
+            > launch["activity_cutoff"].as_i64().unwrap()
+    );
+    for field in ["project_id", "state_id", "instructions", "prompts"] {
+        assert_eq!(next_launch["context"][field], launch["context"][field]);
+    }
+    let next_journal = format!("{url}/v1/agents/{next_run}/journal");
+    assert_journal_denied(&next_journal, key, next_execution);
+    assert_journal_denied(&journal, key, execution);
+    let live = ok(get(&next_journal, next_key).query(&[("execution_id", next_execution)]));
+    assert_eq!(live["version"], 4);
+    assert!(
+        live["body"]
+            .as_str()
+            .unwrap()
+            .ends_with("state agent after claim release")
+    );
+}
+
+fn assert_journal_denied(route: &str, key: &str, execution: Uuid) {
+    assert_eq!(
+        get(route, key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+}
+
+#[test]
+fn expired_agent_cannot_read_its_former_live_journal() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    install_agent_policy(&url);
+    new_issue(&url, "journal expiry");
+    let (stream, agent) = launch_fixture(&url);
+    let run = agent["run_id"].as_str().unwrap();
+    let key = agent["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    start_agent(&url, run, key, execution)
+        .error_for_status()
+        .unwrap();
+    let journal = format!("{url}/v1/agents/{run}/journal");
+    let entry = "private expired agent entry";
+    ok(post(
+        &journal,
+        key,
+        &json!({"execution_id":execution,"request_id":Uuid::new_v4(),"entry":entry}),
+    ));
+    assert_eq!(
+        ok(get(&journal, key).query(&[("execution_id", execution)]))["body"],
+        entry
+    );
+    drop(stream);
+    drop(server);
+
+    // Place the real persisted deadline in the past without sleeping through the grace period.
+    let db = Connection::open(&f.db).unwrap();
+    assert_eq!(
+        db.execute("UPDATE runs SET reconcile_deadline=1 WHERE id=?", [run])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    let (_server, url) = f.server("");
+    let journal = format!("{url}/v1/agents/{run}/journal");
+    assert_journal_denied(&journal, key, execution);
+    let history = agent_history(&url, run);
+    assert_eq!(history["recovery"], "interrupted");
+    assert_eq!(history["stop_pending"], true);
     stop(&url, run, &execution.to_string());
 }
 
