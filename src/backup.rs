@@ -190,6 +190,7 @@ fn verify_direct_moves(db: &Connection) -> Result<()> {
            LEFT JOIN workflow_states target ON (target.revision,target.id)=(a.workflow_revision,a.workflow_state)
            WHERE a.kind='issue_directly_moved' AND (
                a.actor IS NOT 'user' OR a.action IS NOT NULL
+               OR a.route_actor IS NOT NULL
                OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
                OR source.kind IS NOT 'active' OR target.kind IS NOT 'active'
                OR a.from_state IS a.workflow_state

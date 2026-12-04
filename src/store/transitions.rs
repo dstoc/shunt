@@ -80,6 +80,7 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        self.sweep_at((self.clock)())?;
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

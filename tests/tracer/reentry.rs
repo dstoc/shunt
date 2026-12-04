@@ -514,6 +514,26 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         .status(),
         409
     );
+    let pin = show(&url, &issue)["transition_evidence"].clone();
+    assert_eq!(pin["version_id"], fresh);
+    post(
+        &format!("{url}/v1/issues/{issue}/move"),
+        USER,
+        json!({"state":BUILD,"base_version":new_entry,"workflow_revision":13}),
+    )
+    .error_for_status()
+    .unwrap();
+    let moved = show(&url, &issue);
+    assert_eq!(moved["workflow_state"], BUILD);
+    assert_eq!(moved["transition_evidence"], pin);
+    let download = http()
+        .get(format!("{url}/v1/issues/{issue}/artifacts/{fresh}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(download.bytes().unwrap().as_ref(), b"evidence");
 }
 
 #[test]

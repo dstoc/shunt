@@ -674,6 +674,7 @@ fn backup_verifies_direct_move_endpoints_and_owner_attribution() -> Result<()> {
     let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
     for corruption in [
         "actor='external:tracer'",
+        "route_actor='tracer'",
         "from_state=workflow_state",
         "workflow_state='93bb59f3-2088-4d63-adb0-ffc27db7fc25'",
         "from_entry_version=issue_version",
