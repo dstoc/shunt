@@ -106,6 +106,61 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 }
 
 #[tokio::test]
+async fn project_selector_sends_one_list_request_and_rejects_mutators_before_io() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let observed = observed.clone();
+            async move {
+                observed.send((method, uri.to_string())).unwrap();
+                Json(json!({"items":[],"next_cursor":null}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let owner = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_USER_KEY", "fixture-only")
+            .args(["--server", &origin]);
+        command
+    };
+    for (selector, target) in [
+        (&[][..], "/v1/issues"),
+        (&["--project", "default"][..], "/v1/projects/default/issues"),
+    ] {
+        let mut list = owner();
+        list.args(selector).args(["issue", "list", "--json"]);
+        assert_eq!(
+            parse_report(bounded_output(list).await),
+            json!({"items":[],"next_cursor":null})
+        );
+        assert_eq!(requests.try_recv().unwrap(), (Method::GET, target.into()));
+        assert!(requests.try_recv().is_err());
+    }
+
+    let mut create = owner();
+    create.args([
+        "--project",
+        "default",
+        "issue",
+        "create",
+        "--task",
+        "fixture",
+    ]);
+    let output = bounded_output(create).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--project is supported only"));
+    assert!(requests.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
 async fn config_reports_key_presence_without_contacting_the_api() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

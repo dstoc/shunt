@@ -121,11 +121,20 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn list_issues(&self, key: &str, query: Result<IssueList>) -> Result<IssuePage> {
+    pub(crate) fn list_issues(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        query: Result<IssueList>,
+    ) -> Result<IssuePage> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        self.list_project_issues(agent_work::PROJECT, query?)
+        let project = project.unwrap_or(agent_work::PROJECT);
+        if project != agent_work::PROJECT {
+            return Err(Error::Missing);
+        }
+        self.list_project_issues(project, query?)
     }
 
     pub(super) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
@@ -387,11 +396,28 @@ mod tests {
         let owner_lookup = store
             .list_issues(
                 "test-user",
+                None,
                 Ok(serde_json::from_value(json!({"number":1})).unwrap()),
             )
             .unwrap();
         assert_eq!(owner_lookup.items.len(), 1);
         assert_eq!(owner_lookup.items[0].issue_id, default_first.to_string());
+        assert!(matches!(
+            store.list_issues(
+                "test-user",
+                Some(sibling),
+                Err(Error::Invalid("invalid query"))
+            ),
+            Err(Error::Missing)
+        ));
+        assert!(matches!(
+            store.list_issues(
+                "test-runner",
+                Some(sibling),
+                Err(Error::Invalid("invalid query"))
+            ),
+            Err(Error::Unauthorized)
+        ));
         for (project, first, second, other) in [
             (default, default_first, default_second, sibling),
             (sibling, sibling_first, sibling_second, default),

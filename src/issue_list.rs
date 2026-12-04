@@ -17,7 +17,7 @@ pub(crate) struct Options {
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IssueList {
-    /// Find an exact issue number in this instance's project.
+    /// Find an exact issue number in the selected project.
     #[arg(long)]
     pub number: Option<i64>,
     /// Find literal text in the task. ASCII letters match without regard to case.
@@ -54,8 +54,16 @@ pub(crate) struct IssueSummary {
 }
 
 impl Options {
-    pub(crate) fn run(self, api: &Api, key: &str) -> Result<()> {
-        let bytes = client::request(api.get("/v1/issues", key).query(&self.query))?;
+    pub(crate) fn run(self, api: &Api, key: &str, project: Option<&str>) -> Result<()> {
+        let request = match project {
+            Some(project) => {
+                shunt::context::validate_id(project, "invalid project ID")
+                    .map_err(anyhow::Error::msg)?;
+                api.get(&format!("/v1/projects/{project}/issues"), key)
+            }
+            None => api.get("/v1/issues", key),
+        };
+        let bytes = client::request(request.query(&self.query))?;
         if self.json {
             return crate::print_json(&bytes);
         }

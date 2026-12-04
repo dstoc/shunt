@@ -146,10 +146,10 @@ Use `issue show 1` to read issue number 1 in the configured project. The owner C
 issue list --number 1
 state=$(issue show "$id" | jq -er .workflow_state)
 issue list --search 'review checklist' --state "$state" --workflow-revision 2 --limit 10
-issue list --number 1 --json
+SHUNT_USER_KEY="$user_key" "$bin" --server "$url" --project default issue list --number 1 --json
 ```
 
-Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. The HTTP equivalent is `GET /v1/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
+Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Use the top-level `--project default` flag with `issue list` to name the project. Other commands reject the flag. With no selector, the CLI uses `GET /v1/issues` for the server’s sole configured project. The explicit HTTP form is `GET /v1/projects/default/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
 
 Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass the printed cursor, or `next_cursor` in JSON, to `--cursor` with the same filters to continue. An empty page can still have a cursor. If the list prints no cursor or returns a null `next_cursor`, the scan has ended. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
 

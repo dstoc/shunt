@@ -70,6 +70,7 @@ pub(super) async fn resume(
 
 pub(super) async fn list(
     State(app): State<App>,
+    project: Option<Path<String>>,
     headers: HeaderMap,
     query: Result<Query<IssueList>, QueryRejection>,
 ) -> Result<Json<IssuePage>, ApiError> {
@@ -77,5 +78,9 @@ pub(super) async fn list(
     let query = query
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid issue list query"));
-    Ok(Json(app.db(move |db| db.list_issues(&key, query)).await?))
+    let project = project.map(|Path(project)| project);
+    Ok(Json(
+        app.db(move |db| db.list_issues(&key, project.as_deref(), query))
+            .await?,
+    ))
 }
