@@ -524,7 +524,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let projection = cli(&url, &["usage", issue, "--run", &run_id]);
     assert_eq!(
         projection,
-        json!({"issue_id":issue,"run_id":run_id,"phase":"settled","usage":usage})
+        json!({"issue_id":issue,"run_id":run_id,"phase":"settled","usage_scope":"agent_run","usage":usage})
     );
     let read_usage = |issue: &str, credential: &str| {
         api.get(format!("{url}/v1/issues/{issue}/runs/{run_id}/usage"))
@@ -956,8 +956,11 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     use std::io::Write;
     use std::net::TcpStream;
 
+    use declarations::{agent_history, install_agent_policy, launch_fixture};
+
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
+    install_agent_policy(&url);
     let create = |task| {
         cli(&url, &["create", "--task", task])["issue_id"]
             .as_str()
@@ -987,11 +990,32 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
             .error_for_status()
             .unwrap();
     };
-    let (_stream, first) = assignment(&url);
+    let claim_issue =
+        |run: &str, key: &str, execution: Uuid, issue: &str| {
+            let queue: Vec<Value> = api
+                .get(format!("{url}/v1/agents/{run}/queue"))
+                .query(&[("execution_id", execution)])
+                .bearer_auth(key)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            let candidate = queue
+                .iter()
+                .find(|candidate| candidate["issue"] == issue)
+                .unwrap();
+            api.post(format!("{url}/v1/agents/{run}/claims")).bearer_auth(key)
+            .json(&json!({"execution_id":execution,"request":Uuid::new_v4(),"candidate":candidate}))
+            .send().unwrap().error_for_status().unwrap();
+        };
+    let (stream, first) = launch_fixture(&url);
     let run = first["run_id"].as_str().unwrap();
     let key = first["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{run}");
     let execution = start(&route, key);
+    claim_issue(run, key, execution, &first_issue);
     for seq in [1, 1, 2] {
         log_chunk(&route, key, execution, seq, format!("first-{seq}"));
     }
@@ -1024,22 +1048,30 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let before = cli(&url, &["show", &first_issue]);
+    let before = agent_history(&url, run);
+    assert_eq!(before["claims"][0]["issue_id"], first_issue);
     pending.write_all(late_body.as_bytes()).unwrap();
     line.clear();
     ack.read_line(&mut line).unwrap();
     assert!(line.starts_with("HTTP/1.1 403"));
 
-    let (_stream, second) = assignment(&url);
+    drop(stream);
+    let (_stream, second) = launch_fixture(&url);
+    let second_run = second["run_id"].as_str().unwrap();
     let second_key = second["run_key"].as_str().unwrap();
     let next = format!("{url}/v1/runs/{}", second["run_id"].as_str().unwrap());
     let second_execution = start(&next, second_key);
+    claim_issue(second_run, second_key, second_execution, &second_issue);
     assert_eq!(api.post(format!("{next}/logs")).bearer_auth(second_key)
         .json(&json!({"execution_id":execution,"report":{"sequence":1,"stream":"stdout","text":"stale","truncated":false}}))
         .send().unwrap().status(),403);
-    for (route, key) in [(&route, second_key), (&next, key)] {
+    for (route, key, execution) in [
+        (&route, second_key, execution),
+        (&next, key, second_execution),
+    ] {
         assert_eq!(
             api.get(format!("{route}/launch"))
+                .query(&[("execution_id", execution)])
                 .bearer_auth(key)
                 .send()
                 .unwrap()
@@ -1049,6 +1081,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     }
     assert_eq!(
         api.get(format!("{next}/launch"))
+            .query(&[("execution_id", second_execution)])
             .bearer_auth(second_key)
             .send()
             .unwrap()
@@ -1064,10 +1097,11 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
             format!("second-{seq}"),
         );
     }
-    assert_eq!(cli(&url, &["show", &first_issue]), before);
-    let second_view = cli(&url, &["show", &second_issue]);
+    assert_eq!(agent_history(&url, run), before);
+    let second_view = agent_history(&url, second_run);
+    assert_eq!(second_view["claims"][0]["issue_id"], second_issue);
     for (view, prefix) in [(&before, "first"), (&second_view, "second")] {
-        let logs = view["run"]["logs"].as_array().unwrap();
+        let logs = view["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2);
         for (index, chunk) in logs.iter().enumerate() {
             let seq = index + 1;

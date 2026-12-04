@@ -4,7 +4,6 @@ use super::blockers::run_executor;
 use super::declarations::{
     agent_history, availability_stream, install_routing_policy, launch_fixture, register,
 };
-use super::pending_cancel::owner_cli;
 use super::quarantine::stop;
 use super::restore::restore_copy;
 use super::usage_export::export;
@@ -339,12 +338,39 @@ fn installed_command_acceptance() {
         .unwrap()
         .json()
         .unwrap();
+    let canceled_key = canceled["run_key"].as_str().unwrap().to_owned();
     let canceled = canceled["run_id"].as_str().unwrap();
-    let base = version(&url, dependent).parse().unwrap();
-    owner_cli(&url, dependent, canceled, "cancel", base);
-    let parked = cli(&url, &["show", dependent]);
-    assert_eq!(parked["status"], "parked");
-    assert_eq!(parked["run"]["recovery"], "cancelled_before_start");
+    let pre_cancel = cli(&url, &["show", dependent]);
+    let cancel = ["agent", "cancel", canceled];
+    for (name, key) in [("SHUNT_USER_KEY", EXTERNAL), ("SHUNT_USER_KEY", RUNNER)] {
+        let denied = call(&url, name, key, &cancel);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 403"));
+    }
+    for _ in 0..2 {
+        let stopped = call(&url, "SHUNT_USER_KEY", USER, &cancel);
+        assert!(
+            stopped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        assert!(stopped.stdout.is_empty());
+    }
+    let canceled_history = agent_history(&url, canceled);
+    assert_eq!(canceled_history["recovery"], "cancelled");
+    assert_eq!(canceled_history["claims"], json!([]));
+    assert_eq!(canceled_history["stop_pending"], false);
+    assert_eq!(
+        cli(&url, &["show", dependent])["strikes"],
+        pre_cancel["strikes"]
+    );
+    let stale = http()
+        .post(format!("{url}/v1/runs/{canceled}/start"))
+        .bearer_auth(&canceled_key)
+        .json(&json!({"execution_id":Uuid::new_v4()}))
+        .send()
+        .unwrap();
+    assert_eq!(stale.status(), 403);
     let rows = export(&url, "0", "9999999999", None);
     let row = rows["items"]
         .as_array()
@@ -369,15 +395,9 @@ fn installed_command_acceptance() {
     stop_activity_server(server);
 
     let (server, url) = fixture.server("");
-    assert_eq!(cli(&url, &["show", dependent]), parked);
+    assert_eq!(agent_history(&url, canceled), canceled_history);
+    assert!(cli(&url, &["show", dependent])["claim"].is_null());
     let mut stream = availability_stream(&url, WAIT);
-    owner_cli(
-        &url,
-        dependent,
-        canceled,
-        "resume",
-        version(&url, dependent).parse().unwrap(),
-    );
     let available = frame(&mut stream);
     let resumed: Value = register(&url, Uuid::new_v4(), &available)
         .error_for_status()
@@ -438,6 +458,6 @@ fn installed_command_acceptance() {
         Value::Null
     );
     println!(
-        "Installed command executor: queue/evidence, comment replay, cancel/resume, usage window, verified stop, and held restore passed"
+        "Installed command executor: queue/evidence, comment replay, cancel/fresh claim, usage window, verified stop, and held restore passed"
     );
 }
