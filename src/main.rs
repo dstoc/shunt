@@ -255,7 +255,7 @@ enum RunCommand {
 enum Issue {
     /// List or search issues as the direct owner.
     List(issue_list::Options),
-    /// Append a comment as the direct owner.
+    /// Append a comment as the direct owner or an admitted agent.
     Comment {
         id: IssueReference,
         #[command(flatten)]
@@ -385,6 +385,39 @@ enum Duplicate {
 
 fn secret(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("configure {name} in the environment"))
+}
+
+const AGENT_ISSUE_ENV: [&str; 3] = ["SHUNT_AGENT_RUN", "SHUNT_AGENT_EXECUTION", "SHUNT_RUN_KEY"];
+
+fn agent_issue_selected() -> bool {
+    AGENT_ISSUE_ENV
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
+fn agent_issue_request(
+    api: &client::Api,
+    id: IssueReference,
+    method: reqwest::Method,
+    suffix: &str,
+) -> Result<reqwest::blocking::RequestBuilder> {
+    let IssueReference::Id(id) = id else {
+        anyhow::bail!("agent issue commands require an issue UUID");
+    };
+    let read = |name| {
+        std::env::var(name)
+            .map_err(|_| anyhow::anyhow!("configure {name} as UTF-8 in the environment"))
+    };
+    let parse_id =
+        |name| Uuid::parse_str(&read(name)?).map_err(|_| anyhow::anyhow!("{name} must be a UUID"));
+    let [run, execution, key] = AGENT_ISSUE_ENV;
+    let run = parse_id(run)?;
+    let execution = parse_id(execution)?;
+    let key = read(key)?;
+    anyhow::ensure!(!key.trim().is_empty(), "SHUNT_RUN_KEY must be nonblank");
+    Ok(api
+        .request(method, &format!("/v1/issues/{id}{suffix}"), &key)
+        .query(&[("run_id", run), ("execution_id", execution)]))
 }
 
 fn path() -> OsString {
@@ -539,6 +572,22 @@ fn main() -> Result<()> {
         }
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
+            let command = match command {
+                Issue::Show { id, run } if agent_issue_selected() => {
+                    anyhow::ensure!(run.is_none(), "agent issue show does not support --run");
+                    let request = agent_issue_request(&api, id, reqwest::Method::GET, "")?;
+                    return print_json(&client::request(request)?);
+                }
+                Issue::Comment { id, comment } if agent_issue_selected() => {
+                    let request =
+                        agent_issue_request(&api, id, reqwest::Method::POST, "/comments")?;
+                    let comment = comment.resolve_cli_body()?;
+                    let bytes = client::request(request.json(&comment))
+                        .context("comment failed. Inspect with `shunt issue show` using the same issue UUID and agent environment")?;
+                    return print_json(&bytes);
+                }
+                command => command,
+            };
             let key = secret(match &command {
                 Issue::Block(args) | Issue::Unblock(args) if args.run_id.is_some() => {
                     "SHUNT_RUN_KEY"

@@ -544,7 +544,8 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             request.clone(),
         )
     };
-    let request = checked(Uuid::new_v4(), 1, "agent observation");
+    let request_id = Uuid::new_v4();
+    let request = checked(request_id, 1, "agent observation");
     assert_eq!(read(&url, &issue, key, &scope).status(), 403);
     assert_eq!(append(&url, &issue, key, &scope, &request).status(), 403);
     post(
@@ -582,11 +583,29 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     let missing = Uuid::new_v4().to_string();
     assert_eq!(read(&url, &missing, key, &scope).status(), 404);
     assert_eq!(append(&url, &missing, key, &scope, &request).status(), 404);
-    let observed: Value = read(&url, &issue, key, &scope)
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    let execution_arg = execution.to_string();
+    let agent_env = [
+        ("SHUNT_AGENT_RUN", run),
+        ("SHUNT_AGENT_EXECUTION", execution_arg.as_str()),
+        ("SHUNT_RUN_KEY", key),
+    ];
+    let issue_command = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = command();
+        cmd.envs(env.iter().copied())
+            .args(["--server", &url, "issue"])
+            .args(args);
+        cmd
+    };
+    let agent_cli = |args: &[&str]| {
+        let output = issue_command(args, &agent_env).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let observed = agent_cli(&["show", &issue]);
     assert_eq!(observed["issue_id"], issue);
     assert_eq!(observed["task"], "agent observation target");
     assert_eq!(observed["version"], 1);
@@ -594,12 +613,68 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     for owner_field in ["run", "recent_claims", "previous_attempts", "hold_reason"] {
         assert!(observed.get(owner_field).is_none(), "{owner_field}");
     }
-    let owner_first = checked(Uuid::new_v4(), 1, "owner observation");
-    let owner_receipt: Value = append(&url, &peer, USER, "", &owner_first)
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    let owner_view = cli(&url, &["show", &issue]);
+    let number = owner_view["number"].to_string();
+    assert_eq!(cli(&url, &["show", &number])["issue_id"], issue);
+    let call_with_owner = |args: &[&str], env: &[(&str, &str)]| {
+        issue_command(args, env)
+            .env("SHUNT_USER_KEY", USER)
+            .output()
+            .unwrap()
+    };
+    let wrong_execution = Uuid::new_v4().to_string();
+    for env in [
+        &agent_env[..1],
+        &agent_env[1..2],
+        &agent_env[2..],
+        &[(agent_env[0].0, ""), agent_env[1], agent_env[2]][..],
+        &[agent_env[0], (agent_env[1].0, "invalid"), agent_env[2]],
+        &[
+            agent_env[0],
+            (agent_env[1].0, &wrong_execution),
+            agent_env[2],
+        ],
+    ] {
+        for args in [
+            &["show", &issue][..],
+            &["comment", &issue, "--blind", "--body", "denied"],
+        ] {
+            let output = call_with_owner(args, env);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+        }
+    }
+    for args in [
+        &["show", &number][..],
+        &["comment", &number, "--blind", "--body", "denied"],
+        &["show", &issue, "--run", run],
+    ] {
+        let output = call_with_owner(args, &agent_env);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(if args.contains(&"--run") {
+            "does not support --run"
+        } else {
+            "require an issue UUID"
+        }));
+    }
+    assert_eq!(cli(&url, &["show", &issue])["version"], 1);
+    let owner_request_id = Uuid::new_v4();
+    let owner_first = checked(owner_request_id, 1, "owner observation");
+    let owner_receipt = cli(
+        &url,
+        &[
+            "comment",
+            &peer,
+            "--base-version",
+            "1",
+            "--request-id",
+            &owner_request_id.to_string(),
+            "--body",
+            "owner observation",
+        ],
+    );
     assert_eq!(append(&url, &peer, key, &scope, &owner_first).status(), 409);
     let stale = append(
         &url,
@@ -634,11 +709,19 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             .find(|candidate| candidate["issue"] == issue);
         observed_candidate.is_some()
     });
-    let receipt: Value = append(&url, &issue, key, &scope, &request)
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    let request_id = request_id.to_string();
+    let version = observed["version"].to_string();
+    let comment_args = [
+        "comment",
+        &issue,
+        "--base-version",
+        &version,
+        "--request-id",
+        &request_id,
+        "--body",
+        "agent observation",
+    ];
+    let receipt = agent_cli(&comment_args);
     assert_eq!(receipt["issue_version"], 2);
     for (id, receipt, actor) in [(&issue, &receipt, "run"), (&peer, &owner_receipt, "user")] {
         let events = issue_activity(&url, id, 0);
@@ -667,14 +750,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     assert_eq!(cli(&url, &["show", &issue])["claim"]["id"], claim);
     let fresh = json!({"request_id":Uuid::new_v4(),"blind":true,"body":"fresh on claimed issue"});
     assert_eq!(append(&url, &issue, key, &scope, &fresh).status(), 409);
-    assert_eq!(
-        append(&url, &issue, key, &scope, &request)
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .unwrap(),
-        receipt
-    );
+    assert_eq!(agent_cli(&comment_args), receipt);
     assert_eq!(
         read(&url, &issue, key, &scope)
             .error_for_status()
