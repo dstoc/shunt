@@ -555,6 +555,19 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             "inconsistent workflow publication history",
         ),
         (
+            "DELETE FROM activity WHERE kind='project_created'",
+            None,
+            "inconsistent project default workflow history",
+        ),
+        (
+            "UPDATE activity SET definition_revision=(
+                 SELECT max(revision) FROM workflow_definitions
+                 WHERE workflow_id=(SELECT workflow_id FROM workflow_definitions WHERE revision=2)
+             ) WHERE kind='project_created'",
+            None,
+            "project default workflow event does not match the historical head",
+        ),
+        (
             "UPDATE activity SET definition_revision=14 WHERE project_default_workflow_revision=2",
             None,
             "project default workflow event does not match the historical head",

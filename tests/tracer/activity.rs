@@ -199,6 +199,10 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     // event at the exclusive upper bound. No sleeps or wall-clock comparisons.
     let db = Connection::open(&f.db).unwrap();
     db.execute("UPDATE activity SET timestamp=10", []).unwrap();
+    let after: i64 = db
+        .query_row("SELECT max(sequence)-1 FROM activity", [], |row| row.get(0))
+        .unwrap();
+    let first_page = after + 64;
     for id in std::iter::repeat_n(&b, 64).chain([&a, &a]) {
         db.execute(
             "INSERT INTO activity(timestamp,kind,actor,issue_id,workflow_state)
@@ -207,31 +211,48 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
         )
         .unwrap();
     }
-    db.execute("UPDATE activity SET timestamp=19 WHERE sequence=69", [])
-        .unwrap();
+    let historical_sequence = db.last_insert_rowid();
+    let tail_sequence = historical_sequence + 1;
+    db.execute(
+        "UPDATE activity SET timestamp=19 WHERE sequence=?",
+        [historical_sequence],
+    )
+    .unwrap();
     drop(db);
     let (_server, url) = f.server("");
     let route = format!("{url}/v1/issues/{a}/activity");
     let mut sub = stream(&format!(
-        "{route}?snapshot=true&after=2&since=19&until=20&kind=log_appended"
+        "{route}?snapshot=true&after={after}&since=19&until=20&kind=log_appended"
     ));
     let opened = frame(&mut sub);
-    assert_eq!(opened["high_water"], 69);
+    assert_eq!(opened["high_water"], historical_sequence);
     assert_eq!(opened["issue"]["issue_id"], a);
-    assert_eq!(frame(&mut sub), checkpoint("replay", 66));
-    let historical = event(&mut sub, "replay", 69, "log_appended", "updated");
+    assert_eq!(frame(&mut sub), checkpoint("replay", first_page));
+    let historical = event(
+        &mut sub,
+        "replay",
+        historical_sequence,
+        "log_appended",
+        "updated",
+    );
     assert!(historical["issue_version"].is_null());
-    assert_eq!(frame(&mut sub), checkpoint("replay", 69));
+    assert_eq!(frame(&mut sub), checkpoint("replay", historical_sequence));
     drop(sub);
     let mut sub = stream(&format!(
-        "{route}?since=19&until=20&after=66&history_through=69"
+        "{route}?since=19&until=20&after={first_page}&history_through={historical_sequence}"
     ));
-    assert_eq!(frame(&mut sub)["high_water"], 69);
+    assert_eq!(frame(&mut sub)["high_water"], historical_sequence);
     assert_eq!(
-        event(&mut sub, "replay", 69, "log_appended", "updated"),
+        event(
+            &mut sub,
+            "replay",
+            historical_sequence,
+            "log_appended",
+            "updated"
+        ),
         historical
     );
-    assert_eq!(frame(&mut sub), checkpoint("replay", 69));
+    assert_eq!(frame(&mut sub), checkpoint("replay", historical_sequence));
     assert!(
         command()
             .env("SHUNT_USER_KEY", USER)
@@ -250,17 +271,32 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
             .unwrap()
             .success()
     );
-    event(&mut sub, "tail", 70, "issue_edited", "updated");
-    assert_eq!(frame(&mut sub), checkpoint("tail", 70));
+    event(&mut sub, "tail", tail_sequence, "issue_edited", "updated");
+    assert_eq!(frame(&mut sub), checkpoint("tail", tail_sequence));
     drop(sub);
     let mut resume = stream(&format!(
-        "{route}?since=19&until=20&after=66&history_through=69"
+        "{route}?since=19&until=20&after={first_page}&history_through={historical_sequence}"
     ));
-    assert_eq!(frame(&mut resume)["high_water"], 70);
-    event(&mut resume, "replay", 69, "log_appended", "updated");
-    assert_eq!(frame(&mut resume), checkpoint("replay", 69));
-    event(&mut resume, "replay", 70, "issue_edited", "updated");
-    assert_eq!(frame(&mut resume), checkpoint("replay", 70));
+    assert_eq!(frame(&mut resume)["high_water"], tail_sequence);
+    event(
+        &mut resume,
+        "replay",
+        historical_sequence,
+        "log_appended",
+        "updated",
+    );
+    assert_eq!(
+        frame(&mut resume),
+        checkpoint("replay", historical_sequence)
+    );
+    event(
+        &mut resume,
+        "replay",
+        tail_sequence,
+        "issue_edited",
+        "updated",
+    );
+    assert_eq!(frame(&mut resume), checkpoint("replay", tail_sequence));
 }
 
 fn watch_command(url: &str, id: &str, key: &str) -> Command {

@@ -146,7 +146,7 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
     )?;
     ensure!(complete, "inconsistent workflow publication history");
 
-    // Walk both event streams in sequence order per workflow.
+    // Compare initial and later default assignments with the head at each event.
     let defaults_match: bool = db.query_row(
         "WITH timeline AS (
             SELECT d.workflow_id,a.sequence,a.definition_revision,0 AS default_change

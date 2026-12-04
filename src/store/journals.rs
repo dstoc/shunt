@@ -1113,6 +1113,10 @@ mod tests {
     #[test]
     fn failed_journal_version_insert_rolls_back_head_and_activity() {
         let mut store = test_store();
+        let before: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM activity", [], |r| r.get(0))
+            .unwrap();
         store
             .db
             .execute_batch(
@@ -1142,6 +1146,6 @@ mod tests {
             .db
             .query_row("SELECT count(*) FROM activity", [], |r| r.get(0))
             .unwrap();
-        assert_eq!((heads, activities), (0, 1));
+        assert_eq!((heads, activities), (0, before));
     }
 }

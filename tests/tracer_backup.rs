@@ -340,13 +340,13 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
          INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery)
          VALUES('run','i','runner','fingerprint','{}',10,'owner',20,'interrupted');
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version)
-         VALUES(2,15,'run_started','run','i','run',1),
-               (3,20,'run_finished','server','i','run',1),
-               (4,30,'comment_added','user','i',NULL,2),
-               (5,35,'issue_created','user','other',NULL,1);
-         UPDATE runs SET settlement_sequence=3,settlement_timestamp=20 WHERE id='run';
+         VALUES(12,15,'run_started','run','i','run',1),
+               (13,20,'run_finished','server','i','run',1),
+               (14,30,'comment_added','user','i',NULL,2),
+               (15,35,'issue_created','user','other',NULL,1);
+         UPDATE runs SET settlement_sequence=13,settlement_timestamp=20 WHERE id='run';
          INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
-         VALUES('i',2,4,'request',1,'fixture body');",
+         VALUES('i',2,14,'request',1,'fixture body');",
     )?;
     assert_inconsistent_activity_rejected(
         root.path(),
@@ -365,23 +365,23 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
                 "inconsistent run settlement activity",
             ),
             (
-                "UPDATE runs SET settlement_sequence=2,settlement_timestamp=15",
+                "UPDATE runs SET settlement_sequence=12,settlement_timestamp=15",
                 "inconsistent run settlement activity",
             ),
             (
-                "UPDATE activity SET kind='issue_edited' WHERE sequence=4",
+                "UPDATE activity SET kind='issue_edited' WHERE sequence=14",
                 "inconsistent comment activity",
             ),
             (
-                "UPDATE activity SET issue_id='other' WHERE sequence=4",
+                "UPDATE activity SET issue_id='other' WHERE sequence=14",
                 "inconsistent comment activity",
             ),
             (
-                "UPDATE activity SET issue_version=3 WHERE sequence=4",
+                "UPDATE activity SET issue_version=3 WHERE sequence=14",
                 "inconsistent comment activity",
             ),
             (
-                "UPDATE activity SET actor='run',run_id='run' WHERE sequence=4",
+                "UPDATE activity SET actor='run',run_id='run' WHERE sequence=14",
                 "inconsistent comment activity",
             ),
         ],
@@ -403,8 +403,8 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
                 json_object('repository',json_object('path','/fixture','revision','HEAD','commit','fixture'),
                             'model','local-command','effort','fixed','guidance','',
                             'workflow_revision',d.revision,'admitted_at',fixture.started),
-                10,fixture.id,50,fixture.started,
-                CASE WHEN fixture.settled IS NOT NULL THEN 'cancelled' END,fixture.settled+1,fixture.settled
+                10,fixture.id,50,fixture.started+10,
+                CASE WHEN fixture.settled IS NOT NULL THEN 'cancelled' END,fixture.settled+11,fixture.settled
          FROM projects p JOIN workflow_heads h ON h.id=p.default_workflow_id
          JOIN workflow_definitions d ON d.revision=h.revision
          CROSS JOIN (
@@ -413,15 +413,15 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
              UNION ALL SELECT 'later',6,NULL
          ) fixture;
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version)
-         VALUES(2,1,'agent_started','earlier',NULL,'earlier',NULL),
-               (3,2,'agent_cancelled','user',NULL,'earlier',NULL),
-               (4,3,'agent_started','author',NULL,'author',NULL),
-               (5,4,'comment_added','author','i','author',2),
-               (6,5,'agent_cancelled','user',NULL,'author',NULL),
-               (7,6,'agent_started','later',NULL,'later',NULL),
-               (8,7,'comment_added','later','i','later',3);
+         VALUES(12,1,'agent_started','earlier',NULL,'earlier',NULL),
+               (13,2,'agent_cancelled','user',NULL,'earlier',NULL),
+               (14,3,'agent_started','author',NULL,'author',NULL),
+               (15,4,'comment_added','author','i','author',2),
+               (16,5,'agent_cancelled','user',NULL,'author',NULL),
+               (17,6,'agent_started','later',NULL,'later',NULL),
+               (18,7,'comment_added','later','i','later',3);
          INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
-         VALUES('i',2,5,'first',1,'archived comment'),('i',3,8,'second',2,'live comment');",
+         VALUES('i',2,15,'first',1,'archived comment'),('i',3,18,'second',2,'live comment');",
     )?;
     const ERROR: &str = "inconsistent comment activity";
     assert_inconsistent_activity_rejected(
@@ -429,15 +429,15 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
         &database,
         &[
             (
-                "UPDATE activity SET actor='later',run_id='later' WHERE sequence=5",
+                "UPDATE activity SET actor='later',run_id='later' WHERE sequence=15",
                 ERROR,
             ),
             (
-                "UPDATE activity SET actor='earlier',run_id='earlier' WHERE sequence=5",
+                "UPDATE activity SET actor='earlier',run_id='earlier' WHERE sequence=15",
                 ERROR,
             ),
             (
-                "UPDATE runs SET agent_activity_cutoff=4 WHERE id='author'",
+                "UPDATE runs SET agent_activity_cutoff=14 WHERE id='author'",
                 ERROR,
             ),
         ],
@@ -460,8 +460,8 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
     assert_eq!(
         observed,
         [
-            ("first".into(), 2, 5, "author".into()),
-            ("second".into(), 3, 8, "later".into()),
+            ("first".into(), 2, 15, "author".into()),
+            ("second".into(), 3, 18, "later".into()),
         ]
     );
     Ok(())
@@ -531,8 +531,8 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
          FROM projects p JOIN workflow_definitions d ON d.workflow_id=p.default_workflow_id
          CROSS JOIN (
              SELECT 'agent' AS id,'first' AS request,10 AS admitted_at,'execution' AS execution,
-                    20 AS owner_deadline,1 AS cutoff,'cancelled' AS recovery,11 AS sequence,30 AS settled_at
-             UNION ALL SELECT 'other','second',NULL,NULL,NULL,NULL,'launch_timeout',12,40
+                    20 AS owner_deadline,2 AS cutoff,'cancelled' AS recovery,21 AS sequence,30 AS settled_at
+             UNION ALL SELECT 'other','second',NULL,NULL,NULL,NULL,'launch_timeout',22,40
          ) fixture;
          INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,outcome)
          VALUES('c','agent','claimed',1,1,'claim','revoked'),
@@ -544,16 +544,16 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
          INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,blocks_parent)
          SELECT 'child','agent','c','proposal request','proposal',workflow_state,1 FROM issues WHERE id='claimed';
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
-         VALUES(2,11,'issue_claimed','agent','claimed','agent','c','implement',1),
-               (3,12,'issue_claimed','agent','peer','agent','prior','implement',1),
-               (4,13,'blocking_relations_added','agent','peer','agent','c','implement',1),
-               (5,14,'blocking_relations_removed','agent','peer','agent','c','implement',1),
-               (6,15,'claim_revoked','user','claimed','agent','c','implement',1),
-               (7,16,'issue_claimed','agent','handed','agent','h','implement',1),
-               (8,17,'claim_handoff_confirmed','agent','handed','agent','h','implement',2),
-               (9,18,'issue_proposed','agent','child','agent','c',NULL,1),
-               (11,30,'agent_cancelled','user',NULL,'agent',NULL,NULL,NULL),
-               (12,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);"#,
+         VALUES(12,11,'issue_claimed','agent','claimed','agent','c','implement',1),
+               (13,12,'issue_claimed','agent','peer','agent','prior','implement',1),
+               (14,13,'blocking_relations_added','agent','peer','agent','c','implement',1),
+               (15,14,'blocking_relations_removed','agent','peer','agent','c','implement',1),
+               (16,15,'claim_revoked','user','claimed','agent','c','implement',1),
+               (17,16,'issue_claimed','agent','handed','agent','h','implement',1),
+               (18,17,'claim_handoff_confirmed','agent','handed','agent','h','implement',2),
+               (19,18,'issue_proposed','agent','child','agent','c',NULL,1),
+               (21,30,'agent_cancelled','user',NULL,'agent',NULL,NULL,NULL),
+               (22,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);"#,
     )?;
     const ERROR: &str = "inconsistent claim activity";
     const BLOCKERS: &str = "invalid claim handoff blockers";
@@ -562,13 +562,13 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
         &database,
         &[
             ("UPDATE claims SET outcome=NULL WHERE id='prior'", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=4", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=6", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=14", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=16", ERROR),
             (
-                "UPDATE activity SET issue_id='peer' WHERE sequence=6",
+                "UPDATE activity SET issue_id='peer' WHERE sequence=16",
                 ERROR,
             ),
-            ("UPDATE activity SET claim_id=NULL WHERE sequence=2", ERROR),
+            ("UPDATE activity SET claim_id=NULL WHERE sequence=12", ERROR),
             ("UPDATE claims SET outcome='expired' WHERE id='c'", ERROR),
             ("DELETE FROM claim_handoffs WHERE claim_id='h'", ERROR),
             ("UPDATE claim_handoffs SET base_version=2 WHERE claim_id='h'", ERROR),
@@ -580,17 +580,17 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
             ("UPDATE claim_handoffs SET blockers=replace(blockers,'aaaaaaaa','AAAAAAAA') WHERE claim_id='h'", BLOCKERS),
             ("UPDATE claim_handoffs SET blockers='[' || trim(blockers,'[]') || ',' || trim(blockers,'[]') || ']' WHERE claim_id='h'", BLOCKERS),
             ("UPDATE claim_handoffs SET blockers=blockers || printf('%4096s','') WHERE claim_id='h'", BLOCKERS),
-            ("DELETE FROM activity WHERE sequence=8", ERROR),
-            ("UPDATE activity SET issue_id='peer' WHERE sequence=8", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=8", ERROR),
+            ("DELETE FROM activity WHERE sequence=18", ERROR),
+            ("UPDATE activity SET issue_id='peer' WHERE sequence=18", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=18", ERROR),
             ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
-               SELECT 10,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
-               FROM activity WHERE sequence=8", ERROR),
+               SELECT 20,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
+               FROM activity WHERE sequence=18", ERROR),
             ("DELETE FROM proposals WHERE child='child'", ERROR),
-            ("DELETE FROM activity WHERE sequence=9", ERROR),
-            ("UPDATE activity SET issue_id='peer' WHERE sequence=9", ERROR),
-            ("UPDATE activity SET run_id='other' WHERE sequence=9", ERROR),
-            ("UPDATE activity SET claim_id='prior' WHERE sequence=9", ERROR),
+            ("DELETE FROM activity WHERE sequence=19", ERROR),
+            ("UPDATE activity SET issue_id='peer' WHERE sequence=19", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=19", ERROR),
+            ("UPDATE activity SET claim_id='prior' WHERE sequence=19", ERROR),
             ("UPDATE proposals SET creator_claim='prior' WHERE child='child'", ERROR),
         ],
     )?;

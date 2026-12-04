@@ -160,14 +160,16 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     )?;
     anyhow::ensure!(consistent, "inconsistent project pickup history");
     let consistent: bool = db.query_row(
-        "SELECT p.default_workflow_revision-1=count(a.sequence)
-            AND p.default_workflow_revision=coalesce(max(a.project_default_workflow_revision),1)
+        "SELECT p.default_workflow_revision=count(a.sequence)
+            AND p.default_workflow_revision IS max(a.project_default_workflow_revision)
             AND count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
-                   predecessor.sequence>=a.sequence
-                OR target.workflow_id=coalesce(previous.workflow_id,?2)
+                   (a.project_default_workflow_revision=1 AND
+                        (a.kind<>'project_created' OR target.workflow_id<>?2))
+                OR (a.project_default_workflow_revision>1 AND
+                        (a.kind<>'project_default_workflow_changed'
+                         OR predecessor.sequence>=a.sequence OR target.workflow_id=previous.workflow_id))
                 OR (a.project_default_workflow_revision=p.default_workflow_revision
                     AND target.workflow_id<>p.default_workflow_id)))=0
-            AND (p.default_workflow_revision<>1 OR p.default_workflow_id=?2)
          FROM projects p LEFT JOIN activity a ON a.project_id=p.id
             AND a.project_default_workflow_revision IS NOT NULL
          LEFT JOIN workflow_definitions target ON target.revision=a.definition_revision
