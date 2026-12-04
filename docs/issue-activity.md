@@ -1,6 +1,6 @@
 # Follow one issue's activity
 
-An external actor can subscribe to activity for an issue it can inspect through the workflow API. Supply one issue ID in `GET /v1/issues/{id}/activity`. This restriction belongs to the endpoint. The tracer's external key can still inspect the workflow of any issue in the instance whose ID the caller supplies. Use the same external credential as for `shunt workflow inspect`. [Local tracer setup](local-tracer.md)
+An external actor can follow one issue in the server's configured project. Supply its UUID in `GET /v1/issues/{id}/activity` and use the same external credential as for `shunt workflow inspect`. An issue outside the configured project returns the same HTTP 404 as an unknown issue. [Local tracer setup](local-tracer.md)
 
 Use the issue UUID from `shunt issue list --json` or `shunt issue create`. With the server running, use the external actor key to read the current workflow state UUID and follow that state. Omit `--state` to follow the issue across states, including an issue with a null `workflow_state`. Stop the command with Ctrl-C.
 
