@@ -873,7 +873,7 @@ async fn claim_workflow(
     Path((id, claim)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
     Query(execution): Query<AgentExecution>,
-) -> Result<Json<WorkflowView>, ApiError> {
+) -> Result<Json<ClaimWorkflow>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
         app.db(move |db| db.claim_workflow(id, &key, execution.execution_id, claim))

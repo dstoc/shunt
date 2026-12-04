@@ -16,6 +16,8 @@ pub(crate) enum Command {
         #[arg(long, default_value_t=Uuid::new_v4())]
         request_id: Uuid,
     },
+    /// Read the task and current workflow for one live claim.
+    Inspect { claim: Uuid },
     /// Take an action with a live claim.
     Take {
         claim: Uuid,
@@ -68,6 +70,9 @@ impl Command {
                     candidate: serde_json::from_str(&candidate)?,
                 },
             ),
+            Self::Inspect { claim } => api
+                .get(&format!("{route}/claims/{claim}/workflow"), &key)
+                .query(&[("execution_id", execution_id)]),
             Self::Take {
                 claim,
                 action,

@@ -86,7 +86,9 @@ SHUNT_RUNNER_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
     test "$(cat fixture.txt)" = shunt-fixture
     candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
     claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er .)
-    version=$(printf "%s" "$candidate" | jq -er .version)
+    observation=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+    test "$(printf "%s" "$observation" | jq -er .task)" = "Verify the fixture checkout"
+    version=$(printf "%s" "$observation" | jq -er .version)
     "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
     printf "{\"scope\":\"fixture\"}\n" > "$SHUNT_USAGE_FILE"
     echo checkout-ok
@@ -178,7 +180,9 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 ## Take a workflow action
 
-An admitted agent can read `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with its run key. Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version` and any required `evidence_version`. An action that changes the state ends that claim. An exact replay returns the committed result while the same execution remains authorized.
+Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
+
+Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version` and any required `evidence_version`. An action that changes the state ends that claim. An exact replay returns the committed result while the same execution remains authorized.
 
 For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, add `--evidence-version` with the exact artifact version UUID.
 

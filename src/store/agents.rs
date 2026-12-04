@@ -317,10 +317,14 @@ impl Store {
         key: &str,
         execution: Uuid,
         claim: Uuid,
-    ) -> Result<WorkflowView> {
+    ) -> Result<ClaimWorkflow> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let (issue, _) = current_claim(tx, run, &claim.to_string())?;
-            transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)
+            let task = tx.query_row("SELECT task FROM issues WHERE id=?", [&issue], |row| {
+                row.get(0)
+            })?;
+            let view = transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)?;
+            Ok(ClaimWorkflow { view, task })
         })
     }
 

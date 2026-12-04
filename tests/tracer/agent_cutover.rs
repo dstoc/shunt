@@ -46,7 +46,7 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
     install(1, source);
     both_routes_published();
     let harness = r#"
-import json, os, pathlib, subprocess, sys, time
+import json, os, pathlib, subprocess, sys, time, uuid
 root = pathlib.Path(sys.argv[1])
 assert pathlib.Path("fixture").read_text() == "committed fixture\n"
 launch = json.load(sys.stdin)
@@ -64,10 +64,16 @@ def wait(name):
         time.sleep(.02)
 def agent(*args):
     return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "agent", *args], timeout=5))
+def denied_inspection(claim, **env):
+    result = subprocess.run(
+        [os.environ["SHUNT_AGENT_CLI"], "agent", "inspect", claim],
+        env=dict(os.environ, **env), capture_output=True, timeout=5,
+    )
+    assert result.returncode and b"HTTP 403" in result.stderr and not result.stdout
 signal("agent-run", json.dumps([os.environ["SHUNT_AGENT_RUN"], launch["activity_cutoff"]]))
 wait("select")
 queue = agent("queue")
-assert len(queue) == 2 and queue[1]["issue"] == sys.argv[2]
+assert len(queue) == 2 and all("task" not in candidate for candidate in queue)
 stale = queue[1]
 signal("old-route", stale["decision"])
 wait("refresh")
@@ -78,18 +84,29 @@ assert c["decision"] != stale["decision"]
 args = ("claim", "--candidate", json.dumps(c), "--request-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
 claim = agent(*args)
 assert claim == agent(*args)
+before = agent("inspect", claim)
+assert before["issue_id"] == c["issue"] and before["version"] == c["version"]
+assert before["state_entry_version"] == c["entry"]
+denied_inspection(queue[0]["issue"])
+denied_inspection(claim, SHUNT_AGENT_EXECUTION=str(uuid.uuid4()))
 signal("agent-claim", claim)
 wait("transition")
-args = ("take", claim, "complete", "--base-version", str(c["version"]))
+observation = agent("inspect", claim)
+assert observation["issue_id"] == before["issue_id"]
+assert observation["state_entry_version"] == before["state_entry_version"]
+assert observation["version"] == before["version"] + 1
+instruction = json.loads(observation["task"])
+assert instruction["action"] in observation["available_actions"]
+args = ("take", claim, instruction["action"], "--base-version", str(observation["version"]))
 receipt = agent(*args)
 assert receipt == agent(*args)
-print("agent command complete")
+denied_inspection(claim)
+print(instruction["message"])
 "#;
     let runner = Process(
         runner_command(&url)
             .args(["--", "/usr/bin/python3", "-c", harness])
             .arg(fixture.root.path())
-            .arg(&second)
             .spawn()
             .unwrap(),
     );
@@ -120,7 +137,21 @@ print("agent command complete")
     let path = fixture.root.path().join("agent-claim");
     wait_until(|| path.exists());
     let claim = fs::read_to_string(&path).unwrap();
-    assert_eq!(cli(&url, &["show", &second])["claim"]["id"], claim);
+    let claimed = cli(&url, &["show", &second]);
+    assert_eq!(claimed["claim"]["id"], claim);
+    let task_result = format!("result-{}", Uuid::new_v4());
+    let task = json!({"action":"complete","message":task_result}).to_string();
+    let edited = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args(["--server", &url, "issue", "edit", &second, "--task", &task])
+        .args(["--base-version", &claimed["version"].to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        edited.status.success(),
+        "{}",
+        String::from_utf8_lossy(&edited.stderr)
+    );
     install(3, "");
     fs::write(fixture.root.path().join("transition"), "").unwrap();
     wait_until(|| {
@@ -143,7 +174,7 @@ print("agent command complete")
         recorded["logs"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("agent command complete")
+            .contains(&task_result)
     );
     drop(server);
     let db = Connection::open(&fixture.db).unwrap();
@@ -172,6 +203,54 @@ print("agent command complete")
 
     let (_server, url) = fixture.server("");
     assert_eq!(history(&url), recorded);
+    http()
+        .put(format!("{url}/v1/policy"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":4,"source":source}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let next = blockers::Agent::start(&url);
+    let next_claim = next.claim(&url, &first);
+    let inspect = |claim: &str, key| {
+        http()
+            .get(format!(
+                "{url}/v1/agents/{}/claims/{claim}/workflow",
+                next.id()
+            ))
+            .bearer_auth(key)
+            .query(&[("execution_id", next.execution)])
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        inspect(&next_claim, next.key())
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()["task"],
+        "first candidate"
+    );
+    assert_eq!(inspect(&claim, next.key()).status(), 403);
+    assert_eq!(inspect(&next_claim, EXTERNAL).status(), 403);
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/issues/{first}"))
+            .bearer_auth(next.key())
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    quarantine::post(
+        &format!("{url}/v1/issues/{first}/claims/{next_claim}/revoke"),
+        USER,
+        json!(null),
+    )
+    .error_for_status()
+    .unwrap();
+    assert_eq!(inspect(&next_claim, next.key()).status(), 403);
 }
 
 #[test]
