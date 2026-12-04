@@ -19,7 +19,6 @@ pub(crate) mod journals;
 mod pending_cancel;
 mod proposals;
 pub(crate) mod restore;
-pub(crate) use transitions::TerminalAction;
 mod transitions;
 pub(crate) mod usage_export;
 
@@ -60,7 +59,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 31;
+pub(crate) const SCHEMA_VERSION: u32 = 32;
 
 #[cfg(test)]
 enum RunAccess {

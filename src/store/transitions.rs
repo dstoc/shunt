@@ -1,20 +1,25 @@
-//! Configured workflow actions use the same versioned transaction.
+//! Both credential domains commit the same versioned workflow operation.
 use super::*;
 use shunt::workflow::{Actor, StateEntry, TransitionError};
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TerminalAction {
-    pub base_version: i64,
-    pub workflow_revision: u32,
-    pub state_entry_version: i64,
-    pub evidence_version: Option<Uuid>,
+// Authorization and activity attribution travel together to the writer.
+pub(super) enum ActionAuthor<'a> {
+    Agent(&'a str),
+    External,
+    User,
 }
 
 impl Store {
     pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
+        if self.keys.user(key) {
+            let view = workflow(&self.db, &id.to_string(), Actor::User)?;
+            return Ok(ExternalWorkflow {
+                view,
+                route_decision: None,
+            });
+        }
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
         }
@@ -46,16 +51,7 @@ impl Store {
         restore::allow_work(&tx)?;
         let issue = id.to_string();
         let current = workflow(&tx, &issue, Actor::External)?;
-        if current.workflow_revision != body.workflow_revision {
-            return Err(Error::Conflict(
-                "stale workflow_revision. GET the workflow again",
-            ));
-        }
-        if current.version != body.base_version {
-            return Err(Error::Conflict(
-                "stale base_version. GET the workflow again",
-            ));
-        }
+        check_versions(&current, body.workflow_revision, body.base_version)?;
         if agent_work::actor_route(&tx, id)? != Some(body.route_decision) {
             return Err(Error::Conflict(
                 "stale or unauthorized route. GET the workflow again",
@@ -64,7 +60,7 @@ impl Store {
         let result = change_state(
             &tx,
             &issue,
-            None,
+            ActionAuthor::External,
             None,
             action,
             TakeAction {
@@ -76,12 +72,12 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn terminal_action(
+    pub(crate) fn lifecycle_action(
         &mut self,
         id: Uuid,
         key: &str,
         action: &str,
-        body: TerminalAction,
+        body: LifecycleAction,
     ) -> Result<WorkflowView> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
@@ -90,34 +86,12 @@ impl Store {
         let tx = self.db.transaction()?;
         restore::allow_work(&tx)?;
         let issue = id.to_string();
-        // The current workflow format uses external edges for named terminal
-        // returns. The direct user can take such an edge only from a terminal entry.
-        let current = workflow(&tx, &issue, Actor::External)?;
-        let terminal: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issues i JOIN current_workflow_states s
-             ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
-             WHERE i.id=? AND s.kind='terminal')",
-            [&issue],
-            |r| r.get(0),
-        )?;
-        if !terminal {
-            return Err(Error::Conflict("this action requires a terminal issue"));
-        }
-        if current.workflow_revision != body.workflow_revision {
-            return Err(Error::Conflict(
-                "stale workflow_revision; inspect the issue again",
-            ));
-        }
-        if current.entry.as_ref().map(|e| e.entry_version) != Some(body.state_entry_version) {
-            return Err(Error::Conflict(
-                "stale state_entry_version; inspect the issue again",
-            ));
-        }
-        let result = apply_state(
+        let current = workflow(&tx, &issue, Actor::User)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
+        let view = change_state(
             &tx,
             &issue,
-            "user",
-            None,
+            ActionAuthor::User,
             None,
             action,
             TakeAction {
@@ -126,7 +100,7 @@ impl Store {
             },
         )?;
         tx.commit()?;
-        Ok(result)
+        Ok(view)
     }
 
     #[cfg(test)]
@@ -146,7 +120,14 @@ impl Store {
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
         }
-        let result = change_state(&tx, &id.to_string(), None, None, action, body)?;
+        let result = change_state(
+            &tx,
+            &id.to_string(),
+            ActionAuthor::External,
+            None,
+            action,
+            body,
+        )?;
         tx.commit()?;
         Ok(result)
     }
@@ -164,9 +145,30 @@ impl Store {
             run.running()?;
             restore::allow_work(tx)?;
             run.current_entry(tx)?;
-            change_state(tx, &run.issue, Some(&run.id), None, action, body)
+            change_state(
+                tx,
+                &run.issue,
+                ActionAuthor::Agent(&run.id),
+                None,
+                action,
+                body,
+            )
         })
     }
+}
+
+fn check_versions(view: &WorkflowView, revision: u32, version: i64) -> Result<()> {
+    if view.workflow_revision != revision {
+        return Err(Error::Conflict(
+            "stale workflow_revision. GET the workflow again",
+        ));
+    }
+    if view.version != version {
+        return Err(Error::Conflict(
+            "stale base_version. GET the workflow again",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<WorkflowView> {
@@ -184,10 +186,15 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
         .ok_or(Error::Missing)?;
     let available_actions = db
         .prepare(
-            "SELECT action FROM workflow_edges WHERE revision=? AND source=?
-           AND CASE WHEN ? THEN run ELSE external END ORDER BY action",
+            "SELECT e.action FROM workflow_edges e
+             JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
+             JOIN workflow_states destination ON (destination.revision,destination.id)=(e.revision,e.destination)
+             WHERE e.revision=? AND e.source=? AND
+                ((? AND e.run) OR (? AND e.external) OR
+                 (? AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active'))
+             ORDER BY e.action",
         )?
-        .query_map(params![revision, state, actor == Actor::Run], |r| r.get(0))?
+        .query_map(params![revision,state,actor == Actor::Run,actor == Actor::External,actor == Actor::User], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let state = state.map(WorkflowStateId::from);
     Ok(WorkflowView {
@@ -213,35 +220,15 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
 pub(super) fn change_state(
     tx: &Transaction<'_>,
     issue: &str,
-    author_run: Option<&str>,
+    author: ActionAuthor<'_>,
     claim: Option<&str>,
     action: &str,
     body: TakeAction,
 ) -> Result<WorkflowView> {
-    apply_state(
-        tx,
-        issue,
-        author_run.unwrap_or(EXTERNAL_ACTOR),
-        author_run,
-        claim,
-        action,
-        body,
-    )
-}
-
-fn apply_state(
-    tx: &Transaction<'_>,
-    issue: &str,
-    actor: &str,
-    author_run: Option<&str>,
-    claim: Option<&str>,
-    action: &str,
-    body: TakeAction,
-) -> Result<WorkflowView> {
-    let role = if author_run.is_some() {
-        Actor::Run
-    } else {
-        Actor::External
+    let (role, actor, author_run) = match author {
+        ActionAuthor::Agent(run) => (Actor::Run, run, Some(run)),
+        ActionAuthor::External => (Actor::External, EXTERNAL_ACTOR, None),
+        ActionAuthor::User => (Actor::User, "user", None),
     };
     let current = workflow(tx, issue, role)?;
     let entry = current

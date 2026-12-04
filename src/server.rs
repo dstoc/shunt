@@ -847,26 +847,22 @@ async fn external_workflow(
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
-enum WorkflowAction {
+enum IssueAction {
     Routed(ExternalAction),
-    Terminal(crate::store::TerminalAction),
+    Lifecycle(LifecycleAction),
 }
 
 async fn external_action(
     State(app): State<App>,
     Path((id, action)): Path<(Uuid, String)>,
     h: HeaderMap,
-    Json(body): Json<WorkflowAction>,
+    Json(body): Json<IssueAction>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
         .change(move |db| match body {
-            WorkflowAction::Routed(body) => db.actor_action(id, &key, &action, body),
-            WorkflowAction::Terminal(body) => {
-                let mut view = db.terminal_action(id, &key, &action, body)?;
-                view.available_actions.clear();
-                Ok(view)
-            }
+            IssueAction::Routed(body) => db.actor_action(id, &key, &action, body),
+            IssueAction::Lifecycle(body) => db.lifecycle_action(id, &key, &action, body),
         })
         .await?;
     Ok(Json(view))

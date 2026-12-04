@@ -299,7 +299,7 @@ impl Store {
             if !current || outcome.is_some() {
                 return Err(Error::Conflict("claim is no longer current"));
             }
-            let view = transitions::change_state(tx, &issue, Some(run), Some(&claim), action, body)?;
+            let view = transitions::change_state(tx, &issue, transitions::ActionAuthor::Agent(run), Some(&claim), action, body)?;
             let entry = view.entry.ok_or(Error::InvalidActivity)?;
             let receipt = ActionReceipt { state: entry.state.as_str().into(), version: view.version };
             tx.execute("UPDATE issues SET strikes=0 WHERE id=?", [issue])?;

@@ -61,7 +61,11 @@ fn same_graph(mut left: WorkflowDefinition, mut right: WorkflowDefinition) -> bo
         graph.transitions.sort_by_key(|edge| edge.id);
         for edge in &mut graph.transitions {
             if let Some(actors) = &mut edge.actors {
-                actors.sort_by_key(|actor| matches!(actor, ActionActor::External { .. }));
+                actors.sort_by_key(|actor| match actor {
+                    ActionActor::User => 0,
+                    ActionActor::Agent => 1,
+                    ActionActor::External { .. } => 2,
+                });
             }
         }
     }
@@ -111,15 +115,17 @@ pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> 
     )?;
     for edge in &definition.transitions {
         // The current transition transport supports a named slug, the state
-        // agent and configured tracer, and at most one file or folder gate.
+        // agent, direct user and configured tracer, and at most one file or folder gate.
         anyhow::ensure!(
             shunt::workflow::valid_id(&edge.action),
             "unsupported startup action name"
         );
         let mut run = edge.actors.is_none();
         let mut external = run;
+        let mut user = run;
         for actor in edge.actors.iter().flatten() {
             match actor {
+                ActionActor::User => user = true,
                 ActionActor::Agent => run = true,
                 ActionActor::External { name } if name == "tracer" => external = true,
                 _ => anyhow::bail!("unsupported startup action actor"),
@@ -139,8 +145,8 @@ pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> 
         };
         tx.execute(
             "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
-                                        run,external,evidence_kind,evidence_name)
-             VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                        run,external,user_action,evidence_kind,evidence_name)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 definition.revision,
                 edge.source_state_id.to_string(),
@@ -150,6 +156,7 @@ pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> 
                 edge.actors.is_none(),
                 run,
                 external,
+                user,
                 kind,
                 name
             ],
@@ -184,7 +191,7 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinit
     }
     let mut transitions = Vec::new();
     let mut select = db.prepare(
-        "SELECT id,source,action,destination,actors_unrestricted,run,external,evidence_kind,evidence_name
+        "SELECT id,source,action,destination,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
          FROM workflow_edges WHERE revision=? ORDER BY id",
     )?;
     let mut rows = select.query([revision])?;
@@ -192,7 +199,11 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinit
         let unrestricted: bool = row.get(4)?;
         let run: bool = row.get(5)?;
         let external: bool = row.get(6)?;
+        let user: bool = row.get(7)?;
         let mut actors = Vec::new();
+        if user {
+            actors.push(ActionActor::User);
+        }
         if run {
             actors.push(ActionActor::Agent);
         }
@@ -202,18 +213,18 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinit
             });
         }
         anyhow::ensure!(
-            !unrestricted || (run && external),
+            !unrestricted || (run && external && user),
             "invalid unrestricted workflow action"
         );
         let mut requirements = Vec::new();
-        if let Some(value) = row.get::<_, Option<String>>(7)? {
+        if let Some(value) = row.get::<_, Option<String>>(8)? {
             let kind = match value.as_str() {
                 "file" => ArtifactKind::File,
                 "folder" => ArtifactKind::Folder,
                 _ => anyhow::bail!("invalid stored artifact gate"),
             };
             requirements.push(ArtifactRequirement {
-                name: row.get(8)?,
+                name: row.get(9)?,
                 kind: Some(kind),
                 content_type_prefix: None,
             });
