@@ -27,7 +27,7 @@ impl Command {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>) -> Result<()> {
         match self {
             Self::Current { issue, name } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let request = project
                     .api
                     .get(&format!("/v1/issues/{issue}/folders"), project.owner_key)
@@ -47,7 +47,7 @@ impl Command {
                 version,
                 json,
             } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let request = project.api.get(
                     &format!("/v1/issues/{issue}/folders/{version}"),
                     project.owner_key,

@@ -351,7 +351,7 @@ enum Issue {
     },
     /// Show an issue or read an agent run that claimed it.
     Show {
-        /// Issue number in the configured project or issue UUID.
+        /// Issue UUID, project/number, or number in the configured project.
         id: IssueReference,
         /// Inspect the agent run, including its ordered log chunks.
         #[arg(long)]
@@ -361,9 +361,9 @@ enum Issue {
 
 #[derive(clap::Args)]
 struct BlockerArgs {
-    /// Prerequisite issue number or UUID.
+    /// Prerequisite issue reference (UUID, project/number, or number).
     blocker: IssueReference,
-    /// Dependent issue number or UUID.
+    /// Dependent issue reference (UUID, project/number, or number).
     blocked: IssueReference,
     /// Use the key for this admitted run. Both issue arguments must be UUIDs.
     #[arg(long, requires_all = ["execution_id", "claim_id"])]
@@ -622,21 +622,21 @@ fn main() -> Result<()> {
                 Issue::List(options) => return options.run(&api, &key, cli.project.as_deref()),
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     client::request(api.post(&format!("/v1/issues/{id}/comments"), &key, &comment))
                         .with_context(|| {
                             format!("comment failed. Inspect with `shunt issue show {id}`")
                         })?
                 }
                 Issue::Comments { id, page } => {
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     client::request(
                         api.get(&format!("/v1/issues/{id}/comments"), &key)
                             .query(&page),
                     )?
                 }
                 Issue::Edit { id, edit } => {
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     client::request(
                         api.request(reqwest::Method::PATCH, &format!("/v1/issues/{id}"), &key)
                             .json(&edit),
@@ -652,7 +652,7 @@ fn main() -> Result<()> {
                     base_version,
                     workflow_revision,
                 } => {
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     client::request(api.post(
                         &format!("/v1/issues/{id}/move"),
                         &key,
@@ -668,7 +668,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Resume { id, base_version } => {
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     client::request(api.post(
                         &format!("/v1/issues/{id}/resume"),
                         &key,
@@ -677,7 +677,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Revoke { id, claim } => {
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     client::request(api.post(
                         &format!("/v1/issues/{id}/claims/{claim}/revoke"),
                         &key,
@@ -685,7 +685,14 @@ fn main() -> Result<()> {
                     ))?;
                     return Ok(());
                 }
-                Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {
+                Issue::Approve {
+                    ref id,
+                    base_version,
+                }
+                | Issue::Reject {
+                    ref id,
+                    base_version,
+                } => {
                     let id = project.resolve(id)?;
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve
@@ -714,16 +721,16 @@ fn main() -> Result<()> {
                         task,
                         workflow_revision,
                         duplicate_of: duplicate_of
-                            .map(|issue| project.resolve_relation("--duplicate-of", issue))
+                            .map(|issue| project.resolve_relation("--duplicate-of", &issue))
                             .transpose()?,
                         request_id,
                         blocked_by: blocked_by
                             .into_iter()
-                            .map(|issue| project.resolve_relation("--blocked-by", issue))
+                            .map(|issue| project.resolve_relation("--blocked-by", &issue))
                             .collect::<Result<_>>()?,
                         blocks: blocks
                             .into_iter()
-                            .map(|issue| project.resolve_relation("--blocks", issue))
+                            .map(|issue| project.resolve_relation("--blocks", &issue))
                             .collect::<Result<_>>()?,
                     };
                     client::request(api.post("/v1/issues", &key, &body))?
@@ -738,8 +745,8 @@ fn main() -> Result<()> {
                         (args.blocker.run_scoped_id()?, args.blocked.run_scoped_id()?)
                     } else {
                         (
-                            project.resolve_relation("blocker", args.blocker)?,
-                            project.resolve_relation("blocked", args.blocked)?,
+                            project.resolve_relation("blocker", &args.blocker)?,
+                            project.resolve_relation("blocked", &args.blocked)?,
                         )
                     };
                     let request = api.request(
@@ -764,22 +771,22 @@ fn main() -> Result<()> {
                 Issue::Duplicate { command } => {
                     let (issue, edit) = match command {
                         Duplicate::Add { issue, target } => (
-                            project.resolve_relation("alias", issue)?,
+                            project.resolve_relation("alias", &issue)?,
                             ChangeDuplicate::Add {
-                                target: project.resolve_relation("target", target)?,
+                                target: project.resolve_relation("target", &target)?,
                             },
                         ),
                         Duplicate::Move { issue, from, to } => (
-                            project.resolve_relation("alias", issue)?,
+                            project.resolve_relation("alias", &issue)?,
                             ChangeDuplicate::Move {
-                                from: project.resolve_relation("from", from)?,
-                                to: project.resolve_relation("to", to)?,
+                                from: project.resolve_relation("from", &from)?,
+                                to: project.resolve_relation("to", &to)?,
                             },
                         ),
                         Duplicate::Remove { issue, target } => (
-                            project.resolve_relation("alias", issue)?,
+                            project.resolve_relation("alias", &issue)?,
                             ChangeDuplicate::Remove {
-                                target: project.resolve_relation("target", target)?,
+                                target: project.resolve_relation("target", &target)?,
                             },
                         ),
                     };
@@ -791,11 +798,11 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Usage { id, run } => {
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     client::request(api.get(&format!("/v1/issues/{id}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
-                    let id = project.resolve(id)?;
+                    let id = project.resolve(&id)?;
                     let path = match run {
                         Some(run) => format!("/v1/issues/{id}/runs/{run}"),
                         None => format!("/v1/issues/{id}"),

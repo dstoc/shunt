@@ -6,10 +6,13 @@ use uuid::Uuid;
 
 use crate::client;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum IssueReference {
     Id(Uuid),
-    Number(i64),
+    Number {
+        project: Option<String>,
+        number: i64,
+    },
 }
 
 impl FromStr for IssueReference {
@@ -20,27 +23,37 @@ impl FromStr for IssueReference {
         if let Ok(id) = Uuid::parse_str(value) {
             return Ok(Self::Id(id));
         }
-        if value.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(number) = value.parse::<i64>()
+        let invalid = "expected a positive issue number, project/number, or issue UUID";
+        let (project, number) = match value.split_once('/') {
+            Some((project, number)) => {
+                shunt::context::validate_id(project, invalid)?;
+                (Some(project), number)
+            }
+            None => (None, value),
+        };
+        if number.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(number) = number.parse::<i64>()
             && number > 0
         {
-            return Ok(Self::Number(number));
+            return Ok(Self::Number {
+                project: project.map(str::to_owned),
+                number,
+            });
         }
-        Err("expected a positive issue number in the configured project or an issue UUID")
+        Err(invalid)
     }
 }
 
 impl IssueReference {
-    pub(crate) fn run_scoped_id(self) -> Result<Uuid> {
+    pub(crate) fn run_scoped_id(&self) -> Result<Uuid> {
         match self {
-            Self::Id(id) => Ok(id),
-            Self::Number(_) => bail!("run-scoped blocker edits require issue UUIDs"),
+            Self::Id(id) => Ok(*id),
+            Self::Number { .. } => bail!("run-scoped blocker edits require issue UUIDs"),
         }
     }
 }
 
-/// Resolve numbers through the selected server's existing owner project list.
-/// Future project selection belongs here, before any UUID-based command.
+/// Resolve owner references through the selected server's issue collections.
 pub(crate) struct ConfiguredProject<'a> {
     pub api: &'a client::Api,
     pub owner_key: &'a str,
@@ -59,38 +72,55 @@ struct LookupIssue {
 }
 
 impl ConfiguredProject<'_> {
-    pub(crate) fn resolve(&self, reference: IssueReference) -> Result<Uuid> {
-        let number = match reference {
-            IssueReference::Id(id) => return Ok(id),
-            IssueReference::Number(number) => number,
+    pub(crate) fn resolve(&self, reference: &IssueReference) -> Result<Uuid> {
+        let (project, number) = match reference {
+            IssueReference::Id(id) => return Ok(*id),
+            IssueReference::Number { project, number } => (project.as_deref(), *number),
+        };
+        let (path, scope) = match project {
+            Some(project) => (
+                format!("/v1/projects/{project}/issues"),
+                format!("project {project}"),
+            ),
+            None => ("/v1/issues".into(), "the configured project".into()),
         };
         let bytes = client::request(
             self.api
-                .get("/v1/issues", self.owner_key)
+                .get(&path, self.owner_key)
                 .query(&[("number", number)]),
         )
-        .with_context(|| format!("look up issue number {number} in the configured project"))?;
+        .with_context(|| format!("look up issue number {number} in {scope}"))?;
         let page: LookupPage =
             serde_json::from_slice(&bytes).context("invalid issue lookup response")?;
         match (page.items.as_slice(), page.next_cursor) {
-            ([], None) => bail!("issue number {number} was not found in the configured project"),
+            ([], None) => bail!("issue number {number} was not found in {scope}"),
             ([issue], None) if issue.number == number => Ok(issue.issue_id),
-            _ => bail!(
-                "expected one exact result for issue number {number} in the configured project"
-            ),
+            _ => bail!("expected one exact result for issue number {number} in {scope}"),
         }
     }
 
     pub(crate) fn resolve_relation(
         &self,
         argument: &str,
-        reference: IssueReference,
+        reference: &IssueReference,
     ) -> Result<Uuid> {
         let id = self
             .resolve(reference)
             .with_context(|| format!("resolve {argument}"))?;
-        if let IssueReference::Number(number) = reference {
-            eprintln!("Resolved {argument} issue number {number} to {id}");
+        match reference {
+            IssueReference::Number {
+                project: Some(project),
+                number,
+            } => {
+                eprintln!("Resolved {argument} issue reference {project}/{number} to {id}");
+            }
+            IssueReference::Number {
+                project: None,
+                number,
+            } => {
+                eprintln!("Resolved {argument} issue number {number} to {id}");
+            }
+            IssueReference::Id(_) => {}
         }
         Ok(id)
     }
