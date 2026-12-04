@@ -77,6 +77,7 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = issue.to_string();
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         let Some(version) = version else {
             return self.latest_artifact(&issue, name);
         };
@@ -115,13 +116,7 @@ impl Store {
             check_name(after)?;
         }
         let issue = issue.to_string();
-        if !self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?)",
-            [&issue],
-            |row| row.get::<_, bool>(0),
-        )? {
-            return Err(Error::Missing);
-        }
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
 
         // Seek to each next name on (issue, name, base_version) without
         // walking the versions of the preceding name.
@@ -160,6 +155,7 @@ impl Store {
             return Err(Error::Invalid("before must be a positive issue version"));
         }
         let issue = issue.to_string();
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         let current = self.latest_artifact(&issue, &name)?;
         let before = before
             .unwrap_or(current.issue_version)
@@ -192,11 +188,13 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        let issue = issue.to_string();
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         self.db
             .query_row(
                 "SELECT b.content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
             WHERE v.issue=? AND v.id=?",
-                params![issue.to_string(), version.to_string()],
+                params![issue, version.to_string()],
                 |r| r.get(0),
             )
             .optional()?
@@ -209,4 +207,151 @@ fn version_receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
         version_id: row.get(0)?,
         issue_version: row.get(1)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::recovery_tests::Fixture;
+    use super::*;
+    use crate::artifacts::Upload;
+    use crate::artifacts::folder::{CheckedFolder, Publish};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use ring::digest::{SHA256, digest};
+
+    #[test]
+    fn owner_artifact_reads_are_bound_to_the_configured_project() -> anyhow::Result<()> {
+        const USER: &str = "test-user";
+        const NAME: &str = "proof";
+        const MEMBER: &str = "test.txt";
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            [],
+        )?;
+        let mut seed = |project, bytes: &'static [u8]| -> anyhow::Result<_> {
+            let issue = store
+                .create_in_project(
+                    project,
+                    CreateIssue {
+                        workflow_revision: None,
+                        request_id: Uuid::new_v4(),
+                        task: "Evidence fixture".into(),
+                        blocked_by: Default::default(),
+                        blocks: Default::default(),
+                        duplicate_of: None,
+                    },
+                )?
+                .issue_id;
+            let sha256 = hex::encode(digest(&SHA256, bytes));
+            let file = store.publish_artifact(
+                USER,
+                issue,
+                Upload {
+                    name: NAME.into(),
+                    request_id: Uuid::new_v4(),
+                    base_version: 1,
+                    sha256: sha256.clone(),
+                }
+                .check(bytes.into())?,
+            )?;
+            let payload = serde_json::to_vec(&json!({"files":[{
+                "entry":{"path":MEMBER,"bytes":bytes.len(),"sha256":sha256},
+                "content_base64":STANDARD.encode(bytes)
+            }]}))?;
+            let folder = store.publish_folder(
+                USER,
+                issue,
+                Publish {
+                    name: NAME.into(),
+                    request_id: Uuid::new_v4(),
+                    base_version: file.issue_version,
+                },
+                CheckedFolder::validate(&payload)?,
+            )?;
+            Ok((
+                issue,
+                Uuid::parse_str(&file.version_id)?,
+                Uuid::parse_str(&folder.version_id)?,
+            ))
+        };
+        let (local, file, folder) = seed(agent_work::PROJECT, b"local")?;
+        let (foreign, foreign_file, foreign_folder) = seed("sibling", b"sibling")?;
+
+        assert_eq!(store.artifact_content(USER, local, file)?, b"local");
+        assert_eq!(
+            store.folder_member(USER, local, folder, MEMBER.into())?,
+            b"local"
+        );
+
+        let versions = || {
+            Ok(ShowVersions {
+                name: NAME.into(),
+                before: None,
+            })
+        };
+        for issue in [foreign, Uuid::nil()] {
+            for (read, result) in [
+                (
+                    "file names",
+                    store
+                        .artifact_names(USER, issue, Ok(ListNames { after: None }))
+                        .map(drop),
+                ),
+                (
+                    "file versions",
+                    store.artifact_versions(USER, issue, versions()).map(drop),
+                ),
+                (
+                    "current file",
+                    store
+                        .find_artifact_version(USER, issue, NAME, None)
+                        .map(drop),
+                ),
+                (
+                    "exact file",
+                    store
+                        .find_artifact_version(USER, issue, NAME, Some(foreign_file))
+                        .map(drop),
+                ),
+                (
+                    "file bytes",
+                    store.artifact_content(USER, issue, foreign_file).map(drop),
+                ),
+                (
+                    "current folder",
+                    store.folder_current(USER, issue, NAME.into()).map(drop),
+                ),
+                (
+                    "folder manifest",
+                    store.folder_manifest(USER, issue, foreign_folder).map(drop),
+                ),
+                (
+                    "folder member",
+                    store
+                        .folder_member(USER, issue, foreign_folder, MEMBER.into())
+                        .map(drop),
+                ),
+            ] {
+                assert!(
+                    matches!(result, Err(Error::Missing)),
+                    "{read} for {issue}: {result:?}"
+                );
+            }
+        }
+        for result in [
+            store
+                .find_artifact_version(USER, local, NAME, Some(foreign_file))
+                .map(drop),
+            store.artifact_content(USER, local, foreign_file).map(drop),
+            store.folder_manifest(USER, local, foreign_folder).map(drop),
+            store
+                .folder_member(USER, local, foreign_folder, MEMBER.into())
+                .map(drop),
+        ] {
+            assert!(matches!(result, Err(Error::MissingArtifact)), "{result:?}");
+        }
+        Ok(())
+    }
 }

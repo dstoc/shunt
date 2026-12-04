@@ -90,11 +90,13 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        let issue = issue.to_string();
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         self.db
             .query_row(
                 "SELECT id,base_version+1 FROM artifact_folders WHERE issue=? AND name=?
                  ORDER BY base_version DESC LIMIT 1",
-                params![issue.to_string(), name],
+                params![issue, name],
                 |row| {
                     Ok(Receipt {
                         version_id: row.get(0)?,
@@ -110,10 +112,12 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        let issue = issue.to_string();
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         let version = id.to_string();
         let exists: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM artifact_folders WHERE id=? AND issue=?)",
-            params![version, issue.to_string()],
+            params![version, issue],
             |row| row.get(0),
         )?;
         if !exists {
@@ -126,13 +130,15 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        let issue = issue.to_string();
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         self.db
             .query_row(
                 "SELECT b.content FROM artifact_folders f
              JOIN artifact_folder_members m ON m.folder=f.id
              JOIN artifact_blobs b ON b.sha256=m.sha256
              WHERE f.issue=? AND f.id=? AND m.path=?",
-                params![issue.to_string(), id.to_string(), path],
+                params![issue, id.to_string(), path],
                 |row| row.get(0),
             )
             .optional()?
