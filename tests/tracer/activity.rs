@@ -533,9 +533,8 @@ destination := {"kind":"external_actor","actor":"other"} if {
     assert_eq!(queue_frame(&frames)["high_water"], through);
     assert_eq!(read_queue_page(&frames, "replay", through), events);
 
-    // A task edit changes a Rego input and must still invalidate the route.
-    assert!(
-        command()
+    let edit_task = |task: &str, base: i64| {
+        let output = command()
             .env("SHUNT_USER_KEY", USER)
             .args([
                 "--server",
@@ -544,17 +543,23 @@ destination := {"kind":"external_actor","actor":"other"} if {
                 "edit",
                 &issue,
                 "--task",
-                "retargeted",
+                task,
                 "--base-version",
-                &receipt["issue_version"].to_string()
+                &base.to_string(),
             ])
-            .status()
-            .unwrap()
-            .success()
-    );
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let version = receipt["issue_version"].as_i64().unwrap();
+    edit_task("retargeted", version);
     wait_until(|| {
         let owner = cli(&url, &["show", &issue]);
-        owner["version"] == 3 && owner["hold_reason"].is_null()
+        owner["version"] == version + 1 && owner["hold_reason"].is_null()
     });
     let end = queue_high_water(&url);
     let tail = read_queue_page(&frames, "tail", end);
@@ -562,6 +567,34 @@ destination := {"kind":"external_actor","actor":"other"} if {
     assert_eq!(tail[0]["membership"], "exited");
     assert_eq!(tail[0]["issue_id"], issue);
     assert!(workflow_view(&url, &issue)["route_decision"].is_null());
+
+    edit_task("commented queue issue", version + 1);
+    wait_until(|| {
+        let view = workflow_view(&url, &issue);
+        view["version"] == version + 2 && view["route_decision"].is_string()
+    });
+    let entered = read_queue_page(&frames, "tail", queue_high_water(&url));
+    assert_eq!(entered.len(), 1);
+    assert_eq!(entered[0]["kind"], "route_entered");
+    assert_eq!(entered[0]["membership"], "entered");
+    assert_eq!(entered[0]["issue_id"], issue);
+    assert_eq!(entered[0]["issue_version"], version + 2);
+
+    let fresh = workflow_view(&url, &issue);
+    assert_ne!(fresh["route_decision"], current["route_decision"]);
+    let action = format!("{url}/v1/issues/{issue}/workflow/complete");
+    assert_eq!(
+        write(&action, EXTERNAL, action_body(&current)).status(),
+        409
+    );
+    assert_eq!(workflow_view(&url, &issue), fresh);
+    let completed: Value = write(&action, EXTERNAL, action_body(&fresh))
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(completed["workflow_state"], WorkflowStateId::DONE.as_str());
+    assert_eq!(completed["version"], version + 3);
 }
 
 #[test]
