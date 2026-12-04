@@ -116,8 +116,8 @@ impl Store {
         let child = child.to_string();
         let (version, destination, prior): (i64, Option<String>, Option<String>) = tx.query_row(
             "SELECT i.version,p.requested_state,p.decision FROM issues i LEFT JOIN proposals p ON i.id=p.child
-             WHERE i.id=?",
-            [&child],
+             WHERE i.id=? AND i.project_id=?",
+            params![child, agent_work::PROJECT],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?.ok_or(Error::Missing)?;
         let destination =
@@ -127,6 +127,7 @@ impl Store {
                 "review requires the current version of a pending proposal",
             ));
         }
+        blockers::require_review_project(&tx, &child)?;
         let before = blockers::affected_rows(&tx, &child)?;
         let (decision, kind) = match body.decision {
             ReviewDecision::Approve => {

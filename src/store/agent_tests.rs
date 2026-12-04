@@ -68,6 +68,201 @@ fn action() -> TakeClaimAction {
     }
 }
 
+fn add_sibling_project(store: &Store) {
+    store
+        .db
+        .execute(
+            "INSERT INTO projects(id,default_workflow_id)
+         SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn proposal_review_rejects_foreign_targets_and_crossed_blocker_graphs() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let parent = issue(&mut store);
+    let alias = issue(&mut store);
+    let peer = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let claim = store
+        .claim_issue(run, &key, execution, request(parent), |_, _| Ok(()))
+        .unwrap();
+    let propose = |store: &mut Store, blocks_parent| {
+        store
+            .propose(
+                run,
+                &key,
+                claim,
+                ProposeChild {
+                    execution_id: execution,
+                    request_id: Uuid::new_v4(),
+                    task: "review fixture".into(),
+                    requested_state: None,
+                    blocks_parent,
+                },
+            )
+            .unwrap()
+            .issue_id
+    };
+    let child = propose(&mut store, true);
+    let foreign = propose(&mut store, false);
+    add_sibling_project(&store);
+    store
+        .db
+        .execute(
+            "UPDATE issues SET project_id='sibling',number=1 WHERE id=?",
+            [foreign.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE issues SET project_id='sibling',number=2 WHERE id=?",
+            [peer.to_string()],
+        )
+        .unwrap();
+
+    let before = activity::high_water(&store.db).unwrap();
+    let review = |store: &mut Store, id| {
+        for decision in [ReviewDecision::Approve, ReviewDecision::Reject] {
+            assert!(matches!(
+                store.review(
+                    "test-user",
+                    id,
+                    Review {
+                        base_version: 1,
+                        decision
+                    }
+                ),
+                Err(Error::Missing)
+            ));
+        }
+    };
+    review(&mut store, foreign);
+    review(&mut store, Uuid::nil());
+
+    // A sibling dependent reached through a local alias must not be skipped.
+    store
+        .db
+        .execute(
+            "UPDATE issues SET duplicate_of=? WHERE id=?",
+            params![child.to_string(), alias.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO issue_blockers VALUES(?,?)",
+            params![peer.to_string(), alias.to_string()],
+        )
+        .unwrap();
+    review(&mut store, child);
+    store
+        .db
+        .execute(
+            "DELETE FROM issue_blockers WHERE dependent=?",
+            [peer.to_string()],
+        )
+        .unwrap();
+
+    // Comparing a local dependent's blockers also resolves its other prerequisites.
+    store
+        .db
+        .execute(
+            "UPDATE issues SET duplicate_of=? WHERE id=?",
+            params![peer.to_string(), alias.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO issue_blockers VALUES(?,?)",
+            params![parent.to_string(), alias.to_string()],
+        )
+        .unwrap();
+    review(&mut store, child);
+    assert_eq!(activity::high_water(&store.db).unwrap(), before);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM proposals WHERE decision IS NOT NULL"
+        ),
+        0
+    );
+    assert_eq!(count(&store, "SELECT sum(version) FROM issues"), 6);
+}
+
+#[test]
+fn standalone_revoke_checks_the_issue_and_run_project_before_replay() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let live = issue(&mut store);
+    let prior = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let live_claim = store
+        .claim_issue(run, &key, execution, request(live), |_, _| Ok(()))
+        .unwrap();
+    let prior_claim = store
+        .claim_issue(run, &key, execution, request(prior), |_, _| Ok(()))
+        .unwrap();
+    store.revoke_claim("test-user", prior, prior_claim).unwrap();
+    add_sibling_project(&store);
+    let before = activity::high_water(&store.db).unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE issues SET project_id='sibling' WHERE id=?",
+            [live.to_string()],
+        )
+        .unwrap();
+    for id in [live, Uuid::nil()] {
+        assert!(matches!(
+            store.revoke_claim("test-user", id, live_claim),
+            Err(Error::Missing)
+        ));
+    }
+
+    store
+        .db
+        .execute(
+            "UPDATE issues SET project_id=? WHERE id=?",
+            params![agent_work::PROJECT, live.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "UPDATE runs SET agent_project='sibling' WHERE id=?",
+            [run.to_string()],
+        )
+        .unwrap();
+    for (issue, claim) in [(live, live_claim), (prior, prior_claim)] {
+        assert!(matches!(
+            store.revoke_claim("test-user", issue, claim),
+            Err(Error::Missing)
+        ));
+    }
+    assert_eq!(activity::high_water(&store.db).unwrap(), before);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM claims WHERE outcome IS NULL"),
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM claims WHERE outcome='revoked'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM runs WHERE stop_pending=1"),
+        1
+    );
+}
+
 #[test]
 fn claim_action_fences_head_changes_and_replays_the_exact_receipt() {
     let fixture = Fixture::new();
@@ -775,10 +970,31 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     let mut store = f.open();
     let id = issue(&mut store);
     let another = issue(&mut store);
+    let sibling = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let claim = store
         .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
         .unwrap();
+    let sibling_claim = store
+        .claim_issue(run, &key, execution, request(sibling), |_, _| Ok(()))
+        .unwrap();
+    let children = [false, true].map(|blocks_parent| {
+        store
+            .propose(
+                run,
+                &key,
+                claim,
+                ProposeChild {
+                    execution_id: execution,
+                    request_id: Uuid::new_v4(),
+                    task: "review after restore".into(),
+                    requested_state: None,
+                    blocks_parent,
+                },
+            )
+            .unwrap()
+            .issue_id
+    });
     let cutoff = store
         .with_agent_launch(run, &key, execution, |_, _, cutoff| Ok(cutoff))
         .unwrap();
@@ -788,7 +1004,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     let restored = scratch.path().join("restored");
     let reference = schema_reference().unwrap();
     let snapshot = crate::backup::backup(&f.path(), &bundle, &reference).unwrap();
-    assert_eq!((snapshot.live_claims, snapshot.stop_holds), (1, 1));
+    assert_eq!((snapshot.live_claims, snapshot.stop_holds), (2, 1));
     let hold = crate::backup::restore(&bundle, &restored, &reference)
         .unwrap()
         .restore
@@ -812,6 +1028,58 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         store.claim_action(run, &key, execution, claim, "complete", action()),
         Err(Error::Conflict(_))
     ));
+    for (child, decision, expected) in [
+        (children[0], ReviewDecision::Approve, "approved"),
+        (children[1], ReviewDecision::Reject, "rejected"),
+    ] {
+        store
+            .review(
+                "test-user",
+                child,
+                Review {
+                    base_version: 1,
+                    decision,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.show("test-user", child).unwrap()["proposal"]["decision"],
+            expected
+        );
+    }
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity_related WHERE kind='blocker_resolution_changed'"
+        ),
+        1
+    );
+    let before_revoke = store.show("test-user", id).unwrap();
+    store.revoke_claim("test-user", id, claim).unwrap();
+    store.revoke_claim("test-user", id, claim).unwrap();
+    let after_revoke = store.show("test-user", id).unwrap();
+    assert_eq!(after_revoke["version"], before_revoke["version"]);
+    assert_eq!(after_revoke["strikes"], before_revoke["strikes"]);
+    assert!(after_revoke["claim"].is_null());
+    assert_eq!(
+        store.show("test-user", sibling).unwrap()["claim"]["id"],
+        sibling_claim.to_string()
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='claim_revoked'"
+        ),
+        1
+    );
+    assert_eq!(
+        store.restore_status("test-user").unwrap()["restore_id"],
+        hold.to_string()
+    );
+    assert_eq!(
+        store.agent_history("test-user", run).unwrap()["stop_pending"],
+        true
+    );
     assert!(matches!(
         store.activate_restored("test-user", hold, true),
         Err(Error::Conflict(_))

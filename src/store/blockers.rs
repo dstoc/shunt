@@ -141,14 +141,41 @@ pub(super) fn related(
 }
 
 // All declared prerequisites in this subtree resolve through the edited issue.
+const DEPENDENT_FAMILY: &str = "WITH RECURSIVE family(id) AS (
+    VALUES(?1) UNION ALL SELECT i.id FROM issues i JOIN family ON i.duplicate_of=family.id
+), affected(id) AS (
+    SELECT DISTINCT b.dependent FROM family JOIN issue_blockers b ON b.prerequisite=family.id
+)";
+
 fn dependents(tx: &Transaction<'_>, issue: &str) -> Result<Vec<String>> {
-    let mut stmt = tx.prepare(
-        "WITH RECURSIVE family(id) AS (
-            VALUES(?) UNION ALL SELECT i.id FROM issues i JOIN family ON i.duplicate_of=family.id
-        ) SELECT DISTINCT b.dependent FROM family JOIN issue_blockers b ON b.prerequisite=family.id")?;
+    let mut stmt = tx.prepare(&format!("{DEPENDENT_FAMILY} SELECT id FROM affected"))?;
     Ok(stmt
         .query_map([issue], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn require_review_project(tx: &Transaction<'_>, issue: &str) -> Result<()> {
+    // Review compares each affected dependent's full blocker list, including
+    // the alias chain of each of its other prerequisites.
+    let crossed: bool = tx.query_row(
+        &format!(
+            "{DEPENDENT_FAMILY}, prerequisites(id) AS (
+            SELECT b.prerequisite FROM affected JOIN issue_blockers b ON b.dependent=affected.id
+            UNION
+            SELECT i.duplicate_of FROM prerequisites JOIN issues i USING(id)
+            WHERE i.duplicate_of IS NOT NULL
+        ), subjects(id) AS (
+            SELECT id FROM family UNION ALL SELECT id FROM affected
+            UNION ALL SELECT id FROM prerequisites
+        ) SELECT EXISTS(SELECT 1 FROM subjects JOIN issues i USING(id) WHERE i.project_id<>?2)"
+        ),
+        params![issue, agent_work::PROJECT],
+        |row| row.get(0),
+    )?;
+    if crossed {
+        return Err(Error::Missing);
+    }
+    Ok(())
 }
 
 pub(super) fn completed(tx: &Transaction<'_>, sequence: i64, prerequisite: &str) -> Result<()> {
