@@ -40,6 +40,7 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             expected
         );
+        assert_eq!(cli(url, &["show", "default/1"]), expected);
         let simple = id.replace('-', "");
         assert_eq!(cli(url, &["show", &simple]), expected);
     }
@@ -57,7 +58,23 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
     assert!(!missing.status.success() && missing.stdout.is_empty());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("HTTP 404"));
 
-    for value in ["0", "9223372036854775808", "1%2f2", "project/1"] {
+    let wrong_project = issue_command(&left_url, &["show", "other/1"]);
+    assert!(!wrong_project.status.success() && wrong_project.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong_project.stderr).contains("HTTP 404"));
+
+    for value in [
+        "0",
+        "9223372036854775808",
+        "1%2f2",
+        "/1",
+        "default/",
+        "default/0",
+        "default/9223372036854775808",
+        "default/1/2",
+        "Default/1",
+        "de%66ault/1",
+        "default/+1",
+    ] {
         let invalid = issue_command(&left_url, &["show", value]);
         assert_eq!(invalid.status.code(), Some(2));
         assert!(
@@ -68,7 +85,7 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
     assert!(help.status.success());
     assert!(
         String::from_utf8_lossy(&help.stdout)
-            .contains("Issue number in the configured project or issue UUID")
+            .contains("Issue UUID, project/number, or number in the configured project")
     );
 }
 
@@ -108,7 +125,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
             "--task",
             "linked issue",
             "--blocked-by",
-            "1",
+            "default/1",
             "--blocks",
             &dependent,
         ],
@@ -116,7 +133,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     assert!(created.status.success(), "{:?}", created);
     assert_eq!(
         String::from_utf8_lossy(&created.stderr),
-        format!("Resolved --blocked-by issue number 1 to {prerequisite}\n")
+        format!("Resolved --blocked-by issue reference default/1 to {prerequisite}\n")
     );
     let body: Value = serde_json::from_slice(&created.stdout).unwrap();
     let linked = body["issue_id"].as_str().unwrap();
@@ -183,29 +200,31 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     );
     assert_eq!(cli(&url, &["show", "3"])["duplicate_of"], prerequisite);
 
-    let run_scoped = command()
-        .env("SHUNT_RUN_KEY", "synthetic-run-credential")
-        .args([
-            "--server",
-            &url,
-            "issue",
-            "block",
-            &prerequisite,
-            "3",
-            "--run-id",
-            &Uuid::new_v4().to_string(),
-            "--execution-id",
-            &Uuid::new_v4().to_string(),
-            "--claim-id",
-            &Uuid::new_v4().to_string(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!run_scoped.status.success() && run_scoped.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&run_scoped.stderr)
-            .contains("run-scoped blocker edits require issue UUIDs")
-    );
+    for reference in ["3", "default/3"] {
+        let run_scoped = command()
+            .env("SHUNT_RUN_KEY", "synthetic-run-credential")
+            .args([
+                "--server",
+                &url,
+                "issue",
+                "block",
+                &prerequisite,
+                reference,
+                "--run-id",
+                &Uuid::new_v4().to_string(),
+                "--execution-id",
+                &Uuid::new_v4().to_string(),
+                "--claim-id",
+                &Uuid::new_v4().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!run_scoped.status.success() && run_scoped.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&run_scoped.stderr)
+                .contains("run-scoped blocker edits require issue UUIDs")
+        );
+    }
 }
 
 #[test]
@@ -213,9 +232,44 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let id = new_issue(&url, "edit by number");
+    let original = cli(&url, &["show", &id]);
+    for reference in ["other/1", "default/0"] {
+        let rejected = issue_command(
+            &url,
+            &[
+                "edit",
+                reference,
+                "--task",
+                "do not change",
+                "--base-version",
+                "1",
+            ],
+        );
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert_eq!(cli(&url, &["show", &id]), original);
+    }
+    let agent = command()
+        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_RUN_KEY", "synthetic-run-credential")
+        .args(["--server", &url, "issue", "show", "default/1"])
+        .output()
+        .unwrap();
+    assert!(!agent.status.success() && agent.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&agent.stderr)
+            .contains("agent issue commands require an issue UUID")
+    );
+
     let changed = issue_command(
         &url,
-        &["edit", "1", "--task", "updated", "--base-version", "1"],
+        &[
+            "edit",
+            "default/1",
+            "--task",
+            "updated",
+            "--base-version",
+            "1",
+        ],
     );
     assert!(changed.status.success() && changed.stdout.is_empty() && changed.stderr.is_empty());
     assert_eq!(cli(&url, &["show", &id])["task"], "updated");
@@ -243,7 +297,7 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
         "--base-version",
         "3",
     ]);
-    assert_eq!(artifact(&["current", &id, "proof"]), receipt);
+    assert_eq!(artifact(&["current", "default/1", "proof"]), receipt);
 }
 
 #[test]

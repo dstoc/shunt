@@ -196,7 +196,7 @@ impl Command {
         match self {
             Self::Folder { command } => command.run(&project),
             Self::List { issue, query, json } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let bytes = client::request(
                     api.get(&format!("/v1/issues/{issue}/artifacts/names"), &key)
                         .query(&query),
@@ -223,7 +223,7 @@ impl Command {
                 Ok(())
             }
             Self::Show { issue, query, json } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let bytes = client::request(
                     api.get(&format!("/v1/issues/{issue}/artifacts/versions"), &key)
                         .query(&query),
@@ -254,7 +254,7 @@ impl Command {
                 base_version,
                 request_id,
             } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let mut bytes = Vec::new();
                 File::open(file)?
                     .take(LIMIT as u64 + 1)
@@ -283,7 +283,7 @@ impl Command {
                 base_version,
                 request_id,
             } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let body = Reaffirm {
                     name,
                     source_version,
@@ -297,7 +297,7 @@ impl Command {
                 ))?)
             }
             Self::Current { issue, name } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let query = FindVersion {
                     name,
                     version: None,
@@ -310,7 +310,7 @@ impl Command {
                 version,
                 out,
             } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 let query = FindVersion { name, version };
                 let bytes = read_version(&project, issue, &query).with_context(|| {
                     format!("find file artifact {:?} on issue {issue}", query.name)
@@ -329,7 +329,7 @@ impl Command {
                 version,
                 file,
             } => {
-                let issue = project.resolve(issue)?;
+                let issue = project.resolve(&issue)?;
                 download(&project, issue, version, file)
             }
         }
