@@ -1,12 +1,16 @@
 use super::blockers::{new_issue, run_executor};
+use super::declarations::{
+    agent_history, claim_fixture, connect_work, install_agent_policy, launch_fixture,
+};
 use super::*;
 
 #[test]
 fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("original");
+    install_agent_policy(&url);
     let issue = new_issue(&url, "one execution");
-    let (stream, assignment) = assignment(&url);
+    let (stream, assignment) = launch_fixture(&url);
     assert_eq!(
         assignment.as_object().unwrap().keys().collect::<Vec<_>>(),
         ["effort", "model", "run_id", "run_key"]
@@ -17,9 +21,16 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     let release = fixture.root.path().join("release");
     let script = r#"
         cat >/dev/null
+        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
+        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        version=$(printf '%s' "$candidate" | jq -er .version)
         echo "$3" >> "$1"
         for i in $(seq 1 600); do
-            if test -f "$2"; then echo owner-result; exit 0; fi
+            if test -f "$2"; then
+                "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+                echo owner-result
+                exit 0
+            fi
             test -f "$1" || exit 98
             sleep 0.05
         done
@@ -46,15 +57,16 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
         _ => panic!("expected exactly one admitted command"),
     };
     assert!(!other.wait_for_exit().success());
-    let running = cli(&url, &["show", &issue]);
-    assert_eq!(running["run"]["phase"], "running");
+    let running = agent_history(&url, run);
+    assert_eq!(running["claims"][0]["issue_id"], issue);
+    assert!(running["settlement"].is_null());
     drop(stream);
     drop(server);
 
     let (_server, restarted) = fixture.server_at("restarted", url.strip_prefix("http://").unwrap());
     assert_eq!(url, restarted);
     let withdrawn = declarations::declaration(1, "local", &[]);
-    let response = declarations::connect_with_deadline(&url, RUNNER, &withdrawn, WAIT)
+    let response = connect_work(&url, RUNNER, &withdrawn, WAIT)
         .error_for_status()
         .unwrap();
     let generation = declarations::generation(&response);
@@ -81,7 +93,7 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     };
 
     assert_eq!(start(&owner_id), 204);
-    assert_eq!(start(&other_id), 409);
+    assert_eq!(start(&other_id), 403);
     let chunk = json!({"sequence":1,"stream":"stdout","text":"competing report","truncated":false});
     assert_eq!(
         post("logs", key, json!({"execution_id":other_id,"report":chunk})).status(),
@@ -89,7 +101,7 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     );
     assert_eq!(observe(&other_id, "stopped"), "stop");
     assert_eq!(observe(&owner_id, "live"), "continue");
-    assert_eq!(cli(&url, &["show", &issue]), running);
+    assert_eq!(agent_history(&url, run), running);
     let restored = declarations::declaration(2, "local", &[("local-command", "fixed")]);
     assert_eq!(
         declarations::replace(&url, RUNNER, generation, &restored),
@@ -98,34 +110,40 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
 
     fs::write(&release, "").unwrap();
     assert!(owner.wait_for_exit().success());
-    let settled = cli(&url, &["show", &issue]);
-    assert_eq!(settled["run"]["id"], run);
-    assert_eq!(settled["run"]["logs"][0]["text"], "owner-result\n");
-    assert_eq!(settled["run"]["result"]["process"]["code"], 0);
-    assert_eq!(settled["run"]["stop_pending"], true);
-    let report = json!({"process":settled["run"]["result"]["process"], "usage":null});
+    let settled = agent_history(&url, run);
+    assert_eq!(settled["run_id"], run);
+    assert_eq!(settled["logs"][0]["text"], "owner-result\n");
+    assert_eq!(settled["settlement"]["process"]["code"], 0);
+    assert_eq!(settled["stop_pending"], true);
+    let report = json!({"process":settled["settlement"]["process"], "usage":null});
     let finish = |id: &str| post("finish", key, json!({"execution_id":id, "report":report}));
     let receipt = finish(&owner_id)
         .error_for_status()
         .unwrap()
         .json::<Value>()
         .unwrap();
-    assert_eq!(receipt, settled["run"]["result"]);
+    assert_eq!(receipt, settled["settlement"]);
     assert_eq!(finish(&other_id).status(), 403);
     assert_eq!(observe(&other_id, "stopped"), "stop");
-    assert_eq!(cli(&url, &["show", &issue]), settled);
+    assert_eq!(agent_history(&url, run), settled);
     let next = new_issue(&url, "next slot");
-    assert!(cli(&url, &["show", &next])["run"].is_null());
+    assert!(cli(&url, &["show", &next])["claim"].is_null());
 
     // We waited for the actual child and its foreground command to exit.
     assert_eq!(observe(&owner_id, "stopped"), "stop");
     let next_frame = frame(&mut stream);
+    let next_run: Value = declarations::register(&url, Uuid::new_v4(), &next_frame)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(next_run["run_id"], run);
     assert_eq!(
-        cli(&url, &["show", &next])["run"]["id"],
-        next_frame["run_id"]
+        agent_history(&url, next_run["run_id"].as_str().unwrap())["claims"],
+        json!([])
     );
-    let stopped = cli(&url, &["show", &issue]);
-    assert_eq!(stopped["run"]["stop_pending"], false);
+    let stopped = agent_history(&url, run);
+    assert_eq!(stopped["stop_pending"], false);
     assert_eq!(observe(&owner_id, "live"), "stop");
     assert_eq!(start(&owner_id), 403);
     assert_eq!(
@@ -136,7 +154,7 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
             .unwrap(),
         receipt
     );
-    assert_eq!(cli(&url, &["show", &issue]), stopped);
+    assert_eq!(agent_history(&url, run), stopped);
     assert_eq!(fs::read_to_string(calls).unwrap(), marker);
 }
 
@@ -144,8 +162,9 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
 fn restart_after_discarded_completion_and_finish_replies() {
     let f = Fixture::new();
     let (server, url) = f.server("");
+    install_agent_policy(&url);
     let issue = new_issue(&url, "discard replies");
-    let (stream, a) = assignment(&url);
+    let (stream, a) = launch_fixture(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let owner = Uuid::new_v4();
@@ -163,33 +182,55 @@ fn restart_after_discarded_completion_and_finish_replies() {
         post(&url, "start", json!({"execution_id":owner})).status(),
         204
     );
+    let claim = claim_fixture(&url, run, key, owner);
     let version = cli(&url, &["show", &issue])["version"].as_i64().unwrap();
-    let complete = |id, v| json!({"execution_id":id,"report":{"base_version":v}});
+    let complete = |url: &str, id, v| {
+        api.post(format!("{url}/v1/agents/{run}/claims/{claim}/action"))
+            .bearer_auth(key)
+            .json(&json!({"execution_id":id,"action":"complete","body":{"base_version":v}}))
+            .send()
+            .unwrap()
+    };
     let finish = |id, code| {
         json!({"execution_id":id,"report":{"process":{
         "status":"exited","code":code,"revision":"private-receipt-marker"},"usage":null}})
     };
-    // Drop the committed response before consuming its body.
+    let log = |url: &str, execution_id, text| {
+        post(
+            url,
+            "logs",
+            json!({"execution_id":execution_id,"report":{
+                "sequence":1,"stream":"stdout","text":text,"truncated":false
+            }}),
+        )
+    };
     drop(
-        post(&url, "workflow/complete", complete(owner, version))
+        log(&url, owner, "once after replay\n")
             .error_for_status()
             .unwrap(),
     );
+    // Drop the committed response before consuming its body.
+    drop(complete(&url, owner, version).error_for_status().unwrap());
     drop(stream);
     drop(server);
     let (server, url) = f.server("");
     let after = cli(&url, &["show", &issue]);
     assert_eq!(after["workflow_state"], "done");
-    // Workflow completion uses the original issue version and has no replay receipt.
-    assert_eq!(
-        post(&url, "workflow/complete", complete(owner, version)).status(),
-        409
-    );
-    assert_eq!(
-        post(&url, "workflow/complete", complete(owner, version + 1)).status(),
-        409
-    );
-    let denied = post(&url, "workflow/complete", complete(other, version));
+    assert_eq!(log(&url, other, "once after replay\n").status(), 403);
+    assert_eq!(log(&url, owner, "once after replay\n").status(), 204);
+    assert_eq!(log(&url, owner, "different payload\n").status(), 409);
+    let history = agent_history(&url, run);
+    assert_eq!(history["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(history["logs"][0]["text"], "once after replay\n");
+    // Exact accepted completion remains replayable after a lost response and restart.
+    let replay: Value = complete(&url, owner, version)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(replay["state"], "done");
+    assert_eq!(complete(&url, owner, version + 1).status(), 409);
+    let denied = complete(&url, other, version);
     assert_eq!(denied.status(), 403);
     assert!(!denied.text().unwrap().contains(&issue));
     assert_eq!(cli(&url, &["show", &issue]), after);
@@ -200,13 +241,13 @@ fn restart_after_discarded_completion_and_finish_replies() {
     );
     drop(server);
     let (_server, url) = f.server("");
-    let settled = cli(&url, &["show", &issue]);
+    let settled = agent_history(&url, run);
     let receipt = post(&url, "finish", finish(owner, 0))
         .error_for_status()
         .unwrap()
         .json::<Value>()
         .unwrap();
-    assert_eq!(receipt, settled["run"]["result"]);
+    assert_eq!(receipt, settled["settlement"]);
     assert_eq!(receipt["outcome"], "progress");
     for body in [finish(other, 0), finish(owner, 1)] {
         let denied = post(&url, "finish", body);
@@ -214,16 +255,17 @@ fn restart_after_discarded_completion_and_finish_replies() {
         let body = denied.text().unwrap();
         assert!(!body.contains("private-receipt-marker") && !body.contains(run));
     }
-    assert_eq!(settled["run"]["stop_pending"], true);
-    assert_eq!(cli(&url, &["show", &issue]), settled);
+    assert_eq!(settled["stop_pending"], true);
+    assert_eq!(agent_history(&url, run), settled);
 }
 
 #[test]
 fn interrupted_run_cannot_replay_a_finish_it_never_recorded() {
     let f = Fixture::new();
     let (server, url) = f.server("");
+    install_agent_policy(&url);
     let issue = new_issue(&url, "interrupted");
-    let (stream, a) = assignment(&url);
+    let (stream, a) = launch_fixture(&url);
     let run = a["run_id"].as_str().unwrap();
     let key = a["run_key"].as_str().unwrap();
     let owner = Uuid::new_v4();
@@ -240,6 +282,7 @@ fn interrupted_run_cannot_replay_a_finish_it_never_recorded() {
         post(&url, "start", key, json!({"execution_id":owner})).status(),
         204
     );
+    claim_fixture(&url, run, key, owner);
     let observe = |url: &str, id, observation: &str| {
         post(
             url,
@@ -256,20 +299,21 @@ fn interrupted_run_cannot_replay_a_finish_it_never_recorded() {
     drop(stream);
     drop(server);
     let (_server, url) = f.server("");
-    let before = cli(&url, &["show", &issue]);
-    assert_eq!(before["run"]["recovery"], "interrupted");
-    assert!(before["run"]["result"].is_null());
-    assert_eq!(before["run"]["logs"], json!([]));
-    assert_eq!(before["run"]["stop_pending"], true);
+    let before = agent_history(&url, run);
+    let strikes = cli(&url, &["show", &issue])["strikes"].clone();
+    assert_eq!(before["recovery"], "interrupted");
+    assert!(before["settlement"].is_null());
+    assert_eq!(before["logs"], json!([]));
+    assert_eq!(before["stop_pending"], true);
     for id in [owner, Uuid::new_v4()] {
         let body = json!({"execution_id":id,"report":{"process":{"status":"exited","code":0,"revision":"fixture"},"usage":null}});
         assert_eq!(post(&url, "finish", key, body).status(), 403);
     }
     assert_eq!(observe(&url, Uuid::new_v4(), "stopped"), "stop");
-    assert_eq!(cli(&url, &["show", &issue]), before);
+    assert_eq!(agent_history(&url, run), before);
     assert_eq!(observe(&url, owner, "stopped"), "stop");
-    let after = cli(&url, &["show", &issue]);
-    assert_eq!(after["run"]["stop_pending"], false);
-    assert!(after["run"]["result"].is_null());
-    assert_eq!(after["strikes"], before["strikes"]);
+    let after = agent_history(&url, run);
+    assert_eq!(after["stop_pending"], false);
+    assert!(after["settlement"].is_null());
+    assert_eq!(cli(&url, &["show", &issue])["strikes"], strikes);
 }

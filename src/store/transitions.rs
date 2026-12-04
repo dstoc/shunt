@@ -5,13 +5,69 @@ use shunt::workflow::{Actor, StateEntry, TransitionError};
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
 impl Store {
-    pub fn external_workflow(&self, id: Uuid, key: &str) -> Result<WorkflowView> {
+    pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
         }
-        workflow(&self.db, &id.to_string(), Actor::External)
+        let tx = self.db.transaction()?;
+        let mut view = workflow(&tx, &id.to_string(), Actor::External)?;
+        let route_decision = agent_work::actor_route(&tx, id)?;
+        if route_decision.is_none() {
+            view.available_actions.clear();
+        }
+        tx.commit()?;
+        Ok(ExternalWorkflow {
+            view,
+            route_decision,
+        })
     }
 
+    pub(crate) fn actor_action(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        action: &str,
+        body: ExternalAction,
+    ) -> Result<WorkflowView> {
+        if !self.keys.external(key) {
+            return Err(Error::Unauthorized);
+        }
+        self.sweep_at((self.clock)())?;
+        let tx = self.db.transaction()?;
+        restore::allow_work(&tx)?;
+        let issue = id.to_string();
+        let current = workflow(&tx, &issue, Actor::External)?;
+        if current.workflow_revision != body.workflow_revision {
+            return Err(Error::Conflict(
+                "stale workflow_revision. GET the workflow again",
+            ));
+        }
+        if current.version != body.base_version {
+            return Err(Error::Conflict(
+                "stale base_version. GET the workflow again",
+            ));
+        }
+        if agent_work::actor_route(&tx, id)? != Some(body.route_decision) {
+            return Err(Error::Conflict(
+                "stale or unauthorized route. GET the workflow again",
+            ));
+        }
+        let result = change_state(
+            &tx,
+            &issue,
+            None,
+            None,
+            action,
+            TakeAction {
+                base_version: body.base_version,
+                evidence_version: body.evidence_version,
+            },
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    #[cfg(test)]
     pub fn external_action(
         &mut self,
         id: Uuid,
@@ -28,7 +84,7 @@ impl Store {
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
         }
-        let result = change_state(&tx, &id.to_string(), None, action, body)?;
+        let result = change_state(&tx, &id.to_string(), None, None, action, body)?;
         tx.commit()?;
         Ok(result)
     }
@@ -56,7 +112,7 @@ impl Store {
             run.running()?;
             restore::allow_work(tx)?;
             run.current_entry(tx)?;
-            change_state(tx, &run.issue, Some(&run.id), action, body)
+            change_state(tx, &run.issue, Some(&run.id), None, action, body)
         })
     }
 }
@@ -102,10 +158,11 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
     })
 }
 
-fn change_state(
+pub(super) fn change_state(
     tx: &Transaction<'_>,
     issue: &str,
     author_run: Option<&str>,
+    claim: Option<&str>,
     action: &str,
     body: TakeAction,
 ) -> Result<WorkflowView> {
@@ -198,13 +255,14 @@ fn change_state(
         return Err(Error::Conflict("workflow changed; GET the workflow again"));
     }
     tx.execute(
-        "INSERT INTO activity(kind,issue_id,actor,run_id,workflow_state,issue_version,
+        "INSERT INTO activity(kind,issue_id,actor,run_id,claim_id,workflow_state,issue_version,
             action,from_state,from_entry_version,workflow_revision)
-        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?)",
+        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?,?)",
         params![
             issue,
             actor,
             author_run,
+            claim,
             next.state.as_str(),
             next.entry_version,
             action,
@@ -214,6 +272,9 @@ fn change_state(
         ],
     )?;
     let sequence = tx.last_insert_rowid();
+    if claim.is_none() {
+        agents::revoke_issue(tx, issue)?;
+    }
     if let Some((file, id)) = evidence {
         tx.execute(
             "INSERT INTO transition_evidence(sequence,issue,file_id,folder_id) VALUES(?,?,?,?)",

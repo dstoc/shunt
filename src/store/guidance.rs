@@ -25,6 +25,7 @@ fn launch_scope(db: &Connection, launch: &Launch) -> Result<String> {
     .ok_or(Error::Invalid("unknown launch workflow"))
 }
 
+#[cfg(test)]
 pub(super) fn resolve(
     db: &Connection,
     base: &str,

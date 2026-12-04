@@ -12,6 +12,7 @@ use shunt::{protocol::*, workspace::Checkout};
 use uuid::Uuid;
 
 use crate::client::{Api, until_acknowledged};
+use crate::store::agents::AgentLaunch;
 
 pub(crate) const USAGE_PARENT: &str = "SHUNT_EXECUTOR_USAGE_PARENT";
 
@@ -53,19 +54,38 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     writeln!(std::io::stdout().lock(), "{}", start.execution_id)?;
     std::io::stdout().flush()?;
     until_acknowledged(api.post(&format!("{route}/start"), key, &start))?;
-    let launch: Launch = serde_json::from_slice(&until_acknowledged(
-        api.get(&format!("{route}/launch"), key),
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct LaunchInputs {
+        launch: AgentLaunch,
+        activity_cutoff: i64,
+    }
+    let launch: LaunchInputs = serde_json::from_slice(&until_acknowledged(
+        api.get(&format!("{route}/launch"), key)
+            .query(&[("execution_id", start.execution_id)]),
     )?)?;
     ensure!(
-        launch.model == assignment.model && launch.effort == assignment.effort,
+        launch.launch.model == assignment.model && launch.launch.effort == assignment.effort,
         "inconsistent frozen launch decision"
     );
+    let harness_env = [
+        ("SHUNT_SERVER", endpoint.to_owned()),
+        ("SHUNT_RUN_KEY", key.clone()),
+        ("SHUNT_AGENT_RUN", assignment.run_id.to_string()),
+        ("SHUNT_AGENT_EXECUTION", start.execution_id.to_string()),
+        (
+            "SHUNT_AGENT_CLI",
+            std::env::current_exe()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid executable path"))?,
+        ),
+    ];
 
     let mut revision = None;
     let execution = (|| -> Result<_> {
-        let checkout = Checkout::create(&launch.repository)?;
+        let checkout = Checkout::create(&launch.launch.repository)?;
         revision = Some(checkout.revision.clone());
-        run_command(&config, &checkout, &launch)
+        run_command(&config, &checkout, &launch, &harness_env)
     })();
     let (process, logs, usage) = execution.unwrap_or_else(|error| {
         (
@@ -106,7 +126,8 @@ fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
 fn run_command(
     config: &CommandConfig,
     checkout: &Checkout,
-    launch: &Launch,
+    launch: &impl serde::Serialize,
+    env: &[(&str, String)],
 ) -> Result<(ProcessResult, Vec<LogChunk>, Option<Value>)> {
     // The daemon can remove its private parent directory after verified
     // stop, including when this executor cannot run its own cleanup.
@@ -132,6 +153,7 @@ fn run_command(
         .env_clear()
         .env("PATH", crate::path())
         .env("SHUNT_USAGE_FILE", &usage_path)
+        .envs(env.iter().map(|(key, value)| (*key, value)))
         .stdin(stdin_reader)
         .stdout(stdout_writer)
         .stderr(stderr_writer)

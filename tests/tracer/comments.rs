@@ -1,5 +1,6 @@
 use super::activation::{imported, installed};
 use super::blockers::{issue_activity, new_issue};
+use super::declarations::{agent_history, claim_fixture, install_agent_policy, launch_fixture};
 use super::quarantine::post;
 use super::restore::restore_copy;
 use super::*;
@@ -413,16 +414,19 @@ fn comments_are_owner_only_and_remain_available_under_restore_hold() {
     let mut f = Fixture::new();
     let (server, url) = f.server("");
     let issue = new_issue(&url, "restore fixture");
-    let (stream, offer) = assignment(&url);
+    install_agent_policy(&url);
+    let (stream, offer) = launch_fixture(&url);
     let key = offer["run_key"].as_str().unwrap();
     let run = offer["run_id"].as_str().unwrap();
+    let execution = Uuid::new_v4();
     post(
         &format!("{url}/v1/runs/{run}/start"),
         key,
-        json!({"execution_id":Uuid::new_v4()}),
+        json!({"execution_id":execution}),
     )
     .error_for_status()
     .unwrap();
+    let claim = claim_fixture(&url, run, key, execution);
     let request = json!({"request_id":Uuid::new_v4(),"blind":true,"body":"private restored note"});
     let route = comments(&url, &issue);
     let first: Value = post(&route, USER, request.clone())
@@ -487,5 +491,7 @@ fn comments_are_owner_only_and_remain_available_under_restore_hold() {
         first["issue_version"].as_i64().unwrap() + 1
     );
     assert_eq!(restore(), hold);
-    assert_eq!(cli(&url, &["show", &issue])["run"]["id"], run);
+    let historical = agent_history(&url, run);
+    assert_eq!(historical["claims"][0]["issue_id"], issue);
+    assert_eq!(historical["claims"][0]["id"], claim);
 }

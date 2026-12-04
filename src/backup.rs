@@ -104,7 +104,8 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         restore: None,
         schema,
         live_claims: db.query_row(
-            "SELECT count(*) FROM runs WHERE finish IS NULL AND recovery IS NULL",
+            "SELECT (SELECT count(*) FROM runs WHERE issue_id IS NOT NULL AND finish IS NULL AND recovery IS NULL)
+                  + (SELECT count(*) FROM claims WHERE outcome IS NULL)",
             [],
             |r| r.get(0),
         )?,

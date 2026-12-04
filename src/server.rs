@@ -26,20 +26,18 @@ use axum::{
     routing::{get, post, put},
 };
 use futures_util::StreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use shunt::protocol::*;
 use shunt::runner_declaration::Declaration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::store::dispatch::Delivery as Offered;
+use crate::store::agent_work::{Act, Claim, Register};
+use crate::store::agents::ActionReceipt;
 use crate::{
     auth::Keys,
-    store::{
-        Error, Store,
-        dispatch::{Applied, ValidatedPolicy},
-    },
+    store::{Error, Store},
 };
 
 #[derive(clap::Args)]
@@ -202,9 +200,14 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/runs/{id}/workflow", get(run_workflow))
         .route("/v1/runs/{id}/workflow/{action}", post(run_action))
         .route(
-            "/v1/assignments",
-            post(assignments).layer(DefaultBodyLimit::max(4096)),
+            "/v1/work-availability",
+            post(work_availability).layer(DefaultBodyLimit::max(4096)),
         )
+        .route("/v1/agent-launches", post(register_agent))
+        .route("/v1/agents/{id}/queue", get(agent_queue))
+        .route("/v1/agents/{id}/claims", post(agent_claim))
+        .route("/v1/agents/{id}/claims/{claim}/action", post(agent_action))
+        .route("/v1/agents/{id}", get(agent_history))
         .route(
             "/v1/runner/declarations/{generation}",
             axum::routing::put(replace_declaration).layer(DefaultBodyLimit::max(4096)),
@@ -305,31 +308,21 @@ impl App {
     }
 
     async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        while let Some(work) = self.db(Store::next_work).await? {
-            let (work, result) = tokio::task::spawn_blocking(move || {
-                let result = work.evaluate();
-                (work, result)
-            })
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        while let Some((issue, work)) = self.db(Store::next_destination).await? {
+            let result = tokio::task::spawn_blocking(move || work.evaluate())
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .ok_or(ApiError::Busy)?;
             let stopped = self.stopped.clone();
-            match self
-                .db(move |db| {
-                    // This blocking job may have waited for the Store across the signal.
-                    if stopped.is_stopped() {
-                        return Ok(Applied::Stale);
-                    }
-                    db.apply(work, result)
-                })
-                .await?
-            {
-                Applied::Assigned => {
-                    self.delivery.send_replace(Delivery::Ready);
+            self.db(move |db| {
+                if stopped.is_stopped() {
+                    return Ok(());
                 }
-                Applied::Stale | Applied::Held => (),
-                Applied::Busy => return Err(ApiError::Busy),
-            }
+                db.publish_destination(issue, result)
+            })
+            .await?;
         }
+        self.delivery.send_replace(Delivery::Ready);
         Ok(())
     }
 
@@ -418,6 +411,7 @@ async fn create(
 
 #[derive(serde::Deserialize)]
 struct BlockerActor {
+    claim_id: Option<Uuid>,
     run_id: Option<Uuid>,
     execution_id: Option<Uuid>,
 }
@@ -433,13 +427,21 @@ async fn set_blocker(
     let Query(actor) =
         actor.map_err(|_| ApiError::Domain(Error::Invalid("invalid blocker actor")))?;
     let add = method == axum::http::Method::PUT;
-    app.change(move |db| match (actor.run_id, actor.execution_id) {
-        (None, None) => db.set_blocker(&key, dependent, prerequisite, add),
-        (Some(run), Some(execution)) => {
-            db.set_run_blocker(run, &key, execution, dependent, prerequisite, add)
-        }
-        _ => Err(Error::Invalid("provide both run_id and execution_id")),
-    })
+    app.change(
+        move |db| match (actor.run_id, actor.execution_id, actor.claim_id) {
+            (None, None, None) => db.set_blocker(&key, dependent, prerequisite, add),
+            (Some(run), Some(execution), Some(claim)) => db.set_claim_blocker(
+                (run, execution, claim),
+                &key,
+                (dependent, prerequisite),
+                add,
+            ),
+            (Some(run), Some(execution), None) => {
+                db.set_run_blocker(run, &key, execution, dependent, prerequisite, add)
+            }
+            _ => Err(Error::Invalid("provide both run_id and execution_id")),
+        },
+    )
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -543,7 +545,7 @@ async fn activate_restore(
 
 async fn read_policy(State(app): State<App>, h: HeaderMap) -> Result<Json<Policy>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.db(move |db| db.policy(&key)).await?))
+    Ok(Json(app.db(move |db| db.destination_policy(&key)).await?))
 }
 
 async fn replace_policy(
@@ -553,7 +555,9 @@ async fn replace_policy(
 ) -> Result<Json<Policy>, ApiError> {
     let key = bearer(&h)?;
     let auth = key.clone();
-    let revision = app.db(move |db| Ok(db.policy(&auth)?.revision)).await?;
+    let revision = app
+        .db(move |db| Ok(db.destination_policy(&auth)?.revision))
+        .await?;
     if req.base_revision != revision {
         return Err(ApiError::Domain(Error::Conflict("stale policy revision")));
     }
@@ -563,17 +567,17 @@ async fn replace_policy(
         )));
     }
     let req = tokio::task::spawn_blocking(move || {
-        ValidatedPolicy::new(req).map_err(|e| {
-            if e.is::<shunt_policy::Busy>() {
-                ApiError::Busy
-            } else {
-                ApiError::Domain(Error::Invalid("invalid routing policy v1"))
-            }
-        })
+        if !req.source.is_empty() {
+            shunt_policy::validate_destination(&req.source)
+                .map_err(|_| ApiError::Domain(Error::Invalid("invalid destination program")))?;
+        }
+        Ok::<_, ApiError>(req)
     })
     .await
     .map_err(|_| ApiError::Internal)??;
-    let installed = app.change(move |db| db.replace_policy(&key, req)).await?;
+    let installed = app
+        .change(move |db| db.install_destination(&key, req))
+        .await?;
     Ok(Json(installed))
 }
 
@@ -606,7 +610,7 @@ async fn replace_declaration(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn assignments(
+async fn work_availability(
     State(app): State<App>,
     h: HeaderMap,
     Json(d): Json<Declaration>,
@@ -626,47 +630,24 @@ async fn assignments(
     let stream = async_stream::stream! {
         let _session = session;
         yield Ok(Event::default().comment("connected"));
-        let mut last = None;
-        let mut retry_at = None;
         loop {
-            // Subscribe before reading so a concurrent commit cannot be lost.
-            match app.db(move |db| db.delivery(generation)).await {
-                Ok(Offered::Superseded) => {
+            match app.db(move |db| {
+                if !db.active_generation(generation) { return Ok((false,None)); }
+                Ok((true, db.availability(generation)?))
+            }).await {
+                Ok((false, _)) => {
                     yield Ok(Event::default().comment("superseded"));
                     break;
                 }
-                Ok(Offered::Pending(sequence,Some(a))) if last != Some((sequence,a.run_id)) => {
-                    last = Some((sequence,a.run_id));
-                    retry_at = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
-                    yield Event::default().json_data(a).map_err(std::io::Error::other);
+                Ok((true, Some(ready))) => {
+                    yield Event::default().json_data(ready).map_err(std::io::Error::other);
                 }
-                Ok(Offered::Pending(_, None)) => {
-                    last = None;
-                    retry_at = None;
-                }
-                Ok(Offered::Pending(_, Some(_))) => (),
-                Err(_) => {
-                    yield Err(std::io::Error::other("assignment unavailable"));
-                    break;
-                }
+                Ok((true, None)) => (),
+                Err(_) => { yield Err(std::io::Error::other("availability unavailable")); break; }
             }
-            // Only an eligible, unadmitted offer needs a retry. Re-read the
-            // reservation and declaration before sending its four fields again.
-            let changed = delivery.changed();
-            let result = match retry_at {
-                Some(at) => match tokio::time::timeout_at(at, changed).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        last = None;
-                        continue;
-                    }
-                },
-                None => changed.await,
-            };
-            if result.is_err() { break; }
-            let failed = *delivery.borrow_and_update() == Delivery::Failed;
-            if failed {
-                yield Err(std::io::Error::other("assignment unavailable"));
+            if delivery.changed().await.is_err() { break; }
+            if *delivery.borrow_and_update() == Delivery::Failed {
+                yield Err(std::io::Error::other("availability unavailable"));
                 break;
             }
         }
@@ -684,6 +665,85 @@ async fn assignments(
     Ok(response)
 }
 
+async fn register_agent(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<Register>,
+) -> Result<Json<Assignment>, ApiError> {
+    let key = bearer(&headers)?;
+    let stopped = app.stopped.clone();
+    Ok(Json(
+        app.change(move |db| {
+            if stopped.is_stopped() {
+                return Err(Error::Conflict("server is stopping"));
+            }
+            db.register_available(&key, body)
+        })
+        .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct AgentExecution {
+    execution_id: Uuid,
+}
+
+async fn agent_queue(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Query(execution): Query<AgentExecution>,
+) -> Result<Json<Vec<crate::store::agent_work::Candidate>>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.agent_candidates(&key, id, execution.execution_id))
+            .await?,
+    ))
+}
+
+async fn agent_claim(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<Claim>,
+) -> Result<Json<Uuid>, ApiError> {
+    let key = bearer(&headers)?;
+    let stopped = app.stopped.clone();
+    Ok(Json(
+        app.change(move |db| {
+            if stopped.is_stopped() {
+                return Err(Error::Conflict("server is stopping"));
+            }
+            db.take_published_claim(&key, id, body)
+        })
+        .await?,
+    ))
+}
+
+async fn agent_action(
+    State(app): State<App>,
+    Path((id, claim)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Act>,
+) -> Result<Json<ActionReceipt>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| {
+            db.claim_action(id, &key, body.execution_id, claim, &body.action, body.body)
+        })
+        .await?,
+    ))
+}
+
+async fn agent_history(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(app.db(move |db| db.agent_history(&key, id)).await?))
+}
+
 async fn start(
     State(app): State<App>,
     Path(id): Path<Uuid>,
@@ -691,16 +751,25 @@ async fn start(
     Json(body): Json<Start>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&h)?;
-    app.db(move |db| db.start(id, &key, body)).await?;
+    app.db(move |db| db.admit_registered(id, &key, body.execution_id))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 async fn launch(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-) -> Result<Json<Launch>, ApiError> {
+    Query(execution): Query<AgentExecution>,
+) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.db(move |db| db.launch(id, &key)).await?))
+    Ok(Json(
+        app.db(move |db| {
+            db.with_agent_launch(id, &key, execution.execution_id, |_, launch, cutoff| {
+                Ok(json!({"launch":launch,"activity_cutoff":cutoff}))
+            })
+        })
+        .await?,
+    ))
 }
 async fn log(
     State(app): State<App>,
@@ -709,7 +778,7 @@ async fn log(
     Json(body): Json<ExecutionReport<LogChunk>>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&h)?;
-    app.db(move |db| db.log(id, &key, body.execution_id, body.report))
+    app.db(move |db| db.agent_log(id, &key, body.execution_id, body.report))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -762,22 +831,20 @@ async fn external_workflow(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-) -> Result<Json<WorkflowView>, ApiError> {
+) -> Result<Json<ExternalWorkflow>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(
-        app.db(move |db| db.external_workflow(id, &key)).await?,
-    ))
+    Ok(Json(app.db(move |db| db.actor_workflow(id, &key)).await?))
 }
 
 async fn external_action(
     State(app): State<App>,
     Path((id, action)): Path<(Uuid, String)>,
     h: HeaderMap,
-    Json(body): Json<TakeAction>,
+    Json(body): Json<ExternalAction>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
     let view = app
-        .change(move |db| db.external_action(id, &key, &action, body))
+        .change(move |db| db.actor_action(id, &key, &action, body))
         .await?;
     Ok(Json(view))
 }

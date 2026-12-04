@@ -1,4 +1,7 @@
 use super::blockers::{issue_activity, new_issue};
+use super::declarations::{
+    COMPLETE_FIRST, agent_history, connect_work, install_agent_policy, register,
+};
 use super::quarantine::{post, stop};
 use super::*;
 use std::io::Read;
@@ -32,6 +35,7 @@ pub(super) fn restore_copy(f: &Fixture, mut server: Process) -> PathBuf {
 fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activation() {
     let mut f = Fixture::new();
     let (server, url) = f.server("");
+    install_agent_policy(&url);
     let issue = new_issue(&url, "record one fixture invocation");
     let restored = restore_copy(&f, server);
     let receipt: Value =
@@ -42,14 +46,24 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
     let calls = f.root.path().join("calls");
     for activate in [false, true] {
         let (_server, url) = f.server("");
-        let mut observer = assignments(&url);
-        let _runner = run_runner(&url, "echo invoked >> \"$1\"", &[&calls]);
+        let mut observer = BufReader::new(
+            connect_work(
+                &url,
+                RUNNER,
+                &serde_json::to_value(shunt::runner_declaration::Declaration::local_command())
+                    .unwrap(),
+                WAIT,
+            )
+            .error_for_status()
+            .unwrap(),
+        );
+        let _runner = run_runner(&url, COMPLETE_FIRST, &[&calls]);
         // The daemon's declaration closes our previous generation. Receiving its
         // final frame proves the real runner reached the server on each boot.
         let mut frames = String::new();
         observer.read_to_string(&mut frames).unwrap();
         assert!(frames.contains("superseded") && !frames.contains("data:"));
-        assert!(cli(&url, &["show", &issue])["run"].is_null());
+        assert!(cli(&url, &["show", &issue])["claim"].is_null());
         assert!(!calls.exists());
         if activate {
             let activate = |key: &str, observed: &str, fenced: bool| {
@@ -80,10 +94,16 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
                     .unwrap()
                     .success()
             );
+            wait_until(|| calls.with_extension("run").exists());
+            let run = fs::read_to_string(calls.with_extension("run")).unwrap();
             wait_until(|| {
-                let run = &cli(&url, &["show", &issue])["run"];
-                run["phase"] == "settled" && run["stop_pending"] == false
+                let view = agent_history(&url, run.trim());
+                view["settlement"]["outcome"] == "progress" && view["stop_pending"] == false
             });
+            assert_eq!(
+                agent_history(&url, run.trim())["claims"][0]["issue_id"],
+                issue
+            );
             assert_eq!(fs::read_to_string(&calls).unwrap(), "invoked\n");
         }
     }
@@ -93,13 +113,29 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
 fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement() {
     let mut f = Fixture::new();
     let (server, url) = f.server("");
+    install_agent_policy(&url);
     let issue = new_issue(&url, "prerequisite");
     let dependent = cli(
         &url,
         &["create", "--task", "dependent", "--blocked-by", &issue],
     );
     let dependent = dependent["issue_id"].as_str().unwrap();
-    let (stream, assignment) = assignment(&url);
+    let mut stream = BufReader::new(
+        connect_work(
+            &url,
+            RUNNER,
+            &serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap(),
+            WAIT,
+        )
+        .error_for_status()
+        .unwrap(),
+    );
+    let available = frame(&mut stream);
+    let assignment: Value = register(&url, Uuid::new_v4(), &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
     let owner = Uuid::new_v4().to_string();
@@ -110,6 +146,25 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         json!({"execution_id":owner}),
     )
     .error_for_status()
+    .unwrap();
+    let queue: Value = http()
+        .get(format!("{url}/v1/agents/{run}/queue"))
+        .bearer_auth(key)
+        .query(&[("execution_id", &owner)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let claim: String = post(
+        &format!("{url}/v1/agents/{run}/claims"),
+        key,
+        json!({"execution_id":owner,"request":Uuid::new_v4(),"candidate":queue[0]}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
     .unwrap();
     drop(stream);
 
@@ -127,19 +182,9 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         .json()
         .unwrap();
     assert!(hold["restore_id"].is_string());
-    let workflow: Value = http()
-        .get(format!("{route}/workflow"))
-        .bearer_auth(key)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(workflow["available_actions"], json!(["complete"]));
     let prerequisite_before = cli(&url, &["show", &issue]);
     let dependent_before = cli(&url, &["show", dependent]);
-    assert_eq!(prerequisite_before["run"]["phase"], "running");
+    assert_eq!(prerequisite_before["claim"]["id"], claim);
     assert_eq!(dependent_before["status"], "blocked");
     assert_eq!(dependent_before["blockers"][0]["complete"], false);
     let issue_events = issue_activity(&url, &issue, 0);
@@ -147,9 +192,9 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
 
     let complete = |execution: &str| {
         post(
-            &format!("{route}/workflow/complete"),
+            &format!("{url}/v1/agents/{run}/claims/{claim}/action"),
             key,
-            json!({"execution_id":execution,"report":{"base_version":workflow["version"]}}),
+            json!({"execution_id":execution,"action":"complete","body":{"base_version":queue[0]["version"]}}),
         )
     };
     assert_eq!(complete(&other).status(), 403);
@@ -158,7 +203,20 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     assert_eq!(denied.text().unwrap(), "dispatch held after restore");
     for method in [reqwest::Method::PUT, reqwest::Method::DELETE] {
         assert_eq!(
-            blockers::set_as_run(&url, method, (dependent, &issue), run, &owner, key),
+            http()
+                .request(
+                    method,
+                    format!("{url}/v1/issues/{dependent}/blockers/{issue}")
+                )
+                .bearer_auth(key)
+                .query(&[
+                    ("run_id", run),
+                    ("execution_id", owner.as_str()),
+                    ("claim_id", claim.as_str())
+                ])
+                .send()
+                .unwrap()
+                .status(),
             409
         );
     }
@@ -218,7 +276,7 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         error
     };
     stop(&url, run, &other);
-    assert_eq!(cli(&url, &["show", &issue])["run"]["stop_pending"], true);
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
     assert_eq!(activate(), 409);
     let restore_id = hold["restore_id"].as_str().unwrap();
     let stale = activate_cli(USER, &Uuid::new_v4().to_string(), true);
@@ -229,6 +287,6 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     assert_eq!(denied.trim(), "Error: Shunt request rejected (HTTP 403)");
 
     stop(&url, run, &owner);
-    assert_eq!(cli(&url, &["show", &issue])["run"]["stop_pending"], false);
+    assert_eq!(agent_history(&url, run)["stop_pending"], false);
     assert_eq!(activate(), 200);
 }

@@ -1,3 +1,4 @@
+mod agent_cli;
 mod artifacts;
 mod auth;
 mod backup;
@@ -22,7 +23,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
-    ChangeDuplicate, ConfirmHandoff, CreateIssue, ProposeChild, Review, ReviewDecision, TakeAction,
+    ChangeDuplicate, ConfirmHandoff, CreateIssue, ExternalAction, ProposeChild, Review,
+    ReviewDecision, TakeAction,
 };
 use uuid::Uuid;
 
@@ -47,6 +49,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve(server::Options),
+    Agent {
+        #[command(subcommand)]
+        command: agent_cli::Command,
+    },
     /// Show the effective API origin and which client keys are set.
     Config(cli_config::Options),
     /// Inspect or release the restored copy's dispatch hold.
@@ -112,6 +118,10 @@ enum Workflow {
         evidence_version: Option<Uuid>,
         #[arg(long)]
         base_version: i64,
+        #[arg(long)]
+        workflow_revision: u32,
+        #[arg(long)]
+        route_decision: Uuid,
     },
 }
 
@@ -298,6 +308,7 @@ fn main() -> Result<()> {
             };
             print_json(&bytes)
         }
+        Command::Agent { command } => command.run(&cli.server),
         Command::Usage { command } => command.run(&cli.server),
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Execute(config) => executor::execute(&cli.server, config),
@@ -313,6 +324,8 @@ fn main() -> Result<()> {
                     id,
                     action,
                     base_version,
+                    workflow_revision,
+                    route_decision,
                     evidence_version,
                 } => {
                     anyhow::ensure!(
@@ -322,8 +335,10 @@ fn main() -> Result<()> {
                     client::request(api.post(
                         &format!("/v1/issues/{id}/workflow/{action}"),
                         &key,
-                        &TakeAction {
+                        &ExternalAction {
                             base_version,
+                            workflow_revision,
+                            route_decision,
                             evidence_version,
                         },
                     ))

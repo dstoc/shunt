@@ -2,6 +2,8 @@
 mod activation;
 #[path = "tracer/activity.rs"]
 mod activity;
+#[path = "tracer/agent_cutover.rs"]
+mod agent_cutover;
 #[path = "tracer/blockers.rs"]
 mod blockers;
 #[path = "tracer/comments.rs"]
@@ -664,68 +666,95 @@ fn fail_activity(db: &Path, kind: &str) {
 }
 
 #[test]
-fn failed_claim_commits_no_assignment_or_activity() {
+fn failed_claim_commits_no_claim_or_activity() {
+    use declarations::{agent_history, connect_work, install_agent_policy, launch_fixture};
+
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
     let created = cli(&url, &["create", "--task", "transactional claim"]);
     let issue = created["issue_id"].as_str().unwrap();
-    wait_until(|| cli(&url, &["show", issue])["hold_reason"] == "no eligible runner capacity");
+    install_agent_policy(&url);
+    let (stream, offer) = launch_fixture(&url);
+    let id = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    quarantine::post(
+        &format!("{url}/v1/runs/{id}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let queue: Value = http()
+        .get(format!("{url}/v1/agents/{id}/queue"))
+        .bearer_auth(key)
+        .query(&[("execution_id", execution)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(queue[0]["issue"], issue);
+    let body = json!({"execution_id":execution,"request":Uuid::new_v4(),"candidate":queue[0]});
+    let claim =
+        |url: &str| quarantine::post(&format!("{url}/v1/agents/{id}/claims"), key, body.clone());
+    let declaration =
+        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
     let before = cli(&url, &["show", issue]);
+    drop(stream);
     drop(server);
-    fail_activity(&fixture.db, "run_assigned");
+    fail_activity(&fixture.db, "issue_claimed");
 
     let (server, url) = fixture.server("");
-    let response = http()
-        .post(format!("{url}/v1/assignments"))
-        .json(&shunt::runner_declaration::Declaration::local_command())
-        .bearer_auth(RUNNER)
-        .send()
+    let stream = connect_work(&url, RUNNER, &declaration, WAIT)
+        .error_for_status()
         .unwrap();
-    assert!(response.status().is_success());
-    // The server can send the initial SSE comment and abort the body when SQLite fails.
-    for line in BufReader::new(response).lines().map_while(Result::ok) {
-        assert!(
-            !line.starts_with("data:"),
-            "assignment escaped a failed claim"
-        );
-    }
-    // The dropped stream returns the runner to the same observed offline state.
-    wait_until(|| cli(&url, &["show", issue]) == before);
+    quarantine::post(
+        &format!("{url}/v1/runs/{id}/ownership"),
+        RUNNER,
+        json!({"execution_id":execution,"observation":"live"}),
+    )
+    .error_for_status()
+    .unwrap();
+    assert_eq!(claim(&url).status(), 500);
     assert_eq!(cli(&url, &["show", issue]), before);
+    assert_eq!(agent_history(&url, id)["claims"], json!([]));
+    drop(stream);
     drop(server);
     let db = Connection::open(&fixture.db).unwrap();
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM runs", [], |r| r.get::<_, i32>(0))
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        db.query_row(
-            "SELECT count(*) FROM activity WHERE kind='run_assigned'",
-            [],
-            |r| r.get::<_, i32>(0)
-        )
-        .unwrap(),
-        0
-    );
+    for check in [
+        "SELECT count(*) FROM claims",
+        "SELECT count(*) FROM activity WHERE kind='issue_claimed'",
+    ] {
+        assert_eq!(db.query_row(check, [], |r| r.get::<_, i32>(0)).unwrap(), 0);
+    }
     db.execute_batch("DROP TRIGGER injected_failure").unwrap();
     drop(db);
+
     let (_server, url) = fixture.server("");
-    let _runner = run_runner(&url, "echo claim-recovered", &[]);
-    wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
+    let _stream = connect_work(&url, RUNNER, &declaration, WAIT)
+        .error_for_status()
+        .unwrap();
+    let committed: String = claim(&url).error_for_status().unwrap().json().unwrap();
+    assert_eq!(claim(&url).json::<String>().unwrap(), committed);
+    assert_eq!(cli(&url, &["show", issue])["claim"]["id"], committed);
     assert_eq!(
-        cli(&url, &["show", issue])["run"]["logs"][0]["text"],
-        "claim-recovered\n"
+        agent_history(&url, id)["claims"].as_array().unwrap().len(),
+        1
     );
 }
 
 #[test]
 fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
+    use declarations::{agent_history, claim_fixture, install_agent_policy, launch_fixture};
+
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
     let created = cli(&url, &["create", "--task", "transactional finish"]);
     let issue = created["issue_id"].as_str().unwrap();
-    let (_stream, a) = assignment(&url);
+    install_agent_policy(&url);
+    let (stream, a) = launch_fixture(&url);
     let key = a["run_key"].as_str().unwrap();
     let id = a["run_id"].as_str().unwrap();
     let api = http();
@@ -740,7 +769,9 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
             .status(),
         204
     );
+    let claim = claim_fixture(&url, id, key, execution);
     let before = cli(&url, &["show", issue]);
+    drop(stream);
     drop(server);
     fail_activity(&fixture.db, "run_finished");
     let (server, url) = fixture.server("");
@@ -756,12 +787,11 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
     let mut oversized = report.clone();
     oversized["usage"] = json!({"raw":"x".repeat(shunt::protocol::USAGE_LIMIT)});
     assert_eq!(finish(&url, key, &oversized).status(), 422);
-    assert_eq!(
-        cli(&url, &["usage", issue, "--run", id]),
-        json!({"issue_id":issue,"run_id":id,"phase":"running","usage":null})
-    );
+    assert!(agent_history(&url, id)["settlement"].is_null());
     assert_eq!(finish(&url, key, &report).status(), 500);
     assert_eq!(cli(&url, &["show", issue]), before);
+    assert!(agent_history(&url, id)["settlement"].is_null());
+    assert!(agent_history(&url, id)["claims"][0]["outcome"].is_null());
     drop(server);
 
     let db = Connection::open(&fixture.db).unwrap();
@@ -793,6 +823,14 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
     assert_eq!(receipt["usage"]["scope"], "per_attempt");
     assert_eq!(receipt, finish(&url, key, &report).json::<Value>().unwrap());
     let after = cli(&url, &["show", issue]);
+    assert_eq!(
+        after["strikes"].as_i64(),
+        Some(before["strikes"].as_i64().unwrap() + 1)
+    );
+    let history = agent_history(&url, id);
+    assert_eq!(history["claims"][0]["id"], claim);
+    assert_eq!(history["claims"][0]["outcome"], "stalled");
+    assert_eq!(history["settlement"], receipt);
     let mut changed_usage = report.clone();
     changed_usage["usage"]["input_tokens"] = json!(12);
     assert_eq!(finish(&url, key, &changed_usage).status(), 403);

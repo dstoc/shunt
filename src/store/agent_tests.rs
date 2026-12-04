@@ -1,0 +1,768 @@
+use super::*;
+use recovery_tests::{Fixture, issue};
+
+const RUNNER: &str = "test-runner";
+
+fn launch(store: &mut Store) -> (Uuid, String, Uuid) {
+    let request = Uuid::new_v4();
+    let run = store
+        .register_agent(RUNNER, request, "default", "implement", "local", |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        store
+            .register_agent(
+                RUNNER,
+                request,
+                "default",
+                "implement",
+                "local",
+                |_| panic!("replay reevaluated")
+            )
+            .unwrap(),
+        run
+    );
+    assert!(matches!(
+        store.register_agent(RUNNER, request, "default", "done", "local", |_| Ok(())),
+        Err(Error::Conflict(_))
+    ));
+    let key = store.keys.issue(run);
+    let execution = Uuid::new_v4();
+    store.admit_agent(run, &key, execution, |_| Ok(())).unwrap();
+    store.admit_agent(run, &key, execution, |_| Ok(())).unwrap();
+    (run, key, execution)
+}
+
+fn request(issue: Uuid) -> agents::ClaimRequest {
+    agents::ClaimRequest {
+        issue,
+        request: Uuid::new_v4(),
+        route: None,
+        entry: 1,
+        version: 1,
+    }
+}
+
+fn count(store: &Store, sql: &str) -> i64 {
+    store.db.query_row(sql, [], |row| row.get(0)).unwrap()
+}
+
+fn action() -> TakeAction {
+    TakeAction {
+        base_version: 1,
+        evidence_version: None,
+    }
+}
+
+#[test]
+fn one_agent_slot_and_one_claim_winner_under_concurrent_attempts() {
+    use std::sync::{Barrier, Mutex};
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let first = issue(&mut store);
+    let second = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let store = Mutex::new(store);
+    let start = Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let claim = || {
+            let request = request(first);
+            start.wait();
+            let result =
+                store
+                    .lock()
+                    .unwrap()
+                    .claim_issue(run, &key, execution, request, |_, _| Ok(()));
+            (request, result)
+        };
+        let a = scope.spawn(claim);
+        let b = scope.spawn(claim);
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    let mut store = store.into_inner().unwrap();
+    let (winner, id) = results
+        .iter()
+        .find_map(|(request, result)| result.as_ref().ok().map(|id| (*request, *id)))
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .filter(|(_, result)| matches!(result, Err(Error::Conflict(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        store
+            .claim_issue(run, &key, execution, winner, |_, _| panic!(
+                "replay checked pickup"
+            ))
+            .unwrap(),
+        id
+    );
+    store
+        .claim_issue(run, &key, execution, request(second), |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(count(&store, "SELECT count(*) FROM claims"), 2);
+    assert_eq!(count(&store, "SELECT count(*) FROM runs"), 1);
+    assert!(matches!(
+        store.register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            "default",
+            "implement",
+            "local",
+            |_| Ok(())
+        ),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn rollback_and_exact_transition_replay_survive_restart() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let id = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let req = request(id);
+    store.db.execute_batch("CREATE TEMP TRIGGER fail_claim BEFORE INSERT ON activity WHEN NEW.kind='issue_claimed' BEGIN SELECT RAISE(ABORT,'test'); END").unwrap();
+    assert!(
+        store
+            .claim_issue(run, &key, execution, req, |_, _| Ok(()))
+            .is_err()
+    );
+    assert_eq!(count(&store, "SELECT count(*) FROM claims"), 0);
+    store
+        .db
+        .execute_batch("DROP TRIGGER fail_claim; UPDATE issues SET strikes=1")
+        .unwrap();
+    let claim = store
+        .claim_issue(run, &key, execution, req, |_, _| Ok(()))
+        .unwrap();
+    store.db.execute_batch("CREATE TEMP TRIGGER fail_outcome BEFORE UPDATE OF action_receipt ON claims BEGIN SELECT RAISE(ABORT,'test'); END").unwrap();
+    assert!(
+        store
+            .claim_action(run, &key, execution, claim, "complete", action())
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='issue_transitioned'"
+        ),
+        0
+    );
+    assert_eq!(count(&store, "SELECT strikes FROM issues"), 1);
+    assert_eq!(count(&store, "SELECT version FROM issues"), 1);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM claims WHERE outcome IS NULL"),
+        1
+    );
+    store.db.execute_batch("DROP TRIGGER fail_outcome").unwrap();
+    let receipt = store
+        .claim_action(run, &key, execution, claim, "complete", action())
+        .unwrap();
+    drop(store);
+    let mut store = fixture.open();
+    assert_eq!(
+        store
+            .claim_issue(run, &key, execution, req, |_, _| panic!("exact replay"))
+            .unwrap(),
+        claim
+    );
+    assert_eq!(
+        store
+            .claim_action(run, &key, execution, claim, "complete", action())
+            .unwrap(),
+        receipt
+    );
+    assert!(matches!(
+        store.claim_action(run, &key, Uuid::new_v4(), claim, "complete", action()),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store.claim_action(run, &key, execution, claim, "different", action()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='issue_transitioned' AND claim_id IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(count(&store, "SELECT strikes FROM issues"), 0);
+}
+
+#[test]
+fn expiry_and_stop_are_independent_and_wrong_execution_cannot_release_capacity() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let id = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    store
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .unwrap();
+    fixture.at(recovery::GRACE);
+    let observe = |store: &mut Store, reporter, observation| {
+        store
+            .ownership(
+                run,
+                RUNNER,
+                OwnershipReport {
+                    execution_id: reporter,
+                    observation,
+                },
+            )
+            .unwrap();
+    };
+    observe(&mut store, execution, Ownership::Live);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM claims WHERE outcome='expired'"
+        ),
+        1
+    );
+    observe(&mut store, Uuid::new_v4(), Ownership::Stopped);
+    assert_eq!(count(&store, "SELECT stop_pending FROM runs"), 1);
+    assert_eq!(count(&store, "SELECT strikes FROM issues"), 0);
+    observe(&mut store, execution, Ownership::Stopped);
+    assert_eq!(count(&store, "SELECT stop_pending FROM runs"), 0);
+    launch(&mut store);
+}
+
+#[test]
+fn reentry_and_duplicate_exit_do_not_apply_a_stale_or_double_strike() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let stale = issue(&mut store);
+    let current = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let stale_claim = store
+        .claim_issue(run, &key, execution, request(stale), |_, _| Ok(()))
+        .unwrap();
+    store
+        .claim_issue(run, &key, execution, request(current), |_, _| Ok(()))
+        .unwrap();
+    // Emulate a replaced entry defensively, bypassing the normal transition revocation.
+    store
+        .db
+        .execute(
+            "UPDATE issues SET version=2,state_entry_version=2 WHERE id=?",
+            [stale.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.claim_action(run, &key, execution, stale_claim, "complete", action()),
+        Err(Error::Conflict(_))
+    ));
+    for observation in [Ownership::Exited, Ownership::Exited, Ownership::Stopped] {
+        store
+            .ownership(
+                run,
+                RUNNER,
+                OwnershipReport {
+                    execution_id: execution,
+                    observation,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM claims WHERE outcome='revoked'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM claims WHERE outcome='stalled'"
+        ),
+        1
+    );
+    assert_eq!(count(&store, "SELECT sum(strikes) FROM issues"), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='run_finished' AND issue_id IS NULL"
+        ),
+        1
+    );
+}
+
+#[test]
+fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects() {
+    use shunt::context::{
+        ContextPayload, ContextScope, LaunchBounds, LaunchContextOutcome, PromptSpec,
+    };
+
+    let f = Fixture::new();
+    let mut store = f.open();
+    let item = Uuid::new_v4();
+    let state = Uuid::new_v4();
+    assert!(
+        store
+            .db
+            .execute(
+                "INSERT INTO activity(kind,actor) VALUES('issue_transitioned','user')",
+                []
+            )
+            .is_err()
+    );
+    let created = store
+        .upsert_context_item(
+            "user",
+            context::UpsertContextItem {
+                item_id: item,
+                base_revision: 0,
+                scope: ContextScope::Global,
+                position: 0,
+                name: "guidance".into(),
+                payload: ContextPayload::Prompt(PromptSpec {
+                    body: "original context".into(),
+                    required: true,
+                }),
+            },
+        )
+        .unwrap()
+        .activity_sequence;
+    assert_eq!(created, 1);
+    let id = issue(&mut store);
+    let sub = store
+        .open_activity(
+            "ext_test",
+            shunt::activity::IssueQuery {
+                issue_id: id,
+                state: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+    let actor = store
+        .open_actor_activity("ext_test", false, None, None)
+        .unwrap();
+    let (run, key, execution) = launch(&mut store);
+    for (kind, issue_id) in [
+        ("issue_transitioned", None),
+        ("context_item_updated", Some(id.to_string())),
+        ("agent_started", Some(id.to_string())),
+    ] {
+        let error = store
+            .db
+            .execute(
+                "INSERT INTO activity(kind,actor,issue_id,run_id) VALUES(?1,'user',?2,?3)",
+                params![kind, issue_id, run.to_string()],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+    }
+    let a = store.admit_agent(run, &key, execution, |_| Ok(())).unwrap();
+    assert!(a > sub.high_water);
+    assert_eq!(
+        a,
+        count(
+            &store,
+            "SELECT sequence FROM activity WHERE kind='agent_registered'"
+        )
+    );
+    assert!(a < activity::high_water(&store.db).unwrap());
+    let deletion = store
+        .delete_context_item(
+            "user",
+            context::DeleteContextItem {
+                item_id: item,
+                base_revision: 1,
+            },
+        )
+        .unwrap()
+        .activity_sequence;
+    let journal = journals::append_journal(
+        &mut store.db,
+        journals::JournalAppendRequest {
+            project_id: "default".into(),
+            state_id: state,
+            actor: "user".into(),
+            request_id: Uuid::new_v4(),
+            entry: "live journal".into(),
+        },
+    )
+    .unwrap()
+    .activity_sequence;
+    assert!(a < deletion && deletion < journal);
+    actor_activity::verify_provenance(&store.db).unwrap();
+    let page = store
+        .activity_page(&sub, sub.high_water, None, None, None)
+        .unwrap();
+    assert_eq!(page.through, journal);
+    assert!(page.events.is_empty());
+    let actor_page = store
+        .actor_activity_page(&actor, actor.high_water, journal, None, None, None)
+        .unwrap();
+    assert_eq!(actor_page.through, journal);
+    assert!(actor_page.events.is_empty());
+    drop(store);
+
+    let mut store = f.open();
+    assert_eq!(
+        store.admit_agent(run, &key, execution, |_| Ok(())).unwrap(),
+        a
+    );
+    let visible_prompts = |tx: &Transaction<'_>, _: agents::AgentLaunch, cutoff| {
+        let LaunchContextOutcome::Resolved(context) = context::resolve_launch_context(
+            tx,
+            &context::LaunchContextQuery {
+                project_id: "default".into(),
+                state_id: state,
+                activity_sequence: cutoff,
+                base_instructions: String::new(),
+                bounds: LaunchBounds::default(),
+            },
+        )?
+        else {
+            panic!("context did not resolve")
+        };
+        let live = journals::read_journal(tx, "default", state)?;
+        assert!(live.body.contains("live journal"));
+        Ok(context.prompts.len())
+    };
+    assert_eq!(
+        store
+            .with_agent_launch(run, &key, execution, visible_prompts)
+            .unwrap(),
+        1
+    );
+    let req = request(id);
+    store
+        .claim_issue(run, &key, execution, req, |tx, stamp| {
+            assert_eq!(stamp.request, req);
+            assert_eq!(
+                (
+                    stamp.workflow,
+                    stamp.state,
+                    stamp.workflow_revision,
+                    stamp.policy_revision
+                ),
+                ("default", "implement", 2, 1)
+            );
+            assert_eq!(activity::high_water(tx)?, journal);
+            Ok(())
+        })
+        .unwrap();
+    let page = store
+        .activity_page(&sub, sub.high_water, None, None, None)
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert!(page.through > journal);
+    assert_eq!(page.events[0].kind, "issue_claimed");
+
+    store.finish(run, &key, execution, finish_report()).unwrap();
+    store
+        .ownership(
+            run,
+            RUNNER,
+            OwnershipReport {
+                execution_id: execution,
+                observation: Ownership::Stopped,
+            },
+        )
+        .unwrap();
+    let (next_run, next_key, next_execution) = launch(&mut store);
+    let b = store
+        .with_agent_launch(next_run, &next_key, next_execution, |tx, launch, cutoff| {
+            assert_eq!(visible_prompts(tx, launch, cutoff)?, 0);
+            Ok(cutoff)
+        })
+        .unwrap();
+    assert!(b > journal);
+    actor_activity::verify_provenance(&store.db).unwrap();
+    assert_eq!(
+        store.agent_history("test-user", run).unwrap()["activity_cutoff"],
+        a
+    );
+}
+
+fn finish_report() -> Finish {
+    Finish {
+        process: ProcessResult::Exited {
+            code: 0,
+            revision: "test".into(),
+        },
+        usage: Some(json!({"input_tokens": 15})),
+    }
+}
+
+#[test]
+fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
+    let f = Fixture::new();
+    let mut store = f.open();
+    let id = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    store
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .unwrap();
+    assert!(matches!(
+        store.finish(run, &key, Uuid::new_v4(), finish_report()),
+        Err(Error::Unauthorized)
+    ));
+    store.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_terminal BEFORE INSERT ON activity WHEN NEW.kind='run_finished'
+         BEGIN SELECT RAISE(ABORT,'fixture'); END;"
+    ).unwrap();
+    assert!(store.finish(run, &key, execution, finish_report()).is_err());
+    assert_eq!(count(&store, "SELECT strikes FROM issues"), 0);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM claims WHERE outcome IS NULL"),
+        1
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM runs WHERE finish IS NOT NULL"),
+        0
+    );
+    store
+        .db
+        .execute_batch("DROP TRIGGER fail_terminal")
+        .unwrap();
+    let accepted = store.finish(run, &key, execution, finish_report()).unwrap();
+    assert!(accepted.recorded);
+    assert_eq!(accepted.receipt.outcome, "stalled");
+    assert_eq!(
+        accepted.receipt.usage.as_ref().unwrap().requested_model,
+        "local-command"
+    );
+    drop(store);
+    let mut store = f.open();
+    let replay = store.finish(run, &key, execution, finish_report()).unwrap();
+    assert!(!replay.recorded);
+    let (directive, _) = store
+        .ownership(
+            run,
+            RUNNER,
+            OwnershipReport {
+                execution_id: execution,
+                observation: Ownership::Live,
+            },
+        )
+        .unwrap();
+    assert!(directive == Directive::Continue);
+    assert_eq!(
+        serde_json::to_value(replay.receipt).unwrap(),
+        serde_json::to_value(accepted.receipt).unwrap()
+    );
+    let mut changed = finish_report();
+    changed.usage = None;
+    assert!(matches!(
+        store.finish(run, &key, execution, changed),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store.agent_history(RUNNER, run),
+        Err(Error::Unauthorized)
+    ));
+    let history = store.agent_history("test-user", run).unwrap();
+    assert_eq!(history["claims"][0]["outcome"], "stalled");
+    assert_eq!(history["stop_pending"], true);
+    assert_eq!(count(&store, "SELECT strikes FROM issues"), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='run_finished' AND issue_id IS NULL"
+        ),
+        1
+    );
+    assert!(matches!(
+        store.register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            "default",
+            "implement",
+            "local",
+            |_| Ok(())
+        ),
+        Err(Error::Conflict(_))
+    ));
+    store
+        .ownership(
+            run,
+            RUNNER,
+            OwnershipReport {
+                execution_id: execution,
+                observation: Ownership::Stopped,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.agent_history("test-user", run).unwrap()["stop_pending"],
+        false
+    );
+    launch(&mut store);
+}
+
+#[test]
+fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backup() {
+    let f = Fixture::new();
+    let mut store = f.open();
+    let id = issue(&mut store);
+    let another = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let claim = store
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .unwrap();
+    let cutoff = store
+        .with_agent_launch(run, &key, execution, |_, _, cutoff| Ok(cutoff))
+        .unwrap();
+    drop(store);
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("bundle");
+    let restored = scratch.path().join("restored");
+    let reference = schema_reference().unwrap();
+    let snapshot = crate::backup::backup(&f.path(), &bundle, &reference).unwrap();
+    assert_eq!((snapshot.live_claims, snapshot.stop_holds), (1, 1));
+    let hold = crate::backup::restore(&bundle, &restored, &reference)
+        .unwrap()
+        .restore
+        .unwrap()
+        .restore_id;
+    let path = restored.join("shunt.sqlite");
+    let mut store = f.open_path(&path);
+    assert_eq!(
+        store.agent_history("test-user", run).unwrap()["activity_cutoff"],
+        cutoff
+    );
+    assert!(matches!(
+        store.with_agent_launch(run, &key, execution, |_, _, cutoff| Ok(cutoff)),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.claim_issue(run, &key, execution, request(another), |_, _| Ok(())),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.claim_action(run, &key, execution, claim, "complete", action()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.activate_restored("test-user", hold, true),
+        Err(Error::Conflict(_))
+    ));
+    let report = |id, observation| OwnershipReport {
+        execution_id: id,
+        observation,
+    };
+    let (directive, _) = store
+        .ownership(run, RUNNER, report(execution, Ownership::Live))
+        .unwrap();
+    assert!(directive == Directive::Stop);
+    assert!(
+        store
+            .finish(run, &key, execution, finish_report())
+            .unwrap()
+            .recorded
+    );
+    assert!(
+        !store
+            .finish(run, &key, execution, finish_report())
+            .unwrap()
+            .recorded
+    );
+    store
+        .ownership(run, RUNNER, report(Uuid::new_v4(), Ownership::Stopped))
+        .unwrap();
+    assert!(matches!(
+        store.activate_restored("test-user", hold, true),
+        Err(Error::Conflict(_))
+    ));
+    store
+        .ownership(run, RUNNER, report(execution, Ownership::Stopped))
+        .unwrap();
+    store.activate_restored("test-user", hold, true).unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='issue_transitioned'"
+        ),
+        0
+    );
+    drop(store);
+    let terminal =
+        crate::backup::backup(&path, &scratch.path().join("terminal"), &reference).unwrap();
+    assert_eq!((terminal.live_claims, terminal.stop_holds), (0, 0));
+}
+
+#[test]
+fn registered_agent_waits_for_a_current_route_and_matching_capability_before_admission() {
+    use super::agent_work::Register;
+    use shunt::runner_declaration::Declaration;
+    let f = Fixture::new();
+    let mut store = f.open();
+    let issue = issue(&mut store);
+    let policy = |base_revision, source: &str| ReplacePolicy {
+        base_revision,
+        source: source.into(),
+    };
+    let source = "package shunt.routing\ndestination := {\"kind\":\"agent\"}";
+    store
+        .install_destination("test-user", policy(1, source))
+        .unwrap();
+    let (_, work) = store.next_destination().unwrap().unwrap();
+    store
+        .publish_destination(issue, work.evaluate().unwrap())
+        .unwrap();
+    let generation = store
+        .declare(RUNNER, None, Declaration::local_command())
+        .unwrap();
+    let available = store.availability(generation).unwrap().unwrap();
+    let assignment = store
+        .register_available(
+            RUNNER,
+            Register {
+                request: Uuid::new_v4(),
+                available,
+            },
+        )
+        .unwrap();
+    let execution = Uuid::new_v4();
+    assert!(store.stream_closed(generation));
+    let start = |store: &mut Store| {
+        store.admit_registered(assignment.run_id, &assignment.run_key, execution)
+    };
+    assert!(matches!(
+        start(&mut store),
+        Err(Error::CapabilityUnavailable)
+    ));
+    store
+        .declare(RUNNER, None, Declaration::local_command())
+        .unwrap();
+    store
+        .install_destination("test-user", policy(2, ""))
+        .unwrap();
+    assert!(matches!(
+        start(&mut store),
+        Err(Error::CapabilityUnavailable)
+    ));
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM runs WHERE execution_id IS NOT NULL"
+        ),
+        0
+    );
+    store
+        .install_destination("test-user", policy(3, source))
+        .unwrap();
+    let (_, work) = store.next_destination().unwrap().unwrap();
+    store
+        .publish_destination(issue, work.evaluate().unwrap())
+        .unwrap();
+    start(&mut store).unwrap();
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM runs WHERE execution_id IS NOT NULL"
+        ),
+        1
+    );
+}

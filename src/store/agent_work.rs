@@ -1,0 +1,372 @@
+//! Store adapter for the one-project state-agent cutover.
+use super::agent_routes::{self, Evaluated, Evaluation, Hold, Published, RouteView};
+use super::*;
+use shunt::claim_lifecycle::IssueStatus;
+use shunt_policy::Destination;
+
+const PROJECT: &str = "default";
+const READY: &str = "s.kind IN ('work','external_wait') AND i.duplicate_of IS NULL
+    AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
+    AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn)";
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Candidate {
+    pub issue: Uuid,
+    pub number: i64,
+    pub version: i64,
+    pub entry: i64,
+    pub decision: Uuid,
+}
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct Availability {
+    pub generation: Uuid,
+    pub workflow: String,
+    pub state: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
+pub(crate) struct Register {
+    pub request: Uuid,
+    pub available: Availability,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct Claim {
+    pub execution_id: Uuid,
+    pub request: Uuid,
+    pub candidate: Candidate,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct Act {
+    pub execution_id: Uuid,
+    pub action: String,
+    pub body: TakeAction,
+}
+
+fn status(tx: &Transaction<'_>, issue: Uuid) -> Result<IssueStatus> {
+    let ready: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM issues i JOIN current_workflow_states s
+         ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state) WHERE i.id=? AND {READY})"
+        ),
+        [issue.to_string()],
+        |row| row.get(0),
+    )?;
+    Ok(if ready {
+        IssueStatus::Ready
+    } else {
+        IssueStatus::Blocked
+    })
+}
+
+fn candidates(
+    tx: &Transaction<'_>,
+    workflow: Option<&str>,
+    state: Option<&str>,
+) -> Result<Vec<Candidate>> {
+    let sql = format!(
+        "SELECT i.id,i.number,i.version,i.state_entry_version,r.decision_id
+         FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+         JOIN agent_routes r ON r.issue_id=i.id JOIN routing_policy p ON p.singleton=1
+         WHERE {READY} AND s.kind='work' AND r.outcome='agent' AND r.project_id=?1 AND p.source IS NOT NULL
+         AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
+           =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision)
+         AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)
+         ORDER BY i.number LIMIT 32"
+    );
+    let mut query = tx.prepare(&sql)?;
+    let rows = query.query_map(params![PROJECT, workflow, state], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (issue, number, version, entry, decision) = row?;
+        Ok(Candidate {
+            issue: parse_id(&issue)?,
+            number,
+            version,
+            entry,
+            decision: parse_id(&decision)?,
+        })
+    })
+    .collect()
+}
+
+pub(super) const ACTOR_NAME: &str = "tracer";
+
+pub(super) fn actor_route(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Uuid>> {
+    Ok(
+        match agent_routes::inspect(tx, issue, PROJECT, status(tx, issue)?)? {
+            RouteView::Routed {
+                decision,
+                destination: Destination::ExternalActor { actor },
+            } if actor == ACTOR_NAME => Some(decision),
+            RouteView::Routed {
+                decision,
+                destination: Destination::AnyActor,
+            } => Some(decision),
+            _ => None,
+        },
+    )
+}
+
+fn route_event(
+    tx: &Transaction<'_>,
+    issue: Uuid,
+    kind: &str,
+    membership: agent_routes::Membership,
+) -> Result<()> {
+    let actor = match membership.destination {
+        Destination::ExternalActor { actor } => Some(actor),
+        Destination::AnyActor => Some(ACTOR_NAME.into()),
+        _ => None,
+    };
+    tx.execute(
+        "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+         SELECT ?1,'server',id,?2,version,?3 FROM issues WHERE id=?4",
+        params![kind, membership.state, actor, issue.to_string()],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    pub(crate) fn active_generation(&self, generation: Uuid) -> bool {
+        self.connection
+            .revision()
+            .is_some_and(|(id, _)| id == generation)
+    }
+
+    pub(crate) fn next_destination(&mut self) -> Result<Option<(Uuid, Evaluation)>> {
+        let tx = self.db.transaction()?;
+        let next: Option<String> = tx.query_row(&format!(
+            "SELECT i.id FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+            JOIN routing_policy p ON p.singleton=1 LEFT JOIN agent_routes r ON r.issue_id=i.id
+            WHERE {READY} AND p.source IS NOT NULL AND (r.issue_id IS NULL OR
+            (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
+            IS NOT (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision))
+            ORDER BY i.number LIMIT 1"
+        ), [], |row| row.get(0)).optional()?;
+        let Some(issue) = next else { return Ok(None) };
+        let issue = parse_id(&issue)?;
+        Ok(
+            agent_routes::observe(&tx, issue, PROJECT, IssueStatus::Ready, &[], &json!({}))?
+                .map(|work| (issue, work)),
+        )
+    }
+
+    pub(crate) fn publish_destination(&mut self, issue: Uuid, evaluated: Evaluated) -> Result<()> {
+        let tx = self.db.transaction()?;
+        if let Published::Current(Some(change)) =
+            agent_routes::publish(&tx, PROJECT, status(&tx, issue)?, evaluated)?
+        {
+            if let Some(before) = change.before {
+                route_event(&tx, issue, "route_exited", before)?;
+            }
+            if let Some(after) = change.after {
+                route_event(&tx, issue, "route_entered", after)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn destination_policy(&self, key: &str) -> Result<Policy> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(self.db.query_row(
+            "SELECT revision,coalesce(source,'') FROM routing_policy WHERE singleton=1",
+            [],
+            |row| {
+                Ok(Policy {
+                    revision: row.get(0)?,
+                    source: row.get(1)?,
+                })
+            },
+        )?)
+    }
+
+    pub(crate) fn install_destination(&mut self, key: &str, body: ReplacePolicy) -> Result<Policy> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let tx = self.db.transaction()?;
+        let changed = tx.execute(
+            "UPDATE routing_policy SET revision=revision+1,source=nullif(?,'')
+             WHERE singleton=1 AND revision=?",
+            params![body.source, body.base_revision],
+        )?;
+        if changed != 1 {
+            return Err(Error::Conflict("stale policy revision"));
+        }
+        tx.commit()?;
+        self.destination_policy(key)
+    }
+
+    pub(crate) fn route_hold(&self, issue: &str) -> Result<Option<&'static str>> {
+        let tx = self.db.unchecked_transaction()?;
+        let issue = parse_id(issue)?;
+        Ok(
+            match agent_routes::inspect(&tx, issue, PROJECT, status(&tx, issue)?)? {
+                RouteView::Held(Hold::MissingPolicy) => Some("missing_policy"),
+                RouteView::Held(Hold::Pending) => Some("route_pending"),
+                RouteView::Held(Hold::Undefined) => Some("route_undefined"),
+                RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
+                RouteView::Held(Hold::Invalid) => Some("route_invalid"),
+                RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
+                RouteView::Routed { .. } | RouteView::Ineligible => None,
+            },
+        )
+    }
+
+    pub(crate) fn availability(&self, generation: Uuid) -> Result<Option<Availability>> {
+        if self.connection.revision().map(|(generation, _)| generation) != Some(generation) {
+            return Ok(None);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        if restore::identity(&tx)?.is_some()
+            || self.repository.is_err()
+            || self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
+        {
+            return Ok(None);
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
+            ((finish IS NULL AND recovery IS NULL) OR stop_pending=1))",
+            [RUNNER_ID],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        let Some(next) = candidates(&tx, None, None)?.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(Some(tx.query_row(
+            "SELECT workflow_id, workflow_state FROM issues WHERE id=?",
+            [next.issue.to_string()],
+            |row| {
+                Ok(Availability {
+                    generation,
+                    workflow: row.get(0)?,
+                    state: row.get(1)?,
+                })
+            },
+        )?))
+    }
+
+    pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
+        self.runner(key)?;
+        let Availability {
+            generation,
+            workflow,
+            state,
+        } = body.available;
+        if !self.active_generation(generation) {
+            return Err(Error::CapabilityUnavailable);
+        }
+        let group = self
+            .connection
+            .claim_group(FIXED_CHOICE, &[])
+            .ok_or(Error::CapabilityUnavailable)?
+            .to_owned();
+        let run = self.register_agent(key, body.request, &workflow, &state, &group, |tx| {
+            if candidates(tx, Some(&workflow), Some(&state))?.is_empty() {
+                return Err(Error::Conflict("work is no longer available"));
+            }
+            Ok(())
+        })?;
+        Ok(Assignment {
+            run_id: run,
+            run_key: self.keys.issue(run),
+            model: FIXED_CHOICE.model.into(),
+            effort: FIXED_CHOICE.effort.into(),
+        })
+    }
+
+    pub(crate) fn admit_registered(&mut self, id: Uuid, key: &str, execution: Uuid) -> Result<()> {
+        let connection = self.connection.clone();
+        self.admit_agent(id, key, execution, |tx| {
+            if !dispatch::pending_can_start(tx, &connection, &id.to_string())? {
+                return Err(Error::CapabilityUnavailable);
+            }
+            let (workflow, state): (String, String) = tx.query_row(
+                "SELECT agent_workflow,agent_state FROM runs WHERE id=?",
+                [id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if candidates(tx, Some(&workflow), Some(&state))?.is_empty() {
+                return Err(Error::CapabilityUnavailable);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn agent_candidates(
+        &mut self,
+        key: &str,
+        run: Uuid,
+        execution: Uuid,
+    ) -> Result<Vec<Candidate>> {
+        self.with_agent_launch(run, key, execution, |tx, _, _| {
+            let (workflow, state): (String, String) = tx.query_row(
+                "SELECT agent_workflow,agent_state FROM runs WHERE id=?",
+                [run.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            candidates(tx, Some(&workflow), Some(&state))
+        })
+    }
+
+    pub(crate) fn take_published_claim(
+        &mut self,
+        key: &str,
+        run: Uuid,
+        body: Claim,
+    ) -> Result<Uuid> {
+        let supported = self.connection.claim_group(FIXED_CHOICE, &[]).is_some();
+        let c = body.candidate;
+        self.claim_issue(
+            run,
+            key,
+            body.execution_id,
+            agents::ClaimRequest {
+                request: body.request,
+                route: Some(c.decision),
+                issue: c.issue,
+                entry: c.entry,
+                version: c.version,
+            },
+            |tx, stamp| {
+                if !supported {
+                    return Err(Error::CapabilityUnavailable);
+                }
+                let work: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind='work')",
+                    params![stamp.workflow_revision,stamp.state], |row| row.get(0),
+                )?;
+                if !work { return Err(Error::Conflict("state is unavailable for agent pickup")); }
+                if !matches!(
+                    agent_routes::check(
+                        tx,
+                        stamp.request.issue,
+                        PROJECT,
+                        status(tx, stamp.request.issue)?,
+                        c.decision
+                    )?,
+                    Some(Destination::Agent)
+                ) {
+                    return Err(Error::Conflict("destination observation changed"));
+                }
+                Ok(())
+            },
+        )
+    }
+}

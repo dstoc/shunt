@@ -10,17 +10,17 @@ const PAGE_SQL: &str = "
     WITH same_event AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE settlement_timestamp=?1 AND settlement_sequence=?2 AND id>?3
+        WHERE issue_id IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence=?2 AND id>?3
         ORDER BY id LIMIT ?6
     ), same_time AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE settlement_timestamp=?1 AND settlement_sequence>?2 AND settlement_sequence<=?5
+        WHERE issue_id IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence>?2 AND settlement_sequence<=?5
         ORDER BY settlement_sequence,id LIMIT (?6 - (SELECT count(*) FROM same_event))
     ), later AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE settlement_timestamp>?1 AND settlement_timestamp<?4 AND settlement_sequence<=?5
+        WHERE issue_id IS NOT NULL AND settlement_timestamp>?1 AND settlement_timestamp<?4 AND settlement_sequence<=?5
         ORDER BY settlement_timestamp,settlement_sequence,id
         LIMIT (?6 - (SELECT count(*) FROM same_event) - (SELECT count(*) FROM same_time))
     ), page AS (

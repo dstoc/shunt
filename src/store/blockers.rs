@@ -208,12 +208,18 @@ fn canonical(tx: &Transaction<'_>, issue: &str) -> Result<String> {
     )?)
 }
 
+struct BlockerAuthor<'a> {
+    run: &'a str,
+    issue: &'a str,
+    claim: Option<&'a str>,
+}
+
 fn edit_blocker(
     tx: &Transaction<'_>,
     dependent: &str,
     prerequisite: &str,
     add: bool,
-    author: Option<&Run>,
+    author: Option<BlockerAuthor<'_>>,
     now: i64,
 ) -> Result<bool> {
     require_issue(tx, dependent)?;
@@ -235,16 +241,24 @@ fn edit_blocker(
     // The run-authorized path already sweeps deadlines in with_run.
     let expired = add && author.is_none() && recovery::expire(tx, now)?;
     let kind = if add { ADDED } else { REMOVED };
-    let run = author.map(|run| run.id.as_str());
+    let run = author.as_ref().map(|author| author.run);
     tx.execute(
         "UPDATE issues SET version=version+1 WHERE id=?",
         [dependent],
     )?;
     event(tx, kind, run.unwrap_or("user"), dependent, run)?;
+    let sequence = tx.last_insert_rowid();
+    if let Some(claim) = author.as_ref().and_then(|author| author.claim) {
+        tx.execute(
+            "UPDATE activity SET claim_id=? WHERE sequence=?",
+            params![claim, sequence],
+        )?;
+    }
     let related_run = author
-        .filter(|run| run.issue == prerequisite)
-        .map(|run| run.id.as_str());
-    related(tx, tx.last_insert_rowid(), prerequisite, kind, related_run)?;
+        .as_ref()
+        .filter(|author| author.issue == prerequisite)
+        .map(|author| author.run);
+    related(tx, sequence, prerequisite, kind, related_run)?;
     if add {
         let actor = if author.is_some() { "server" } else { "user" };
         record_blocked_reservation(tx, dependent, actor)?;
@@ -412,7 +426,59 @@ impl Store {
                     return Err(Error::Unauthorized);
                 }
             }
-            edit_blocker(tx, &dependent, &prerequisite, add, Some(run), now)?;
+            edit_blocker(
+                tx,
+                &dependent,
+                &prerequisite,
+                add,
+                Some(BlockerAuthor {
+                    run: &run.id,
+                    issue: &run.issue,
+                    claim: None,
+                }),
+                now,
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_claim_blocker(
+        &mut self,
+        authority: (Uuid, Uuid, Uuid),
+        key: &str,
+        endpoints: (Uuid, Uuid),
+        add: bool,
+    ) -> Result<()> {
+        let (run, execution, claim) = authority;
+        let (dependent, prerequisite) = endpoints;
+        let dependent = dependent.to_string();
+        let prerequisite = prerequisite.to_string();
+        let claim = claim.to_string();
+        let now = (self.clock)();
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let issue: String = tx
+                .query_row(
+                    "SELECT c.issue_id FROM claims c JOIN issues i ON i.id=c.issue_id
+                 WHERE c.id=?1 AND c.run_id=?2 AND c.outcome IS NULL
+                 AND c.state_entry=i.state_entry_version AND c.issue_id IN (?3,?4)",
+                    params![claim, run, dependent, prerequisite],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Error::Unauthorized)?;
+            restore::allow_work(tx)?;
+            edit_blocker(
+                tx,
+                &dependent,
+                &prerequisite,
+                add,
+                Some(BlockerAuthor {
+                    run,
+                    issue: &issue,
+                    claim: Some(&claim),
+                }),
+                now,
+            )?;
             Ok(())
         })
     }

@@ -122,6 +122,22 @@ pub struct TakeAction {
     pub base_version: i64,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAction {
+    pub base_version: i64,
+    pub workflow_revision: u32,
+    pub route_decision: Uuid,
+    pub evidence_version: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+pub struct ExternalWorkflow {
+    #[serde(flatten)]
+    pub view: WorkflowView,
+    pub route_decision: Option<Uuid>,
+}
+
 #[derive(Serialize)]
 pub struct WorkflowView {
     pub issue_id: Uuid,
@@ -264,6 +280,10 @@ pub struct Usage {
 
 impl Usage {
     pub fn from_report(raw: Value, launch: &Launch) -> Self {
+        Self::from_model_effort(raw, &launch.model, &launch.effort)
+    }
+
+    pub fn from_model_effort(raw: Value, model: &str, effort: &str) -> Self {
         let counter = |field: &str| raw.get(field).and_then(Value::as_u64);
         let string = |field: &str| raw.get(field).and_then(Value::as_str).map(String::from);
         Self {
@@ -275,8 +295,8 @@ impl Usage {
             reported_effort: string("effort"),
             effort_applied: raw.get("effort_applied").and_then(Value::as_bool),
             scope: string("scope"),
-            requested_model: launch.model.clone(),
-            requested_effort: launch.effort.clone(),
+            requested_model: model.into(),
+            requested_effort: effort.into(),
             reporter: "executor".into(),
             raw,
         }

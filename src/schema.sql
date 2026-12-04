@@ -89,7 +89,11 @@ CREATE VIEW direct_blockers AS
 
 CREATE TABLE runs (
     id TEXT PRIMARY KEY,
-    issue_id TEXT NOT NULL REFERENCES issues(id),
+    issue_id TEXT REFERENCES issues(id),
+    agent_launch_request TEXT,
+    agent_workflow TEXT REFERENCES workflow_heads(id),
+    agent_state TEXT,
+    agent_activity_cutoff INTEGER CHECK(agent_activity_cutoff >= 0),
     runner TEXT NOT NULL,
     seed_id TEXT NOT NULL,
     launch TEXT NOT NULL,
@@ -105,6 +109,11 @@ CREATE TABLE runs (
     capacity_group TEXT NOT NULL DEFAULT 'local',
     settlement_timestamp INTEGER,
     settlement_sequence INTEGER,
+    CHECK ((issue_id IS NULL) = (agent_launch_request IS NOT NULL)),
+    CHECK ((issue_id IS NULL) = (agent_workflow IS NOT NULL)),
+    CHECK ((issue_id IS NULL) = (agent_state IS NOT NULL)),
+    UNIQUE(runner,agent_launch_request),
+    CHECK ((agent_activity_cutoff IS NOT NULL) = (agent_launch_request IS NOT NULL AND execution_id IS NOT NULL)),
     CHECK ((settlement_timestamp IS NULL) = (settlement_sequence IS NULL)),
     CHECK (settlement_sequence IS NULL OR (finish IS NOT NULL OR recovery IS NOT NULL)),
     CHECK ((finish IS NULL) = (receipt IS NULL)),
@@ -125,6 +134,25 @@ CREATE UNIQUE INDEX one_runner_slot ON runs(runner)
 
 CREATE INDEX issue_attempts ON runs(issue_id);
 
+CREATE TABLE claims (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    state_entry INTEGER NOT NULL CHECK(state_entry > 0),
+    observed_version INTEGER NOT NULL CHECK(observed_version >= state_entry),
+    request_id TEXT NOT NULL,
+    route_observation TEXT,
+    outcome TEXT CHECK (outcome IN ('transitioned','revoked','expired','stalled')),
+    action_intent TEXT,
+    action_receipt TEXT,
+    UNIQUE(run_id,request_id),
+    CHECK ((outcome IS 'transitioned') = (action_intent IS NOT NULL)),
+    CHECK ((action_intent IS NULL) = (action_receipt IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX one_live_claim ON claims(issue_id) WHERE outcome IS NULL;
+CREATE INDEX run_live_claims ON claims(run_id) WHERE outcome IS NULL;
+
 CREATE TABLE run_logs (
     run_id TEXT NOT NULL REFERENCES runs(id),
     sequence INTEGER NOT NULL,
@@ -140,7 +168,7 @@ CREATE TABLE recovery_clock (
 CREATE TABLE routing_policy (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     revision INTEGER NOT NULL CHECK (revision>0),
-    source TEXT NOT NULL
+    source TEXT
 ) STRICT;
 
 CREATE TABLE restore_control (
@@ -183,10 +211,29 @@ CREATE VIEW resumable_issues AS
 CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
     kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
-    run_id TEXT REFERENCES runs(id), workflow_state TEXT, issue_version INTEGER, action TEXT,
+    run_id TEXT REFERENCES runs(id), claim_id TEXT REFERENCES claims(id),
+    route_actor TEXT, workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
-    definition_revision INTEGER REFERENCES workflow_definitions(revision)
+    definition_revision INTEGER REFERENCES workflow_definitions(revision),
+    -- Only registered instance and run events may omit the issue.
+    valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
+            THEN issue_id IS NULL AND run_id IS NULL
+        WHEN kind IN ('agent_registered','agent_started')
+            THEN issue_id IS NULL AND run_id IS NOT NULL
+        WHEN kind IN ('run_finished','local_stop_verified','log_appended')
+            THEN issue_id IS NOT NULL OR run_id IS NOT NULL
+        ELSE issue_id IS NOT NULL
+    END) VIRTUAL,
+    CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
 ) STRICT;
+
+CREATE TRIGGER require_activity_subject
+BEFORE INSERT ON activity
+WHEN NOT NEW.valid_subject
+BEGIN
+    SELECT RAISE(ABORT,'invalid activity subject');
+END;
 
 CREATE INDEX transition_by_run ON activity(issue_id,run_id) WHERE kind='issue_transitioned';
 
@@ -200,8 +247,8 @@ CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
 CREATE INDEX actor_activity_issues ON issues(workflow_id,workflow_state,id);
 
-CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_sequence,id)
-    WHERE settlement_sequence IS NOT NULL;
+CREATE INDEX usage_settlement_time ON runs(settlement_timestamp,settlement_sequence,id,issue_id)
+    WHERE issue_id IS NOT NULL AND settlement_sequence IS NOT NULL;
 
 CREATE TRIGGER capture_activity_definition
 AFTER INSERT ON activity

@@ -22,6 +22,16 @@ pub enum DestinationError {
     Busy,
 }
 
+/// Parse an owner-supplied program before activating its revision.
+pub fn validate_destination(source: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        source.len() <= SOURCE_MAX,
+        "routing source exceeds the limit"
+    );
+    Engine::new().add_policy("destination.rego".into(), source.into())?;
+    Ok(())
+}
+
 /// Evaluate the complete destination rule against a caller-supplied snapshot.
 /// The caller owns the snapshot's consistency, revisions, and publication.
 pub fn evaluate_destination(

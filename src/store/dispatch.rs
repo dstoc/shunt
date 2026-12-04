@@ -1,12 +1,18 @@
 //! One instance policy and one authenticated, single-slot runner.
 use super::*;
-use shunt::routing::{self, ModelEffort, RunnerCapacity, Selection};
+use shunt::routing::ModelEffort;
+#[cfg(test)]
+use shunt::routing::{self, RunnerCapacity, Selection};
 use shunt::runner_declaration::{Charge, Declaration, Rejected, ReservationState};
+#[cfg(test)]
 use shunt_policy::Choice;
+#[cfg(test)]
 use std::collections::BTreeSet;
 
+#[cfg(test)]
 pub const DEFAULT_SOURCE: &str = include_str!("../default-policy.rego");
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Work {
     number: i64,
@@ -21,12 +27,14 @@ pub struct Work {
     capacity: Capacity,
 }
 
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 struct Capacity {
     connection: RunnerConnection,
     reserved: bool,
 }
 
+#[cfg(test)]
 impl Capacity {
     fn read(db: &Connection, connection: &RunnerConnection) -> Result<Self> {
         let reserved = db.query_row(
@@ -117,17 +125,20 @@ pub(super) fn pending_can_start(
         .is_some_and(|r| r.id == id && connection.can_start_pending(r.charge(), &[r.charge()])))
 }
 
+#[cfg(test)]
 pub enum Delivery {
     Superseded,
-    Pending(u64, Option<Assignment>),
+    Pending(Option<Assignment>),
 }
 
+#[cfg(test)]
 pub enum Outcome {
     Choices(BTreeSet<Choice>),
     Invalid,
     Busy,
 }
 
+#[cfg(test)]
 impl Work {
     pub fn evaluate(&self) -> Outcome {
         let runners: Vec<_> = self
@@ -165,6 +176,7 @@ impl Work {
     }
 }
 
+#[cfg(test)]
 pub enum Applied {
     Assigned,
     Held,
@@ -172,9 +184,10 @@ pub enum Applied {
     Busy,
 }
 
+#[cfg(test)]
 fn policy(db: &Connection) -> Result<Policy> {
     Ok(db.query_row(
-        "SELECT revision,source FROM routing_policy WHERE singleton=1",
+        "SELECT revision,coalesce(source,'') FROM routing_policy WHERE singleton=1",
         [],
         |r| {
             Ok(Policy {
@@ -187,6 +200,7 @@ fn policy(db: &Connection) -> Result<Policy> {
 
 // Re-read the oldest ready issue without a current disposition at commit. A
 // capacity change can make an earlier issue eligible during evaluation.
+#[cfg(test)]
 fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> {
     if restore::identity(db)?.is_some() {
         return Ok(None);
@@ -226,8 +240,10 @@ fn next(db: &Connection, connection: &RunnerConnection) -> Result<Option<Work>> 
         .optional()?)
 }
 
+#[cfg(test)]
 pub struct ValidatedPolicy(ReplacePolicy);
 
+#[cfg(test)]
 impl ValidatedPolicy {
     pub fn new(req: ReplacePolicy) -> anyhow::Result<Self> {
         shunt_policy::validate_v1(&req.source)?;
@@ -235,6 +251,7 @@ impl ValidatedPolicy {
     }
 }
 
+#[cfg(test)]
 fn hold(tx: Transaction<'_>, work: &Work, reason: &str) -> Result<Applied> {
     tx.execute("INSERT INTO routing_holds VALUES(?,?,?,?,?,?)
                     ON CONFLICT(issue) DO UPDATE SET version=excluded.version, revision=excluded.revision,
@@ -246,15 +263,9 @@ fn hold(tx: Transaction<'_>, work: &Work, reason: &str) -> Result<Applied> {
 }
 
 impl Store {
-    pub fn policy(&self, user: &str) -> Result<Policy> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
-        policy(&self.db)
-    }
-
     // Called only after validation outside the store. Verify authority and
     // the observed revision again when publishing the new source.
+    #[cfg(test)]
     pub fn replace_policy(
         &mut self,
         user: &str,
@@ -306,6 +317,7 @@ impl Store {
     pub fn stream_closed(&mut self, generation: Uuid) -> bool {
         self.connection.close(generation)
     }
+    #[cfg(test)]
     pub fn next_work(&mut self) -> Result<Option<Work>> {
         if self.repository.is_err() {
             return Ok(None);
@@ -315,6 +327,7 @@ impl Store {
         next(&tx, &self.connection)
     }
 
+    #[cfg(test)]
     pub fn apply(&mut self, work: Work, result: Outcome) -> Result<Applied> {
         if matches!(result, Outcome::Busy) {
             return Ok(Applied::Busy);
@@ -399,6 +412,7 @@ impl Store {
         hold(tx, &work, reason)
     }
 
+    #[cfg(test)]
     pub(super) fn routing_hold(&self, issue: &str) -> Result<Option<String>> {
         Ok(self
             .db
@@ -414,30 +428,27 @@ impl Store {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn delivery(&mut self, generation: Uuid) -> Result<Delivery> {
-        let Some((_, sequence)) = self.connection.revision().filter(|(g, _)| *g == generation)
-        else {
+        let Some(_) = self.connection.revision().filter(|(g, _)| *g == generation) else {
             return Ok(Delivery::Superseded);
         };
         self.sweep_at((self.clock)())?;
         if restore::identity(&self.db)?.is_some() {
-            return Ok(Delivery::Pending(sequence, None));
+            return Ok(Delivery::Pending(None));
         }
         let reservation = Reservation::read(&self.db)?;
         let Some(r) =
             reservation.filter(|r| self.connection.can_start_pending(r.charge(), &[r.charge()]))
         else {
-            return Ok(Delivery::Pending(sequence, None));
+            return Ok(Delivery::Pending(None));
         };
         let run_id = parse_id(&r.id)?;
-        Ok(Delivery::Pending(
-            sequence,
-            Some(Assignment {
-                run_id,
-                run_key: self.keys.issue(run_id),
-                model: r.model,
-                effort: r.effort,
-            }),
-        ))
+        Ok(Delivery::Pending(Some(Assignment {
+            run_id,
+            run_key: self.keys.issue(run_id),
+            model: r.model,
+            effort: r.effort,
+        })))
     }
 }

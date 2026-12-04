@@ -7,25 +7,33 @@ use std::sync::{
 const USER: &str = "test-user";
 const RUNNER: &str = "test-runner";
 
-struct Fixture {
+pub(super) struct Fixture {
     dir: tempfile::TempDir,
     now: Arc<AtomicI64>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
             now: Arc::new(AtomicI64::new(1000)),
         }
     }
-    fn at(&self, second: i64) {
+    pub(super) fn at(&self, second: i64) {
         self.now.store(1000 + second, Ordering::SeqCst);
     }
-    fn open(&self) -> Store {
+    pub(super) fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("db")
+    }
+
+    pub(super) fn open(&self) -> Store {
+        self.open_path(&self.path())
+    }
+
+    pub(super) fn open_path(&self, path: &Path) -> Store {
         let clock = self.now.clone();
-        Store::open_at(
-            &self.dir.path().join("db"),
+        let store = Store::open_at(
+            path,
             Keys::new(&"ab".repeat(32), USER, RUNNER, Some("ext_test")).unwrap(),
             Ok(Repository {
                 path: "/fixture".into(),
@@ -36,11 +44,20 @@ impl Fixture {
             None,
             Box::new(move || clock.load(Ordering::SeqCst)),
         )
-        .unwrap()
+        .unwrap();
+        // Legacy dispatch is exercised only in these Store fixtures.
+        store
+            .db
+            .execute(
+                "UPDATE routing_policy SET source=? WHERE singleton=1 AND source IS NULL",
+                [dispatch::DEFAULT_SOURCE],
+            )
+            .unwrap();
+        store
     }
 }
 
-fn issue(s: &mut Store) -> Uuid {
+pub(super) fn issue(s: &mut Store) -> Uuid {
     s.create(
         USER,
         CreateIssue {
@@ -78,7 +95,7 @@ fn assignment(s: &mut Store) -> Option<Assignment> {
         s.apply(work, result).unwrap();
     }
     match s.delivery(s.connection.revision().unwrap().0).unwrap() {
-        dispatch::Delivery::Pending(_, assignment) => assignment,
+        dispatch::Delivery::Pending(assignment) => assignment,
         dispatch::Delivery::Superseded => panic!("current generation superseded"),
     }
 }
@@ -536,8 +553,10 @@ choices := [{"model":"local-command","effort":"high"}]"#;
     s.replace_policy(USER, policy(1, WRONG_EFFORT)).unwrap();
     assert!(assignment(&mut s).is_none());
     let held = s.show(USER, id).unwrap();
-    assert_eq!(held["status"], "waiting");
-    assert_eq!(held["hold_reason"], "no eligible runner capacity");
+    assert_eq!(
+        s.routing_hold(&id.to_string()).unwrap().as_deref(),
+        Some("waiting")
+    );
     assert!(held["run"].is_null());
     s.replace_policy(USER, policy(2, dispatch::DEFAULT_SOURCE))
         .unwrap();
@@ -572,7 +591,7 @@ fn blocker_committed_after_policy_evaluation_rejects_the_stale_claim() {
     ));
     assert!(matches!(
         store.delivery(generation).unwrap(),
-        dispatch::Delivery::Pending(_, None)
+        dispatch::Delivery::Pending(None)
     ));
     let assigned = claim(&mut store);
     let ready = store.show(USER, prerequisite).unwrap();
@@ -626,7 +645,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     ));
     assert!(matches!(
         store.delivery(generation).unwrap(),
-        dispatch::Delivery::Pending(_, None)
+        dispatch::Delivery::Pending(None)
     ));
     let run = claim(&mut store);
     assert_eq!(
@@ -989,7 +1008,7 @@ fn withdrawn_claim_expires_at_original_deadline_and_replacement_fences_evaluatio
     .unwrap();
     assert!(matches!(
         s.delivery(g).unwrap(),
-        dispatch::Delivery::Pending(_, None)
+        dispatch::Delivery::Pending(None)
     ));
     f.at(299);
     assert!(matches!(

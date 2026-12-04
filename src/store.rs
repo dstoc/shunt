@@ -1,5 +1,10 @@
+// Agent Store entry points are wired by the local integration cutover.
 pub(crate) mod activity;
 pub(crate) mod actor_activity;
+mod agent_routes;
+pub(crate) mod agent_work;
+#[allow(dead_code)]
+pub(crate) mod agents;
 mod artifacts;
 mod blockers;
 mod comments;
@@ -52,10 +57,11 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 23;
+pub(crate) const SCHEMA_VERSION: u32 = 24;
 
 enum RunAccess {
     Read,
+    #[cfg(test)]
     Start(Uuid),
     Report(Uuid),
 }
@@ -87,10 +93,9 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn bootstrap_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
-    tx.execute(
-        "INSERT INTO routing_policy VALUES (1,1,?)",
-        [dispatch::DEFAULT_SOURCE],
-    )?;
+    tx.execute_batch(include_str!("store/agent_routes.sql"))?;
+    tx.execute_batch(include_str!("store/route_activity.sql"))?;
+    tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -224,6 +229,10 @@ impl Store {
         self.runner(bearer)?;
         let tx = self.db.transaction()?;
         let now = (self.clock)();
+        if let Some(result) = agents::observe(&tx, id, &report, now)? {
+            tx.commit()?;
+            return Ok(result);
+        }
         // Before admission the daemon can ask about a possibly delayed start.
         // After admission only this execution's outstanding stop hold can be reconciled.
         let load = || {
@@ -313,7 +322,7 @@ impl Store {
         let load = || {
             tx.query_row(
                 "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending
-                 FROM runs WHERE id=? AND seed_id=? AND recovery IS NULL",
+                 FROM runs WHERE id=? AND seed_id=? AND recovery IS NULL AND issue_id IS NOT NULL",
                 params![id.to_string(), self.keys.fingerprint()],
                 Run::from_row,
             )
@@ -322,11 +331,14 @@ impl Store {
         let run = load()?.ok_or(Error::Unauthorized)?;
         match access {
             RunAccess::Report(execution) => run.require_execution(execution)?,
+            #[cfg(test)]
             RunAccess::Start(execution) if run.execution.is_some() && run.finish.is_none() => {
                 run.require_execution(execution)
                     .map_err(|_| Error::Conflict("another executor owns this start"))?;
             }
-            RunAccess::Read | RunAccess::Start(_) => (),
+            #[cfg(test)]
+            RunAccess::Start(_) => (),
+            RunAccess::Read => (),
         }
         // Replays of an accepted finish must not settle another claim or advance its clock.
         let expired = run.finish.is_none() && recovery::expire(&tx, now)?;
@@ -341,6 +353,7 @@ impl Store {
         result
     }
 
+    #[cfg(test)]
     pub fn start(&mut self, id: Uuid, key: &str, start: Start) -> Result<()> {
         let connection = self.connection.clone();
         let access = RunAccess::Start(start.execution_id);
@@ -364,48 +377,12 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn launch(&mut self, id: Uuid, key: &str) -> Result<Launch> {
         self.with_run(id, key, RunAccess::Read, |tx, run, _| {
             run.running()?;
             restore::allow_work(tx)?;
             run.current_entry(tx)
-        })
-    }
-
-    pub fn log(&mut self, id: Uuid, key: &str, execution: Uuid, chunk: LogChunk) -> Result<()> {
-        self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
-            run.running()?;
-            if chunk.sequence == 0 || chunk.sequence > 128 || chunk.text.len() > LOG_LIMIT {
-                return Err(Error::Invalid("log chunk exceeds run limits"));
-            }
-            let encoded = serde_json::to_string(&chunk)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT chunk FROM run_logs WHERE run_id=? AND sequence=?",
-                    params![run.id, chunk.sequence],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing {
-                return if encoded == existing {
-                    Ok(())
-                } else {
-                    Err(Error::Conflict("different chunk at this sequence"))
-                };
-            }
-            let next: u32 = tx.query_row(
-                "SELECT COALESCE(MAX(sequence), 0)+1 FROM run_logs WHERE run_id=?",
-                [&run.id],
-                |r| r.get(0),
-            )?;
-            if chunk.sequence != next {
-                return Err(Error::Conflict("missing prior log chunk"));
-            }
-            tx.execute(
-                "INSERT INTO run_logs(run_id,sequence,chunk) VALUES (?,?,?)",
-                params![run.id, chunk.sequence, encoded],
-            )?;
-            event(tx, "log_appended", &run.id, &run.issue, Some(&run.id))
         })
     }
 
@@ -416,6 +393,9 @@ impl Store {
         execution: Uuid,
         report: Finish,
     ) -> Result<Settlement> {
+        if agents::is_agent(&self.db, id)? {
+            return self.finish_agent(id, key, execution, report);
+        }
         self.with_run(id, key, RunAccess::Report(execution), |tx, run, _| {
             let encoded = serde_json::to_string(&report)?;
             if let (Some(finish), Some(receipt)) = (&run.finish, &run.receipt) {
@@ -652,18 +632,10 @@ impl Store {
             }
             view = self.run_view(&run)?;
         }
-        if work && let Some(reason) = self.routing_hold(&issue)? {
-            status = if reason == "routing_error" {
-                "routing_error"
-            } else {
-                "waiting"
-            };
-            if reason == "routing_error" {
-                hold = Some("policy evaluation failed or returned no valid choices".into());
-            } else if reason == "guidance_too_large" {
-                hold = Some("required guidance exceeds 8192 bytes".into());
-            } else if hold.is_none() {
-                hold = Some("no eligible runner capacity".into());
+        if work && let Some(reason) = self.route_hold(&issue)? {
+            status = "ready";
+            if hold.is_none() {
+                hold = Some(reason.into());
             }
         }
         if status != "running" && blockers.iter().any(blockers::Blocker::holds) {
@@ -702,6 +674,14 @@ impl Store {
                 "from_entry_version":r.get::<_,i64>(2)?, "issue_version":r.get::<_,i64>(3)?,
                 "workflow_revision":r.get::<_,u32>(4)?, "version_id":r.get::<_,String>(5)?,
                 "name":r.get::<_,String>(6)?, "kind":r.get::<_,String>(7)?}))).optional()?;
+        let claim = self.db.query_row(
+            "SELECT id,run_id,state_entry FROM claims WHERE issue_id=? AND outcome IS NULL AND state_entry=?",
+            params![issue,entry],
+            |row| Ok(json!({"id":row.get::<_,String>(0)?,"run_id":row.get::<_,String>(1)?,"state_entry":row.get::<_,i64>(2)?})),
+        ).optional()?;
+        if claim.is_some() {
+            status = "claimed";
+        }
         let mut view = json!({
             "proposal":proposal,
             "duplicate_of": duplicate,
@@ -719,6 +699,7 @@ impl Store {
             "workflow_revision": revision,
             "status": status,
             "hold_reason": hold,
+            "claim": claim,
             "run": view,
         });
         if let Some(evidence) = evidence {
@@ -837,7 +818,7 @@ fn record_settlement(tx: &Transaction<'_>, run: &str, sequence: i64) -> Result<(
         "UPDATE runs SET settlement_timestamp=a.timestamp,settlement_sequence=a.sequence
          FROM activity a WHERE runs.id=?1 AND a.sequence=?2 AND settlement_sequence IS NULL
          AND (finish IS NOT NULL OR recovery IS NOT NULL)
-         AND ((a.issue_id=runs.issue_id AND a.run_id=runs.id) OR EXISTS(
+         AND ((a.issue_id IS runs.issue_id AND a.run_id=runs.id) OR EXISTS(
              SELECT 1 FROM activity_related p WHERE p.sequence=a.sequence
              AND p.issue_id=runs.issue_id AND p.run_id=runs.id))",
         params![run, sequence],
@@ -865,3 +846,6 @@ fn event(
 
 #[cfg(test)]
 mod recovery_tests;
+
+#[cfg(test)]
+mod agent_tests;

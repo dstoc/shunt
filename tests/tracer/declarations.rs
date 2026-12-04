@@ -8,10 +8,6 @@ pub(super) fn declaration(sequence: u64, group: &str, pairs: &[(&str, &str)]) ->
         .collect();
     json!({"version":1,"sequence":sequence,"total_slots":1,"groups":[{"id":group,"slots":1,"pairs":pairs}]})
 }
-fn connect(url: &str, key: &str, d: &Value) -> Response {
-    connect_with_deadline(url, key, d, WAIT)
-}
-
 pub(super) fn connect_with_deadline(
     url: &str,
     key: &str,
@@ -44,56 +40,139 @@ pub(super) fn replace(url: &str, key: &str, g: Uuid, d: &Value) -> u16 {
         .as_u16()
 }
 
-#[test]
-fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    let pairs = [("fixture", "high"), ("fixture", "low")];
-    let full = declaration(1, "shared", &pairs);
-    for key in [USER, EXTERNAL] {
-        assert_eq!(connect(&url, key, &full).status(), 403);
-    }
-    let mut oversized = full.clone();
-    oversized["groups"][0]["id"] = json!("x".repeat(4096));
-    assert_eq!(connect(&url, RUNNER, &oversized).status(), 413);
-    let mut parallel = full.clone();
-    parallel["total_slots"] = json!(2);
-    assert_eq!(connect(&url, RUNNER, &parallel).status(), 422);
-    let policy = json!({"base_revision":1,"source":"package route\nchoices := [{\"model\":\"fixture\",\"effort\":\"high\"}]"});
+pub(super) fn install_agent_policy(url: &str) {
+    http().put(format!("{url}/v1/policy")).bearer_auth(USER)
+        .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\"}"}))
+        .send().unwrap().error_for_status().unwrap();
+}
+
+pub(super) fn connect_work(
+    url: &str,
+    key: &str,
+    declaration: &Value,
+    deadline: Duration,
+) -> Response {
     http()
-        .put(format!("{url}/v1/policy"))
-        .bearer_auth(USER)
-        .json(&policy)
+        .post(format!("{url}/v1/work-availability"))
+        .bearer_auth(key)
+        .json(declaration)
+        .timeout(deadline)
+        .send()
+        .unwrap()
+}
+
+pub(super) fn register(url: &str, request: Uuid, available: &Value) -> Response {
+    http()
+        .post(format!("{url}/v1/agent-launches"))
+        .bearer_auth(RUNNER)
+        .json(&json!({"request":request, "available":available}))
+        .send()
+        .unwrap()
+}
+
+pub(super) fn launch_fixture(url: &str) -> (BufReader<Response>, Value) {
+    let declaration =
+        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+    let mut stream = BufReader::new(
+        connect_work(url, RUNNER, &declaration, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let offer = frame(&mut stream);
+    let run = register(url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    (stream, run)
+}
+
+pub(super) fn claim_fixture(url: &str, run: &str, key: &str, execution: Uuid) -> String {
+    let route = format!("{url}/v1/agents/{run}");
+    let queue: Value = http()
+        .get(format!("{route}/queue"))
+        .bearer_auth(key)
+        .query(&[("execution_id", execution)])
         .send()
         .unwrap()
         .error_for_status()
+        .unwrap()
+        .json()
         .unwrap();
+    http()
+        .post(format!("{route}/claims"))
+        .bearer_auth(key)
+        .json(&json!({"execution_id":execution,"request":Uuid::new_v4(),"candidate":queue[0]}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
+pub(super) fn agent_history(url: &str, run: &str) -> Value {
+    http()
+        .get(format!("{url}/v1/agents/{run}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
+#[test]
+fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() {
+    let f = Fixture::new();
+    let (server, url) = f.server("original guidance");
+    let pairs = [("local-command", "fixed"), ("local-command", "high")];
+    let full = declaration(1, "shared", &pairs);
+    for key in [USER, EXTERNAL] {
+        assert_eq!(connect_work(&url, key, &full, WAIT).status(), 403);
+    }
+    let mut oversized = full.clone();
+    oversized["groups"][0]["id"] = json!("x".repeat(4096));
+    assert_eq!(connect_work(&url, RUNNER, &oversized, WAIT).status(), 413);
+    let mut parallel = full.clone();
+    parallel["total_slots"] = json!(2);
+    assert_eq!(connect_work(&url, RUNNER, &parallel, WAIT).status(), 422);
+    install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "frozen group"]);
-    let id = created["issue_id"].as_str().unwrap();
-    let mut first = BufReader::new(connect(&url, RUNNER, &full).error_for_status().unwrap());
+    let mut first = BufReader::new(
+        connect_work(&url, RUNNER, &full, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
     let g1 = generation(first.get_ref());
-    let original = frame(&mut first);
-    assert_eq!(original["model"], "fixture");
-    assert_eq!(original["effort"], "high");
-    assert_eq!(original.as_object().unwrap().len(), 4);
-    let view = cli(&url, &["show", id]);
+    let mut available = frame(&mut first);
+    assert_eq!(available["generation"], g1.to_string());
+    assert!(available.get("run_key").is_none());
+    let request = Uuid::new_v4();
+    let original: Value = register(&url, request, &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(original["model"], "local-command");
+    assert_eq!(original["effort"], "fixed");
     let key = original["run_key"].as_str().unwrap();
     let run = original["run_id"].as_str().unwrap();
+    assert_eq!(agent_history(&url, run)["claims"], json!([]));
     let owner = Uuid::new_v4();
-    let start = |url: &str, e| {
+    let start = |url: &str, execution_id| {
         http()
             .post(format!("{url}/v1/runs/{run}/start"))
             .bearer_auth(key)
-            .json(&json!({"execution_id":e}))
+            .json(&json!({"execution_id": execution_id}))
             .send()
             .unwrap()
             .status()
             .as_u16()
     };
     let withdrawn = declaration(1, "shared", &pairs[1..]);
-    // Leave this generation withdrawn for a full reoffer interval. Both the
-    // stream and first-start admission must honor the missing frozen pair.
-    let quiet = connect_with_deadline(&url, RUNNER, &withdrawn, Duration::from_secs(4))
+    let quiet = connect_work(&url, RUNNER, &withdrawn, Duration::from_secs(2))
         .error_for_status()
         .unwrap();
     assert_eq!(start(&url, owner), 503);
@@ -103,7 +182,7 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
             Ok(line) => {
                 assert!(
                     !line.starts_with("data:"),
-                    "withdrawn assignment was replayed"
+                    "withdrawn capability advertised available work"
                 );
                 None
             }
@@ -115,14 +194,12 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
             .and_then(|e| e.downcast_ref::<reqwest::Error>())
             .is_some_and(reqwest::Error::is_timeout)
     );
-    let mut second = BufReader::new(
-        connect(&url, RUNNER, &withdrawn)
-            .error_for_status()
-            .unwrap(),
-    );
-    let g2 = generation(second.get_ref());
-    let old_end = first.lines().collect::<Result<Vec<_>, _>>().unwrap();
-    assert!(old_end.iter().any(|s| s.contains("superseded")));
+    let second = connect_work(&url, RUNNER, &withdrawn, WAIT)
+        .error_for_status()
+        .unwrap();
+    let g2 = generation(&second);
+    let previous = first.lines().collect::<Result<Vec<_>, _>>().unwrap();
+    assert!(previous.iter().any(|s| s.contains("superseded")));
     assert_eq!(
         replace(&url, RUNNER, g1, &declaration(99, "shared", &pairs)),
         409
@@ -136,33 +213,75 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
         409
     );
     assert_eq!(start(&url, owner), 503);
-    assert_eq!(cli(&url, &["show", id]), view);
     assert_eq!(
         replace(&url, RUNNER, g2, &declaration(2, "shared", &pairs)),
         204
     );
     assert_eq!(replace(&url, RUNNER, g2, &withdrawn), 409);
-    assert!(frame(&mut second) == original);
+    available["generation"] = json!(g2);
+    assert_eq!(
+        register(&url, request, &available)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        original
+    );
+    assert_eq!(register(&url, Uuid::new_v4(), &available).status(), 409);
     drop(server);
+
     let (_server, url) = f.server("changed guidance");
     assert_eq!(start(&url, owner), 503);
     assert_eq!(
         replace(&url, RUNNER, g2, &declaration(3, "shared", &pairs)),
         409
     );
-    let mut restored = BufReader::new(connect(&url, RUNNER, &full).error_for_status().unwrap());
-    let g3 = generation(restored.get_ref());
-    assert!(frame(&mut restored) == original);
-    assert_eq!(cli(&url, &["show", id]), view);
+    let restored = connect_work(&url, RUNNER, &full, WAIT)
+        .error_for_status()
+        .unwrap();
+    let g3 = generation(&restored);
+    available["generation"] = json!(g3);
+    assert_eq!(
+        register(&url, request, &available)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        original
+    );
     assert_eq!(start(&url, owner), 204);
+    let launch: Value = http()
+        .get(format!("{url}/v1/runs/{run}/launch"))
+        .bearer_auth(key)
+        .query(&[("execution_id", owner)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(launch["launch"]["guidance"], "original guidance");
     assert_eq!(
         replace(&url, RUNNER, g3, &declaration(2, "shared", &[])),
         204
     );
     assert_eq!(start(&url, owner), 204);
-    assert_eq!(start(&url, Uuid::new_v4()), 409);
-    assert_eq!(cli(&url, &["show", id])["run"]["stop_pending"], true);
+    assert_eq!(start(&url, Uuid::new_v4()), 403);
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
+    assert!(cli(&url, &["show", created["issue_id"].as_str().unwrap()])["claim"].is_null());
 }
+
+// Accept the first candidate, then release it through the ordinary CLI.
+pub(super) const COMPLETE_FIRST: &str = r#"
+    cat >/dev/null
+    candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
+    claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+    version=$(printf '%s' "$candidate" | jq -er .version)
+    "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+    echo "$SHUNT_AGENT_RUN" > "$1.run.tmp"
+    mv "$1.run.tmp" "$1.run"
+    echo invoked >> "$1"
+"#;
 
 #[test]
 fn restored_executor_permission_runs_the_original_assignment_once() {
@@ -170,6 +289,7 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
 
     let f = Fixture::new();
     let (_server, url) = f.server("");
+    install_agent_policy(&url);
     let binary = f.root.path().join("runner");
     let calls = f.root.path().join("calls");
     fs::copy(BIN, &binary).unwrap();
@@ -186,7 +306,7 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
                 "--",
                 "/bin/sh",
                 "-ec",
-                r#"cat >/dev/null; echo ran >> "$1""#,
+                COMPLETE_FIRST,
                 "fixture",
             ])
             .arg(&calls)
@@ -209,18 +329,32 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
     let issue = created["issue_id"].as_str().unwrap();
     let failure = rx.recv_timeout(WAIT).expect("executor spawn did not fail");
     assert!(failure.contains("Permission denied"), "{failure}");
-    let assigned = cli(&url, &["show", issue]);
-    assert_eq!(assigned["run"]["phase"], "assigned");
+    let run = failure
+        .strip_prefix("executor spawn failed for ")
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap();
+    Uuid::parse_str(run).unwrap();
+    let pending = agent_history(&url, run);
+    assert!(pending["activity_cutoff"].is_null());
+    assert_eq!(pending["claims"], json!([]));
     assert!(!calls.exists());
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     wait_until(|| {
-        let view = cli(&url, &["show", issue]);
-        view["run"]["phase"] == "settled" && view["run"]["stop_pending"] == false
+        let view = agent_history(&url, run);
+        view["settlement"]["outcome"] == "progress" && view["stop_pending"] == false
     });
-    let view = cli(&url, &["show", issue]);
-    assert_eq!(view["run"]["id"], assigned["run"]["id"]);
-    assert_eq!(view["run"]["result"]["process"]["code"], 0);
-    assert!(view["previous_attempts"].as_array().unwrap().is_empty());
-    assert_eq!(fs::read_to_string(calls).unwrap(), "ran\n");
+    assert_eq!(
+        fs::read_to_string(calls.with_extension("run"))
+            .unwrap()
+            .trim(),
+        run
+    );
+    let view = agent_history(&url, run);
+    assert_eq!(view["settlement"]["process"]["code"], 0);
+    assert_eq!(view["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(view["claims"][0]["issue_id"], issue);
+    assert_eq!(fs::read_to_string(calls).unwrap(), "invoked\n");
     assert!(runner.0.try_wait().unwrap().is_none());
 }
