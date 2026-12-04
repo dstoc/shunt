@@ -852,6 +852,60 @@ fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
     assert_eq!(ok(get(&format!("{route}/launch"), key)), launch);
 }
 
+fn write_canonical_prompt(
+    db_path: &Path,
+    id: &str,
+    revision: i64,
+    project: &str,
+    state: &str,
+    body: &str,
+) -> i64 {
+    let mut db = Connection::open(db_path).unwrap();
+    let tx = db.transaction().unwrap();
+    if revision == 1 {
+        tx.execute("INSERT INTO context_items VALUES (?,'prompt')", [id])
+            .unwrap();
+    }
+    tx.execute(
+        "INSERT INTO activity(kind,actor) VALUES('context_item_updated','user')",
+        [],
+    )
+    .unwrap();
+    let sequence = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO context_item_versions(item_id,revision,activity_sequence,project_id,state_id,
+                                                position,name,required,content_bytes,payload)
+             VALUES(?,?,?,?,?,0,'fixture',1,?,?)",
+        rusqlite::params![
+            id,
+            revision,
+            sequence,
+            project,
+            state,
+            body.len(),
+            json!({"body":body,"required":true}).to_string()
+        ],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    sequence
+}
+
+fn rename_canonical_state(db_path: &Path) {
+    Connection::open(db_path).unwrap().execute_batch(
+        "BEGIN;
+        INSERT INTO workflow_states(revision,id,kind,name,position)
+        SELECT 3,id,kind,CASE kind WHEN 'active' THEN 'Build' ELSE name END,position FROM workflow_states WHERE revision=2;
+        INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
+        SELECT 3,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
+        INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name)
+        SELECT 3,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name
+        FROM workflow_edges WHERE revision=2;
+        UPDATE workflow_heads SET revision=3 WHERE revision=2;
+        COMMIT;",
+    ).unwrap();
+}
+
 #[test]
 fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() {
     use super::declarations::{agent_history, availability_stream, install_agent_policy, register};
@@ -864,37 +918,17 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
     let state = state.as_str();
     let other_state = shunt::workflow::WorkflowStateId::DONE;
     let item = Uuid::new_v4().to_string();
-    let write_prompt = |id: &str, revision, project, state, body: &str| {
-        let mut db = Connection::open(&f.db).unwrap();
-        let tx = db.transaction().unwrap();
-        if revision == 1 {
-            tx.execute("INSERT INTO context_items VALUES (?,'prompt')", [id])
-                .unwrap();
-        }
-        tx.execute(
-            "INSERT INTO activity(kind,actor) VALUES('context_item_updated','user')",
-            [],
-        )
-        .unwrap();
-        let sequence = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO context_item_versions(item_id,revision,activity_sequence,project_id,state_id,
-                                                position,name,required,content_bytes,payload)
-             VALUES(?,?,?,?,?,0,'fixture',1,?,?)",
-            rusqlite::params![id,revision,sequence,project,state,body.len(),json!({"body":body,"required":true}).to_string()],
-        ).unwrap();
-        tx.commit().unwrap();
-        sequence
-    };
-    let sequence_a = write_prompt(&item, 1, "default", state, "context A");
-    write_prompt(
+    let sequence_a = write_canonical_prompt(&f.db, &item, 1, "default", state, "context A");
+    write_canonical_prompt(
+        &f.db,
         &Uuid::new_v4().to_string(),
         1,
         "other",
         state,
         "other project",
     );
-    write_prompt(
+    write_canonical_prompt(
+        &f.db,
         &Uuid::new_v4().to_string(),
         1,
         "default",
@@ -980,20 +1014,9 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
 
     drop(stream);
     drop(server);
-    let sequence_b = write_prompt(&item, 2, "default", state, "context B");
+    let sequence_b = write_canonical_prompt(&f.db, &item, 2, "default", state, "context B");
     assert!(sequence_b > a["activity_cutoff"].as_i64().unwrap());
-    Connection::open(&f.db).unwrap().execute_batch(
-        "BEGIN;
-        INSERT INTO workflow_states(revision,id,kind,name,position)
-        SELECT 3,id,kind,CASE kind WHEN 'active' THEN 'Build' ELSE name END,position FROM workflow_states WHERE revision=2;
-        INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
-        SELECT 3,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
-        INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name)
-        SELECT 3,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name
-        FROM workflow_edges WHERE revision=2;
-        UPDATE workflow_heads SET revision=3 WHERE revision=2;
-        COMMIT;",
-    ).unwrap();
+    rename_canonical_state(&f.db);
 
     let (server, url) = f.server("base");
     let renamed = cli(&url, &["show", &issue]);
@@ -1009,6 +1032,7 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
     .unwrap()
     .error_for_status()
     .unwrap();
+    start(&url, run, key, execution);
     assert_eq!(launch(&url, run, key, execution), a);
     assert_eq!(
         journal(&url, run, key, execution)["body"],
@@ -1157,4 +1181,88 @@ fn canonical_required_context_holds_admission_before_the_command_can_start() {
             .status(),
         403
     );
+}
+
+#[test]
+fn first_admission_rejects_a_registration_from_an_old_workflow_revision() {
+    use super::declarations::{
+        agent_history, availability_stream, install_agent_policy, launch_fixture,
+    };
+
+    let f = Fixture::new();
+    let (server, _) = f.server("");
+    drop(server);
+    let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
+    let item = Uuid::new_v4().to_string();
+    write_canonical_prompt(&f.db, &item, 1, "default", state.as_str(), "context A");
+    let (server, url) = f.server("");
+    install_agent_policy(&url);
+    let issue = new_issue(&url, "reroute the pending agent's issue");
+    let (stream, assignment) = launch_fixture(&url);
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    let original = agent_history(&url, run);
+    assert_eq!(original["workflow_revision"], 2);
+    assert_eq!(original["phase"], "assigned");
+    drop(stream);
+    drop(server);
+
+    let context_b = write_canonical_prompt(&f.db, &item, 2, "default", state.as_str(), "context B");
+    rename_canonical_state(&f.db);
+    let (server, url) = f.server("");
+    let stream = availability_stream(&url, WAIT);
+    wait_until(|| {
+        let view = cli(&url, &["show", &issue]);
+        view["workflow_revision"] == 3 && view["hold_reason"].is_null()
+    });
+    let start = |run: &str, key: &str, execution| {
+        post(
+            &format!("{url}/v1/runs/{run}/start"),
+            key,
+            &json!({"execution_id":execution}),
+        )
+        .send()
+        .unwrap()
+    };
+    let stale_execution = Uuid::new_v4();
+    let rejected = start(run, key, stale_execution);
+    assert_eq!(rejected.status(), 409);
+    assert!(
+        rejected
+            .text()
+            .unwrap()
+            .contains("registered workflow definition changed")
+    );
+    let rejected_history = agent_history(&url, run);
+    assert_eq!(rejected_history, original);
+    post(&format!("{url}/v1/agents/{run}/cancel"), USER, &Value::Null)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    drop(stream);
+
+    let (stream, fresh) = launch_fixture(&url);
+    let next = fresh["run_id"].as_str().unwrap();
+    let next_key = fresh["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    assert_ne!(next, run);
+    start(next, next_key, execution).error_for_status().unwrap();
+    let inputs = ok(get(&format!("{url}/v1/runs/{next}/launch"), next_key)
+        .query(&[("execution_id", execution)]));
+    assert_eq!(inputs["launch"]["workflow_revision"], 3);
+    assert_eq!(inputs["context"]["state_id"], state.as_str());
+    assert!(inputs["activity_cutoff"].as_i64().unwrap() >= context_b);
+    assert_eq!(inputs["context"]["instructions"], "context B");
+    drop(stream);
+    drop(server);
+    let db = Connection::open(&f.db).unwrap();
+    let starts: i64 = db
+        .query_row(
+            "SELECT count(*) FROM activity WHERE run_id=? AND kind='agent_started'",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(starts, 0);
 }

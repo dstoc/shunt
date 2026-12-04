@@ -185,12 +185,24 @@ impl Store {
             };
         }
         restore::allow_work(&tx)?;
-        check(&tx)?;
-        let cutoff = activity::high_water(&tx)?;
         let stored: String = tx.query_row("SELECT launch FROM runs WHERE id=?", [&id], |row| {
             row.get(0)
         })?;
         let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
+        let current_scope: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM runs r JOIN configured_project p ON p.id=r.agent_project
+                JOIN current_workflow_states s ON (s.workflow_id,s.id)=(r.agent_workflow,r.agent_state)
+                WHERE r.id=? AND s.revision=? AND s.kind='active'
+            )",
+            params![id, launch.workflow_revision],
+            |row| row.get(0),
+        )?;
+        if !current_scope {
+            return Err(Error::Conflict("registered workflow definition changed"));
+        }
+        check(&tx)?;
+        let cutoff = activity::high_water(&tx)?;
         let resolved = resolve_inputs(&tx, &id, &launch, cutoff)?;
         if !resolved.repositories.is_empty() {
             return Err(Error::Conflict(
