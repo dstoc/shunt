@@ -6,6 +6,7 @@ mod agent_routes;
 pub(crate) mod agent_work;
 #[allow(dead_code)]
 pub(crate) mod agents;
+pub(crate) mod artifact_reaffirmations;
 mod artifacts;
 mod blockers;
 mod comments;
@@ -66,7 +67,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 35;
+pub(crate) const SCHEMA_VERSION: u32 = 36;
 
 #[cfg(test)]
 enum RunAccess {

@@ -180,6 +180,25 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 `GET /v1/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
 
+## Reaffirm artifact evidence
+
+Use the direct owner key to reaffirm the current file or folder version for a
+name. Read the issue version and use the exact source UUID. If a file and folder
+share the name, use the latest publication across the two kinds.
+
+```bash
+shunt artifact reaffirm "$issue" "$name" "$source_version" \
+  --base-version "$issue_version" --request-id "$request_id"
+```
+
+The command appends a version with the same content in the current state visit.
+Use its returned `version_id` and `issue_version` for subsequent actions. The
+workflow state and earlier evidence pins stay intact. If the response is lost,
+send the same issue, name, source UUID, base version, and request UUID to get the
+original receipt. The HTTP equivalent is
+`POST /v1/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
+`source_version`, `base_version`, and `request_id`.
+
 ## Take a workflow action
 
 Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
@@ -253,7 +272,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 35 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 36 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 

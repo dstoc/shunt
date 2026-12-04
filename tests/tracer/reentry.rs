@@ -1156,3 +1156,344 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     assert_eq!(moves[1]["from_state"], CHECK);
     assert_eq!(moves[1]["workflow_state"], BUILD);
 }
+
+#[test]
+fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history() {
+    use super::activation::publish_gate_artifact;
+    use super::blockers::issue_activity;
+
+    let mut f = Fixture::new();
+    let definition = f.root.path().join("reaffirm.json");
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    graph["transitions"][3]["requirements"] = json!([
+        {"kind":"file","name":"proof"}, {"kind":"folder","name":"results"}
+    ]);
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_routing_policy(&url, ACTOR);
+    let issue = create(&url, &["--workflow-revision", "13"]);
+    let enter_check = || {
+        let base = version(&url, &issue);
+        issue_action(&url, &issue, "send", json!({"base_version":base}))
+            .error_for_status()
+            .unwrap();
+    };
+    enter_check();
+    let publish = |name, kind, content| {
+        publish_gate_artifact(&url, &issue, version(&url, &issue), name, kind, content)
+    };
+    let older_file = publish("proof", "file", "unchanged proof");
+    let source_file = publish("proof", "file", "unchanged proof");
+    let wrong_kind = publish("results", "file", "unrelated file bytes");
+    let other_folder = publish("other", "folder", "different result");
+    let source_folder = publish("results", "folder", "unchanged result");
+    let rework = |pins: Value| {
+        issue_action(
+            &url,
+            &issue,
+            "rework",
+            json!({
+                "base_version":version(&url, &issue), "evidence_versions":pins
+            }),
+        )
+    };
+    rework(json!([source_file, source_folder]))
+        .error_for_status()
+        .unwrap();
+    enter_check();
+
+    let before = observed(&url, &issue);
+    for gate in before["artifact_gates"]["rework"].as_array().unwrap() {
+        assert_eq!(gate["status"], "stale");
+    }
+    assert_eq!(rework(json!([source_file, source_folder])).status(), 409);
+
+    let route = format!("/v1/issues/{issue}/artifacts/reaffirm");
+    let reaffirm = |url: &str, key: &str, body: &Value| {
+        quarantine::post(&format!("{url}{route}"), key, body.clone())
+    };
+    let request = |name, source: &str, base| json!({"name":name,"source_version":source,"base_version":base,"request_id":Uuid::new_v4()});
+    let base = before["version"].as_i64().unwrap();
+    let file = request("proof", &source_file, base);
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(reaffirm(&url, key, &file).status(), 403);
+    }
+    for invalid in [
+        request("proof", &source_file, base - 1),
+        request("proof", &older_file, base),
+        request("results", &wrong_kind, base),
+        request("results", &source_file, base),
+    ] {
+        assert_eq!(reaffirm(&url, USER, &invalid).status(), 409);
+    }
+    assert_eq!(observed(&url, &issue), before);
+
+    let file_result = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server",
+            &url,
+            "artifact",
+            "reaffirm",
+            &issue,
+            "proof",
+            &source_file,
+            "--base-version",
+            &base.to_string(),
+            "--request-id",
+            file["request_id"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        file_result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&file_result.stderr)
+    );
+    let new_file: Value = serde_json::from_slice(&file_result.stdout).unwrap();
+    let folder = request("results", &source_folder, base + 1);
+    let new_folder: Value = reaffirm(&url, USER, &folder)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(new_file["issue_version"], base + 1);
+    assert_eq!(new_folder["issue_version"], base + 2);
+    let confirmed = observed(&url, &issue);
+    assert_eq!(
+        confirmed["state_entry_version"],
+        before["state_entry_version"]
+    );
+    assert_eq!(confirmed["workflow_state"], CHECK);
+    let gates = confirmed["artifact_gates"]["rework"].as_array().unwrap();
+    assert_eq!(gates.len(), 2);
+    for (gate, receipt, source) in [
+        (&gates[0], &new_file, &source_file),
+        (&gates[1], &new_folder, &source_folder),
+    ] {
+        assert_eq!(gate["status"], "satisfied");
+        assert_eq!(gate["version_id"], receipt["version_id"]);
+        assert_ne!(receipt["version_id"], *source);
+    }
+
+    let file_id = new_file["version_id"].as_str().unwrap();
+    let folder_id = new_folder["version_id"].as_str().unwrap();
+    let contents = |url: &str, path: &str| {
+        http()
+            .get(format!("{url}/v1/issues/{issue}/{path}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .unwrap()
+    };
+    for (prefix, prev, next, suffix) in [
+        ("artifacts", source_file.as_str(), file_id, ""),
+        ("folders", source_folder.as_str(), folder_id, ""),
+        (
+            "folders",
+            source_folder.as_str(),
+            folder_id,
+            "/member?path=a",
+        ),
+    ] {
+        assert_eq!(
+            contents(&url, &format!("{prefix}/{prev}{suffix}")),
+            contents(&url, &format!("{prefix}/{next}{suffix}"))
+        );
+    }
+    let mut changed = file.clone();
+    changed["source_version"] = json!(file_id);
+    assert_eq!(reaffirm(&url, USER, &changed).status(), 409);
+    let mut changed = folder.clone();
+    changed["base_version"] = json!(base + 2);
+    assert_eq!(reaffirm(&url, USER, &changed).status(), 409);
+    assert_eq!(observed(&url, &issue), confirmed);
+
+    rework(json!([file_id, folder_id]))
+        .error_for_status()
+        .unwrap();
+    let later = publish("proof", "file", "unchanged proof");
+    let history = issue_activity(&url, &issue, 0);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event["kind"] == "artifact_reaffirmed")
+            .count(),
+        2
+    );
+
+    let restored = super::restore::restore_copy(&f, server);
+    f.db = restored.join("shunt.sqlite");
+    Connection::open(&f.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_reaffirm_receipt BEFORE INSERT ON artifact_reaffirmations
+            BEGIN SELECT RAISE(ABORT,'fixture receipt write failure'); END;",
+        )
+        .unwrap();
+    let (restored_server, restored_url) = f.server("");
+    assert_eq!(reaffirm(&restored_url, EXTERNAL, &folder).status(), 403);
+    for (body, expected) in [(&file, &new_file), (&folder, &new_folder)] {
+        assert_eq!(
+            reaffirm(&restored_url, USER, body)
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .unwrap(),
+            *expected
+        );
+    }
+    let fresh = request("proof", &later, base + 4);
+    assert_eq!(reaffirm(&restored_url, USER, &fresh).status(), 500);
+    assert_eq!(version(&restored_url, &issue), base + 4);
+    assert_eq!(
+        issue_activity(&restored_url, &issue, 0)
+            .iter()
+            .filter(|event| event["kind"] == "artifact_reaffirmed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        contents(&restored_url, &format!("artifacts/{file_id}")).as_ref(),
+        b"unchanged proof"
+    );
+    shutdown(restored_server);
+    let db = Connection::open(&f.db).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM artifact_versions WHERE issue=? AND name='proof'",
+            [&issue],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        4
+    );
+    let mut pins = db.prepare("SELECT coalesce(file_id,folder_id) FROM transition_evidence WHERE issue=? ORDER BY sequence,position").unwrap();
+    assert_eq!(
+        pins.query_map([&issue], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap(),
+        [
+            source_file.as_str(),
+            source_folder.as_str(),
+            file_id,
+            folder_id
+        ]
+    );
+    drop(pins);
+    drop(db);
+
+    // Rehash each image so the semantic checks, including identical content
+    // on a superseded or future source, decide whether restore is allowed.
+    let bundle = f.root.path().join("bundle");
+    let image = bundle.join("shunt.sqlite");
+    let manifest = bundle.join("manifest.json");
+    let pristine = fs::read(&image).unwrap();
+    let metadata = fs::read(&manifest).unwrap();
+    let output = f.root.path().join("must-not-restore");
+    let source_sql = "UPDATE artifact_reaffirmations SET source_file=? WHERE file_id=?";
+    for (defect, edits) in [
+        (
+            "superseded source",
+            vec![(source_sql, vec![older_file.as_str(), file_id])],
+        ),
+        (
+            "future source",
+            vec![(source_sql, vec![later.as_str(), file_id])],
+        ),
+        (
+            "wrong visit",
+            vec![(
+                "UPDATE artifact_versions SET state_entry_version=1 WHERE id=?",
+                vec![file_id],
+            )],
+        ),
+        (
+            "changed file",
+            vec![(
+                "UPDATE artifact_versions SET sha256=(SELECT sha256 FROM artifact_versions WHERE id=?) WHERE id=?",
+                vec![wrong_kind.as_str(), file_id],
+            )],
+        ),
+        (
+            "changed folder",
+            vec![
+                (
+                    "UPDATE artifact_folders SET manifest_sha256=(SELECT manifest_sha256 FROM artifact_folders WHERE id=?) WHERE id=?",
+                    vec![other_folder.as_str(), folder_id],
+                ),
+                (
+                    "DELETE FROM artifact_folder_members WHERE folder=?",
+                    vec![folder_id],
+                ),
+                (
+                    "INSERT INTO artifact_folder_members SELECT ?,path,bytes,sha256 FROM artifact_folder_members WHERE folder=?",
+                    vec![folder_id, other_folder.as_str()],
+                ),
+            ],
+        ),
+        (
+            "event after the visit closed",
+            vec![
+                (
+                    "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+                     WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
+                    vec![file_id],
+                ),
+                (
+                    "UPDATE artifact_reaffirmations SET sequence=(SELECT max(sequence) FROM activity)
+                     WHERE file_id=?",
+                    vec![file_id],
+                ),
+            ],
+        ),
+        (
+            "wrong event",
+            vec![(
+                "UPDATE activity SET kind='artifact_published' WHERE sequence=(SELECT sequence FROM artifact_reaffirmations WHERE file_id=?)",
+                vec![file_id],
+            )],
+        ),
+    ] {
+        fs::write(&image, &pristine).unwrap();
+        let mut db = Connection::open(&image).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+        for (sql, params) in edits {
+            assert_eq!(
+                tx.execute(sql, rusqlite::params_from_iter(params)).unwrap(),
+                1
+            );
+        }
+        tx.commit().unwrap();
+        drop(db);
+        let bytes = fs::read(&image).unwrap();
+        let mut rehashed: Value = serde_json::from_slice(&metadata).unwrap();
+        rehashed["bytes"] = json!(bytes.len());
+        rehashed["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &bytes
+        )));
+        fs::write(&manifest, serde_json::to_vec(&rehashed).unwrap()).unwrap();
+        for (operation, paths) in [
+            ("verify", vec![&bundle]),
+            ("restore", vec![&bundle, &output]),
+        ] {
+            let result = command()
+                .args(["backup", operation])
+                .args(paths)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && stderr.contains("inconsistent artifact reaffirmation"),
+                "{operation}: {defect}: {stderr}"
+            );
+        }
+        assert!(!output.exists());
+    }
+}
