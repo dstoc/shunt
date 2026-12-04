@@ -6,6 +6,9 @@ fn live_scope(tx: &Transaction<'_>, scope: &ContextScope) -> Result<()> {
     scope.validate().map_err(Error::Invalid)?;
     let (project, state) = scope.as_ids();
     if let Some(project) = project {
+        if project != agent_work::PROJECT {
+            return Err(Error::Invalid("unknown context project"));
+        }
         let exists = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM configured_project WHERE id=?)",
             [project],
@@ -28,21 +31,60 @@ fn live_scope(tx: &Transaction<'_>, scope: &ContextScope) -> Result<()> {
     Ok(())
 }
 
+fn visible_head_exists(tx: &Transaction<'_>, item: Uuid) -> Result<bool> {
+    let visible: Option<bool> = tx
+        .query_row(
+            "SELECT project_id IS NULL OR project_id=?2 FROM context_item_versions
+         WHERE item_id=?1 ORDER BY revision DESC LIMIT 1",
+            params![canonical_uuid(item), agent_work::PROJECT],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match visible {
+        Some(false) => Err(Error::Missing),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
+}
+
 #[derive(serde::Serialize)]
 pub(crate) struct ContextPage {
     items: Vec<ContextRevisionReceipt>,
     next_cursor: Option<String>,
 }
 
-fn cursor(value: &str, high_water: i64) -> Result<(i64, &str)> {
+fn cursor<'a>(
+    db: &Connection,
+    project: &str,
+    value: &'a str,
+    high_water: i64,
+) -> Result<(i64, &'a str)> {
     let invalid = || Error::Invalid("invalid context list cursor");
-    let (sequence, id) = value.split_once(':').ok_or_else(invalid)?;
+    let (scope, rest) = value.split_once(':').ok_or_else(invalid)?;
+    if scope != project {
+        return Err(invalid());
+    }
+    let (sequence, rest) = rest.split_once(':').ok_or_else(invalid)?;
+    let (id, revision) = rest.split_once(':').ok_or_else(invalid)?;
     let sequence = sequence
         .parse::<i64>()
         .ok()
         .filter(|sequence| (0..=high_water).contains(sequence))
         .ok_or_else(invalid)?;
     parse_canonical_uuid(id).ok_or_else(invalid)?;
+    let revision: i64 = revision.parse().map_err(|_| invalid())?;
+    let visible: Option<bool> = db
+        .query_row(
+            "SELECT revision=?4 AND (project_id IS NULL OR project_id=?3)
+         FROM context_item_versions WHERE item_id=?2 AND activity_sequence<=?1
+         ORDER BY activity_sequence DESC LIMIT 1",
+            params![sequence, id, project, revision],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if visible != Some(true) {
+        return Err(invalid());
+    }
     Ok((sequence, id))
 }
 
@@ -51,9 +93,13 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        self.context_page(agent_work::PROJECT, after)
+    }
+
+    fn context_page(&self, project: &str, after: Option<&str>) -> Result<ContextPage> {
         let high_water = activity::high_water(&self.db)?;
         let (sequence, after) = match after {
-            Some(after) => cursor(after, high_water)?,
+            Some(after) => cursor(&self.db, project, after, high_water)?,
             None => (high_water, ""),
         };
         let mut query = self.db.prepare(
@@ -65,15 +111,16 @@ impl Store {
                  WHERE latest.item_id=i.id AND latest.activity_sequence<=?1
                  ORDER BY latest.activity_sequence DESC LIMIT 1
              )
-             WHERE i.id>?2 ORDER BY i.id LIMIT ?3",
+             WHERE i.id>?2 AND (v.project_id IS NULL OR v.project_id=?3)
+             ORDER BY i.id LIMIT ?4",
         )?;
-        let mut rows = query.query(params![sequence, after, PAGE_SIZE + 1])?;
+        let mut rows = query.query(params![sequence, after, project, PAGE_SIZE + 1])?;
         let mut items = Vec::with_capacity(PAGE_SIZE);
         while let Some(row) = rows.next()? {
             if items.len() == PAGE_SIZE {
-                let next = items
-                    .last()
-                    .map(|item: &ContextRevisionReceipt| format!("{sequence}:{}", item.item_id));
+                let next = items.last().map(|item: &ContextRevisionReceipt| {
+                    format!("{project}:{sequence}:{}:{}", item.item_id, item.revision)
+                });
                 return Ok(ContextPage {
                     items,
                     next_cursor: next,
@@ -112,7 +159,7 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        get_context_item(&self.db, item, revision)
+        get_context_item_scoped(&self.db, item, revision, Some(agent_work::PROJECT))
     }
 
     pub(crate) fn owner_context_put(
@@ -127,6 +174,9 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
+        if !visible_head_exists(&tx, edit.item_id)? && edit.base_revision != 0 {
+            return Err(Error::Missing);
+        }
         live_scope(&tx, &edit.scope)?;
         let receipt = upsert_in(&tx, "user", edit)?;
         tx.commit()?;
@@ -145,8 +195,167 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
+        if !visible_head_exists(&tx, delete.item_id)? {
+            return Err(Error::Missing);
+        }
         let receipt = delete_in(&tx, "user", delete, |scope| live_scope(&tx, scope))?;
         tx.commit()?;
         Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::recovery_tests::Fixture;
+    use shunt::context::PromptSpec;
+
+    #[test]
+    fn owner_context_scope_follows_the_selected_revision_and_cursor() -> Result<()> {
+        const USER: &str = "test-user";
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        store.db.execute(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            [],
+        )?;
+        let state_id = parse_id(WorkflowStateId::IMPLEMENT.as_str())?;
+        let local = ContextScope::ProjectState {
+            project_id: agent_work::PROJECT.into(),
+            state_id,
+        };
+        let sibling = ContextScope::ProjectState {
+            project_id: "sibling".into(),
+            state_id,
+        };
+        let edit = |id, base_revision, scope| UpsertContextItem {
+            item_id: Uuid::from_u128(id),
+            base_revision,
+            scope,
+            position: 0,
+            name: "fixture".into(),
+            payload: ContextPayload::Prompt(PromptSpec {
+                body: "fixture text".into(),
+                required: true,
+            }),
+        };
+        for id in 1..=33 {
+            store.owner_context_put(USER, edit(id, 0, local.clone()))?;
+        }
+        store.owner_context_put(USER, edit(34, 0, ContextScope::Global))?;
+        store.owner_context_put(USER, edit(35, 0, ContextScope::GlobalState { state_id }))?;
+        for id in 100..=132 {
+            store.upsert_context_item("user", edit(id, 0, sibling.clone()))?;
+        }
+        let current = store.owner_context_list(USER, None)?;
+        assert_eq!(
+            current
+                .items
+                .iter()
+                .map(|item| item.item_id)
+                .collect::<Vec<_>>(),
+            (1..=32).map(Uuid::from_u128).collect::<Vec<_>>()
+        );
+        let anchor = current.next_cursor.unwrap();
+        let foreign = store.context_page("sibling", None)?.next_cursor.unwrap();
+        let relabeled = foreign.replacen("sibling:", &format!("{}:", agent_work::PROJECT), 1);
+        let wrong_revision = format!("{}:2", anchor.rsplit_once(':').unwrap().0);
+        for cursor in [&foreign, &relabeled, &wrong_revision] {
+            assert!(matches!(
+                store.owner_context_list(USER, Some(cursor)),
+                Err(Error::Invalid(_))
+            ));
+        }
+
+        for id in [32, 33] {
+            store.upsert_context_item("user", edit(id, 1, sibling.clone()))?;
+        }
+        let continued = store.owner_context_list(USER, Some(&anchor))?;
+        assert_eq!(
+            continued
+                .items
+                .iter()
+                .map(|item| (item.item_id, item.revision))
+                .collect::<Vec<_>>(),
+            (33..=35)
+                .map(|id| (Uuid::from_u128(id), 1))
+                .collect::<Vec<_>>()
+        );
+        let fresh = store.owner_context_list(USER, None)?;
+        assert_eq!(fresh.items.last().unwrap().item_id, Uuid::from_u128(34));
+        let tail = store.owner_context_list(USER, fresh.next_cursor.as_deref())?;
+        assert_eq!(tail.items.len(), 1);
+        assert_eq!(tail.items[0].item_id, Uuid::from_u128(35));
+        assert_eq!(
+            store
+                .owner_context_show(USER, Uuid::from_u128(33), Some(1))?
+                .scope,
+            local
+        );
+        for (id, revision) in [
+            (33, None),
+            (33, Some(2)),
+            (100, None),
+            (100, Some(1)),
+            (200, None),
+        ] {
+            assert!(matches!(
+                store.owner_context_show(USER, Uuid::from_u128(id), revision),
+                Err(Error::Missing)
+            ));
+        }
+
+        let before = activity::high_water(&store.db)?;
+        for id in [33, 200] {
+            for base in [-1, 1, 2] {
+                assert!(matches!(
+                    store.owner_context_put(USER, edit(id, base, ContextScope::Global)),
+                    Err(Error::Missing)
+                ));
+                assert!(matches!(
+                    store.owner_context_delete(
+                        USER,
+                        DeleteContextItem {
+                            item_id: Uuid::from_u128(id),
+                            base_revision: base
+                        }
+                    ),
+                    Err(Error::Missing)
+                ));
+            }
+        }
+        assert!(matches!(
+            store.owner_context_put(USER, edit(33, 0, ContextScope::Global)),
+            Err(Error::Missing)
+        ));
+        assert!(matches!(
+            store.owner_context_put(USER, edit(201, 0, sibling)),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(activity::high_water(&store.db)?, before);
+        assert_eq!(
+            store.owner_context_put(USER, edit(34, 1, local))?.revision,
+            2
+        );
+        assert_eq!(
+            store
+                .owner_context_put(USER, edit(34, 2, ContextScope::Global))?
+                .revision,
+            3
+        );
+        assert_eq!(
+            store
+                .owner_context_delete(
+                    USER,
+                    DeleteContextItem {
+                        item_id: Uuid::from_u128(34),
+                        base_revision: 3,
+                    },
+                )?
+                .revision,
+            4
+        );
+        Ok(())
     }
 }

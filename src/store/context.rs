@@ -299,6 +299,15 @@ pub(crate) fn get_context_item(
     item_id: Uuid,
     revision: Option<i64>,
 ) -> Result<ContextItemRecord> {
+    get_context_item_scoped(db, item_id, revision, None)
+}
+
+fn get_context_item_scoped(
+    db: &Connection,
+    item_id: Uuid,
+    revision: Option<i64>,
+    project: Option<&str>,
+) -> Result<ContextItemRecord> {
     validate_uuid(item_id, "invalid context item ID").map_err(Error::Invalid)?;
     if revision.is_some_and(|rev| rev < 1) {
         return Err(Error::Invalid("context revision must be positive"));
@@ -319,9 +328,10 @@ pub(crate) fn get_context_item(
                     v.position, v.name, v.payload
              FROM context_items i
              JOIN context_item_versions v ON v.item_id = i.id
-             WHERE i.id = ?1 AND (?2 IS NULL OR v.revision = ?2)
-             ORDER BY v.revision DESC LIMIT 1",
-            params![canonical_uuid(item_id), revision],
+             WHERE i.id = ?1 AND v.revision = coalesce(?2, (
+                 SELECT max(revision) FROM context_item_versions WHERE item_id=?1
+             )) AND (?3 IS NULL OR v.project_id IS NULL OR v.project_id=?3)",
+            params![canonical_uuid(item_id), revision, project],
             |row| {
                 Ok(Row {
                     kind: row.get(0)?,
