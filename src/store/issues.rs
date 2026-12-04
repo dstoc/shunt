@@ -249,12 +249,8 @@ pub(super) fn next_issue_number(tx: &Transaction<'_>, project: &str) -> Result<i
         .ok_or(Error::Conflict("project issue numbers exhausted"))
 }
 
-pub(super) fn require_project_issue(
-    tx: &Transaction<'_>,
-    project: &str,
-    issue: &str,
-) -> Result<()> {
-    let visible: bool = tx.query_row(
+pub(super) fn require_project_issue(db: &Connection, project: &str, issue: &str) -> Result<()> {
+    let visible: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM issues WHERE id=? AND project_id=?)",
         params![issue, project],
         |row| row.get(0),
@@ -278,6 +274,7 @@ mod tests {
     #[test]
     fn project_numbers_lookup_cursors_and_proposals_stay_in_scope() {
         use super::super::recovery_tests::Fixture;
+        use crate::issue_comments::{AppendComment, ListComments};
 
         let fixture = Fixture::new();
         let mut store = fixture.open();
@@ -473,6 +470,56 @@ mod tests {
                 .items
                 .is_empty()
         );
+
+        let comment = |request_id| {
+            Ok(AppendComment {
+                body: "fixture comment".into(),
+                base_version: None,
+                blind: true,
+                request_id,
+            })
+        };
+        let sibling_request = Uuid::new_v4();
+        let sibling_comment = store
+            .append_agent_comment(
+                &key,
+                (run, execution),
+                sibling_second,
+                comment(sibling_request),
+            )
+            .unwrap();
+        let before = activity::high_water(&store.db).unwrap();
+        let fresh = Uuid::new_v4();
+        let list = || Ok(ListComments { after: None });
+        for id in [sibling_second, Uuid::nil()] {
+            assert!(matches!(
+                store.list_comments("test-user", id, list()),
+                Err(Error::Missing)
+            ));
+            for request_id in [sibling_request, fresh] {
+                assert!(matches!(
+                    store.append_comment("test-user", id, comment(request_id)),
+                    Err(Error::Missing)
+                ));
+            }
+        }
+        assert_eq!(activity::high_water(&store.db).unwrap(), before);
+        let stored: (i64, i64) = store.db.query_row(
+            "SELECT version, (SELECT count(*) FROM issue_comments WHERE issue_id=i.id) FROM issues i WHERE id=?",
+            [sibling_second.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(stored, (sibling_comment.issue_version, 1));
+
+        let local = store
+            .append_comment("test-user", default_second, comment(fresh))
+            .unwrap();
+        let page = store
+            .list_comments("test-user", default_second, list())
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].body, "fixture comment");
+        assert_eq!(page.items[0].receipt.sequence, local.sequence);
     }
 
     #[test]

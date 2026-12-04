@@ -15,7 +15,9 @@ impl Store {
         }
         let request = request?;
         let tx = self.db.transaction()?;
-        let receipt = append_in(&tx, &id.to_string(), None, request)?;
+        let issue = id.to_string();
+        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        let receipt = append_in(&tx, &issue, None, request)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -50,7 +52,7 @@ impl Store {
             ));
         }
         let issue = id.to_string();
-        issue_version(&self.db, &issue)?;
+        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         let mut stmt = self.db.prepare(
             "SELECT c.issue_version,c.sequence,a.timestamp,c.body
              FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
