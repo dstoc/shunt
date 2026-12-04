@@ -101,6 +101,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     record_activity::verify_pending_cancellations(db)?;
     record_activity::verify_context_and_journals(db)?;
     crate::store::actor_activity::verify_provenance(db)?;
+    verify_workflow_publications(db)?;
     Ok(Report {
         restore: None,
         schema,
@@ -114,6 +115,25 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
             r.get(0)
         })?,
     })
+}
+
+fn verify_workflow_publications(db: &Connection) -> Result<()> {
+    // Startup installs only the first revision of a workflow. Owner edits
+    // allocate a higher revision and record its publication in the same write.
+    let complete: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM workflow_definitions d
+            LEFT JOIN activity a ON a.definition_revision=d.revision
+                AND a.kind='workflow_definition_published'
+            WHERE (a.sequence IS NOT NULL) <>
+                (d.revision > (SELECT min(first.revision) FROM workflow_definitions first
+                               WHERE first.workflow_id=d.workflow_id))
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(complete, "inconsistent workflow publication history");
+    Ok(())
 }
 
 fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {

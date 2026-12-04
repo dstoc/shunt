@@ -1045,6 +1045,7 @@ fn rename_canonical_state(db_path: &Path) {
         SELECT 3,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
         FROM workflow_edges WHERE revision=2;
         UPDATE workflow_heads SET revision=3 WHERE revision=2;
+        INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',3);
         COMMIT;",
     ).unwrap();
 }

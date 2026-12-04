@@ -479,40 +479,53 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     drop(held);
 
     let image = bundle.join("shunt.sqlite");
-    assert_eq!(
-        Connection::open(&image)
-            .unwrap()
-            .execute(
-                "UPDATE workflow_edges SET id=? WHERE revision=13 AND action='activate'",
-                [transition],
-            )
-            .unwrap(),
-        1
-    );
-    let bytes = fs::read(&image).unwrap();
+    let original_image = fs::read(&image).unwrap();
     let manifest = bundle.join("manifest.json");
     let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    metadata["bytes"] = json!(bytes.len());
-    metadata["sha256"] = json!(hex::encode(ring::digest::digest(
-        &ring::digest::SHA256,
-        &bytes
-    )));
-    fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
-
     let rejected = f.root.path().join("rejected-restore");
-    for (op, paths) in [
-        ("verify", vec![bundle.as_path()]),
-        ("restore", vec![bundle.as_path(), &rejected]),
+    for (sql, parameter, expected) in [
+        (
+            "UPDATE workflow_edges SET id=? WHERE revision=13 AND action='activate'",
+            Some(transition),
+            "transition ID belongs to another workflow",
+        ),
+        (
+            "DELETE FROM activity WHERE kind='workflow_definition_published' AND definition_revision=14",
+            None,
+            "inconsistent workflow publication history",
+        ),
+        (
+            "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',2)",
+            None,
+            "inconsistent workflow publication history",
+        ),
     ] {
-        let result = backup(op, &paths);
-        assert!(!result.status.success());
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            stderr.contains("transition ID belongs to another workflow"),
-            "{stderr}"
+        fs::write(&image, &original_image).unwrap();
+        let db = Connection::open(&image).unwrap();
+        assert_eq!(
+            db.execute(sql, rusqlite::params_from_iter(parameter))
+                .unwrap(),
+            1
         );
+        drop(db);
+        let bytes = fs::read(&image).unwrap();
+        metadata["bytes"] = json!(bytes.len());
+        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &bytes
+        )));
+        fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        for (op, paths) in [
+            ("verify", vec![bundle.as_path()]),
+            ("restore", vec![bundle.as_path(), &rejected]),
+        ] {
+            let result = backup(op, &paths);
+            assert!(!result.status.success());
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(!rejected.exists());
     }
-    assert!(!rejected.exists());
 }
 
 #[test]

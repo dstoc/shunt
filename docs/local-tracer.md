@@ -217,7 +217,7 @@ Use the direct user key. Read the current definition, edit the JSON, and submit 
 
 The edit publishes a new revision. Preserve the initial state and each existing state ID and category. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
 
-The CLI writes compact JSON. The edit endpoint allows up to 68,881 bytes for a complete definition, including the space required to canonicalize UUIDs from a 64 KiB startup file. The CLI also accepts formatted files up to 275,524 bytes and compacts them before sending.
+The CLI writes compact JSON. The edit endpoint allows up to 68,881 bytes for a complete definition, including the space required to canonicalize UUIDs from a 64 KiB startup file. The CLI also accepts formatted files up to 275,524 bytes and compacts them before sending. Startup still requires a workflow definition of 64 KiB or less.
 
 The HTTP equivalents are `GET /v1/workflows/{id}` with optional `revision` and `PUT /v1/workflows/{id}` with the edited definition as its JSON body. An owner can read definitions during a restore hold. Workflow edits resume after restore activation. Startup accepts an exact existing definition without moving the head.
 
