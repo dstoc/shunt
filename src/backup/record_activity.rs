@@ -13,6 +13,7 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
               AND (a.sequence IS NULL OR r.settlement_timestamp IS NOT a.timestamp OR (
                 (a.run_id=r.id AND a.issue_id IS r.issue_id AND (
                     (a.kind='run_finished' AND (r.finish IS NOT NULL OR r.recovery IN ('launch_timeout','interrupted')))
+                    OR (a.kind='agent_cancelled' AND a.actor='user' AND r.recovery='cancelled' AND r.issue_id IS NULL)
                     OR (a.kind='run_cancelled_before_start' AND r.recovery='cancelled_before_start')
                     OR (a.kind IN ('run_blocked_before_start','duplicate_changed')
                         AND r.recovery IN ('blocked_before_start','duplicate_before_start'))
@@ -36,6 +37,57 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent run settlement activity");
+    Ok(())
+}
+
+pub(super) fn verify_claims(db: &Connection) -> Result<()> {
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM claims c LEFT JOIN runs r ON r.id=c.run_id
+            WHERE r.id IS NULL OR r.issue_id IS NOT NULL OR r.execution_id IS NULL
+               OR (c.outcome IS NULL AND (r.finish IS NOT NULL OR r.recovery IS NOT NULL))
+        ) AND NOT EXISTS (
+            SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
+            WHERE (a.kind IN ('issue_claimed','claim_revoked','claim_expired','claim_stalled',
+                              'claim_handoff_confirmed','issue_proposed') AND a.claim_id IS NULL)
+               OR (a.claim_id IS NOT NULL AND (
+                      c.id IS NULL OR a.run_id IS NOT c.run_id
+                      OR (a.issue_id IS NOT c.issue_id AND a.kind NOT IN
+                          ('blocking_relations_added','blocking_relations_removed','issue_proposed'))
+                      OR (a.kind='issue_proposed' AND (a.actor IS NOT c.run_id OR NOT EXISTS (
+                          SELECT 1 FROM proposals p WHERE p.child=a.issue_id
+                          AND p.creator_run=a.run_id AND p.creator_claim=a.claim_id)))
+                      OR (a.kind='claim_revoked' AND c.outcome IS NOT 'revoked')
+                      OR (a.kind='claim_expired' AND c.outcome IS NOT 'expired')
+                      OR (a.kind='claim_stalled' AND c.outcome IS NOT 'stalled')
+                      OR (a.kind='claim_handoff_confirmed' AND (
+                          a.actor IS NOT c.run_id OR c.outcome IS NOT 'handed_off' OR NOT EXISTS (
+                              SELECT 1 FROM claim_handoffs h
+                              WHERE h.claim_id=c.id AND h.base_version+1=a.issue_version)))))
+        ) AND NOT EXISTS (
+            SELECT 1 FROM claims c LEFT JOIN claim_handoffs h ON h.claim_id=c.id
+            LEFT JOIN (
+                SELECT claim_id,count(*) AS n FROM activity
+                WHERE kind='claim_handoff_confirmed' GROUP BY claim_id
+            ) a ON a.claim_id=c.id
+            WHERE (c.outcome IS 'handed_off') IS NOT (h.claim_id IS NOT NULL)
+               OR (h.claim_id IS NOT NULL AND a.n IS NOT 1)
+        ) AND NOT EXISTS (
+            SELECT 1 FROM proposals p
+            LEFT JOIN claims c ON c.id=p.creator_claim
+            JOIN issues child ON child.id=p.child
+            LEFT JOIN issues parent ON parent.id=c.issue_id
+            LEFT JOIN (
+                SELECT issue_id,count(*) AS n FROM activity
+                WHERE kind='issue_proposed' GROUP BY issue_id
+            ) a ON a.issue_id=p.child
+            WHERE c.run_id IS NOT p.creator_run OR child.workflow_id IS NOT parent.workflow_id
+               OR p.child IS c.issue_id OR a.n IS NOT 1
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent claim activity");
     Ok(())
 }
 

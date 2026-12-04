@@ -4,6 +4,8 @@ mod activation;
 mod activity;
 #[path = "tracer/agent_cutover.rs"]
 mod agent_cutover;
+#[path = "tracer/agent_daemon_cancel.rs"]
+mod agent_daemon_cancel;
 #[path = "tracer/blockers.rs"]
 mod blockers;
 #[path = "tracer/comments.rs"]
@@ -224,7 +226,7 @@ fn cli(url: &str, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn wait_until(condition: impl Fn() -> bool) {
+fn wait_until(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting for tracer");
@@ -308,8 +310,11 @@ fn frame(input: &mut impl BufRead) -> Value {
 
 #[test]
 fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
+    use declarations::{agent_history, install_agent_policy};
+
     let fixture = Fixture::new();
     let (server, url) = fixture.server("verify the fixture");
+    install_agent_policy(&url);
     let proxy = proxy::Proxy::start(url.clone());
     let fixture_usage = json!({"input_tokens":13, "cache_write_tokens":-3, "model":"synthetic",
         "effort":"unsupported", "effort_applied":false, "scope":"cumulative_provider_total", "provider":"fixture"});
@@ -320,14 +325,16 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         &proxy.url,
         r#"
         test "$(cat fixture)" = "committed fixture"
-        test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}${SHUNT_RUN_KEY-}"
+        test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}"
         if test -r "/proc/$PPID/environ"; then
             ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|RUN_KEY)=' || exit 90
             ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE '[0-9a-f]{64}' || exit 91
         fi
         input=$(cat)
         case "$input" in *run_key*) exit 92;; esac
-        case "$input" in *"task from CLI"*"verify the fixture"*) :;; *) exit 93;; esac
+        case "$input" in *"verify the fixture"*) :;; *) exit 93;; esac
+        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
+        "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
         echo "$PWD" >> "$1"
         cp "$2" "$SHUNT_USAGE_FILE"
         echo tracer-log-marker
@@ -359,17 +366,20 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
             .get("finish")
             .is_some_and(|w| w.len() == 2)
     });
-    wait_until(|| cli(&url, &["show", issue])["run"]["stop_pending"] == false);
-    let view = cli(&url, &["show", issue]);
     let (run_id, key, report) = {
         let t = proxy.traffic.lock().unwrap();
         assert_eq!(t.streams, 3);
-        assert!(t.assignments.len() >= 3);
-        assert!(
-            t.assignments.windows(2).all(|pair| pair[0] == pair[1]),
-            "reconnect changed the assignment"
+        assert_eq!(t.availability.len(), 2);
+        assert_ne!(
+            t.availability[0]["generation"],
+            t.availability[1]["generation"]
         );
-        let a = &t.assignments[0];
+        for field in ["workflow", "state"] {
+            assert_eq!(t.availability[0][field], t.availability[1][field]);
+        }
+        assert_eq!(t.registrations.len(), 2);
+        assert_eq!(t.registrations[0], t.registrations[1]);
+        let a = &t.registrations[0];
         assert_eq!(
             a.as_object().unwrap().keys().collect::<Vec<_>>(),
             ["effort", "model", "run_id", "run_key"]
@@ -377,7 +387,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         assert_eq!(a["model"], "local-command");
         assert_eq!(a["effort"], "fixed");
         assert_eq!(t.launches, 1);
-        for operation in ["start", "logs", "finish"] {
+        for operation in ["agent-launches", "start", "claims", "logs", "finish"] {
             assert_eq!(t.writes[operation].len(), 2);
             assert_eq!(t.writes[operation][0], t.writes[operation][1]);
         }
@@ -387,20 +397,26 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
             t.writes["finish"][0].clone(),
         )
     };
-    let run = &view["run"];
-    assert_eq!(run["id"], run_id);
-    assert_eq!(run["phase"], "settled");
+    wait_until(|| agent_history(&url, &run_id)["stop_pending"] == false);
+    let view = cli(&url, &["show", issue]);
+    let run = agent_history(&url, &run_id);
+    assert_eq!(run["run_id"], run_id);
+    assert_eq!(run["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(run["claims"][0]["issue_id"], issue);
+    assert_eq!(run["claims"][0]["outcome"], "stalled");
+    assert!(view["claim"].is_null());
+    assert_eq!(view["strikes"], 1);
+    assert_eq!(view["task"], "task from CLI");
     assert_eq!(run["logs"].as_array().unwrap().len(), 1);
     assert_eq!(run["logs"][0]["text"], "tracer-log-marker\n");
     assert_eq!(
-        run["result"]["process"],
+        run["settlement"]["process"],
         json!({"status":"exited","code":7,"revision":fixture.revision})
     );
-    assert_eq!(run["result"]["outcome"], "stalled");
-    assert_eq!(view["status"], "idle");
+    assert_eq!(run["settlement"]["outcome"], "stalled");
     assert_eq!(view["workflow_state"], "implement");
-    assert_eq!(run["launch"]["workflow_state"], "implement");
-    let usage = &run["result"]["usage"];
+    assert_eq!(run["state"], "implement");
+    let usage = &run["settlement"]["usage"];
     assert_eq!(usage["raw"], fixture_usage);
     assert_eq!(usage["input_tokens"], 13);
     assert!(
@@ -415,6 +431,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     assert_eq!(usage["reporter"], "executor");
     assert_eq!(fs::read_to_string(&invocations).unwrap().lines().count(), 1);
     assert!(!view.to_string().contains(&key));
+    assert!(!run.to_string().contains(&key));
     drop(runner);
     drop(proxy);
     drop(server);
@@ -424,8 +441,15 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         ("SELECT count(*) FROM issues", 1),
         ("SELECT count(*) FROM runs WHERE receipt IS NOT NULL", 1),
         ("SELECT count(*) FROM run_logs", 1),
-        ("SELECT count(*) FROM activity WHERE kind='run_assigned'", 1),
-        ("SELECT count(*) FROM activity WHERE kind='run_started'", 1),
+        ("SELECT count(*) FROM claims", 1),
+        (
+            "SELECT count(*) FROM activity WHERE kind='agent_registered'",
+            1,
+        ),
+        (
+            "SELECT count(*) FROM activity WHERE kind='agent_started'",
+            1,
+        ),
         ("SELECT count(*) FROM activity WHERE kind='run_finished'", 1),
     ] {
         assert_eq!(
@@ -455,24 +479,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(replay, run["result"]);
-    let projection = cli(&url, &["usage", issue, "--run", &run_id]);
-    assert_eq!(
-        projection,
-        json!({"issue_id":issue,"run_id":run_id,"phase":"settled","usage":usage})
-    );
-    let read_usage = |issue: &str, credential: &str| {
-        api.get(format!("{url}/v1/issues/{issue}/runs/{run_id}/usage"))
-            .bearer_auth(credential)
-            .send()
-            .unwrap()
-    };
-    for credential in [&key[..], RUNNER, EXTERNAL] {
-        let denied = read_usage(issue, credential);
-        assert_eq!(denied.status(), 403);
-        assert!(!denied.text().unwrap().contains("cumulative_provider_total"));
-    }
-    assert_eq!(read_usage(&Uuid::new_v4().to_string(), USER).status(), 404);
+    assert_eq!(replay, run["settlement"]);
     let execution = report["execution_id"].clone();
     let mut wrong_owner = report.clone();
     wrong_owner["execution_id"] = json!(Uuid::new_v4());
@@ -499,6 +506,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     assert_eq!(
         api.get(format!("{route}/launch"))
             .bearer_auth(&key)
+            .query(&[("execution_id", execution.as_str().unwrap())])
             .send()
             .unwrap()
             .status(),
@@ -514,33 +522,72 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         403
     );
     assert_eq!(cli(&url, &["show", issue]), view);
+    assert_eq!(agent_history(&url, &run_id), run);
+    let projection = cli(&url, &["usage", issue, "--run", &run_id]);
+    assert_eq!(
+        projection,
+        json!({"issue_id":issue,"run_id":run_id,"phase":"settled","usage_scope":"agent_run","usage":usage})
+    );
+    let read_usage = |issue: &str, credential: &str| {
+        api.get(format!("{url}/v1/issues/{issue}/runs/{run_id}/usage"))
+            .bearer_auth(credential)
+            .send()
+            .unwrap()
+    };
+    for credential in [&key[..], RUNNER, EXTERNAL] {
+        let denied = read_usage(issue, credential);
+        assert_eq!(denied.status(), 403);
+        assert!(!denied.text().unwrap().contains("cumulative_provider_total"));
+    }
+    assert_eq!(read_usage(&Uuid::new_v4().to_string(), USER).status(), 404);
 }
 
 #[test]
 fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
+    use declarations::{
+        agent_history, availability_stream, claim_fixture, install_agent_policy, register,
+    };
+
     let fixture = Fixture::new();
     let (first, url) = fixture.server("original guidance");
+    install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "inspect snapshot"]);
     let issue = created["issue_id"].as_str().unwrap();
-    let waiting = cli(&url, &["show", issue]);
-    assert_eq!(waiting["status"], "waiting");
-    assert!(waiting["run"].is_null());
-    let (_stream, assigned) = assignment(&url);
+    let request = Uuid::new_v4();
+    let mut stream = availability_stream(&url, WAIT);
+    let available = frame(&mut stream);
+    let assigned: Value = register(&url, request, &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
     let id = assigned["run_id"].as_str().unwrap();
     let before_restart = cli(&url, &["show", issue]);
     assert_eq!(before_restart["workflow_state"], "implement");
-    assert_eq!(before_restart["status"], "assigned");
-    assert_eq!(before_restart["run"]["phase"], "assigned");
+    assert!(before_restart["claim"].is_null());
+    let registration = agent_history(&url, id);
+    assert_eq!(registration["claims"], json!([]));
+    assert!(registration["activity_cutoff"].is_null());
+    drop(stream);
     drop(first);
 
     let (_restarted, url) = fixture.server("new guidance");
-    let (_replay_stream, replay) = assignment(&url);
-    assert!(replay == assigned);
+    let stream = availability_stream(&url, WAIT);
+    let mut resumed = available;
+    resumed["generation"] = json!(declarations::generation(stream.get_ref()));
+    let replay: Value = register(&url, request, &resumed)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(replay, assigned);
+    assert_eq!(agent_history(&url, id), registration);
     assert_eq!(cli(&url, &["show", issue]), before_restart);
     let api = http();
     let key = assigned["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{id}");
-    let start = json!({"execution_id": Uuid::new_v4()});
+    let execution = Uuid::new_v4();
+    let start = json!({"execution_id": execution});
     let wrong_encoding = key.to_uppercase();
     for wrong in [USER, RUNNER, wrong_encoding.as_str()] {
         assert_eq!(
@@ -572,11 +619,12 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     );
     assert_eq!(
         api.get(format!("{route}/launch"))
+            .query(&[("execution_id", execution)])
             .bearer_auth(key)
             .send()
             .unwrap()
             .status(),
-        409
+        403
     );
     for _ in 0..2 {
         assert_eq!(
@@ -597,24 +645,22 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
             .send()
             .unwrap()
             .status(),
-        409
+        403
     );
     let snapshot: Value = api
         .get(format!("{route}/launch"))
+        .query(&[("execution_id", execution)])
         .bearer_auth(key)
         .send()
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(snapshot["guidance"], "original guidance");
+    assert_eq!(snapshot["launch"]["guidance"], "original guidance");
     let chunk = json!({"sequence":1,"stream":"stdout","text":"first","truncated":false});
+    let claim = claim_fixture(&url, id, key, execution);
     let before = cli(&url, &["show", issue]);
     for (path, body) in [
         ("logs", chunk.clone()),
-        (
-            "workflow/complete",
-            json!({"base_version":before["version"]}),
-        ),
         (
             "finish",
             json!({"process":{"status":"exited","code":0,"revision":fixture.revision},"usage":null}),
@@ -635,6 +681,19 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
         assert_eq!(post(&body), 422);
         assert_eq!(post(&json!({"report":body})), 422);
     }
+    let action = |body: Value| {
+        api.post(format!("{url}/v1/agents/{id}/claims/{claim}/action"))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .unwrap()
+            .status()
+    };
+    let body = json!({"action":"complete","body":{"base_version":before["version"]}});
+    assert_eq!(action(body.clone()), 422);
+    let mut wrong = body;
+    wrong["execution_id"] = json!(losing_execution);
+    assert_eq!(action(wrong), 403);
     assert_eq!(cli(&url, &["show", issue]), before);
     let append = |body: &Value| {
         api.post(format!("{route}/logs"))
@@ -840,11 +899,15 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
 
 #[test]
 fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
+    use declarations::{agent_history, install_agent_policy, launch_fixture};
+
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
+    install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "keep the frozen commit"]);
     let issue = created["issue_id"].as_str().unwrap();
-    let (_stream, _unacknowledged) = assignment(&url);
+    let (_stream, registered) = launch_fixture(&url);
+    let run = registered["run_id"].as_str().unwrap();
     // Rewrite the only branch to an unrelated root. A normal clone cannot fetch the old pin.
     for args in [
         &["checkout", "--orphan", "replacement"][..],
@@ -873,12 +936,18 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
         );
     }
     let marker = fixture.root.path().join("should-never-exist");
-    let _runner = run_runner(&url, "touch \"$1\"", &[&marker]);
-    wait_until(|| cli(&url, &["show", issue])["run"]["phase"] == "settled");
-    let view = cli(&url, &["show", issue]);
-    assert_eq!(view["status"], "idle");
-    let result = &view["run"]["result"];
+    let mut executor = blockers::run_executor(&url, &registered, "touch \"$1\"", &[&marker]);
+    let execution = executor.execution_id();
+    assert!(executor.wait_for_exit().success());
+    let view = agent_history(&url, run);
+    assert_eq!(view["claims"], json!([]));
+    assert_eq!(view["stop_pending"], true);
+    let result = &view["settlement"];
+    assert_eq!(result["outcome"], "launch_failed");
     assert_eq!(result["process"]["status"], "launch_failed");
+    assert!(cli(&url, &["show", issue])["claim"].is_null());
+    quarantine::stop(&url, run, &execution);
+    assert_eq!(agent_history(&url, run)["stop_pending"], false);
     let error = result["process"]["error"].as_str().unwrap();
     assert!(error.contains(&fixture.revision) && error.contains("unavailable"));
     assert!(!marker.exists());
@@ -889,8 +958,11 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     use std::io::Write;
     use std::net::TcpStream;
 
+    use declarations::{agent_history, install_agent_policy, launch_fixture};
+
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
+    install_agent_policy(&url);
     let create = |task| {
         cli(&url, &["create", "--task", task])["issue_id"]
             .as_str()
@@ -920,11 +992,32 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
             .error_for_status()
             .unwrap();
     };
-    let (_stream, first) = assignment(&url);
+    let claim_issue =
+        |run: &str, key: &str, execution: Uuid, issue: &str| {
+            let queue: Vec<Value> = api
+                .get(format!("{url}/v1/agents/{run}/queue"))
+                .query(&[("execution_id", execution)])
+                .bearer_auth(key)
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            let candidate = queue
+                .iter()
+                .find(|candidate| candidate["issue"] == issue)
+                .unwrap();
+            api.post(format!("{url}/v1/agents/{run}/claims")).bearer_auth(key)
+            .json(&json!({"execution_id":execution,"request":Uuid::new_v4(),"candidate":candidate}))
+            .send().unwrap().error_for_status().unwrap();
+        };
+    let (stream, first) = launch_fixture(&url);
     let run = first["run_id"].as_str().unwrap();
     let key = first["run_key"].as_str().unwrap();
     let route = format!("{url}/v1/runs/{run}");
     let execution = start(&route, key);
+    claim_issue(run, key, execution, &first_issue);
     for seq in [1, 1, 2] {
         log_chunk(&route, key, execution, seq, format!("first-{seq}"));
     }
@@ -957,22 +1050,30 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let before = cli(&url, &["show", &first_issue]);
+    let before = agent_history(&url, run);
+    assert_eq!(before["claims"][0]["issue_id"], first_issue);
     pending.write_all(late_body.as_bytes()).unwrap();
     line.clear();
     ack.read_line(&mut line).unwrap();
     assert!(line.starts_with("HTTP/1.1 403"));
 
-    let (_stream, second) = assignment(&url);
+    drop(stream);
+    let (_stream, second) = launch_fixture(&url);
+    let second_run = second["run_id"].as_str().unwrap();
     let second_key = second["run_key"].as_str().unwrap();
     let next = format!("{url}/v1/runs/{}", second["run_id"].as_str().unwrap());
     let second_execution = start(&next, second_key);
+    claim_issue(second_run, second_key, second_execution, &second_issue);
     assert_eq!(api.post(format!("{next}/logs")).bearer_auth(second_key)
         .json(&json!({"execution_id":execution,"report":{"sequence":1,"stream":"stdout","text":"stale","truncated":false}}))
         .send().unwrap().status(),403);
-    for (route, key) in [(&route, second_key), (&next, key)] {
+    for (route, key, execution) in [
+        (&route, second_key, execution),
+        (&next, key, second_execution),
+    ] {
         assert_eq!(
             api.get(format!("{route}/launch"))
+                .query(&[("execution_id", execution)])
                 .bearer_auth(key)
                 .send()
                 .unwrap()
@@ -982,6 +1083,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     }
     assert_eq!(
         api.get(format!("{next}/launch"))
+            .query(&[("execution_id", second_execution)])
             .bearer_auth(second_key)
             .send()
             .unwrap()
@@ -997,10 +1099,11 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
             format!("second-{seq}"),
         );
     }
-    assert_eq!(cli(&url, &["show", &first_issue]), before);
-    let second_view = cli(&url, &["show", &second_issue]);
+    assert_eq!(agent_history(&url, run), before);
+    let second_view = agent_history(&url, second_run);
+    assert_eq!(second_view["claims"][0]["issue_id"], second_issue);
     for (view, prefix) in [(&before, "first"), (&second_view, "second")] {
-        let logs = view["run"]["logs"].as_array().unwrap();
+        let logs = view["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2);
         for (index, chunk) in logs.iter().enumerate() {
             let seq = index + 1;
@@ -1012,36 +1115,59 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
 
 #[test]
 fn live_executor_reports_after_server_outage_and_releases_slot() {
+    use declarations::{agent_history, install_agent_policy};
+
     let f = Fixture::new();
     let (server, url) = f.server("");
+    install_agent_policy(&url);
     let gate = f.root.path().join("release");
     let invocations = f.root.path().join("invocations");
     let done = f.root.path().join("command-exited");
+    let next_gate = f.root.path().join("release-next");
     let usage = f.root.path().join("usage.json");
     fs::write(&usage, r#"{"input_tokens":11}"#).unwrap();
     let _runner = run_runner(
         &url,
         r#"
+        cat >/dev/null
+        if test -e "$1"; then
+            index=-1
+            gate="$5"
+        else
+            index=0
+            gate="$2"
+        fi
+        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --argjson index "$index" '.[$index]')
+        "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
         echo "$PWD" >> "$1"
-        while test ! -e "$2"; do sleep 0.02; done
+        printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"
+        mv "$1.$index.tmp" "$1.$index"
+        while test ! -e "$gate"; do sleep 0.02; done
         cp "$4" "$SHUNT_USAGE_FILE"
         echo outage-marker
         echo error-marker >&2
         touch "$3"
     "#,
-        &[&invocations, &gate, &done, &usage],
+        &[&invocations, &gate, &done, &usage, &next_gate],
     );
     let first = cli(&url, &["create", "--task", "survive outage"]);
     let first_id = first["issue_id"].as_str().unwrap();
-    wait_until(|| invocations.exists());
+    let recorded = |index: &str| {
+        let path = invocations.with_extension(index);
+        wait_until(|| path.exists());
+        fs::read_to_string(path).unwrap().trim().to_owned()
+    };
+    let first_run = recorded("0");
     let running = cli(&url, &["show", first_id]);
     assert_eq!(running["workflow_state"], "implement");
-    assert_eq!(running["status"], "running");
-    assert_eq!(running["run"]["phase"], "running");
-    assert!(running["run"]["result"].is_null());
+    assert_eq!(running["status"], "claimed");
+    assert_eq!(running["claim"]["run_id"], first_run);
+    let running_agent = agent_history(&url, &first_run);
+    assert!(running_agent["settlement"].is_null());
+    assert_eq!(running_agent["stop_pending"], true);
     let second = cli(&url, &["create", "--task", "use released slot"]);
     let second_id = second["issue_id"].as_str().unwrap();
-    assert!(cli(&url, &["show", second_id])["run"].is_null());
+    assert!(cli(&url, &["show", second_id])["claim"].is_null());
     drop(server);
     fs::write(&gate, "").unwrap();
     wait_until(|| done.exists());
@@ -1051,19 +1177,35 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     fs::write(&usage, r#"{"input_tokens":19}"#).unwrap();
     let (_server, restarted) = f.server_at("", url.strip_prefix("http://").unwrap());
     assert_eq!(restarted, url);
-    wait_until(|| cli(&url, &["show", second_id])["run"]["phase"] == "settled");
-    let first = cli(&url, &["show", first_id]);
-    assert_eq!(first["run"]["id"], running["run"]["id"]);
-    let second = cli(&url, &["show", second_id]);
-    assert_eq!(first["run"]["result"]["usage"]["input_tokens"], 11);
-    assert_eq!(second["run"]["result"]["usage"]["input_tokens"], 19);
-    for view in [&first, &second] {
-        assert_eq!(view["workflow_state"], "implement");
-        assert_eq!(view["status"], "idle");
-        assert_eq!(view["run"]["phase"], "settled");
-        assert_eq!(view["run"]["result"]["outcome"], "stalled");
-        assert_eq!(view["run"]["result"]["process"]["code"], 0);
-        let logs = view["run"]["logs"].as_array().unwrap();
+    let second_run = recorded("-1");
+    assert_ne!(first_run, second_run);
+    // Existing claims can finish with routing disabled. Prevent a third
+    // launch that would otherwise be eligible after the second stall.
+    http().put(format!("{url}/v1/policy"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":2,"source":"package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"}"}))
+        .send().unwrap().error_for_status().unwrap();
+    fs::write(&next_gate, "").unwrap();
+    let settled = |run: &str| {
+        wait_until(|| {
+            let history = agent_history(&url, run);
+            history["settlement"].is_object() && history["stop_pending"] == false
+        });
+        agent_history(&url, run)
+    };
+    let first = settled(&first_run);
+    let second = settled(&second_run);
+    assert_eq!(first["claims"][0]["issue_id"], first_id);
+    assert_eq!(second["claims"][0]["issue_id"], second_id);
+    assert_eq!(first["settlement"]["usage"]["input_tokens"], 11);
+    assert_eq!(second["settlement"]["usage"]["input_tokens"], 19);
+    for (view, issue) in [(&first, first_id), (&second, second_id)] {
+        assert_eq!(view["state"], "implement");
+        assert!(cli(&url, &["show", issue])["claim"].is_null());
+        assert_eq!(view["claims"][0]["outcome"], "stalled");
+        assert_eq!(view["settlement"]["outcome"], "stalled");
+        assert_eq!(view["settlement"]["process"]["code"], 0);
+        let logs = view["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[0]["text"], "outage-marker\n");
         assert_eq!(logs[1]["text"], "error-marker\n");
@@ -1076,24 +1218,47 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
 
 #[test]
 fn settled_history_reopens_when_configured_branch_repository_disappears() {
+    use declarations::{agent_history, install_agent_policy, launch_fixture};
+
     let f = Fixture::new();
     let (server, url) = f.server("");
-    let runner = run_runner(&url, "echo history-marker", &[]);
+    install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "retain history"]);
     let id = created["issue_id"].as_str().unwrap();
-    wait_until(|| cli(&url, &["show", id])["run"]["phase"] == "settled");
-    wait_until(|| cli(&url, &["show", id])["run"]["stop_pending"] == false);
+    let (stream, registered) = launch_fixture(&url);
+    let run = registered["run_id"].as_str().unwrap();
+    let mut executor = blockers::run_executor(
+        &url,
+        &registered,
+        r#"cat >/dev/null
+        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
+        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        version=$(printf '%s' "$candidate" | jq -er .version)
+        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" >/dev/null
+        echo history-marker
+        "#,
+        &[],
+    );
+    let execution = executor.execution_id();
+    assert!(executor.wait_for_exit().success());
+    quarantine::stop(&url, run, &execution);
+    let history = agent_history(&url, run);
+    assert_eq!(history["claims"][0]["issue_id"], id);
+    assert_eq!(history["settlement"]["outcome"], "progress");
+    assert_eq!(history["logs"][0]["text"], "history-marker\n");
+    assert_eq!(history["stop_pending"], false);
     let before = cli(&url, &["show", id]);
-    drop(runner);
+    drop(stream);
     drop(server);
     fs::rename(&f.repo, f.root.path().join("offline-repository")).unwrap();
     let (_restarted, url) = f.server("");
     assert_eq!(cli(&url, &["show", id]), before);
+    assert_eq!(agent_history(&url, run), history);
     let waiting = cli(&url, &["create", "--task", "hold unresolved repository"]);
     let waiting_id = waiting["issue_id"].as_str().unwrap();
     let _runner = run_runner(&url, "echo unexpected", &[]);
     wait_until(|| cli(&url, &["show", waiting_id])["status"] == "repository_unavailable");
-    assert!(cli(&url, &["show", waiting_id])["run"].is_null());
+    assert!(cli(&url, &["show", waiting_id])["claim"].is_null());
 }
 
 #[cfg(target_os = "linux")]

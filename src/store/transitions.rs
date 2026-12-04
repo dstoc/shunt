@@ -89,17 +89,7 @@ impl Store {
         Ok(result)
     }
 
-    pub fn run_workflow(&mut self, id: Uuid, key: &str) -> Result<WorkflowView> {
-        self.with_run(id, key, RunAccess::Read, |tx, run, _| {
-            run.running()?;
-            let mut view = workflow(tx, &run.issue, Actor::Run)?;
-            if !view.available_actions.is_empty() && run.launch_in_current_entry(tx)?.is_none() {
-                view.available_actions.clear();
-            }
-            Ok(view)
-        })
-    }
-
+    #[cfg(test)]
     pub fn run_action(
         &mut self,
         id: Uuid,

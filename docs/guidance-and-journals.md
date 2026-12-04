@@ -24,15 +24,11 @@ Required guidance starts with the server's `--guidance`, then project prompts, t
 
 ## Append and read evidence
 
-An admitted executor sends `POST /v1/runs/{run}/journal` with its run key. The JSON body contains its `execution_id`, a caller-generated UUID in `request_id`, and nonblank text in `body` up to 8,192 bytes. The server uses the frozen launch to find the workflow and state. Entries stay in that journal across definition revisions. A new append requires the same state entry to remain current. After exit, the admitted execution can still replay an existing append receipt. The receipt includes the workflow revision, state, journal revision, run ID, and request ID. Concurrent appends receive successive revisions in commit order. Retry a lost response with the same request ID and body while the execution is active. A changed body with that ID returns HTTP 409.
-
-The launch's `journal_revision` is the last entry visible to the executor. Zero means the journal was empty. Historical launches created before journal capture retain their original fields. Only a run with a captured journal revision can use the run journal route. The launch omits entry bodies. Fetch a page with `GET /v1/runs/{run}/journal?execution_id=UUID&after=N` and the active run key. A direct user can inspect the journal using the workflow's current definition revision with `GET /v1/journals/{workflow_revision}/{state}?after=N`. Each response contains the workflow revision, state, upper revision in `through`, and up to eight ordered entries. Start at zero and pass the last returned revision as the next cursor. Run reads keep the same upper revision throughout the attempt. The direct user's upper revision follows the current head.
-
-Journal appends leave issue versions, activity, and run progress unchanged. The executor's journal authority ends when its run settles or expires. The runner and external workflow actor have no journal access. Keep credentials out of prompt and journal text.
+The assignment-scoped journal routes were removed with the agent cutover. The current agent launch returns the persisted instance activity cutoff. The live journal and scoped context storage described below still need runtime wiring to the active workflow’s state identities.
 
 ## Scoped launch context and live journals (schema 23 storage)
 
-Schema 23 adds internal storage and resolution for the four-scope context model and live project/state journals described in [the proposal](proposal.md#guidance-and-journals). The HTTP server and CLI continue to expose the tracer routes above until the launch-wiring and authorization workers cut over.
+Schema 23 adds internal storage and resolution for the four-scope context model and live project/state journals described in [the proposal](proposal.md#guidance-and-journals). The owner prompt and journal tracer reads above use the earlier storage. Scoped context and live journal access remain internal.
 
 ### Context items and launch cutoff resolution
 

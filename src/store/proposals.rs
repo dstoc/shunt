@@ -1,4 +1,4 @@
-//! An admitted run proposes work and confirms its own handoff. The direct owner reviews.
+//! Agents propose work and hand off claimed issues. The direct owner reviews.
 use super::*;
 
 pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<HandoffBlocker>> {
@@ -12,21 +12,11 @@ pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<Han
         .collect())
 }
 
-pub(super) fn handoff(db: &Connection, run: &str) -> Result<Option<Handoff>> {
-    let row: Option<(i64, String)> = db
-        .query_row(
-            "SELECT base_version,blockers FROM run_handoffs WHERE run_id=?",
-            [run],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    row.map(|(base_version, encoded)| {
-        Ok(Handoff {
-            base_version,
-            blockers: serde_json::from_str(&encoded)?,
-        })
+pub(super) fn decode_handoff(base_version: i64, blockers: &str) -> Result<Handoff> {
+    Ok(Handoff {
+        base_version,
+        blockers: serde_json::from_str(blockers)?,
     })
-    .transpose()
 }
 
 pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<Value>> {
@@ -49,47 +39,68 @@ pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<Value>> {
 }
 
 impl Store {
-    pub fn propose(&mut self, id: Uuid, key: &str, body: ProposeChild) -> Result<Created> {
-        self.with_run(id, key, RunAccess::Report(body.execution_id), |tx, run, _| {
-            run.running()?;
-            blockers::validate_task(&body.task)?;
-            let requested = body.requested_state.unwrap_or(WorkflowStateId::IMPLEMENT);
-            if requested != WorkflowStateId::IMPLEMENT && requested != WorkflowStateId::DONE {
-                return Err(Error::Invalid("unknown requested workflow state"));
-            }
+    pub fn propose(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        claim: Uuid,
+        body: ProposeChild,
+    ) -> Result<Created> {
+        self.agent_transaction(id, key, body.execution_id, |tx, run| {
+            let claim = claim.to_string();
+            let requested_input = body.requested_state.as_ref().map(WorkflowStateId::as_str);
+            // The live agent may replay a committed proposal after claim release.
+            // The proposal event binds that receipt to its original claim.
             let request_id = body.request_id.to_string();
             let existing = tx.query_row(
-                "SELECT child,initial_task,requested_state,blocks_parent FROM proposals
-                 WHERE creator_run=? AND request_id=?",
-                params![run.id, request_id],
+                "SELECT child,initial_task,requested_state_input,blocks_parent,
+                    p.creator_claim=?3 AND EXISTS(
+                        SELECT 1 FROM activity WHERE kind='issue_proposed' AND issue_id=p.child
+                            AND run_id=p.creator_run AND claim_id=p.creator_claim)
+                 FROM proposals p WHERE creator_run=?1 AND request_id=?2",
+                params![run, request_id, claim],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+                        r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
             ).optional()?;
-            if let Some((child, task, state, linked)) = existing {
-                if task != body.task || state != requested.as_str() || linked != body.blocks_parent {
+            if let Some((child, task, state, linked, same_claim)) = existing {
+                if !same_claim || task != body.task || state.as_deref() != requested_input || linked != body.blocks_parent {
                     return Err(Error::Conflict("request ID already used for a different proposal"));
                 }
                 return Ok(Created { issue_id: parse_id(&child)? });
             }
 
-            run.current_entry(tx)?;
+            let (parent, _) = agents::current_claim(tx, run, &claim)?;
+            blockers::validate_task(&body.task)?;
+            let (workflow, requested): (String, String) = tx.query_row(
+                "SELECT h.id,s.id FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                 JOIN workflow_definitions d ON d.revision=h.revision
+                 JOIN workflow_states s ON s.revision=d.revision AND s.id=coalesce(?1,d.initial)
+                 WHERE i.id=?2",
+                params![requested_input, parent],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.ok_or(Error::Invalid("unknown requested workflow state"))?;
+            restore::allow_work(tx)?;
             let issue_id = Uuid::new_v4();
             let child = issue_id.to_string();
             tx.execute(
-                "INSERT INTO issues(id,task,workflow_state,state_entry_version) VALUES(?,?,NULL,NULL)",
-                params![child, body.task],
+                "INSERT INTO issues(id,task,workflow_id,workflow_state,state_entry_version) VALUES(?,?,?,NULL,NULL)",
+                params![child, body.task, workflow],
             )?;
             tx.execute(
-                "INSERT INTO proposals(child,creator_run,request_id,initial_task,requested_state,blocks_parent)
-                 VALUES(?,?,?,?,?,?)",
-                params![child, run.id, request_id, body.task, requested.as_str(), body.blocks_parent],
+                "INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,
+                    requested_state_input,blocks_parent) VALUES(?,?,?,?,?,?,?,?)",
+                params![child, run, claim, request_id, body.task, requested, requested_input, body.blocks_parent],
             )?;
-            event(tx, "issue_proposed", &run.id, &child, Some(&run.id))?;
+            tx.execute(
+                "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,issue_version)
+                 VALUES('issue_proposed',?1,?2,?1,?3,1)",
+                params![run, child, claim],
+            )?;
             let sequence = tx.last_insert_rowid();
             if body.blocks_parent {
                 // The fresh child has no outgoing edge or duplicate pointer.
-                tx.execute("INSERT INTO issue_blockers VALUES(?,?)", params![run.issue, child])?;
-                blockers::related(tx, sequence, &run.issue, "blocking_relations_added", Some(&run.id))?;
+                tx.execute("INSERT INTO issue_blockers VALUES(?,?)", params![parent, child])?;
+                blockers::related(tx, sequence, &parent, "blocking_relations_added", Some(run))?;
             }
             Ok(Created { issue_id })
         })
@@ -117,6 +128,17 @@ impl Store {
         let before = blockers::affected_rows(&tx, &child)?;
         let (decision, kind) = match body.decision {
             ReviewDecision::Approve => {
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM issues i JOIN current_workflow_states s
+                     ON s.workflow_id=i.workflow_id WHERE i.id=? AND s.id=?)",
+                    params![child, destination],
+                    |row| row.get(0),
+                )?;
+                if !valid {
+                    return Err(Error::Conflict(
+                        "proposed state is no longer in the workflow",
+                    ));
+                }
                 tx.execute(
                     "UPDATE issues SET workflow_state=?,state_entry_version=version+1,version=version+1
                      WHERE id=?",
@@ -154,38 +176,43 @@ impl Store {
         &mut self,
         id: Uuid,
         key: &str,
+        claim: Uuid,
         body: ConfirmHandoff,
     ) -> Result<Handoff> {
-        let access = RunAccess::Report(body.execution_id);
-        self.with_run(id, key, access, |tx, run, _| {
-            run.running()?;
-            if let Some(receipt) = handoff(tx, &run.id)? {
-                if receipt.base_version == body.base_version {
-                    return Ok(receipt);
+        self.agent_transaction(id, key, body.execution_id, |tx, run| {
+            let claim = claim.to_string();
+            let prior: Option<(i64, String)> = tx.query_row(
+                "SELECT h.base_version,h.blockers FROM claim_handoffs h
+                 JOIN claims c ON c.id=h.claim_id WHERE c.id=? AND c.run_id=? AND c.outcome='handed_off'",
+                params![claim, run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((base_version, blockers)) = prior {
+                if base_version == body.base_version {
+                    return decode_handoff(base_version, &blockers);
                 }
                 return Err(Error::Conflict(
                     "handoff already confirmed at a different version",
                 ));
             }
-            run.current_entry(tx)?;
-            let version: i64 =
-                tx.query_row("SELECT version FROM issues WHERE id=?", [&run.issue], |r| {
-                    r.get(0)
-                })?;
+            let (issue, version) = agents::current_claim(tx, run, &claim)?;
+            restore::allow_work(tx)?;
             if version != body.base_version {
                 return Err(Error::Conflict(
                     "stale parent version; inspect the workflow again",
                 ));
             }
-            let blockers = effective_blockers(tx, &run.issue)?;
+            let blockers = effective_blockers(tx, &issue)?;
             if blockers.is_empty() {
                 return Err(Error::Conflict("handoff requires an effective blocker"));
             }
             tx.execute(
-                "INSERT INTO run_handoffs VALUES(?,?,?)",
-                params![run.id, version, serde_json::to_string(&blockers)?],
+                "INSERT INTO claim_handoffs(claim_id,base_version,blockers) VALUES(?,?,?)",
+                params![claim, version, serde_json::to_string(&blockers)?],
             )?;
-            changed(tx, "run_handoff_confirmed", &run.id, &run.issue, &run.id)?;
+            tx.execute("UPDATE claims SET outcome='handed_off' WHERE id=?", [&claim])?;
+            tx.execute("UPDATE issues SET strikes=0,version=version+1 WHERE id=?", [&issue])?;
+            agents::claim_event(tx, "claim_handoff_confirmed", &claim)?;
             Ok(Handoff {
                 base_version: version,
                 blockers,

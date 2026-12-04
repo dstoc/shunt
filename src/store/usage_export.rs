@@ -10,23 +10,23 @@ const PAGE_SQL: &str = "
     WITH same_event AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE issue_id IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence=?2 AND id>?3
+        WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence=?2 AND id>?3
         ORDER BY id LIMIT ?6
     ), same_time AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE issue_id IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence>?2 AND settlement_sequence<=?5
+        WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL AND settlement_timestamp=?1 AND settlement_sequence>?2 AND settlement_sequence<=?5
         ORDER BY settlement_sequence,id LIMIT (?6 - (SELECT count(*) FROM same_event))
     ), later AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE issue_id IS NOT NULL AND settlement_timestamp>?1 AND settlement_timestamp<?4 AND settlement_sequence<=?5
+        WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL AND settlement_timestamp>?1 AND settlement_timestamp<?4 AND settlement_sequence<=?5
         ORDER BY settlement_timestamp,settlement_sequence,id
         LIMIT (?6 - (SELECT count(*) FROM same_event) - (SELECT count(*) FROM same_time))
     ), page AS (
         SELECT * FROM same_event UNION ALL SELECT * FROM same_time UNION ALL SELECT * FROM later
     )
-    SELECT page.settlement_sequence,page.settlement_timestamp,r.id,r.issue_id,
+    SELECT page.settlement_sequence,page.settlement_timestamp,r.id,
            json_extract(r.receipt,'$.outcome'),r.recovery,json_extract(r.receipt,'$.usage')
     FROM page JOIN runs r ON r.id=page.id
     ORDER BY page.settlement_timestamp,page.settlement_sequence,page.id";
@@ -39,13 +39,13 @@ struct Position {
 
 #[derive(Serialize)]
 pub(crate) struct UsagePage {
-    items: Vec<SettledAttempt>,
+    items: Vec<SettledRun>,
     next_cursor: Option<String>,
 }
 
 #[derive(Serialize)]
-struct SettledAttempt {
-    issue_id: String,
+struct SettledRun {
+    usage_scope: &'static str,
     run_id: String,
     settled_at: i64,
     outcome: Option<String>,
@@ -110,13 +110,13 @@ impl Store {
                 sequence: row.get(0)?,
                 run_id: row.get(2)?,
             };
-            let usage: Option<String> = row.get(6)?;
-            page.items.push(SettledAttempt {
+            let usage: Option<String> = row.get(5)?;
+            page.items.push(SettledRun {
                 run_id: last.run_id.clone(),
-                issue_id: row.get(3)?,
+                usage_scope: "agent_run",
                 settled_at: last.timestamp,
-                outcome: row.get(4)?,
-                recovery: row.get(5)?,
+                outcome: row.get(3)?,
+                recovery: row.get(4)?,
                 usage: decode_usage(usage.as_deref())?,
             });
         }
@@ -176,9 +176,10 @@ mod tests {
              WITH RECURSIVE numbers(n) AS (
                  SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<50001
              )
-             INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
-                 settlement_timestamp,settlement_sequence)
-             SELECT printf('run-%05d',n),'issue','runner','fixture','{}',0,'launch_timeout',
+             INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,runner,seed_id,launch,
+                 assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
+             SELECT printf('run-%05d',n),printf('request-%05d',n),'default','implement',
+                 'runner','fixture','{}',0,'launch_timeout',
                  CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
                  CASE WHEN n<=25000 THEN 1 WHEN n=50001 THEN 100001 ELSE n END
              FROM numbers;
@@ -188,8 +189,13 @@ mod tests {
              INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id)
              SELECT n,CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
                  CASE WHEN n<=50000 OR n=100001 THEN 'run_finished' ELSE 'log_appended' END,
-                 'server','issue',printf('run-%05d',min(n,50001))
-             FROM numbers",
+                 'server',NULL,printf('run-%05d',min(n,50001))
+             FROM numbers;
+             INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
+                 settlement_timestamp,settlement_sequence)
+             VALUES ('run-00041-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,1),
+                    ('run-25002-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,25002),
+                    ('run-50001-legacy','issue','runner','fixture','{}',0,'launch_timeout',1000,100001)",
         )
         .unwrap();
         let plan_sql = format!("EXPLAIN QUERY PLAN {PAGE_SQL}");

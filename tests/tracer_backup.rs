@@ -371,6 +371,73 @@ fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Res
     ])
 }
 
+#[test]
+fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+    Connection::open(&database)?.execute_batch(
+        "INSERT INTO issues(id,task) VALUES('claimed','fixture'),('peer','related fixture'),('handed','handed off');
+         INSERT INTO issues(id,task,workflow_state,state_entry_version) VALUES('child','proposal',NULL,NULL);
+         INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,runner,seed_id,launch,
+                          assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
+                          recovery,settlement_sequence,settlement_timestamp)
+         VALUES('agent','first','default','implement','runner','fingerprint','{}',
+                10,'execution',20,0,'cancelled',10,30),
+               ('other','second','default','implement','runner','fingerprint','{}',
+                10,NULL,NULL,NULL,'launch_timeout',11,40);
+         INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,outcome)
+         VALUES('c','agent','claimed',1,1,'claim','revoked'),
+               ('prior','agent','peer',1,1,'earlier','expired'),
+               ('h','agent','handed',1,1,'handoff','handed_off');
+         INSERT INTO claim_handoffs(claim_id,base_version,blockers) VALUES('h',1,'[]');
+         INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,blocks_parent)
+         VALUES('child','agent','c','proposal request','proposal','implement',1);
+         INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
+         VALUES(1,11,'issue_claimed','agent','claimed','agent','c','implement',1),
+               (2,12,'issue_claimed','agent','peer','agent','prior','implement',1),
+               (3,13,'blocking_relations_added','agent','peer','agent','c','implement',1),
+               (4,14,'blocking_relations_removed','agent','peer','agent','c','implement',1),
+               (5,15,'claim_revoked','user','claimed','agent','c','implement',1),
+               (6,16,'issue_claimed','agent','handed','agent','h','implement',1),
+               (7,17,'claim_handoff_confirmed','agent','handed','agent','h','implement',2),
+               (8,18,'issue_proposed','agent','child','agent','c',NULL,1),
+               (10,30,'agent_cancelled','user',NULL,'agent',NULL,NULL,NULL),
+               (11,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);",
+    )?;
+    const ERROR: &str = "inconsistent claim activity";
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[
+            ("UPDATE claims SET outcome=NULL WHERE id='prior'", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=3", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=5", ERROR),
+            (
+                "UPDATE activity SET issue_id='peer' WHERE sequence=5",
+                ERROR,
+            ),
+            ("UPDATE activity SET claim_id=NULL WHERE sequence=1", ERROR),
+            ("UPDATE claims SET outcome='expired' WHERE id='c'", ERROR),
+            ("DELETE FROM claim_handoffs WHERE claim_id='h'", ERROR),
+            ("UPDATE claim_handoffs SET base_version=2 WHERE claim_id='h'", ERROR),
+            ("DELETE FROM activity WHERE sequence=7", ERROR),
+            ("UPDATE activity SET issue_id='peer' WHERE sequence=7", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=7", ERROR),
+            ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
+               SELECT 9,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
+               FROM activity WHERE sequence=7", ERROR),
+            ("DELETE FROM proposals WHERE child='child'", ERROR),
+            ("DELETE FROM activity WHERE sequence=8", ERROR),
+            ("UPDATE activity SET issue_id='peer' WHERE sequence=8", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=8", ERROR),
+            ("UPDATE activity SET claim_id='prior' WHERE sequence=8", ERROR),
+            ("UPDATE proposals SET creator_claim='prior' WHERE child='child'", ERROR),
+        ],
+    )
+}
+
 fn assert_inconsistent_activity_rejected(
     root: &Path,
     database: &Path,

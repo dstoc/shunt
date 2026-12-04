@@ -337,6 +337,8 @@ pub struct IssueActivity {
     pub issue_id: Uuid,
     pub actor: String,
     pub run_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<Uuid>,
     pub workflow_state: Option<WorkflowStateId>,
     pub issue_version: Option<i64>,
     pub action: Option<String>,

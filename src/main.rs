@@ -9,7 +9,6 @@ mod issue_comments;
 mod issue_edit;
 mod issue_list;
 mod issue_reference;
-mod pending_attempt;
 mod recovery;
 mod restore;
 mod server;
@@ -129,9 +128,15 @@ enum Workflow {
 enum RunCommand {
     Inspect {
         id: Uuid,
+        #[arg(long)]
+        claim_id: Uuid,
+        #[arg(long)]
+        execution_id: Uuid,
     },
     Take {
         id: Uuid,
+        #[arg(long)]
+        claim_id: Uuid,
         action: String,
         #[arg(long)]
         execution_id: Uuid,
@@ -142,6 +147,8 @@ enum RunCommand {
     },
     Propose {
         id: Uuid,
+        #[arg(long)]
+        claim_id: Uuid,
         #[arg(long)]
         execution_id: Uuid,
         #[arg(long)]
@@ -155,6 +162,8 @@ enum RunCommand {
     },
     Handoff {
         id: Uuid,
+        #[arg(long)]
+        claim_id: Uuid,
         #[arg(long)]
         execution_id: Uuid,
         #[arg(long)]
@@ -184,10 +193,12 @@ enum Issue {
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
-    /// Cancel the issue's unadmitted assignment as the direct owner.
-    Cancel(pending_attempt::PendingAttempt),
-    /// Resume an assignment canceled by the direct owner.
-    Resume(pending_attempt::PendingAttempt),
+    /// Revoke one exact issue claim as the direct owner.
+    Revoke {
+        id: IssueReference,
+        #[arg(long)]
+        claim: Uuid,
+    },
     Approve {
         id: IssueReference,
         #[arg(long)]
@@ -226,17 +237,17 @@ enum Issue {
         #[command(subcommand)]
         command: Duplicate,
     },
-    /// Inspect recorded usage for one exact issue attempt.
+    /// Inspect run-level usage for an agent that claimed this issue.
     Usage {
         id: IssueReference,
         #[arg(long)]
         run: Uuid,
     },
-    /// Show an issue or read one of its attempts.
+    /// Show an issue or read an agent run that claimed it.
     Show {
         /// Issue number in the configured project or issue UUID.
         id: IssueReference,
-        /// Inspect one attempt, including its ordered log chunks.
+        /// Inspect the agent run, including its ordered log chunks.
         #[arg(long)]
         run: Option<Uuid>,
     },
@@ -351,9 +362,16 @@ fn main() -> Result<()> {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_RUN_KEY")?;
             let request = match command {
-                RunCommand::Inspect { id } => api.get(&format!("/v1/runs/{id}/workflow"), &key),
+                RunCommand::Inspect {
+                    id,
+                    claim_id,
+                    execution_id,
+                } => api
+                    .get(&format!("/v1/agents/{id}/claims/{claim_id}/workflow"), &key)
+                    .query(&[("execution_id", execution_id)]),
                 RunCommand::Take {
                     id,
+                    claim_id,
                     action,
                     execution_id,
                     base_version,
@@ -364,11 +382,12 @@ fn main() -> Result<()> {
                         "invalid workflow action ID"
                     );
                     api.post(
-                        &format!("/v1/runs/{id}/workflow/{action}"),
+                        &format!("/v1/agents/{id}/claims/{claim_id}/action"),
                         &key,
-                        &shunt::protocol::ExecutionReport {
+                        &store::agent_work::Act {
                             execution_id,
-                            report: TakeAction {
+                            action,
+                            body: TakeAction {
                                 base_version,
                                 evidence_version,
                             },
@@ -377,13 +396,14 @@ fn main() -> Result<()> {
                 }
                 RunCommand::Propose {
                     id,
+                    claim_id,
                     execution_id,
                     task,
                     requested_state,
                     blocks_parent,
                     request_id,
                 } => api.post(
-                    &format!("/v1/runs/{id}/proposals"),
+                    &format!("/v1/agents/{id}/claims/{claim_id}/proposals"),
                     &key,
                     &ProposeChild {
                         task,
@@ -395,10 +415,11 @@ fn main() -> Result<()> {
                 ),
                 RunCommand::Handoff {
                     id,
+                    claim_id,
                     execution_id,
                     base_version,
                 } => api.post(
-                    &format!("/v1/runs/{id}/handoff"),
+                    &format!("/v1/agents/{id}/claims/{claim_id}/handoff"),
                     &key,
                     &ConfirmHandoff {
                         execution_id,
@@ -448,33 +469,13 @@ fn main() -> Result<()> {
                     })?;
                     return Ok(());
                 }
-                Issue::Cancel(ref args) | Issue::Resume(ref args) => {
-                    let action = if matches!(command, Issue::Cancel(_)) {
-                        pending_attempt::PendingAction::Cancel
-                    } else {
-                        pending_attempt::PendingAction::Resume
-                    };
-                    let id = project.resolve(args.id)?;
-                    let run = args.run;
-                    let operation = action.name();
+                Issue::Revoke { id, claim } => {
+                    let id = project.resolve(id)?;
                     client::request(api.post(
-                        &format!("/v1/issues/{id}/runs/{run}/{operation}"),
+                        &format!("/v1/issues/{id}/claims/{claim}/revoke"),
                         &key,
-                        &pending_attempt::AttemptVersion {
-                            base_version: args.base_version,
-                        },
-                    ))
-                    .with_context(|| {
-                        let rule = match action {
-                            pending_attempt::PendingAction::Cancel => {
-                                "Only unadmitted assignments can be canceled."
-                            }
-                            pending_attempt::PendingAction::Resume => {
-                                "Only the current owner-canceled assignment can be resumed."
-                            }
-                        };
-                        format!("{operation} failed. {rule} Inspect with `shunt issue show {id}`")
-                    })?;
+                        &(),
+                    ))?;
                     return Ok(());
                 }
                 Issue::Approve { id, base_version } | Issue::Reject { id, base_version } => {

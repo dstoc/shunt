@@ -166,7 +166,7 @@ server_pid=
 
 The completed issue keeps its earlier attempt and receipt. A repeated write with the old version returns HTTP 409. Read the workflow again and decide whether the action still applies. The state entry version identifies the visit to the state. Issue updates such as starting a run can advance the issue version during the same visit.
 
-An admitted executor can inspect `GET /v1/runs/{id}/workflow` and submit `POST /v1/runs/{id}/workflow/complete` with its run key and a JSON body such as `{"execution_id":"<admitted UUID>","report":{"base_version":3}}`. Use the issue version from the current workflow read. The launch snapshot keeps the workflow revision and state entry from assignment. The external CLI uses the corresponding `/v1/issues/{id}/workflow` routes. These routes expose the issue ID, current workflow revision, state, entry version, issue version and available actions. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
+An admitted agent can read `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with its run key. Use the issue version from this read when posting an action to `/v1/agents/{id}/claims/{claim}/action`. The body contains `execution_id`, `action`, and `body` with the observed `base_version` and any required `evidence_version`. The external CLI uses the `/v1/issues/{id}/workflow` routes and supplies the observed workflow revision and route decision. The external credential is optional. Use the `ext_` prefix and a separately generated secret for this single actor.
 
 If completion wins before start admission, the same commit records `cancelled_before_start` and releases the slot. The old assignment cannot start the command. If start wins, the admitted attempt keeps its slot and can report its actual process result. Its ordinary finish records `progress` when its admitted execution committed the transition. An external actor's transition earns the run no progress. The local command receives the frozen launch JSON on stdin and has no run credential.
 
@@ -194,41 +194,23 @@ Shunt initializes the current schema when the database path does not exist. Befo
 
 Issues retain their workflow identity and state across restart. Issue reads use the current definition. Assignments freeze the definition revision and launch inputs, and settled attempts retain their evidence and verified stop records. Startup with `--workflow-definition` installs a definition or confirms an existing one. It does not reset the workflow’s current definition.
 
-## Cancel or resume an unadmitted assignment
+## Cancel an agent or revoke a claim
 
-Use the direct owner key. Read the issue ID, run ID and current version with `issue show`.
-Cancel the exact assignment before start admission.
+Use the direct owner key. Get the run ID from `agent history` or an issue's recent claims, then cancel that exact run.
 
-```bash
-issue cancel "$id" --run "$run" --base-version "$version"
+```sh
+"$bin" --server "$url" agent cancel "$run"
 ```
 
-The attempt settles as `cancelled_before_start`. Its run key cannot start the
-executor. The issue keeps its workflow entry and strikes, and routing holds
-that entry until the owner resumes it. A configured transition into a fresh
-work entry follows its own eligibility.
+Cancellation ends the run's authority and revokes its outstanding claims without strikes. Each released issue keeps its current workflow entry and returns to ordinary eligibility checks. An admitted run retains the runner slot until the matching executor and its managed descendants have stopped and the supervising daemon has reported exact stop proof. A replacement daemon cannot verify stop for the prior daemon's process tree.
 
-This first release supports owner cancellation only before admission. A
-cancel request for an admitted attempt returns HTTP 409. Even after settlement,
-the runner slot stays reserved until the supervising daemon verifies that its
-executor and managed descendants stopped. A replacement daemon cannot verify
-stop for the prior daemon's process tree.
+Use the claim ID from `issue show` to release only one claim on a running agent.
 
-Fetch the current issue version again before resuming the canceled attempt.
-
-```bash
-issue resume "$id" --run "$run" --base-version "$version"
+```sh
+"$bin" --server "$url" issue revoke "$id" --claim "$claim"
 ```
 
-Resume allows normal routing to consider the entry. Open blockers, runner
-capacity and outstanding stop proof still apply. A restored copy must be
-activated before a fresh resume. A subsequent assignment has a new run ID.
-Read the original result with `issue show "$id" --run "$run"`.
-
-The HTTP operations are `POST /v1/issues/{id}/runs/{run}/cancel` and
-`POST /v1/issues/{id}/runs/{run}/resume` with a JSON `base_version`. An exact
-retry returns HTTP 204, including after restart. A stale change returns
-HTTP 409 with the issue detail path.
+The issue keeps its workflow entry, and the agent keeps its other claims. The API operations are `POST /v1/agents/{id}/cancel` and `POST /v1/issues/{id}/claims/{claim}/revoke`. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
 
 ## Declare the runner’s slot
 
@@ -377,15 +359,15 @@ If a reserved issue becomes an alias before admission, its attempt records `dupl
 
 ## Propose work, review it and confirm a handoff
 
-The trusted executor-side client uses `SHUNT_RUN_KEY`. It needs the assigned run ID and the execution ID that the server accepted at start. Keep this credential out of the command harness. In the guide's shell, with `run_id`, `execution_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
+The trusted executor-side client uses `SHUNT_RUN_KEY`. It needs the run ID, admitted execution ID, and current claim ID. Keep this credential out of the command harness. In the guide's shell, with `run_id`, `execution_id`, `claim_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
 
 ```bash
-"$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" \
+"$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
     --request-id "$request_id" --task 'Review this proposed prerequisite' --blocks-parent
-"$bin" --server "$url" run inspect "$run_id"
+"$bin" --server "$url" run inspect "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
 ```
 
-Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. The optional `--requested-state` accepts `implement` or `done`. The default is `implement`. A retry with the same request ID and inputs returns the original child while this execution owns the active run.
+Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. The optional `--requested-state` selects a state from the parent issue’s workflow. The default is that workflow’s initial state. An exact retry returns the original child while the same execution and claim still authorize the request.
 
 Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. Even a proposal requesting `done` can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
 
@@ -398,31 +380,29 @@ Approval enters the requested state. Rejection retains the issue and withdraws i
 To hand work off, inspect the current parent version and its effective blockers through `run inspect`. Confirm before finish.
 
 ```bash
-"$bin" --server "$url" run handoff "$run_id" --execution-id "$execution_id" \
+"$bin" --server "$url" run handoff "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
     --base-version "$parent_version"
 ```
 
-The stored receipt identifies the blockers at confirmation. An identical retry while the run remains active returns that receipt, including after the child is rejected. An ordinary finish credits the handoff as progress independently of the process exit code. The parent can receive a fresh assignment when its blockers clear, its workflow permits execution, and the runner proves local stop for the exact owner. An unstarted timeout uses the existing backoff and retry. A later admitted stall closes the earlier handoff. Inspect `run.handoff` or the corresponding entry in `previous_attempts` for the recorded version and blockers.
+A handoff records the effective blockers and releases that claim in one transaction. An identical retry while the run remains active returns the recorded blockers even after they clear. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
-To read a prior attempt after reassignment, run `issue show "$issue_id" --run "$run_id"` with the direct user key. Use the ID from `previous_attempts`. The response contains the issue ID and one run with its launch, ordered log chunks, result, handoff and stop status. The corresponding API is `GET /v1/issues/{issue_id}/runs/{run_id}`. A run belonging to another issue returns HTTP 404.
-
-Use `issue usage "$issue_id" --run "$run_id"` with the direct user key to inspect usage for one attempt. The API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns the issue ID, run ID, phase, and usage from the accepted receipt. Usage is null until a finish records evidence. Unknown counters are null. A reported zero remains zero. Read the reported scope before interpreting cumulative counts. The raw report is JSON and is limited to 16 KiB at ingestion.
+Use `agent history "$run_id"` to inspect the requested model and effort, claim outcomes, logs, and settlement. `issue show` lists up to 32 recent claims. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. The usage API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null until a finish records evidence. Unknown counters are null, and a reported zero remains zero. The raw report is JSON and is limited to 16 KiB at ingestion.
 
 The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Shunt passes only `PATH` and the capture path in the command environment. Keep credentials out of the report.
 
 Loss of the daemon or host before cleanup, failure to verify local stop, or a filesystem error can leave a private `shunt-usage-<run-id>-<suffix>` directory in the daemon's temporary directory (`$TMPDIR`, or `/tmp` when unset). After you confirm that the original executor and all its descendants have stopped, remove only the directory owned by the runner account that matches the affected run ID. Any server stop hold still requires its ordinary reconciliation.
 
-### Export settled attempts by time
+### Export settled agent runs by time
 
-Use the direct user key with `issue usage` to inspect one attempt or `usage export` to extract usage and settlement outcomes for this server's project.
+Use the direct user key with `usage export` to extract usage and settlements for this server's configured project.
 
 ```sh
 "$bin" --server "$url" usage export --since 1767225600 --until 1767312000
 ```
 
-The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes the issue ID, run ID, settlement timestamp, outcome or recovery reason, and recorded usage. Attempts without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
+The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes a run ID, settlement timestamp, outcome or recovery reason, and recorded usage with `usage_scope: "agent_run"`. There is one row per settled run. Runs without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
 
-The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled attempts. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
+The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
 
 ### Run reports
 

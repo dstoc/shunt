@@ -71,33 +71,3 @@ pub(super) async fn owner(
             .await?,
     ))
 }
-#[derive(Deserialize)]
-pub(super) struct RunRead {
-    execution_id: Uuid,
-    #[serde(default)]
-    after: i64,
-}
-pub(super) async fn frozen(
-    State(app): State<App>,
-    Path(id): Path<Uuid>,
-    h: HeaderMap,
-    Query(q): Query<RunRead>,
-) -> Result<Json<Value>, ApiError> {
-    let key = bearer(&h)?;
-    Ok(Json(
-        app.db(move |db| db.frozen_journal(id, &key, q.execution_id, q.after))
-            .await?,
-    ))
-}
-pub(super) async fn append(
-    State(app): State<App>,
-    Path(id): Path<Uuid>,
-    h: HeaderMap,
-    body: Result<Json<JournalAppend>, JsonRejection>,
-) -> Result<Json<Value>, ErrorResponse> {
-    let key = bearer(&h)?;
-    let Json(req) = body.map_err(private_json_error)?;
-    Ok(Json(
-        app.db(move |db| db.append_journal(id, &key, req)).await?,
-    ))
-}

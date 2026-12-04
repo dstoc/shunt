@@ -8,6 +8,7 @@ pub(crate) struct AgentLaunch {
     pub model: String,
     pub effort: String,
     pub guidance: String,
+    pub workflow_revision: u32,
 }
 
 pub(crate) struct ClaimPickup<'a> {
@@ -67,15 +68,15 @@ impl Store {
             };
         }
         restore::allow_work(&tx)?;
-        let active: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM current_workflow_states
-             WHERE workflow_id=? AND id=? AND kind='work')",
-            params![workflow, state],
-            |row| row.get(0),
-        )?;
-        if !active {
-            return Err(Error::Conflict("agent requires an active workflow state"));
-        }
+        let workflow_revision = tx
+            .query_row(
+                "SELECT revision FROM current_workflow_states
+                 WHERE workflow_id=? AND id=? AND kind='work'",
+                params![workflow, state],
+                |row| row.get::<_, u32>(0),
+            )
+            .optional()?
+            .ok_or(Error::Conflict("agent requires an active workflow state"))?;
         pickup(&tx)?;
         let available: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
@@ -96,6 +97,7 @@ impl Store {
             model: FIXED_CHOICE.model.into(),
             effort: FIXED_CHOICE.effort.into(),
             guidance: self.guidance.clone(),
+            workflow_revision,
         })?;
         tx.execute(
             "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,capacity_group)
@@ -241,6 +243,19 @@ impl Store {
         })
     }
 
+    pub(crate) fn claim_workflow(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        claim: Uuid,
+    ) -> Result<WorkflowView> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let (issue, _) = current_claim(tx, run, &claim.to_string())?;
+            transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)
+        })
+    }
+
     pub(super) fn agent_transaction<T>(
         &mut self,
         run: Uuid,
@@ -271,7 +286,19 @@ impl Store {
     }
 }
 
-fn run_event(tx: &Transaction<'_>, kind: &str, actor: &str, run: &str) -> Result<()> {
+/// Resolve the issue and version authorized by a live claim in the write transaction.
+pub(super) fn current_claim(tx: &Transaction<'_>, run: &str, claim: &str) -> Result<(String, i64)> {
+    tx.query_row(
+        "SELECT i.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
+         WHERE c.id=? AND c.run_id=? AND c.outcome IS NULL AND c.state_entry=i.state_entry_version",
+        params![claim, run],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .ok_or(Error::Unauthorized)
+}
+
+pub(super) fn run_event(tx: &Transaction<'_>, kind: &str, actor: &str, run: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO activity(kind,actor,run_id) VALUES(?,?,?)",
         params![kind, actor, run],
@@ -279,11 +306,20 @@ fn run_event(tx: &Transaction<'_>, kind: &str, actor: &str, run: &str) -> Result
     Ok(())
 }
 
-fn claim_event(tx: &Transaction<'_>, kind: &str, claim: &str) -> Result<()> {
+pub(super) fn claim_event(tx: &Transaction<'_>, kind: &str, claim: &str) -> Result<()> {
+    claim_event_as(tx, kind, claim, None)
+}
+
+pub(super) fn claim_event_as(
+    tx: &Transaction<'_>,
+    kind: &str,
+    claim: &str,
+    actor: Option<&str>,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO activity(kind, actor, issue_id, run_id, claim_id, workflow_state, issue_version)
-         SELECT ?1,c.run_id,c.issue_id,c.run_id,c.id,i.workflow_state,i.version FROM claims c
-         JOIN issues i ON i.id=c.issue_id WHERE c.id=?2", params![kind,claim],
+         SELECT ?1,coalesce(?3,c.run_id),c.issue_id,c.run_id,c.id,i.workflow_state,i.version FROM claims c
+         JOIN issues i ON i.id=c.issue_id WHERE c.id=?2", params![kind,claim,actor],
     )?;
     Ok(())
 }
@@ -549,7 +585,7 @@ impl Store {
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
         let stalled = settle_claims(&tx, &id, true)?;
         let progressed: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM claims WHERE run_id=? AND outcome='transitioned')",
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE run_id=? AND outcome IN ('transitioned','handed_off'))",
             [&id],
             |row| row.get(0),
         )?;
@@ -587,18 +623,54 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let id = run.to_string();
-        let (workflow, state, cutoff, receipt, recovery, stop, sequence): (_, _, Option<i64>, Option<String>, Option<String>, bool, Option<i64>) =
-            self.db.query_row(
-                "SELECT agent_workflow,agent_state,agent_activity_cutoff,receipt,recovery,stop_pending,settlement_sequence
-                 FROM runs WHERE id=? AND issue_id IS NULL", [&id],
-                |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
-            ).optional()?.ok_or(Error::Missing)?;
-        let claims = self.db.prepare(
-            "SELECT id,issue_id,state_entry,outcome FROM claims WHERE run_id=? ORDER BY issue_id,state_entry,id",
-        )?.query_map([&id], |row| Ok(json!({
-            "id":row.get::<_,String>(0)?, "issue_id":row.get::<_,String>(1)?,
-            "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
-        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let run_record = self.db.query_row(
+            "SELECT agent_workflow,agent_state,agent_activity_cutoff,receipt,recovery,stop_pending,
+                    settlement_sequence,execution_id IS NOT NULL,runner,
+                    json_extract(launch,'$.model'),json_extract(launch,'$.effort'),
+                    json_extract(launch,'$.workflow_revision')
+             FROM runs WHERE id=? AND issue_id IS NULL",
+            [&id],
+            |row| Ok((
+                row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<i64>>(2)?,
+                row.get::<_,Option<String>>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,bool>(5)?,
+                row.get::<_,Option<i64>>(6)?, row.get::<_,bool>(7)?, row.get::<_,String>(8)?,
+                row.get::<_,String>(9)?, row.get::<_,String>(10)?, row.get::<_,u32>(11)?,
+            )),
+        ).optional()?.ok_or(Error::Missing)?;
+        let (
+            workflow,
+            state,
+            cutoff,
+            receipt,
+            recovery,
+            stop,
+            sequence,
+            admitted,
+            runner,
+            model,
+            effort,
+            workflow_revision,
+        ) = run_record;
+        let mut query = self.db.prepare(
+            "SELECT c.id,c.issue_id,c.state_entry,c.outcome,h.base_version,h.blockers
+             FROM claims c LEFT JOIN claim_handoffs h ON h.claim_id=c.id
+             WHERE c.run_id=? ORDER BY c.issue_id,c.state_entry,c.id",
+        )?;
+        let mut rows = query.query([&id])?;
+        let mut claims = Vec::new();
+        while let Some(row) = rows.next()? {
+            let handoff = row
+                .get::<_, Option<i64>>(4)?
+                .map(|base_version| -> Result<_> {
+                    proposals::decode_handoff(base_version, &row.get::<_, String>(5)?)
+                })
+                .transpose()?;
+            claims.push(json!({
+                "id":row.get::<_,String>(0)?, "issue_id":row.get::<_,String>(1)?,
+                "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
+                "handoff":handoff,
+            }));
+        }
         let logs = self
             .db
             .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?
@@ -611,9 +683,12 @@ impl Store {
             .as_deref()
             .map(serde_json::from_str::<Receipt>)
             .transpose()?;
-        Ok(
-            json!({"run_id": run, "workflow":workflow,"state":state,"activity_cutoff":cutoff,
-            "claims":claims,"logs":logs,"settlement": receipt,"recovery":recovery,"stop_pending":stop,"settlement_sequence":sequence}),
-        )
+        Ok(json!({
+            "run_id":run, "workflow":workflow, "workflow_revision":workflow_revision, "state":state, "activity_cutoff":cutoff,
+            "phase":run_phase(receipt.is_some() || recovery.is_some(), admitted),
+            "runner":runner, "model":model, "effort":effort, "usage_scope":"agent_run",
+            "claims":claims, "logs":logs, "settlement":receipt, "recovery":recovery,
+            "stop_pending":stop, "settlement_sequence":sequence,
+        }))
     }
 }

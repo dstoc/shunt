@@ -25,15 +25,28 @@ pub(crate) enum Command {
     },
     /// Inspect an agent run as its owner.
     History { run: Uuid },
+    /// Cancel an agent run on the configured runner as its direct owner.
+    Cancel { run: Uuid },
 }
 
 impl Command {
     pub(crate) fn run(self, endpoint: &str) -> Result<()> {
         let api = client::Api::new(endpoint)?;
-        if let Self::History { run } = self {
-            return print_json(&client::request(
-                api.get(&format!("/v1/agents/{run}"), &secret("SHUNT_USER_KEY")?),
-            )?);
+        match self {
+            Self::History { run } => {
+                return print_json(&client::request(
+                    api.get(&format!("/v1/agents/{run}"), &secret("SHUNT_USER_KEY")?),
+                )?);
+            }
+            Self::Cancel { run } => {
+                client::request(api.post(
+                    &format!("/v1/agents/{run}/cancel"),
+                    &secret("SHUNT_USER_KEY")?,
+                    &(),
+                ))?;
+                return Ok(());
+            }
+            _ => {}
         }
         let key = secret("SHUNT_RUN_KEY")?;
         let run = Uuid::parse_str(&std::env::var("SHUNT_AGENT_RUN")?)?;
@@ -71,7 +84,7 @@ impl Command {
                     },
                 },
             ),
-            Self::History { .. } => unreachable!(),
+            Self::History { .. } | Self::Cancel { .. } => unreachable!(),
         };
         print_json(&client::request(request)?)
     }

@@ -41,9 +41,21 @@ pub(super) fn replace(url: &str, key: &str, g: Uuid, d: &Value) -> u16 {
 }
 
 pub(super) fn install_agent_policy(url: &str) {
-    http().put(format!("{url}/v1/policy")).bearer_auth(USER)
-        .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\"}"}))
-        .send().unwrap().error_for_status().unwrap();
+    install_routing_policy(
+        url,
+        "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+    );
+}
+
+pub(super) fn install_routing_policy(url: &str, source: &str) {
+    http()
+        .put(format!("{url}/v1/policy"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"source":source}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
 }
 
 pub(super) fn connect_work(
@@ -70,14 +82,18 @@ pub(super) fn register(url: &str, request: Uuid, available: &Value) -> Response 
         .unwrap()
 }
 
-pub(super) fn launch_fixture(url: &str) -> (BufReader<Response>, Value) {
+pub(super) fn availability_stream(url: &str, deadline: Duration) -> BufReader<Response> {
     let declaration =
         serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
-    let mut stream = BufReader::new(
-        connect_work(url, RUNNER, &declaration, WAIT)
+    BufReader::new(
+        connect_work(url, RUNNER, &declaration, deadline)
             .error_for_status()
             .unwrap(),
-    );
+    )
+}
+
+pub(super) fn launch_fixture(url: &str) -> (BufReader<Response>, Value) {
+    let mut stream = availability_stream(url, WAIT);
     let offer = frame(&mut stream);
     let run = register(url, Uuid::new_v4(), &offer)
         .error_for_status()

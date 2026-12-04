@@ -40,7 +40,9 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(sys.argv[1])
 assert pathlib.Path("fixture").read_text() == "committed fixture\n"
-assert json.load(sys.stdin)["launch"]["guidance"] == "state agent fixture"
+launch = json.load(sys.stdin)
+assert launch["launch"]["guidance"] == "state agent fixture"
+assert launch["launch"]["workflow_revision"] == 2
 assert all(k not in os.environ for k in ("SHUNT_USER_KEY", "SHUNT_RUNNER_KEY", "SHUNT_EXTERNAL_KEY", "SHUNT_SERVER_SEED"))
 def signal(name, message):
     temp = root/(name + ".tmp")
@@ -53,7 +55,7 @@ def wait(name):
         time.sleep(.02)
 def agent(*args):
     return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "agent", *args], timeout=5))
-signal("agent-run", os.environ["SHUNT_AGENT_RUN"])
+signal("agent-run", json.dumps([os.environ["SHUNT_AGENT_RUN"], launch["activity_cutoff"]]))
 wait("select")
 queue = agent("queue")
 assert len(queue) == 2 and queue[1]["issue"] == sys.argv[2]
@@ -84,7 +86,7 @@ print("agent command complete")
     );
     let path = fixture.root.path().join("agent-run");
     wait_until(|| path.exists());
-    let run = fs::read_to_string(&path).unwrap();
+    let (run, cutoff): (String, i64) = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let history = |url: &str| -> Value {
         let out = command()
             .env("SHUNT_USER_KEY", USER)
@@ -99,6 +101,7 @@ print("agent command complete")
         serde_json::from_slice(&out.stdout).unwrap()
     };
     assert_eq!(history(&url)["claims"], json!([]));
+    assert_eq!(history(&url)["activity_cutoff"], cutoff);
     assert_eq!(history(&url)["stop_pending"], true);
     fs::write(fixture.root.path().join("select"), "").unwrap();
     wait_until(|| fixture.root.path().join("old-route").exists());
@@ -129,6 +132,15 @@ print("agent command complete")
     );
     drop(server);
     let db = Connection::open(&fixture.db).unwrap();
+    let (registration, admission): (i64, i64) = db
+        .query_row(
+            "SELECT min(sequence),max(sequence) FROM activity
+         WHERE run_id=? AND kind IN ('agent_registered','agent_started')",
+            [&run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(registration <= cutoff && cutoff < admission);
     for issue in [&first, &second] {
         for kind in ["route_entered", "route_exited"] {
             let events: i64 = db

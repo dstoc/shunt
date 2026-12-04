@@ -140,10 +140,6 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             get(guidance::prompt).put(guidance::edit),
         )
         .route("/v1/journals/{revision}/{state}", get(guidance::owner))
-        .route(
-            "/v1/runs/{id}/journal",
-            get(guidance::frozen).post(guidance::append),
-        )
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route("/v1/issues", get(issues::list).post(create))
@@ -157,8 +153,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .layer(DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
-        .route("/v1/issues/{id}/runs/{run}/cancel", post(issues::cancel))
-        .route("/v1/issues/{id}/runs/{run}/resume", post(issues::resume))
+        .route(
+            "/v1/issues/{id}/claims/{claim}/revoke",
+            post(issues::revoke_claim),
+        )
         .route(
             "/v1/issues/{id}/artifacts",
             get(artifacts::find_version)
@@ -191,14 +189,22 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route("/v1/issues/{id}/duplicate", post(change_duplicate))
         .route("/v1/issues/{id}/review", post(review_proposal))
-        .route("/v1/runs/{id}/proposals", post(propose_child))
-        .route("/v1/runs/{id}/handoff", post(confirm_handoff))
+        .route(
+            "/v1/agents/{id}/claims/{claim}/proposals",
+            post(propose_child),
+        )
+        .route(
+            "/v1/agents/{id}/claims/{claim}/handoff",
+            post(confirm_handoff),
+        )
         .route("/v1/activity", get(activity::subscribe_actor))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/{action}", post(external_action))
-        .route("/v1/runs/{id}/workflow", get(run_workflow))
-        .route("/v1/runs/{id}/workflow/{action}", post(run_action))
+        .route(
+            "/v1/agents/{id}/claims/{claim}/workflow",
+            get(claim_workflow),
+        )
         .route(
             "/v1/work-availability",
             post(work_availability).layer(DefaultBodyLimit::max(4096)),
@@ -208,6 +214,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/agents/{id}/claims", post(agent_claim))
         .route("/v1/agents/{id}/claims/{claim}/action", post(agent_action))
         .route("/v1/agents/{id}", get(agent_history))
+        .route("/v1/agents/{id}/cancel", post(cancel_agent))
         .route(
             "/v1/runner/declarations/{generation}",
             axum::routing::put(replace_declaration).layer(DefaultBodyLimit::max(4096)),
@@ -436,10 +443,7 @@ async fn set_blocker(
                 (dependent, prerequisite),
                 add,
             ),
-            (Some(run), Some(execution), None) => {
-                db.set_run_blocker(run, &key, execution, dependent, prerequisite, add)
-            }
-            _ => Err(Error::Invalid("provide both run_id and execution_id")),
+            _ => Err(Error::Invalid("provide run_id, execution_id, and claim_id")),
         },
     )
     .await?;
@@ -460,23 +464,26 @@ async fn change_duplicate(
 
 async fn propose_child(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path((id, claim)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
     Json(req): Json<ProposeChild>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.change(move |db| db.propose(id, &key, req)).await?))
+    Ok(Json(
+        app.change(move |db| db.propose(id, &key, claim, req))
+            .await?,
+    ))
 }
 
 async fn confirm_handoff(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path((id, claim)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
     Json(req): Json<ConfirmHandoff>,
 ) -> Result<Json<Handoff>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
-        app.change(move |db| db.confirm_handoff(id, &key, req))
+        app.change(move |db| db.confirm_handoff(id, &key, claim, req))
             .await?,
     ))
 }
@@ -735,6 +742,16 @@ async fn agent_action(
     ))
 }
 
+async fn cancel_agent(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    app.change(move |db| db.cancel_agent(&key, id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn agent_history(
     State(app): State<App>,
     Path(id): Path<Uuid>,
@@ -849,24 +866,15 @@ async fn external_action(
     Ok(Json(view))
 }
 
-async fn run_workflow(
+async fn claim_workflow(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path((id, claim)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
+    Query(execution): Query<AgentExecution>,
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.db(move |db| db.run_workflow(id, &key)).await?))
-}
-
-async fn run_action(
-    State(app): State<App>,
-    Path((id, action)): Path<(Uuid, String)>,
-    h: HeaderMap,
-    Json(body): Json<ExecutionReport<TakeAction>>,
-) -> Result<Json<WorkflowView>, ApiError> {
-    let key = bearer(&h)?;
-    let view = app
-        .change(move |db| db.run_action(id, &key, body.execution_id, &action, body.report))
-        .await?;
-    Ok(Json(view))
+    Ok(Json(
+        app.db(move |db| db.claim_workflow(id, &key, execution.execution_id, claim))
+            .await?,
+    ))
 }

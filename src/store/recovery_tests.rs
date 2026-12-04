@@ -136,7 +136,7 @@ fn events(s: &Store, kind: &str) -> usize {
     .unwrap()
 }
 
-fn assert_recovery_export(s: &Store, run: Uuid, issue: Uuid, recovery: &str) {
+fn assert_legacy_recovery_is_excluded_from_agent_export(s: &Store, run: Uuid) {
     let timestamp: i64 =
         s.db.query_row(
             "SELECT timestamp FROM activity WHERE kind='run_finished' AND run_id=?",
@@ -156,10 +156,7 @@ fn assert_recovery_export(s: &Store, run: Uuid, issue: Uuid, recovery: &str) {
         .unwrap();
     assert_eq!(
         serde_json::to_value(page).unwrap(),
-        json!({"items":[{
-        "issue_id":issue,"run_id":run,"settled_at":timestamp,
-        "outcome":null,"recovery":recovery,"usage":null
-    }],"next_cursor":null})
+        json!({"items":[],"next_cursor":null})
     );
 }
 
@@ -188,7 +185,7 @@ fn unacknowledged_deadline_and_backoff_are_durable() {
     assert_eq!(v["strikes"], 0);
     assert!(v["run"]["result"].is_null());
     assert_eq!(events(&s, "run_finished"), 1);
-    assert_recovery_export(&s, a.run_id, id, "launch_timeout");
+    assert_legacy_recovery_is_excluded_from_agent_export(&s, a.run_id);
     drop(s);
     f.at(599);
     let mut s = f.open();
@@ -271,7 +268,7 @@ fn only_exact_live_owner_renews_a_quiet_execution() {
     }
     assert_eq!(events(&s, "run_finished"), 1);
     assert_eq!(events(&s, "local_stop_verified"), 1);
-    assert_recovery_export(&s, a.run_id, first, "interrupted");
+    assert_legacy_recovery_is_excluded_from_agent_export(&s, a.run_id);
     assert_ne!(claim(&mut s).run_id, a.run_id);
 }
 
@@ -687,17 +684,54 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     );
 }
 
+fn register_proposal_agent(s: &mut Store) -> (Uuid, String) {
+    let run = s
+        .register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            "default",
+            "implement",
+            "local",
+            |_| Ok(()),
+        )
+        .unwrap();
+    (run, s.keys.issue(run))
+}
+
+fn admit_and_claim(s: &mut Store, parent: Uuid, run: Uuid, key: &str) -> (Uuid, Uuid) {
+    let execution = Uuid::new_v4();
+    s.admit_agent(run, key, execution, |_| Ok(())).unwrap();
+    let view = s.show(USER, parent).unwrap();
+    let claim = s
+        .claim_issue(
+            run,
+            key,
+            execution,
+            agents::ClaimRequest {
+                issue: parent,
+                request: Uuid::new_v4(),
+                route: None,
+                entry: view["state_entry_version"].as_i64().unwrap(),
+                version: view["version"].as_i64().unwrap(),
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    (execution, claim)
+}
+
 #[test]
-fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall() {
+fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
     let fixture = Fixture::new();
     let mut s = fixture.open();
     let parent = issue(&mut s);
-    let first = claim(&mut s);
-    let execution = start(&mut s, &first);
+    let (run, key) = register_proposal_agent(&mut s);
+    let (execution, claim) = admit_and_claim(&mut s, parent, run, &key);
     let child = s
         .propose(
-            first.run_id,
-            &first.run_key,
+            run,
+            &key,
+            claim,
             ProposeChild {
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
@@ -708,13 +742,11 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
         )
         .unwrap()
         .issue_id;
-    let observed = s
-        .run_workflow(first.run_id, &first.run_key)
-        .unwrap()
-        .version;
+    let observed = s.show(USER, parent).unwrap()["version"].as_i64().unwrap();
     s.confirm_handoff(
-        first.run_id,
-        &first.run_key,
+        run,
+        &key,
+        claim,
         ConfirmHandoff {
             execution_id: execution,
             base_version: observed,
@@ -722,15 +754,33 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
     )
     .unwrap();
     assert_eq!(
-        s.finish(first.run_id, &first.run_key, execution, finish())
+        s.finish(run, &key, execution, finish())
             .unwrap()
             .receipt
             .outcome,
         "progress"
     );
-    report(&mut s, &first, execution, Ownership::Stopped);
-    // Verified local stop alone cannot resume a still-blocked parent.
-    assert!(assignment(&mut s).is_none());
+    assert!(
+        s.register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            "default",
+            "implement",
+            "local",
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    s.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: execution,
+            observation: Ownership::Stopped,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.show(USER, parent).unwrap()["status"], "blocked");
     s.review(
         USER,
         child,
@@ -740,41 +790,38 @@ fn handoff_rearm_survives_unstarted_timeout_and_ends_at_the_next_admitted_stall(
         },
     )
     .unwrap();
-    let second = claim(&mut s);
-    assert_ne!(first.run_id, second.run_id);
+    let (unstarted, _) = register_proposal_agent(&mut s);
     fixture.at(300);
-    assert!(assignment(&mut s).is_none());
-    let view = s.show(USER, parent).unwrap();
-    assert_eq!(view["run"]["recovery"], "launch_timeout");
-    assert_eq!(view["strikes"], 0);
-    drop(s);
-    fixture.at(599);
-    let mut s = fixture.open();
-    assert!(assignment(&mut s).is_none());
-    fixture.at(600);
-    let third = claim(&mut s);
-    assert_ne!(third.run_id, second.run_id);
-    let execution = start(&mut s, &third);
+    s.sweep_at(1300).unwrap();
     assert_eq!(
-        s.finish(third.run_id, &third.run_key, execution, finish())
+        s.agent_history(USER, unstarted).unwrap()["recovery"],
+        "launch_timeout"
+    );
+    assert_eq!(s.show(USER, parent).unwrap()["strikes"], 0);
+
+    drop(s);
+    let mut s = fixture.open();
+    let (later, later_key) = register_proposal_agent(&mut s);
+    let (execution, _) = admit_and_claim(&mut s, parent, later, &later_key);
+    assert_eq!(
+        s.finish(later, &later_key, execution, finish())
             .unwrap()
             .receipt
             .outcome,
         "stalled"
     );
-    report(&mut s, &third, execution, Ownership::Stopped);
-    assert!(assignment(&mut s).is_none());
-    let view = s.show(USER, parent).unwrap();
-    assert_eq!(view["strikes"], 1);
-    assert_eq!(
-        view["previous_attempts"][0]["result"]["outcome"],
-        "progress"
-    );
-    assert_eq!(
-        view["previous_attempts"][0]["handoff"]["base_version"],
-        observed
-    );
-    assert_eq!(view["previous_attempts"][1]["recovery"], "launch_timeout");
+    assert_eq!(s.show(USER, parent).unwrap()["strikes"], 1);
+    let progress = s.agent_history(USER, run).unwrap();
+    assert_eq!(progress["settlement"]["outcome"], "progress");
+    assert_eq!(progress["claims"][0]["outcome"], "handed_off");
+    let receipt: i64 =
+        s.db.query_row(
+            "SELECT base_version FROM claim_handoffs WHERE claim_id=?",
+            [claim.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt, observed);
 }
 
 #[test]
@@ -782,7 +829,7 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     let f = Fixture::new();
     let mut s = f.open();
     let parent = issue(&mut s);
-    let a = claim(&mut s);
+    let (run, key) = register_proposal_agent(&mut s);
     let request = Uuid::new_v4();
     let body = |execution_id| ProposeChild {
         execution_id,
@@ -792,52 +839,52 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
         blocks_parent: true,
     };
     let wrong = Uuid::new_v4();
-    assert!(s.propose(a.run_id, &a.run_key, body(wrong)).is_err());
-    let owner = start(&mut s, &a);
-    assert!(s.propose(a.run_id, &a.run_key, body(wrong)).is_err());
-    for key in [USER, RUNNER, "ext_test"] {
-        assert!(s.propose(a.run_id, key, body(owner)).is_err());
+    assert!(s.propose(run, &key, Uuid::new_v4(), body(wrong)).is_err());
+    let (owner, claim) = admit_and_claim(&mut s, parent, run, &key);
+    assert!(s.propose(run, &key, claim, body(wrong)).is_err());
+    for other_key in [USER, RUNNER, "ext_test"] {
+        assert!(s.propose(run, other_key, claim, body(owner)).is_err());
     }
-    let child = s
-        .propose(a.run_id, &a.run_key, body(owner))
-        .unwrap()
-        .issue_id;
-    let observed = s.run_workflow(a.run_id, &a.run_key).unwrap().version;
-    assert!(
-        s.confirm_handoff(
-            a.run_id,
-            &a.run_key,
-            ConfirmHandoff {
-                execution_id: wrong,
-                base_version: observed
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        s.confirm_handoff(
-            a.run_id,
-            &a.run_key,
-            ConfirmHandoff {
-                execution_id: owner,
-                base_version: observed - 1
-            }
-        )
-        .is_err()
-    );
-    let confirm = || ConfirmHandoff {
-        execution_id: owner,
-        base_version: observed,
+    let child = s.propose(run, &key, claim, body(owner)).unwrap().issue_id;
+    let observed = s.show(USER, parent).unwrap()["version"].as_i64().unwrap();
+    let confirm = |execution_id, base_version| ConfirmHandoff {
+        execution_id,
+        base_version,
     };
-    s.confirm_handoff(a.run_id, &a.run_key, confirm()).unwrap();
+    assert!(
+        s.confirm_handoff(run, &key, claim, confirm(wrong, observed))
+            .is_err()
+    );
+    assert!(
+        s.confirm_handoff(run, &key, claim, confirm(owner, observed - 1))
+            .is_err()
+    );
+    s.confirm_handoff(run, &key, claim, confirm(owner, observed))
+        .unwrap();
+    let released = s.show(USER, parent).unwrap();
+    assert_eq!(
+        s.propose(run, &key, claim, body(owner)).unwrap().issue_id,
+        child
+    );
+    let mut fresh = body(owner);
+    fresh.request_id = Uuid::new_v4();
+    assert!(matches!(
+        s.propose(run, &key, claim, fresh),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(s.show(USER, parent).unwrap(), released);
     f.at(300);
-    assert!(s.propose(a.run_id, &a.run_key, body(owner)).is_err());
-    assert!(s.confirm_handoff(a.run_id, &a.run_key, confirm()).is_err());
-    let stopped = s.show(USER, parent).unwrap();
-    assert_eq!(stopped["run"]["recovery"], "interrupted");
-    assert!(stopped["run"]["result"].is_null());
-    assert_eq!(stopped["run"]["stop_pending"], true);
-    assert_eq!(events(&s, "run_handoff_confirmed"), 1);
+    assert!(s.propose(run, &key, claim, body(owner)).is_err());
+    assert!(
+        s.confirm_handoff(run, &key, claim, confirm(owner, observed))
+            .is_err()
+    );
+    let stopped = s.agent_history(USER, run).unwrap();
+    assert_eq!(stopped["recovery"], "interrupted");
+    assert!(stopped["settlement"].is_null());
+    assert_eq!(stopped["stop_pending"], true);
+    assert_eq!(stopped["claims"][0]["outcome"], "handed_off");
+    assert_eq!(events(&s, "claim_handoff_confirmed"), 1);
     assert_eq!(events(&s, "issue_proposed"), 1);
     s.review(
         USER,
@@ -848,8 +895,110 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
         },
     )
     .unwrap();
-    report(&mut s, &a, owner, Ownership::Stopped);
-    assert!(assignment(&mut s).is_none());
+    s.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: owner,
+            observation: Ownership::Stopped,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.show(USER, parent).unwrap()["strikes"], 0);
+}
+
+#[test]
+fn proposal_replay_retains_original_intent_after_default_change_and_revocation() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let parent = issue(&mut store);
+    let (run, key) = register_proposal_agent(&mut store);
+    let (execution_id, claim) = admit_and_claim(&mut store, parent, run, &key);
+    let request_id = Uuid::new_v4();
+    let request = || ProposeChild {
+        execution_id,
+        request_id,
+        task: "exact original proposal".into(),
+        requested_state: None,
+        blocks_parent: false,
+    };
+    let child = store.propose(run, &key, claim, request()).unwrap().issue_id;
+    assert_eq!(
+        store.show(USER, child).unwrap()["proposal"]["requested_state"],
+        "implement"
+    );
+    let mut explicit = request();
+    explicit.requested_state = Some(WorkflowStateId::IMPLEMENT);
+    assert!(matches!(
+        store.propose(run, &key, claim, explicit),
+        Err(Error::Conflict(_))
+    ));
+
+    // Publish a fixture definition through the existing head model. The claim's
+    // issue and state entry stay intact until the real transition below.
+    let tx = store.db.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO workflow_states SELECT 13,id,kind FROM workflow_states WHERE revision=2;
+         INSERT INTO workflow_states VALUES(13,'intake','external_wait');
+         INSERT INTO workflow_definitions VALUES(13,'intake','default');
+         INSERT INTO workflow_edges SELECT 13,source,action,destination,run,external,evidence_kind,evidence_name
+             FROM workflow_edges WHERE revision=2;
+         INSERT INTO workflow_edges VALUES(13,'intake','activate','implement',0,1,NULL,NULL);
+         UPDATE workflow_heads SET revision=13 WHERE id='default';",
+    ).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        store.propose(run, &key, claim, request()).unwrap().issue_id,
+        child
+    );
+    let mut fresh = request();
+    fresh.request_id = Uuid::new_v4();
+    let current = store.propose(run, &key, claim, fresh).unwrap().issue_id;
+    assert_eq!(
+        store.show(USER, current).unwrap()["proposal"]["requested_state"],
+        "intake"
+    );
+
+    let version = store.show(USER, parent).unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    store
+        .external_action(
+            parent,
+            "ext_test",
+            "complete",
+            TakeAction {
+                base_version: version,
+                evidence_version: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.agent_history(USER, run).unwrap()["claims"][0]["outcome"],
+        "revoked"
+    );
+    let parent_view = store.show(USER, parent).unwrap();
+    assert_eq!(
+        store.propose(run, &key, claim, request()).unwrap().issue_id,
+        child
+    );
+    let mut fresh = request();
+    fresh.request_id = Uuid::new_v4();
+    assert!(matches!(
+        store.propose(run, &key, claim, fresh),
+        Err(Error::Unauthorized)
+    ));
+    assert!(store.propose(run, &key, Uuid::new_v4(), request()).is_err());
+    assert!(
+        store
+            .propose(run, "wrong-run-key", claim, request())
+            .is_err()
+    );
+    let mut wrong_execution = request();
+    wrong_execution.execution_id = Uuid::new_v4();
+    assert!(store.propose(run, &key, claim, wrong_execution).is_err());
+    assert_eq!(store.show(USER, parent).unwrap(), parent_view);
+    assert_eq!(events(&store, "issue_proposed"), 2);
 }
 
 #[test]
@@ -857,8 +1006,8 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     let f = Fixture::new();
     let mut s = f.open();
     let parent = issue(&mut s);
-    let run = claim(&mut s);
-    let owner = start(&mut s, &run);
+    let (run, key) = register_proposal_agent(&mut s);
+    let (owner, claim) = admit_and_claim(&mut s, parent, run, &key);
     let request_id = Uuid::new_v4();
     let body = || ProposeChild {
         execution_id: owner,
@@ -876,7 +1025,7 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     };
     let parent_before = s.show(USER, parent).unwrap();
     inject(&s);
-    assert!(s.propose(run.run_id, &run.run_key, body()).is_err());
+    assert!(s.propose(run, &key, claim, body()).is_err());
     assert_eq!(s.show(USER, parent).unwrap(), parent_before);
     for table in ["proposals", "issue_blockers"] {
         assert_eq!(
@@ -893,10 +1042,7 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     );
     assert_eq!(events(&s, "issue_proposed"), 0);
     s.db.execute_batch("DROP TRIGGER fail_related").unwrap();
-    let child = s
-        .propose(run.run_id, &run.run_key, body())
-        .unwrap()
-        .issue_id;
+    let child = s.propose(run, &key, claim, body()).unwrap().issue_id;
     let parent_before = s.show(USER, parent).unwrap();
     inject(&s);
     assert!(

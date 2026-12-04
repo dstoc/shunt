@@ -401,47 +401,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_run_blocker(
-        &mut self,
-        id: Uuid,
-        key: &str,
-        execution: Uuid,
-        dependent: Uuid,
-        prerequisite: Uuid,
-        add: bool,
-    ) -> Result<()> {
-        self.with_run(id, key, RunAccess::Report(execution), |tx, run, now| {
-            run.running()?;
-            restore::allow_work(tx)?;
-            run.current_entry(tx)?;
-            let dependent = dependent.to_string();
-            let prerequisite = prerequisite.to_string();
-            if dependent != run.issue && prerequisite != run.issue {
-                let created: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM proposals WHERE creator_run=? AND child IN (?,?))",
-                    params![run.id, dependent, prerequisite],
-                    |r| r.get(0),
-                )?;
-                if !created {
-                    return Err(Error::Unauthorized);
-                }
-            }
-            edit_blocker(
-                tx,
-                &dependent,
-                &prerequisite,
-                add,
-                Some(BlockerAuthor {
-                    run: &run.id,
-                    issue: &run.issue,
-                    claim: None,
-                }),
-                now,
-            )?;
-            Ok(())
-        })
-    }
-
     pub(crate) fn set_claim_blocker(
         &mut self,
         authority: (Uuid, Uuid, Uuid),

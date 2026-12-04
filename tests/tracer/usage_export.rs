@@ -1,6 +1,5 @@
-use super::activation::{imported, installed};
-use super::blockers::{complete, issue_activity, new_issue};
-use super::duplicates::duplicate_cli;
+use super::blockers::new_issue;
+use super::declarations::{agent_history, claim_fixture, launch_fixture};
 use super::quarantine::{post, stop};
 use super::restore::restore_copy;
 use super::*;
@@ -23,12 +22,38 @@ pub(super) fn export(url: &str, since: &str, until: &str, cursor: Option<&str>) 
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+pub(super) fn route_agent(url: &str, condition: &str) {
+    let route = format!("{url}/v1/policy");
+    let revision = http()
+        .get(&route)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap()["revision"]
+        .clone();
+    let source = format!(
+        "package shunt.routing\ndestination := {{\"kind\":\"agent\"}} if {{ {condition} }}"
+    );
+    http()
+        .put(route)
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":revision,"source":source}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
 fn accepted(url: &str, task: &str, usage: Value) -> (String, String, String, Value) {
     let issue = new_issue(url, task);
-    let (_stream, offer) = assignment(url);
+    route_agent(url, &format!(r#"input.issue.id == "{issue}""#));
+    let (_stream, offer) = launch_fixture(url);
     let run = offer["run_id"].as_str().unwrap().to_owned();
     let key = offer["run_key"].as_str().unwrap().to_owned();
-    let execution = Uuid::new_v4().to_string();
+    let execution = Uuid::new_v4();
     post(
         &format!("{url}/v1/runs/{run}/start"),
         &key,
@@ -36,6 +61,7 @@ fn accepted(url: &str, task: &str, usage: Value) -> (String, String, String, Val
     )
     .error_for_status()
     .unwrap();
+    claim_fixture(url, &run, &key, execution);
     assert_eq!(
         http()
             .get(format!("{url}/v1/runs/usage?since=0&until=1"))
@@ -63,7 +89,7 @@ fn accepted(url: &str, task: &str, usage: Value) -> (String, String, String, Val
             .unwrap(),
         reply
     );
-    stop(url, &run, &execution);
+    stop(url, &run, &execution.to_string());
     (issue, run, key, reply)
 }
 
@@ -71,7 +97,7 @@ fn timestamp(db: &Connection, run: &str, when: i64) {
     assert_eq!(
         db.execute(
             "UPDATE activity SET timestamp=? WHERE run_id=?
-         AND kind IN ('run_finished','run_cancelled_before_start','run_blocked_before_start')",
+         AND kind IN ('run_finished','agent_cancelled')",
             params![when, run],
         )
         .unwrap(),
@@ -95,7 +121,6 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     let empty = json!({"items":[], "next_cursor":null});
     assert_eq!(export(&url, "100", "110", None), empty);
     let seed = new_issue(&url, "settled seed issue");
-    complete(&url, &seed);
     drop(server);
     let db = Connection::open(&f.db).unwrap();
     db.execute(
@@ -104,8 +129,26 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
          )
          INSERT INTO activity(timestamp,kind,actor,issue_id,workflow_state)
          SELECT CASE WHEN n<=50000 THEN 90 ELSE 100 END,
-             'artifact_published','user',?,'done' FROM numbers",
+             'artifact_published','user',?,'implement' FROM numbers",
         [&seed],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery)
+         VALUES('legacy-settlement',?,'runner','fixture','{}',0,'launch_timeout')",
+        [&seed],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO activity(timestamp,kind,actor,issue_id,run_id)
+         VALUES(100,'run_finished','server',?,'legacy-settlement')",
+        [&seed],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE runs SET settlement_timestamp=100,settlement_sequence=last_insert_rowid()
+         WHERE id='legacy-settlement'",
+        [],
     )
     .unwrap();
     drop(db);
@@ -118,9 +161,17 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
         json!({"input_tokens":11,"output_tokens":0,"cache_write_tokens":-1,"scope":"per_attempt"}),
     );
     let cancelled = new_issue(&url, "complete before start");
-    let (_stream, offer) = assignment(&url);
+    route_agent(&url, &format!(r#"input.issue.id == "{cancelled}""#));
+    let (stream, offer) = launch_fixture(&url);
     let cancelled_run = offer["run_id"].as_str().unwrap();
-    complete(&url, &cancelled);
+    post(
+        &format!("{url}/v1/agents/{cancelled_run}/cancel"),
+        USER,
+        Value::Null,
+    )
+    .error_for_status()
+    .unwrap();
+    drop(stream);
     let ties: Vec<_> = (0..31)
         .map(|n| {
             let (issue, run, _, _) = accepted(&url, &format!("timestamp tie {n}"), Value::Null);
@@ -157,11 +208,11 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     assert_eq!(items.len(), 32);
     assert_eq!(
         items[0],
-        json!({"issue_id":cancelled,"run_id":cancelled_run,
-        "settled_at":100,"outcome":null,"recovery":"cancelled_before_start","usage":null})
+        json!({"usage_scope":"agent_run","run_id":cancelled_run,
+        "settled_at":100,"outcome":null,"recovery":"cancelled","usage":null})
     );
-    for (row, (issue, run)) in items[1..].iter().zip(&ties) {
-        assert_eq!(row["issue_id"], *issue);
+    for (row, (_, run)) in items[1..].iter().zip(&ties) {
+        assert_eq!(row["usage_scope"], "agent_run");
         assert_eq!(row["run_id"], *run);
         assert_eq!(row["settled_at"], 100);
         assert!(row["usage"].is_null());
@@ -183,7 +234,7 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     assert_eq!(
         continued,
         json!({"items":[
-        {"issue_id":first,"run_id":first_run,"settled_at":105,
+        {"usage_scope":"agent_run","run_id":first_run,"settled_at":105,
          "outcome":"stalled","recovery":null,"usage":first_receipt["usage"]}
     ],"next_cursor":null})
     );
@@ -206,7 +257,7 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
         );
     }
 
-    let (late, late_run, _, _) = accepted(&url, "settles after the snapshot", Value::Null);
+    let (_, late_run, _, _) = accepted(&url, "settles after the snapshot", Value::Null);
     drop(server);
     let db = Connection::open(&f.db).unwrap();
     timestamp(&db, &late_run, 100);
@@ -219,7 +270,7 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     assert_eq!(
         tail,
         json!({"items":[
-        {"issue_id":late,"run_id":late_run,"settled_at":100,
+        {"usage_scope":"agent_run","run_id":late_run,"settled_at":100,
          "outcome":"stalled","recovery":null,"usage":null},
         continued["items"][0],
     ],"next_cursor":null})
@@ -227,85 +278,16 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
 }
 
 #[test]
-fn duplicate_fences_export_at_their_exact_events_and_survive_restore() {
+fn one_export_row_for_multiple_claims_survives_held_restore() {
     let mut f = Fixture::new();
-    let (server, url) = installed(&f);
-    let done = new_issue(&url, "completed canonical target");
-    complete(&url, &done);
-    let pending = imported(&url, "target awaiting external activation");
-    let alias = new_issue(&url, "primary fence");
-    let (_stream, primary) = assignment(&url);
-    duplicate_cli(&url, &["add", &alias, &done]);
-
-    let dependent = cli(
-        &url,
-        &["create", "--task", "related fence", "--blocked-by", &alias],
-    );
-    let dependent = dependent["issue_id"].as_str().unwrap();
-    let (_stream, retargeted) = assignment(&url);
-    duplicate_cli(&url, &["move", &alias, &done, &pending]);
-    duplicate_cli(&url, &["move", &alias, &pending, &done]);
-
-    let (_stream, new_link) = assignment(&url);
-    let created = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "create with related fence",
-            "--duplicate-of",
-            &pending,
-            "--blocks",
-            dependent,
-        ],
-    );
-    let created = created["issue_id"].as_str().unwrap();
-    let cases = [
-        (
-            &*alias,
-            &primary["run_id"],
-            "duplicate_changed",
-            "duplicate_before_start",
-        ),
-        (
-            dependent,
-            &retargeted["run_id"],
-            "blocker_resolution_changed",
-            "blocked_before_start",
-        ),
-        (
-            dependent,
-            &new_link["run_id"],
-            "blocking_relations_added",
-            "blocked_before_start",
-        ),
-    ];
-    let expected: Vec<_> = cases
-        .iter()
-        .map(|(issue, run, kind, recovery)| {
-            let event = issue_activity(&url, issue, 0)
-                .into_iter()
-                .find(|event| event["kind"] == *kind && event["run_id"] == **run)
-                .expect("exact terminal projection");
-            if *kind == "blocking_relations_added" {
-                assert_eq!(
-                    issue_activity(&url, created, 0)[0]["sequence"],
-                    event["sequence"]
-                );
-            }
-            (
-                event["sequence"].as_i64().unwrap(),
-                json!({
-                    "issue_id":issue,"run_id":run,"settled_at":event["timestamp"],
-                    "outcome":null,"recovery":recovery,"usage":null
-                }),
-            )
-        })
-        .collect();
-    let active_issue = new_issue(&url, "run-authored relation");
-    let (_stream, active) = assignment(&url);
-    let run = active["run_id"].as_str().unwrap();
-    let key = active["run_key"].as_str().unwrap();
+    let (server, url) = f.server("");
+    let first = new_issue(&url, "first claimed issue");
+    let second = new_issue(&url, "second claimed issue");
+    let third = new_issue(&url, "unclaimed issue");
+    route_agent(&url, &format!(r#"input.issue.id != "{third}""#));
+    let (stream, offer) = launch_fixture(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     let path = format!("{url}/v1/runs/{run}");
     post(
@@ -315,54 +297,83 @@ fn duplicate_fences_export_at_their_exact_events_and_survive_restore() {
     )
     .error_for_status()
     .unwrap();
-    post(
-        &format!("{path}/proposals"),
-        key,
-        json!({
-            "execution_id":execution,"request_id":Uuid::new_v4(),
-            "task":"proposed child","blocks_parent":true
-        }),
-    )
-    .error_for_status()
-    .unwrap();
-    let mut expected = expected;
-    let page = |url, expected: &[(i64, Value)]| {
-        let mut ordered = expected.to_vec();
-        ordered.sort_by_key(|(sequence, row)| (row["settled_at"].as_i64().unwrap(), *sequence));
-        let items: Vec<_> = ordered.into_iter().map(|(_, row)| row).collect();
-        assert_eq!(
-            export(url, "0", "9223372036854775807", None),
-            json!({"items":items,"next_cursor":null})
-        );
+    let first_claim = claim_fixture(&url, run, key, execution);
+    wait_until(|| cli(&url, &["show", &second])["hold_reason"].is_null());
+    let second_claim = claim_fixture(&url, run, key, execution);
+    assert_ne!(first_claim, second_claim);
+    let history = agent_history(&url, run);
+    assert_eq!(history["claims"].as_array().unwrap().len(), 2);
+    assert_eq!(history["phase"], "running");
+
+    let inspect = |url: &str, issue: &str, key| {
+        http()
+            .get(format!("{url}/v1/issues/{issue}/runs/{run}/usage"))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
     };
-    page(&url, &expected);
-    let proposal = issue_activity(&url, &active_issue, 0)
-        .into_iter()
-        .find(|event| event["kind"] == "blocking_relations_added" && event["run_id"] == run)
-        .expect("nonterminal related author reference");
-    post(
-        &format!("{path}/finish"),
-        key,
-        json!({"execution_id":execution,"report":{
-            "process":{"status":"exited","code":7,"revision":"fixture"}
-        }}),
-    )
-    .error_for_status()
-    .unwrap();
-    let finished = issue_activity(&url, &active_issue, proposal["sequence"].as_i64().unwrap())
-        .into_iter()
-        .find(|event| event["kind"] == "run_finished")
-        .unwrap();
-    expected.push((
-        finished["sequence"].as_i64().unwrap(),
-        json!({
-            "issue_id":active_issue,"run_id":run,"settled_at":finished["timestamp"],
-            "outcome":"stalled","recovery":null,"usage":null
-        }),
-    ));
-    stop(&url, run, &execution.to_string());
-    page(&url, &expected);
+    assert_eq!(inspect(&url, &third, USER).status(), 404);
+    assert_eq!(inspect(&url, &first, key).status(), 403);
+    assert_eq!(
+        inspect(&url, &second, USER).json::<Value>().unwrap()["usage"],
+        Value::Null
+    );
+    let window = |url| export(url, "0", "9223372036854775807", None);
+    assert_eq!(window(&url)["items"], json!([]));
+
+    let report = json!({"execution_id":execution,"report":{
+        "process":{"status":"exited","code":7,"revision":"fixture"},
+        "usage":{"input_tokens":41,"output_tokens":0,"cache_write_tokens":-1,
+                 "effort_applied":false,"scope":"provider-thread-total"}
+    }});
+    let finish = |url: &str| post(&format!("{url}/v1/runs/{run}/finish"), key, report.clone());
+    let receipt: Value = finish(&url).error_for_status().unwrap().json().unwrap();
+    drop(finish(&url).error_for_status().unwrap());
+    let before_stop = agent_history(&url, run);
+    assert_eq!(before_stop["settlement"], receipt);
+    assert_eq!(before_stop["stop_pending"], true);
+    assert_eq!(receipt["usage"]["cache_write_tokens"], Value::Null);
+    assert_eq!(receipt["usage"]["raw"]["cache_write_tokens"], -1);
+    assert_eq!(receipt["usage"]["effort_applied"], false);
+    let expected = window(&url);
+    let item = &expected["items"][0];
+    assert_eq!(expected["items"].as_array().unwrap().len(), 1);
+    assert_eq!(item["run_id"], run);
+    assert_eq!(item["usage_scope"], "agent_run");
+    assert!(item.get("issue_id").is_none());
+    assert_eq!(item["usage"], receipt["usage"]);
+    let scope = |url: &str, issue: &str| {
+        let usage = cli(url, &["usage", issue, "--run", run]);
+        assert_eq!(usage["usage_scope"], "agent_run");
+        assert_eq!(usage["phase"], "settled");
+        assert_eq!(usage["usage"], receipt["usage"]);
+        let detail = cli(url, &["show", issue, "--run", run]);
+        assert_eq!(detail["run"], agent_history(url, run));
+        let view = cli(url, &["show", issue]);
+        assert_eq!(view["recent_claims"][0]["run_id"], run);
+        assert_eq!(view["recent_claims"][0]["outcome"], "stalled");
+    };
+    scope(&url, &first);
+    scope(&url, &second);
+    drop(stream);
+
     f.db = restore_copy(&f, server).join("shunt.sqlite");
     let (_server, url) = f.server("");
-    page(&url, &expected);
+    assert_eq!(window(&url), expected);
+    assert_eq!(
+        finish(&url)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(agent_history(&url, run), before_stop);
+    scope(&url, &first);
+    scope(&url, &second);
+    stop(&url, run, &Uuid::new_v4().to_string());
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
+    stop(&url, run, &execution.to_string());
+    assert_eq!(agent_history(&url, run)["stop_pending"], false);
+    assert_eq!(window(&url), expected);
 }
