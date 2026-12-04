@@ -136,6 +136,39 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(complete, "inconsistent workflow publication history");
+
+    // Walk both event streams in sequence order per workflow. The installed
+    // initial revision has no publication, so it is the head until the first
+    // publication in that workflow's history.
+    let defaults_match: bool = db.query_row(
+        "WITH timeline AS (
+            SELECT d.workflow_id,a.sequence,a.definition_revision,0 AS default_change
+            FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
+            WHERE a.kind='workflow_definition_published'
+            UNION ALL
+            SELECT d.workflow_id,a.sequence,a.definition_revision,1
+            FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
+            WHERE a.project_default_workflow_revision IS NOT NULL
+         ), history AS (
+            SELECT workflow_id,definition_revision,default_change,
+                   max(sequence) FILTER (WHERE NOT default_change)
+                       OVER (PARTITION BY workflow_id ORDER BY sequence) AS head_sequence
+            FROM timeline
+         )
+         SELECT NOT EXISTS (
+             SELECT 1 FROM history h
+             LEFT JOIN activity published ON published.sequence=h.head_sequence
+             WHERE h.default_change AND h.definition_revision IS NOT coalesce(
+                 published.definition_revision,
+                 (SELECT min(revision) FROM workflow_definitions WHERE workflow_id=h.workflow_id))
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        defaults_match,
+        "project default workflow event does not match the historical head"
+    );
     Ok(())
 }
 
