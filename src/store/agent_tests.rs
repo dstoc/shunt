@@ -489,7 +489,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
         )
         .unwrap()
         .activity_sequence;
-    assert_eq!(created, 1);
+    assert_eq!(created, 2);
     let id = issue(&mut store);
     let sub = store
         .open_activity(

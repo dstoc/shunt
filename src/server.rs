@@ -161,6 +161,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route(
+            "/v1/workflows",
+            post(create_workflow).layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
+        )
+        .route(
             "/v1/workflows/{id}",
             get(owner_workflow)
                 .put(edit_workflow)
@@ -688,6 +692,18 @@ async fn owner_workflow(
     let key = bearer(&h)?;
     Ok(Json(
         app.db(move |db| db.owner_workflow(&key, id, query.revision))
+            .await?,
+    ))
+}
+
+async fn create_workflow(
+    State(app): State<App>,
+    h: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Json<WorkflowDefinition>, ApiError> {
+    let key = bearer(&h)?;
+    Ok(Json(
+        app.change(move |db| db.create_workflow(&key, &bytes))
             .await?,
     ))
 }

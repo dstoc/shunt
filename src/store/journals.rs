@@ -1142,6 +1142,6 @@ mod tests {
             .db
             .query_row("SELECT count(*) FROM activity", [], |r| r.get(0))
             .unwrap();
-        assert_eq!((heads, activities), (0, 0));
+        assert_eq!((heads, activities), (0, 1));
     }
 }

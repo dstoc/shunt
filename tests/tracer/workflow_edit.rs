@@ -195,12 +195,16 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     stop_activity_server(server);
     let db = Connection::open(&f.db).unwrap();
     let published: Vec<(String,u32)> = db.prepare(
-        "SELECT actor,definition_revision FROM activity WHERE kind='workflow_definition_published'",
+        "SELECT actor,definition_revision FROM activity WHERE kind='workflow_definition_published' ORDER BY sequence",
     ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?))).unwrap()
         .collect::<rusqlite::Result<_>>().unwrap();
     assert_eq!(
         published,
-        [("user".into(), current["revision"].as_u64().unwrap() as u32)]
+        [
+            ("server".into(), 2),
+            ("server".into(), 13),
+            ("user".into(), current["revision"].as_u64().unwrap() as u32)
+        ]
     );
     let revisions: u32 = db
         .query_row(
@@ -274,6 +278,24 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
         .unwrap();
     let (server, url) = f.server("");
     assert_eq!(edit(&url, USER, &edited).status(), 500);
+    let id = Uuid::new_v4().to_string();
+    let state = Uuid::new_v4();
+    let fresh = json!({
+        "id":id, "name":"Rollback workflow", "initial_state_id":state,
+        "states":[{"id":state,"name":"Ready","category":"active","position":0}],
+        "transitions":[]
+    });
+    assert_eq!(
+        http()
+            .post(format!("{url}/v1/workflows"))
+            .bearer_auth(USER)
+            .json(&fresh)
+            .send()
+            .unwrap()
+            .status(),
+        500
+    );
+    assert_eq!(read(&url, &id, None, USER).status(), 404);
     assert_eq!(head(&url, STARTER), original);
     assert_eq!(observed(&url, &issue), route);
     stop_activity_server(server);
@@ -283,7 +305,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
                 (SELECT count(*) FROM activity WHERE kind IN ('workflow_definition_published','route_exited'))",
         [], |r| Ok((r.get(0)?,r.get(1)?)),
     ).unwrap();
-    assert_eq!(counts, (1, 0));
+    assert_eq!(counts, (1, 1));
     db.execute_batch("DROP TRIGGER reject_definition_event")
         .unwrap();
     drop(db);
@@ -324,7 +346,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     Connection::open(&f.db)
         .unwrap()
         .execute(
-            "UPDATE activity SET actor='external:tracer' WHERE kind='workflow_definition_published'",
+            "UPDATE activity SET actor='external:tracer' WHERE kind='workflow_definition_published' AND actor='user'",
             [],
         )
         .unwrap();
@@ -449,7 +471,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(stores, (2, 4, 2));
+    assert_eq!(stores, (2, 4, 4));
     let default_revisions = db
         .prepare(
             "SELECT definition_revision FROM activity
@@ -523,7 +545,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             "inconsistent workflow publication history",
         ),
         (
-            "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',2)",
+            "DELETE FROM activity WHERE kind='workflow_definition_published' AND definition_revision=13",
             None,
             "inconsistent workflow publication history",
         ),
@@ -568,6 +590,209 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
         assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
         assert_eq!(fs::read(&f.db).unwrap(), source);
     }
+}
+
+#[test]
+fn owner_creates_shared_workflow_and_replays_original_after_edit_and_restore() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let old_issue = blockers::new_issue(&url, "keep the starter state");
+    let old_before = cli(&url, &["show", &old_issue]);
+    let id = Uuid::new_v4().to_string();
+    let initial = Uuid::new_v4().to_string();
+    let backlog = Uuid::new_v4().to_string();
+    let definition = json!({
+        "id":id, "name":"Live workflow", "initial_state_id":initial,
+        "states":[
+            {"id":initial,"name":"Build","category":"active","position":0},
+            {"id":backlog,"name":"Intake","category":"backlog","position":1}
+        ],
+        "transitions":[]
+    });
+    let post = |url: &str, key: &str, input: &Value| {
+        http()
+            .post(format!("{url}/v1/workflows"))
+            .bearer_auth(key)
+            .json(input)
+            .send()
+            .unwrap()
+    };
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(post(&url, key, &definition).status(), 403);
+    }
+    let mut invalid = definition.clone();
+    invalid["initial_state_id"] = json!(Uuid::new_v4());
+    assert_eq!(post(&url, USER, &invalid).status(), 422);
+    let oversized = " ".repeat(shunt::workflow_graph::MAX_WORKFLOW_EDIT_BYTES + 1);
+    assert_eq!(
+        http()
+            .post(format!("{url}/v1/workflows"))
+            .bearer_auth(USER)
+            .body(oversized)
+            .send()
+            .unwrap()
+            .status(),
+        413
+    );
+    assert_eq!(read(&url, &id, None, USER).status(), 404);
+
+    let file = f.root.path().join("live-workflow.json");
+    fs::write(&file, serde_json::to_vec_pretty(&definition).unwrap()).unwrap();
+    let create = || {
+        let output = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", &url, "workflow", "definition", "create"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    // Two equivalent requests racing for the same ID get one durable definition.
+    let (created, concurrent) = thread::scope(|scope| {
+        let first = scope.spawn(create);
+        let second = post(&url, USER, &definition)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        (first.join().unwrap(), second)
+    });
+    assert_eq!(created, concurrent);
+    assert_eq!(created, head(&url, &id));
+    let revision = created["revision"].as_u64().unwrap() as u32;
+    assert_eq!(revision, 3);
+
+    let mut name_conflict = definition.clone();
+    name_conflict["id"] = json!(Uuid::new_v4());
+    name_conflict["states"] =
+        json!([{"id": Uuid::new_v4(),"name":"Ready","category":"active","position":0}]);
+    name_conflict["initial_state_id"] = name_conflict["states"][0]["id"].clone();
+    assert_eq!(post(&url, USER, &name_conflict).status(), 422);
+
+    let default = || {
+        http()
+            .get(format!("{url}/v1/project/pickup"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    assert_eq!(default()["default_workflow_id"], STARTER);
+    http()
+        .put(format!("{url}/v1/project/default-workflow"))
+        .bearer_auth(USER)
+        .json(&json!({"workflow_id":id,"base_revision":1}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let new_issue = blockers::new_issue(&url, "use the live default");
+    let new_view = cli(&url, &["show", &new_issue]);
+    assert_eq!(new_view["workflow_state"], initial);
+    assert_eq!(new_view["workflow_revision"], revision);
+    assert_eq!(cli(&url, &["show", &old_issue]), old_before);
+
+    let mut edited = created.clone();
+    edited["description"] = json!("A later edit");
+    let current: Value = http()
+        .put(format!("{url}/v1/workflows/{id}"))
+        .bearer_auth(USER)
+        .json(&edited)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let mut reordered = definition.clone();
+    reordered["states"].as_array_mut().unwrap().reverse();
+    let check_replay = |url: &str| {
+        assert_eq!(
+            post(url, USER, &reordered)
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .unwrap(),
+            created
+        );
+        let mut changed = definition.clone();
+        changed["description"] = json!("A conflicting create");
+        assert_eq!(post(url, USER, &changed).status(), 409);
+        assert_eq!(head(url, &id), current);
+    };
+    check_replay(&url);
+    stop_activity_server(server);
+    let (server, url) = f.server("");
+    check_replay(&url);
+
+    let original = f.db.clone();
+    f.db = restore::restore_copy(&f, server).join("shunt.sqlite");
+    let (server, url) = f.server("");
+    check_replay(&url);
+    let mut fresh = name_conflict;
+    fresh["name"] = json!("Valid workflow while held");
+    assert_eq!(post(&url, USER, &fresh).status(), 409);
+    stop_activity_server(server);
+    let published = |db: &Path| {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM activity WHERE kind='workflow_definition_published'
+              AND definition_revision=? AND actor='user'",
+                [revision],
+                |row| row.get::<_, u32>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(published(&original), 1);
+    assert_eq!(published(&f.db), 1);
+
+    let bundle = f.root.path().join("bundle");
+    let image = bundle.join("shunt.sqlite");
+    assert_eq!(
+        Connection::open(&image).unwrap().execute(
+            "DELETE FROM activity WHERE kind='workflow_definition_published' AND definition_revision=?",
+            [revision],
+        ).unwrap(),
+        1
+    );
+    let bytes = fs::read(&image).unwrap();
+    let manifest = bundle.join("manifest.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    metadata["bytes"] = json!(bytes.len());
+    metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &bytes
+    )));
+    let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
+    fs::write(&manifest, &manifest_bytes).unwrap();
+    let rejected = f.root.path().join("rejected-create-restore");
+    for (action, paths) in [
+        ("verify", vec![&bundle]),
+        ("restore", vec![&bundle, &rejected]),
+    ] {
+        let result = command()
+            .args(["backup", action])
+            .args(paths)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success()
+                && stderr.contains("inconsistent workflow publication history"),
+            "{stderr}"
+        );
+    }
+    assert!(!rejected.exists());
+    assert_eq!(fs::read(&image).unwrap(), bytes);
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    assert_eq!(published(&original), 1);
 }
 
 #[test]

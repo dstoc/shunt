@@ -207,31 +207,31 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
         )
         .unwrap();
     }
-    db.execute("UPDATE activity SET timestamp=19 WHERE sequence=68", [])
+    db.execute("UPDATE activity SET timestamp=19 WHERE sequence=69", [])
         .unwrap();
     drop(db);
     let (_server, url) = f.server("");
     let route = format!("{url}/v1/issues/{a}/activity");
     let mut sub = stream(&format!(
-        "{route}?snapshot=true&after=1&since=19&until=20&kind=log_appended"
+        "{route}?snapshot=true&after=2&since=19&until=20&kind=log_appended"
     ));
     let opened = frame(&mut sub);
-    assert_eq!(opened["high_water"], 68);
+    assert_eq!(opened["high_water"], 69);
     assert_eq!(opened["issue"]["issue_id"], a);
-    assert_eq!(frame(&mut sub), checkpoint("replay", 65));
-    let historical = event(&mut sub, "replay", 68, "log_appended", "updated");
+    assert_eq!(frame(&mut sub), checkpoint("replay", 66));
+    let historical = event(&mut sub, "replay", 69, "log_appended", "updated");
     assert!(historical["issue_version"].is_null());
-    assert_eq!(frame(&mut sub), checkpoint("replay", 68));
+    assert_eq!(frame(&mut sub), checkpoint("replay", 69));
     drop(sub);
     let mut sub = stream(&format!(
-        "{route}?since=19&until=20&after=65&history_through=68"
+        "{route}?since=19&until=20&after=66&history_through=69"
     ));
-    assert_eq!(frame(&mut sub)["high_water"], 68);
+    assert_eq!(frame(&mut sub)["high_water"], 69);
     assert_eq!(
-        event(&mut sub, "replay", 68, "log_appended", "updated"),
+        event(&mut sub, "replay", 69, "log_appended", "updated"),
         historical
     );
-    assert_eq!(frame(&mut sub), checkpoint("replay", 68));
+    assert_eq!(frame(&mut sub), checkpoint("replay", 69));
     assert!(
         command()
             .env("SHUNT_USER_KEY", USER)
@@ -250,17 +250,17 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
             .unwrap()
             .success()
     );
-    event(&mut sub, "tail", 69, "issue_edited", "updated");
-    assert_eq!(frame(&mut sub), checkpoint("tail", 69));
+    event(&mut sub, "tail", 70, "issue_edited", "updated");
+    assert_eq!(frame(&mut sub), checkpoint("tail", 70));
     drop(sub);
     let mut resume = stream(&format!(
-        "{route}?since=19&until=20&after=65&history_through=68"
+        "{route}?since=19&until=20&after=66&history_through=69"
     ));
-    assert_eq!(frame(&mut resume)["high_water"], 69);
-    event(&mut resume, "replay", 68, "log_appended", "updated");
-    assert_eq!(frame(&mut resume), checkpoint("replay", 68));
-    event(&mut resume, "replay", 69, "issue_edited", "updated");
+    assert_eq!(frame(&mut resume)["high_water"], 70);
+    event(&mut resume, "replay", 69, "log_appended", "updated");
     assert_eq!(frame(&mut resume), checkpoint("replay", 69));
+    event(&mut resume, "replay", 70, "issue_edited", "updated");
+    assert_eq!(frame(&mut resume), checkpoint("replay", 70));
 }
 
 fn watch_command(url: &str, id: &str, key: &str) -> Command {
@@ -889,13 +889,14 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
         rusqlite::params![issue, QUEUE_INITIAL],
     )
     .unwrap();
+    let sequence = db.last_insert_rowid();
     db.execute(
         "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
-         SELECT 2,id,'blocking_relations_added',workflow_state,version FROM issues WHERE id<>?",
-        [&issue],
+         SELECT ?1,id,'blocking_relations_added',workflow_state,version FROM issues WHERE id<>?2",
+        rusqlite::params![sequence, issue],
     )
     .unwrap();
-    // Replay uses the attribution at sequence 2 even after this route changes.
+    // Replay uses the attribution of the recorded event even after this route changes.
     db.execute(
         "UPDATE agent_routes SET outcome='any_actor',target=NULL WHERE issue_id=?",
         [hidden],
@@ -907,22 +908,22 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
         read(&format!("{url}/v1/activity?snapshot=true"), EXTERNAL).status(),
         409
     );
-    let (_client, frames) = actor_queue(&url, &["--after", "1"]);
+    let (_client, frames) = actor_queue(&url, &["--after", &(sequence - 1).to_string()]);
     assert_eq!(
         queue_frame(&frames),
-        json!({"type":"opened","high_water":2})
+        json!({"type":"opened","high_water":sequence})
     );
     let mut received = std::collections::BTreeSet::new();
     for _ in 0..130 {
         let frame = queue_frame(&frames);
         assert_eq!(frame["type"], "replay");
-        assert_eq!(frame["event"]["sequence"], 2);
+        assert_eq!(frame["event"]["sequence"], sequence);
         assert_eq!(frame["event"]["membership"], "updated");
         assert!(received.insert(frame["event"]["issue_id"].as_str().unwrap().to_owned()));
     }
     assert!(received.contains(&issue));
     assert!(!received.contains(hidden));
-    assert_eq!(queue_frame(&frames), checkpoint("replay", 2));
+    assert_eq!(queue_frame(&frames), checkpoint("replay", sequence));
 }
 
 #[test]

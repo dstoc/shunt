@@ -155,6 +155,8 @@ enum WorkflowDefinitionCommand {
         #[arg(long)]
         revision: Option<u32>,
     },
+    /// Create a shared workflow from a JSON definition.
+    Create { file: std::path::PathBuf },
     /// Publish an edited JSON definition at its observed revision.
     Edit { id: Uuid, file: std::path::PathBuf },
 }
@@ -173,7 +175,12 @@ impl WorkflowDefinitionCommand {
                     None => request,
                 }
             }
-            Self::Edit { id, file } => {
+            Self::Create { ref file } | Self::Edit { ref file, .. } => {
+                let (method, path) = match self {
+                    Self::Create { .. } => (reqwest::Method::POST, "/v1/workflows".into()),
+                    Self::Edit { id, .. } => (reqwest::Method::PUT, format!("/v1/workflows/{id}")),
+                    Self::Show { .. } => unreachable!(),
+                };
                 let limit = MAX_WORKFLOW_EDIT_BYTES * 4;
                 let mut bytes = Vec::new();
                 std::fs::File::open(file)?
@@ -189,7 +196,7 @@ impl WorkflowDefinitionCommand {
                     bytes.len() <= MAX_WORKFLOW_EDIT_BYTES,
                     "compact workflow definition exceeds {MAX_WORKFLOW_EDIT_BYTES} bytes"
                 );
-                api.request(reqwest::Method::PUT, &format!("/v1/workflows/{id}"), &key)
+                api.request(method, &path, &key)
                     .header("Content-Type", "application/json")
                     .body(bytes)
             }

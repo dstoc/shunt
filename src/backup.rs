@@ -121,25 +121,28 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
 }
 
 fn verify_workflow_publications(db: &Connection) -> Result<()> {
-    // Startup installs only the first revision of a workflow. Owner edits
-    // allocate a higher revision and record its publication in the same write.
+    // Every revision has one publication. Only the initial revision may
+    // come from the server, and later revisions follow it in sequence.
     let complete: bool = db.query_row(
-        "SELECT NOT EXISTS(
-            SELECT 1 FROM workflow_definitions d
+        "WITH history AS (
+            SELECT a.sequence,a.actor,
+                   lag(a.sequence) OVER revisions AS predecessor,
+                   row_number() OVER revisions AS position
+            FROM workflow_definitions d
             LEFT JOIN activity a ON a.definition_revision=d.revision
                 AND a.kind='workflow_definition_published'
-            WHERE (a.sequence IS NOT NULL) <>
-                (d.revision > (SELECT min(first.revision) FROM workflow_definitions first
-                               WHERE first.workflow_id=d.workflow_id))
+            WINDOW revisions AS (PARTITION BY d.workflow_id ORDER BY d.revision)
+         )
+         SELECT NOT EXISTS (
+             SELECT 1 FROM history WHERE sequence IS NULL
+                 OR (position>1 AND (actor<>'user' OR predecessor>=sequence))
          )",
         [],
         |row| row.get(0),
     )?;
     ensure!(complete, "inconsistent workflow publication history");
 
-    // Walk both event streams in sequence order per workflow. The installed
-    // initial revision has no publication, so it is the head until the first
-    // publication in that workflow's history.
+    // Walk both event streams in sequence order per workflow.
     let defaults_match: bool = db.query_row(
         "WITH timeline AS (
             SELECT d.workflow_id,a.sequence,a.definition_revision,0 AS default_change
@@ -158,9 +161,7 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
          SELECT NOT EXISTS (
              SELECT 1 FROM history h
              LEFT JOIN activity published ON published.sequence=h.head_sequence
-             WHERE h.default_change AND h.definition_revision IS NOT coalesce(
-                 published.definition_revision,
-                 (SELECT min(revision) FROM workflow_definitions WHERE workflow_id=h.workflow_id))
+             WHERE h.default_change AND h.definition_revision IS NOT published.definition_revision
          )",
         [],
         |row| row.get(0),
