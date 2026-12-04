@@ -75,6 +75,11 @@ fn queue(url: &str, agent: &Value, execution: Uuid) -> Vec<Value> {
 }
 
 fn claim_issue(url: &str, agent: &Value, execution: Uuid, issue: &str) -> String {
+    wait_until(|| {
+        queue(url, agent, execution)
+            .iter()
+            .any(|row| row["issue"] == issue)
+    });
     let candidate = queue(url, agent, execution)
         .into_iter()
         .find(|candidate| candidate["issue"] == issue)
@@ -323,6 +328,11 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     let child = created["issue_id"].as_str().unwrap();
     let witness = new_issue(&url, "eligible issue");
 
+    wait_until(|| {
+        queue(&url, &agent, execution)
+            .iter()
+            .any(|row| row["issue"] == witness)
+    });
     let eligible = queue(&url, &agent, execution);
     assert!(eligible.iter().any(|entry| entry["issue"] == witness));
     assert!(!eligible.iter().any(|entry| entry["issue"] == child));

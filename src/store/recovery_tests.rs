@@ -864,6 +864,18 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     );
     s.confirm_handoff(run, &key, claim, confirm(owner, observed))
         .unwrap();
+    let released = s.show(USER, parent).unwrap();
+    assert_eq!(
+        s.propose(run, &key, claim, body(owner)).unwrap().issue_id,
+        child
+    );
+    let mut fresh = body(owner);
+    fresh.request_id = Uuid::new_v4();
+    assert!(matches!(
+        s.propose(run, &key, claim, fresh),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(s.show(USER, parent).unwrap(), released);
     f.at(300);
     assert!(s.propose(run, &key, claim, body(owner)).is_err());
     assert!(
@@ -896,6 +908,100 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     )
     .unwrap();
     assert_eq!(s.show(USER, parent).unwrap()["strikes"], 0);
+}
+
+#[test]
+fn proposal_replay_retains_original_intent_after_default_change_and_revocation() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let parent = issue(&mut store);
+    let (run, key) = register_proposal_agent(&mut store);
+    let (execution_id, claim) = admit_and_claim(&mut store, parent, run, &key);
+    let request_id = Uuid::new_v4();
+    let request = || ProposeChild {
+        execution_id,
+        request_id,
+        task: "exact original proposal".into(),
+        requested_state: None,
+        blocks_parent: false,
+    };
+    let child = store.propose(run, &key, claim, request()).unwrap().issue_id;
+    assert_eq!(
+        store.show(USER, child).unwrap()["proposal"]["requested_state"],
+        "implement"
+    );
+    let mut explicit = request();
+    explicit.requested_state = Some(WorkflowStateId::IMPLEMENT);
+    assert!(matches!(
+        store.propose(run, &key, claim, explicit),
+        Err(Error::Conflict(_))
+    ));
+
+    // Publish a fixture definition through the existing head model. The claim's
+    // issue and state entry stay intact until the real transition below.
+    let tx = store.db.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO workflow_states SELECT 13,id,kind FROM workflow_states WHERE revision=2;
+         INSERT INTO workflow_states VALUES(13,'intake','external_wait');
+         INSERT INTO workflow_definitions VALUES(13,'intake','default');
+         INSERT INTO workflow_edges SELECT 13,source,action,destination,run,external,evidence_kind,evidence_name
+             FROM workflow_edges WHERE revision=2;
+         INSERT INTO workflow_edges VALUES(13,'intake','activate','implement',0,1,NULL,NULL);
+         UPDATE workflow_heads SET revision=13 WHERE id='default';",
+    ).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        store.propose(run, &key, claim, request()).unwrap().issue_id,
+        child
+    );
+    let mut fresh = request();
+    fresh.request_id = Uuid::new_v4();
+    let current = store.propose(run, &key, claim, fresh).unwrap().issue_id;
+    assert_eq!(
+        store.show(USER, current).unwrap()["proposal"]["requested_state"],
+        "intake"
+    );
+
+    let version = store.show(USER, parent).unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    store
+        .external_action(
+            parent,
+            "ext_test",
+            "complete",
+            TakeAction {
+                base_version: version,
+                evidence_version: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.agent_history(USER, run).unwrap()["claims"][0]["outcome"],
+        "revoked"
+    );
+    let parent_view = store.show(USER, parent).unwrap();
+    assert_eq!(
+        store.propose(run, &key, claim, request()).unwrap().issue_id,
+        child
+    );
+    let mut fresh = request();
+    fresh.request_id = Uuid::new_v4();
+    assert!(matches!(
+        store.propose(run, &key, claim, fresh),
+        Err(Error::Unauthorized)
+    ));
+    assert!(store.propose(run, &key, Uuid::new_v4(), request()).is_err());
+    assert!(
+        store
+            .propose(run, "wrong-run-key", claim, request())
+            .is_err()
+    );
+    let mut wrong_execution = request();
+    wrong_execution.execution_id = Uuid::new_v4();
+    assert!(store.propose(run, &key, claim, wrong_execution).is_err());
+    assert_eq!(store.show(USER, parent).unwrap(), parent_view);
+    assert_eq!(events(&store, "issue_proposed"), 2);
 }
 
 #[test]

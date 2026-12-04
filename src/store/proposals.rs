@@ -20,13 +20,15 @@ pub(super) fn handoff(db: &Connection, run: &str) -> Result<Option<Handoff>> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    row.map(|(base_version, encoded)| {
-        Ok(Handoff {
-            base_version,
-            blockers: serde_json::from_str(&encoded)?,
-        })
+    row.map(|(base_version, encoded)| decode_handoff(base_version, &encoded))
+        .transpose()
+}
+
+pub(super) fn decode_handoff(base_version: i64, blockers: &str) -> Result<Handoff> {
+    Ok(Handoff {
+        base_version,
+        blockers: serde_json::from_str(blockers)?,
     })
-    .transpose()
 }
 
 pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<Value>> {
@@ -58,6 +60,26 @@ impl Store {
     ) -> Result<Created> {
         self.agent_transaction(id, key, body.execution_id, |tx, run| {
             let claim = claim.to_string();
+            let requested_input = body.requested_state.as_ref().map(WorkflowStateId::as_str);
+            // The live agent may replay a committed proposal after claim release.
+            // The proposal event binds that receipt to its original claim.
+            let request_id = body.request_id.to_string();
+            let existing = tx.query_row(
+                "SELECT child,initial_task,requested_state_input,blocks_parent,
+                    EXISTS(SELECT 1 FROM activity WHERE kind='issue_proposed' AND issue_id=p.child
+                           AND run_id=p.creator_run AND claim_id=?3)
+                 FROM proposals p WHERE creator_run=?1 AND request_id=?2",
+                params![run, request_id, claim],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
+            ).optional()?;
+            if let Some((child, task, state, linked, same_claim)) = existing {
+                if !same_claim || task != body.task || state.as_deref() != requested_input || linked != body.blocks_parent {
+                    return Err(Error::Conflict("request ID already used for a different proposal"));
+                }
+                return Ok(Created { issue_id: parse_id(&child)? });
+            }
+
             let (parent, _) = agents::current_claim(tx, run, &claim)?;
             blockers::validate_task(&body.task)?;
             let (workflow, requested): (String, String) = tx.query_row(
@@ -65,26 +87,9 @@ impl Store {
                  JOIN workflow_definitions d ON d.revision=h.revision
                  JOIN workflow_states s ON s.revision=d.revision AND s.id=coalesce(?1,d.initial)
                  WHERE i.id=?2",
-                params![body.requested_state.as_ref().map(WorkflowStateId::as_str), parent],
+                params![requested_input, parent],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?.ok_or(Error::Invalid("unknown requested workflow state"))?;
-            let request_id = body.request_id.to_string();
-            let existing = tx.query_row(
-                "SELECT child,initial_task,requested_state,blocks_parent,
-                    EXISTS(SELECT 1 FROM activity WHERE kind='issue_proposed' AND issue_id=p.child
-                           AND run_id=p.creator_run AND claim_id=?3)
-                 FROM proposals p WHERE creator_run=?1 AND request_id=?2",
-                params![run, request_id, claim],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
-            ).optional()?;
-            if let Some((child, task, state, linked, same_claim)) = existing {
-                if !same_claim || task != body.task || state != requested || linked != body.blocks_parent {
-                    return Err(Error::Conflict("request ID already used for a different proposal"));
-                }
-                return Ok(Created { issue_id: parse_id(&child)? });
-            }
-
             restore::allow_work(tx)?;
             let issue_id = Uuid::new_v4();
             let child = issue_id.to_string();
@@ -93,9 +98,9 @@ impl Store {
                 params![child, body.task, workflow],
             )?;
             tx.execute(
-                "INSERT INTO proposals(child,creator_run,request_id,initial_task,requested_state,blocks_parent)
-                 VALUES(?,?,?,?,?,?)",
-                params![child, run, request_id, body.task, requested, body.blocks_parent],
+                "INSERT INTO proposals(child,creator_run,request_id,initial_task,requested_state,
+                    requested_state_input,blocks_parent) VALUES(?,?,?,?,?,?,?)",
+                params![child, run, request_id, body.task, requested, requested_input, body.blocks_parent],
             )?;
             tx.execute(
                 "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,issue_version)
@@ -184,10 +189,7 @@ impl Store {
             ).optional()?;
             if let Some((base_version, blockers)) = prior {
                 if base_version == body.base_version {
-                    return Ok(Handoff {
-                        base_version,
-                        blockers: serde_json::from_str(&blockers)?,
-                    });
+                    return decode_handoff(base_version, &blockers);
                 }
                 return Err(Error::Conflict(
                     "handoff already confirmed at a different version",

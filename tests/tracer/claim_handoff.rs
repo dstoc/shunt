@@ -113,7 +113,10 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
         json!([{"issue_id":second_child,"canonical_issue_id":second_child}])
     );
     let history = agent_history(&url, run);
-    for claim in [first_claim, second_claim] {
+    for (claim, receipt) in [
+        (first_claim, &first_receipt),
+        (second_claim, &second_receipt),
+    ] {
         let record = history["claims"]
             .as_array()
             .unwrap()
@@ -121,6 +124,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
             .find(|row| row["id"] == claim)
             .unwrap();
         assert_eq!(record["outcome"], "handed_off");
+        assert_eq!(&record["handoff"], receipt);
     }
 
     approve_or_reject(&url, first_child, "reject");
@@ -129,11 +133,11 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
         cleared["state_entry_version"],
         first_before["state_entry_version"]
     );
-    assert!(
+    wait_until(|| {
         queue(&url, &agent, execution)
             .iter()
             .any(|issue| issue["issue"] == first)
-    );
+    });
     assert!(
         !queue(&url, &agent, execution)
             .iter()
@@ -284,15 +288,32 @@ fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
     ).error_for_status().unwrap().json::<Value>().unwrap();
     assert_eq!(finished["outcome"], "progress");
     drop(stream);
-    drop(server);
-    let db = Connection::open(&fixture.db).unwrap();
-    let stored: (String, String, String) = db
+    let restored = crate::restore::restore_copy(&fixture, server);
+    let db = Connection::open(restored.join("shunt.sqlite")).unwrap();
+    let stored: (String, String, String, i64, String) = db
         .query_row(
-            "SELECT a.issue_id,a.run_id,a.claim_id FROM activity a
+            "SELECT a.issue_id,a.run_id,a.claim_id,h.base_version,h.blockers FROM activity a
          JOIN claim_handoffs h ON h.claim_id=a.claim_id WHERE a.kind='claim_handoff_confirmed'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .unwrap();
-    assert_eq!(stored, (parent, run.into(), claim.into()));
+    let (stored_issue, stored_run, stored_claim, base_version, blockers) = stored;
+    assert_eq!(
+        (stored_issue, stored_run, stored_claim),
+        (parent, run.into(), claim.into())
+    );
+    assert_eq!(json!(base_version), receipt["base_version"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&blockers).unwrap(),
+        receipt["blockers"]
+    );
 }

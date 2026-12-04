@@ -605,12 +605,26 @@ impl Store {
                  FROM runs WHERE id=? AND issue_id IS NULL", [&id],
                 |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
             ).optional()?.ok_or(Error::Missing)?;
-        let claims = self.db.prepare(
-            "SELECT id,issue_id,state_entry,outcome FROM claims WHERE run_id=? ORDER BY issue_id,state_entry,id",
-        )?.query_map([&id], |row| Ok(json!({
-            "id":row.get::<_,String>(0)?, "issue_id":row.get::<_,String>(1)?,
-            "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
-        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query = self.db.prepare(
+            "SELECT c.id,c.issue_id,c.state_entry,c.outcome,h.base_version,h.blockers
+             FROM claims c LEFT JOIN claim_handoffs h ON h.claim_id=c.id
+             WHERE c.run_id=? ORDER BY c.issue_id,c.state_entry,c.id",
+        )?;
+        let mut rows = query.query([&id])?;
+        let mut claims = Vec::new();
+        while let Some(row) = rows.next()? {
+            let handoff = row
+                .get::<_, Option<i64>>(4)?
+                .map(|base_version| -> Result<_> {
+                    proposals::decode_handoff(base_version, &row.get::<_, String>(5)?)
+                })
+                .transpose()?;
+            claims.push(json!({
+                "id":row.get::<_,String>(0)?, "issue_id":row.get::<_,String>(1)?,
+                "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
+                "handoff":handoff,
+            }));
+        }
         let logs = self
             .db
             .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?
