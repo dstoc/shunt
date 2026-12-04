@@ -193,6 +193,209 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
 }
 
 #[test]
+fn admitted_agent_advances_one_live_claim_and_hands_off_the_other() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let first = new_issue(&url, "advance with sibling");
+    let second = new_issue(&url, "hand off with sibling");
+    let (_stream, agent, execution) = admit_agent(&url);
+    let key = agent["run_key"].as_str().unwrap();
+    let run = agent["run_id"].as_str().unwrap();
+    let execution_text = execution.to_string();
+
+    let first_route = claim_issue(&url, &agent, execution, &first);
+    let second_route = claim_issue(&url, &agent, execution, &second);
+    let first_claim = first_route.rsplit('/').next().unwrap();
+    let second_claim = second_route.rsplit('/').next().unwrap();
+    assert_ne!(first_claim, second_claim);
+
+    let first_before = cli(&url, &["show", &first]);
+    let second_before = cli(&url, &["show", &second]);
+    for (view, claim) in [(&first_before, first_claim), (&second_before, second_claim)] {
+        assert_eq!(view["status"], "claimed");
+        assert_eq!(view["workflow_state"], WorkflowStateId::IMPLEMENT.as_str());
+        assert_eq!(view["claim"]["id"], claim);
+        assert_eq!(view["claim"]["run_id"], run);
+    }
+    let live_claims = agent_history(&url, run)["claims"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(live_claims.len(), 2);
+    assert!(live_claims.iter().all(|row| row["outcome"].is_null()));
+
+    let first_version = first_before["version"].to_string();
+    let workflow_revision = first_before["workflow_revision"].to_string();
+    let transition = run_cli(
+        &url,
+        key,
+        &[
+            "take",
+            run,
+            "--claim-id",
+            first_claim,
+            "complete",
+            "--execution-id",
+            &execution_text,
+            "--base-version",
+            &first_version,
+            "--workflow-revision",
+            &workflow_revision,
+        ],
+    );
+    assert_eq!(transition["state"], WorkflowStateId::DONE.as_str());
+    assert_eq!(
+        transition["version"].as_i64().unwrap(),
+        first_before["version"].as_i64().unwrap() + 1
+    );
+
+    let advanced = cli(&url, &["show", &first]);
+    assert_eq!(advanced["workflow_state"], WorkflowStateId::DONE.as_str());
+    assert_eq!(advanced["workflow_state_category"], "terminal");
+    assert_eq!(advanced["version"], transition["version"]);
+    assert_eq!(advanced["state_entry_version"], transition["version"]);
+    assert_ne!(
+        advanced["state_entry_version"],
+        first_before["state_entry_version"]
+    );
+    assert!(advanced["claim"].is_null());
+    assert_eq!(advanced["strikes"], 0);
+    assert_eq!(cli(&url, &["show", &second]), second_before);
+
+    let after_transition = agent_history(&url, run);
+    let find_claim = |history: &Value, claim: &str| {
+        history["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == claim)
+            .expect("recorded claim")
+            .clone()
+    };
+    assert_eq!(
+        find_claim(&after_transition, first_claim)["outcome"],
+        "transitioned"
+    );
+    assert!(find_claim(&after_transition, first_claim)["handoff"].is_null());
+    assert!(find_claim(&after_transition, second_claim)["outcome"].is_null());
+
+    let blocker = propose_blocker(&url, key, run, second_claim, &execution_text);
+    let blocker = blocker["issue_id"].as_str().unwrap();
+    let second_with_blocker = cli(&url, &["show", &second]);
+    assert_eq!(second_with_blocker["status"], "claimed");
+    assert_eq!(second_with_blocker["claim"]["id"], second_claim);
+    let second_version = second_with_blocker["version"].to_string();
+    let handoff = run_cli(
+        &url,
+        key,
+        &[
+            "handoff",
+            run,
+            "--claim-id",
+            second_claim,
+            "--execution-id",
+            &execution_text,
+            "--base-version",
+            &second_version,
+        ],
+    );
+    assert_eq!(handoff["base_version"], second_with_blocker["version"]);
+    assert_eq!(
+        handoff["blockers"],
+        json!([{"issue_id": blocker, "canonical_issue_id": blocker}])
+    );
+
+    let blocked = cli(&url, &["show", &second]);
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["workflow_state"], second_before["workflow_state"]);
+    assert_eq!(
+        blocked["state_entry_version"],
+        second_before["state_entry_version"]
+    );
+    assert_eq!(
+        blocked["version"].as_i64().unwrap(),
+        second_with_blocker["version"].as_i64().unwrap() + 1
+    );
+    assert!(blocked["claim"].is_null());
+    assert_eq!(blocked["strikes"], 0);
+    assert_eq!(blocked["blockers"][0]["issue_id"], blocker);
+    assert_eq!(cli(&url, &["show", &first]), advanced);
+
+    let history = agent_history(&url, run);
+    assert_eq!(history["claims"].as_array().unwrap().len(), 2);
+    let first_record = find_claim(&history, first_claim);
+    assert_eq!(first_record["issue_id"], first);
+    assert_eq!(
+        first_record["state_entry"],
+        first_before["state_entry_version"]
+    );
+    assert_eq!(first_record["outcome"], "transitioned");
+    assert!(first_record["handoff"].is_null());
+
+    let second_record = find_claim(&history, second_claim);
+    assert_eq!(second_record["issue_id"], second);
+    assert_eq!(
+        second_record["state_entry"],
+        second_before["state_entry_version"]
+    );
+    assert_eq!(second_record["outcome"], "handed_off");
+    assert_eq!(second_record["handoff"], handoff);
+
+    assert_eq!(
+        advanced["recent_claims"],
+        json!([{
+            "id": first_claim,
+            "run_id": run,
+            "state_entry": first_before["state_entry_version"],
+            "outcome": "transitioned"
+        }])
+    );
+    assert_eq!(
+        blocked["recent_claims"],
+        json!([{
+            "id": second_claim,
+            "run_id": run,
+            "state_entry": second_before["state_entry_version"],
+            "outcome": "handed_off"
+        }])
+    );
+
+    let first_events = issue_activity(&url, &first, 0);
+    assert_eq!(
+        first_events
+            .iter()
+            .filter(|event| event["kind"] == "issue_transitioned"
+                && event["claim_id"] == first_claim
+                && event["run_id"] == run
+                && event["action"] == "complete"
+                && event["workflow_state"] == WorkflowStateId::DONE.as_str())
+            .count(),
+        1
+    );
+    assert!(
+        first_events
+            .iter()
+            .all(|event| event["kind"] != "claim_handoff_confirmed")
+    );
+
+    let second_events = issue_activity(&url, &second, 0);
+    assert_eq!(
+        second_events
+            .iter()
+            .filter(|event| event["kind"] == "claim_handoff_confirmed"
+                && event["claim_id"] == second_claim
+                && event["run_id"] == run)
+            .count(),
+        1
+    );
+    assert!(
+        second_events
+            .iter()
+            .all(|event| event["kind"] != "issue_transitioned")
+    );
+}
+
+#[test]
 fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
