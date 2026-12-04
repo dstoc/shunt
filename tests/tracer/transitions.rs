@@ -4,6 +4,7 @@ use super::declarations::{
 };
 use super::*;
 use reqwest::blocking::Response;
+use shunt::workflow::WorkflowStateId;
 
 pub(super) fn post(path: &str, key: &str, body: Value) -> Response {
     http()
@@ -191,7 +192,7 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
      "actors":[{"kind":"external","name":"tracer"}], "requirements":[]},
       {"id":"00000000-0000-0000-0000-00000000006f", "action":"reopen",
      "source_state_id":"00000000-0000-0000-0000-000000000066", "destination_state_id":"00000000-0000-0000-0000-000000000064",
-     "actors":[{"kind":"external","name":"tracer"}], "requirements":[]}
+     "actors":[{"kind":"user"}], "requirements":[]}
     ]
   }"#,
     )
@@ -233,8 +234,7 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
         &format!("{url}/v1/issues/{issue}/workflow/reopen"),
         USER,
         json!({"base_version":terminal["version"],
-               "workflow_revision":terminal["workflow_revision"],
-               "state_entry_version":terminal["state_entry_version"]}),
+               "workflow_revision":terminal["workflow_revision"]}),
     )
     .error_for_status()
     .unwrap()
@@ -275,7 +275,7 @@ fn terminal_transition_invalidates_old_availability_and_leaves_slot_free() {
     .json()
     .unwrap();
     assert_eq!(done["state_entry_version"], base + 1);
-    assert_eq!(done["workflow_state"], "done");
+    assert_eq!(done["workflow_state"], WorkflowStateId::DONE.as_str());
     assert_eq!(register(&url, Uuid::new_v4(), &available).status(), 409);
     assert_eq!(
         actor_write(
@@ -293,7 +293,10 @@ fn terminal_transition_invalidates_old_availability_and_leaves_slot_free() {
     drop(server);
 
     let (server, url) = f.server("");
-    assert_eq!(inspect(&url, &issue)["workflow_state"], "done");
+    assert_eq!(
+        inspect(&url, &issue)["workflow_state"],
+        WorkflowStateId::DONE.as_str()
+    );
     replace(
         &url,
         3,
@@ -373,7 +376,7 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
                 .unwrap()
                 .json()
                 .unwrap();
-            assert_eq!(receipt["state"], "done");
+            assert_eq!(receipt["state"], WorkflowStateId::DONE.as_str());
             assert_eq!(
                 agent.action(&url, &claim, "complete", version + 1).status(),
                 409
@@ -398,7 +401,7 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
             );
         }
         let running = cli(&url, &["show", &issue]);
-        assert_eq!(running["workflow_state"], "done");
+        assert_eq!(running["workflow_state"], WorkflowStateId::DONE.as_str());
         assert!(running["claim"].is_null());
         assert_eq!(agent_history(&url, &agent.id)["stop_pending"], true);
         for (operation, body) in [
@@ -443,8 +446,8 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         let db = Connection::open(&f.db).unwrap();
         let events: Vec<(String, Option<String>)> = db.prepare(
             "SELECT actor,run_id FROM activity WHERE kind='issue_transitioned' AND issue_id=? AND action='complete'
-             AND workflow_revision=2 AND from_state='implement' AND from_entry_version=1 AND workflow_state='done'"
-        ).unwrap().query_map([&issue],|row| Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+             AND workflow_revision=2 AND from_state=?2 AND from_entry_version=1 AND workflow_state=?3"
+        ).unwrap().query_map([issue.as_str(), WorkflowStateId::IMPLEMENT.as_str(), WorkflowStateId::DONE.as_str()],|row| Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
         assert_eq!(
             events,
             if agent_wins {
@@ -532,7 +535,18 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
     let actor_body = json!({"base_version":observation["version"]});
     let body =
         json!({"execution_id":agent.execution,"action":"complete","body":{"base_version":version}});
-    for wrong in [USER, RUNNER, &agent.key] {
+    let owner_view: Value = http()
+        .get(&external)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(owner_view["route_decision"].is_null());
+    assert_eq!(owner_view["available_actions"], json!([]));
+    for wrong in [RUNNER, &agent.key] {
         assert_eq!(
             http()
                 .get(&external)
@@ -542,6 +556,8 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
                 .status(),
             403
         );
+    }
+    for wrong in [USER, RUNNER, &agent.key] {
         assert_eq!(
             actor_write(
                 &url,
@@ -725,7 +741,7 @@ fn issue_completed_before_pickup_stays_terminal_and_is_skipped_by_agents() {
     assert_eq!(agent.start(&url).status(), 204);
     picked(&url, &agent, &waiting);
     let view = cli(&url, &["show", &done]);
-    assert_eq!(view["workflow_state"], "done");
+    assert_eq!(view["workflow_state"], WorkflowStateId::DONE.as_str());
     assert!(view["claim"].is_null());
     drop(stream);
     drop(server);
@@ -754,7 +770,7 @@ fn failed_claim_transition_cannot_earn_progress_at_finish() {
     );
     let view = cli(&url, &["show", &issue]);
     assert_eq!(view["version"], version);
-    assert_eq!(view["workflow_state"], "implement");
+    assert_eq!(view["workflow_state"], WorkflowStateId::IMPLEMENT.as_str());
     assert_eq!(view["claim"]["id"], claim);
     let receipt = agent.finish(
         &url,

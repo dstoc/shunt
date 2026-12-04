@@ -1,7 +1,33 @@
 use super::declarations::{agent_history, claim_fixture, install_routing_policy, launch_fixture};
 use super::*;
 
-const DEFINITION: &str = r#"{"revision": 13, "initial": "intake", "states": {"intake": "external_wait", "build": "work", "shipped": "terminal"}, "actions": [{"id": "activate", "from": "intake", "to": "build", "actors": ["external:tracer"]}, {"id": "complete", "from": "build", "to": "shipped", "actors": ["run"]}]}"#;
+const INTAKE: &str = "10000000-0000-4000-8000-000000000001";
+const BUILD: &str = "10000000-0000-4000-8000-000000000002";
+const SHIPPED: &str = "10000000-0000-4000-8000-000000000003";
+const CHECK: &str = "10000000-0000-4000-8000-000000000004";
+const ACCEPTED: &str = "10000000-0000-4000-8000-000000000005";
+
+const DEFINITION: &str = r#"{
+    "id": "10000000-0000-4000-8000-000000000020",
+    "name": "Intake fixture",
+    "revision": 13,
+    "initial_state_id": "10000000-0000-4000-8000-000000000001",
+    "states": [
+        {"id": "10000000-0000-4000-8000-000000000001", "name": "Intake", "position": 0, "category": "active"},
+        {"id": "10000000-0000-4000-8000-000000000002", "name": "Build", "position": 1, "category": "active"},
+        {"id": "10000000-0000-4000-8000-000000000003", "name": "Shipped", "position": 2, "category": "terminal"}
+    ],
+    "transitions": [
+        {"id": "10000000-0000-4000-8000-000000000021", "action": "activate",
+         "source_state_id": "10000000-0000-4000-8000-000000000001",
+         "destination_state_id": "10000000-0000-4000-8000-000000000002",
+         "actors": [{"kind": "external", "name": "tracer"}]},
+        {"id": "10000000-0000-4000-8000-000000000022", "action": "complete",
+         "source_state_id": "10000000-0000-4000-8000-000000000002",
+         "destination_state_id": "10000000-0000-4000-8000-000000000003",
+         "actors": [{"kind": "agent"}]}
+    ]
+}"#;
 
 fn workflow(url: &str, args: &[&str]) -> std::process::Output {
     command()
@@ -110,7 +136,7 @@ fn backup(action: &str, paths: &[&Path]) {
 fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     let mut f = Fixture::new();
     let (mut server, url) = installed(&f);
-    route_wait_state(&url, "intake");
+    route_wait_state(&url, INTAKE);
     let issue = imported(&url, "wait for assessment");
     let dependent = cli(
         &url,
@@ -163,12 +189,12 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         control["issue_id"]
     );
     let initial = cli(&url, &["show", &issue]);
-    assert_eq!(initial["status"], "external_wait");
+    assert_eq!(initial["status"], "waiting");
     assert!(initial["claim"].is_null());
     let observed = actor_observation(&url, &issue);
     let route = format!("{url}/v1/issues/{issue}/activity");
     let mut stream = activity::stream(&format!(
-        "{route}?state=intake&snapshot=true&kind=log_appended"
+        "{route}?state={INTAKE}&snapshot=true&kind=log_appended"
     ));
     let snapshot = frame(&mut stream);
     assert_eq!(snapshot["issue"]["available_actions"], json!(["activate"]));
@@ -200,7 +226,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     assert!(change["run_id"].is_null());
     drop(stream);
     let mut replay = activity::stream(&format!(
-        "{route}?state=build&kind=run_finished&after={}",
+        "{route}?state={BUILD}&kind=run_finished&after={}",
         snapshot["high_water"]
     ));
     assert_eq!(frame(&mut replay)["type"], "opened");
@@ -217,7 +243,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     wait_until(|| agent_history(&url, &imported_run)["stop_pending"] == false);
     let settled = cli(&url, &["show", &issue]);
     let history = agent_history(&url, &imported_run);
-    assert_eq!(history["state"], "build");
+    assert_eq!(history["state"], BUILD);
     assert_eq!(settled["workflow_revision"], 13);
     assert_eq!(history["claims"][0]["state_entry"], base + 1);
     assert_eq!(history["claims"][0]["issue_id"], issue);
@@ -240,14 +266,14 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     assert_eq!(cli(&url, &["show", &issue]), settled);
     assert_eq!(agent_history(&url, &imported_run), history);
     let fresh = imported(&url, "use restored revision");
-    assert_eq!(cli(&url, &["show", &fresh])["workflow_state"], "intake");
+    assert_eq!(cli(&url, &["show", &fresh])["workflow_state"], INTAKE);
 }
 
 #[test]
 fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
     let f = Fixture::new();
     let (server, url) = installed(&f);
-    route_wait_state(&url, "intake");
+    route_wait_state(&url, INTAKE);
     let issue = imported(&url, "wait");
     let dep = cli(
         &url,
@@ -331,7 +357,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(terminal["state"], "shipped");
+    assert_eq!(terminal["state"], SHIPPED);
     assert!(cli(&url, &["show", &issue])["claim"].is_null());
     drop(assignment_stream);
     drop(server);
@@ -348,7 +374,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
     assert_eq!(post(&complete_url, key, changed).status(), 409);
     let after_retry = cli(&url, &["show", &issue]);
     assert_eq!(after_retry["version"], terminal["version"]);
-    assert_eq!(after_retry["workflow_state"], "shipped");
+    assert_eq!(after_retry["workflow_state"], SHIPPED);
     assert_eq!(cli(&url, &["show", dep])["blockers"][0]["complete"], true);
     let receipt = finish_agent(&url, run, key, owner, &f.revision, 7);
     assert_eq!(receipt["outcome"], "progress");
@@ -365,7 +391,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     use reqwest::Method;
     let mut f = Fixture::new();
     let (mut server, url) = installed(&f);
-    route_wait_state(&url, "intake");
+    route_wait_state(&url, INTAKE);
     let parent = imported(&url, "activated parent");
     let wait = imported(&url, "waiting for assessment");
     let observed = actor_observation(&url, &parent);
@@ -453,7 +479,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     assert_eq!(rejected["workflow_revision"], 13);
     assert!(rejected["workflow_state"].is_null());
     let waiting = cli(&url, &["show", &wait]);
-    assert_eq!(waiting["status"], "external_wait");
+    assert_eq!(waiting["status"], "waiting");
     assert_eq!(waiting["state_entry_version"], 1);
     assert!(waiting["run"].is_null());
     let rejected_event = issue_activity(&url, child, 0)
@@ -465,7 +491,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
         .find(|event| event["sequence"] == rejected_event["sequence"])
         .unwrap();
     assert_eq!(related["kind"], "blocker_resolution_changed");
-    assert_eq!(related["workflow_state"], "intake");
+    assert_eq!(related["workflow_state"], INTAKE);
     post(
         &format!("{route}/finish"),
         key,
@@ -571,7 +597,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     .unwrap()
     .json()
     .unwrap();
-    assert_eq!(terminal["state"], "shipped");
+    assert_eq!(terminal["state"], SHIPPED);
 }
 
 fn refused_start(f: &Fixture, listen: &str, definition: &Path) -> String {
@@ -610,14 +636,20 @@ fn refused_start(f: &Fixture, listen: &str, definition: &Path) -> String {
 
 #[test]
 fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
+    const NEXT_INTAKE: &str = "10000000-0000-4000-8000-000000000101";
+    const NEXT_BUILD: &str = "10000000-0000-4000-8000-000000000102";
+    const NEXT_SHIPPED: &str = "10000000-0000-4000-8000-000000000103";
     let f = Fixture::new();
     let (mut server, url) = installed(&f);
     install_routing_policy(
         &url,
-        r#"package shunt.routing
-        destination := {"kind":"agent"} if input.state.id != "intake"
-        destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "intake"
-    "#,
+        &format!(
+            r#"package shunt.routing
+        intake if input.state.id in ["{INTAKE}", "{NEXT_INTAKE}"]
+        destination := {{"kind":"agent"}} if not intake
+        destination := {{"kind":"external_actor","actor":"tracer"}} if intake
+    "#
+        ),
     );
     let observe = |url: &str, issue: &str| -> (String, String) {
         let mut observed = Value::Null;
@@ -715,23 +747,52 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     };
     assert_eq!(deadline(), None);
     let definition = f.root.path().join("definition.json");
-    for invalid in [
-        DEFINITION.replace("external:tracer", "other"),
-        DEFINITION.replace("13", "2"),
-        DEFINITION.replace("build", "intake"),
-        DEFINITION.replace("build", "two words"),
-        DEFINITION.replace("\"to\": \"build\"", "\"to\": \"missing\""),
-        " ".repeat(8193),
-        DEFINITION.replace("build", "revised"),
-    ] {
+    let original: Value = serde_json::from_str(DEFINITION).unwrap();
+    let mut unsupported_actor = original.clone();
+    unsupported_actor["transitions"][0]["actors"][0]["name"] = json!("other");
+    let mut revision_collision = original.clone();
+    revision_collision["revision"] = json!(2);
+    let mut duplicate = original.clone();
+    duplicate["states"][1]["id"] = json!(INTAKE);
+    let mut invalid_identity = original.clone();
+    invalid_identity["states"][1]["id"] = json!("two words");
+    let mut missing_destination = original.clone();
+    missing_destination["transitions"][0]["destination_state_id"] = json!(Uuid::new_v4());
+    let mut changed_revision = original.clone();
+    changed_revision["states"][1]["name"] = json!("Revised");
+    let mut invalid_definitions = [
+        unsupported_actor,
+        revision_collision,
+        duplicate,
+        invalid_identity,
+        missing_destination,
+        changed_revision,
+    ]
+    .map(|spec| spec.to_string())
+    .to_vec();
+    invalid_definitions.push(" ".repeat(shunt::workflow_graph::MAX_DEFINITION_BYTES + 1));
+    for invalid in invalid_definitions {
         fs::write(&definition, invalid).unwrap();
         refused_start(&f, "127.0.0.1:0", &definition);
         assert_eq!(deadline(), None, "failed startup changed the active run");
     }
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = occupied.local_addr().unwrap().to_string();
-    let next_definition = DEFINITION.replace("13", "14").replace("build", "revised");
-    fs::write(&definition, &next_definition).unwrap();
+    let mut next: Value = serde_json::from_str(
+        &DEFINITION
+            .replace(INTAKE, NEXT_INTAKE)
+            .replace(BUILD, NEXT_BUILD)
+            .replace(SHIPPED, NEXT_SHIPPED),
+    )
+    .unwrap();
+    next["id"] = json!(Uuid::new_v4());
+    next["name"] = json!("Second intake workflow");
+    next["revision"] = json!(14);
+    next["states"][1]["name"] = json!("Revised");
+    for transition in next["transitions"].as_array_mut().unwrap() {
+        transition["id"] = json!(Uuid::new_v4());
+    }
+    fs::write(&definition, next.to_string()).unwrap();
     let before = fs::read(&f.db).unwrap();
     assert!(refused_start(&f, &listen, &definition).contains("bind Shunt server"));
     let installed: i64 = Connection::open(&f.db)
@@ -751,7 +812,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let (mut restarted, url) = f.server_at("", &listen);
     assert_eq!(launch(&url), frozen);
     assert_eq!(agent_history(&url, run), history);
-    assert_eq!(cli(&url, &["show", &id])["workflow_state"], "build");
+    assert_eq!(cli(&url, &["show", &id])["workflow_state"], BUILD);
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&restarted.0),
         rustix::process::Signal::TERM,
@@ -777,7 +838,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     assert!(changed.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&changed.stdout).unwrap()["workflow_state"],
-        "revised"
+        NEXT_BUILD
     );
 }
 
@@ -787,10 +848,10 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         let mut f = Fixture::new();
         let definition = f.root.path().join("evidence.json");
         let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
-        spec["actions"][0]["evidence"] = json!({"kind":kind,"name":"assessment"});
+        spec["transitions"][0]["requirements"] = json!([{"kind":kind,"name":"assessment"}]);
         fs::write(&definition, spec.to_string()).unwrap();
         let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
-        route_wait_state(&url, "intake");
+        route_wait_state(&url, INTAKE);
         let issue = imported(&url, "assess");
         let other = imported(&url, "other");
         let publish = |id: &str, base: i64, name: &str, kind: &str| {
@@ -831,7 +892,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         let foreign = publish(&other, 1, "assessment", kind);
         let before = cli(&url, &["show", &issue]);
         assert_eq!(before["version"], 5);
-        assert_eq!(before["workflow_state"], "intake");
+        assert_eq!(before["workflow_state"], INTAKE);
         let take = |url: &str, key: &str, body: Value| {
             let observation = actor_observation(url, &issue);
             http()
@@ -946,18 +1007,31 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     fs::write(
         &path,
         r#"{
-        "revision":13,"initial":"build",
-        "states":{"build":"work","check":"external_wait","accepted":"terminal"},
-        "actions":[
-            {"id":"submit","from":"build","to":"check","actors":["run"]},
-            {"id":"accept","from":"check","to":"accepted","actors":["external:tracer"],
-             "evidence":{"kind":"file","name":"proof"}}
-        ]
-    }"#,
+    "id": "10000000-0000-4000-8000-000000000030",
+    "name": "Review fixture",
+    "revision": 13,
+    "initial_state_id": "10000000-0000-4000-8000-000000000002",
+    "states": [
+        {"id": "10000000-0000-4000-8000-000000000002", "name": "Build", "position": 0, "category": "active"},
+        {"id": "10000000-0000-4000-8000-000000000004", "name": "Check", "position": 1, "category": "active"},
+        {"id": "10000000-0000-4000-8000-000000000005", "name": "Accepted", "position": 2, "category": "terminal"}
+    ],
+    "transitions": [
+        {"id": "10000000-0000-4000-8000-000000000031", "action": "submit",
+         "source_state_id": "10000000-0000-4000-8000-000000000002",
+         "destination_state_id": "10000000-0000-4000-8000-000000000004",
+         "actors": [{"kind": "agent"}]},
+        {"id": "10000000-0000-4000-8000-000000000032", "action": "accept",
+         "source_state_id": "10000000-0000-4000-8000-000000000004",
+         "destination_state_id": "10000000-0000-4000-8000-000000000005",
+         "actors": [{"kind": "external", "name": "tracer"}],
+         "requirements": [{"kind": "file", "name": "proof"}]}
+    ]
+}"#,
     )
     .unwrap();
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&path));
-    route_wait_state(&url, "check");
+    route_wait_state(&url, CHECK);
     let issue = imported(&url, "ordinary decision");
     let (mut stream, assignment) = launch_fixture(&url);
     let run = assignment["run_id"].as_str().unwrap();
@@ -1028,7 +1102,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         String::from_utf8_lossy(&submit.stderr)
     );
     let receipt: Value = serde_json::from_slice(&submit.stdout).unwrap();
-    assert_eq!(receipt["state"], "check");
+    assert_eq!(receipt["state"], CHECK);
     let observed = actor_observation(&url, &issue);
     let mut changes = activity::stream(&format!("{url}/v1/issues/{issue}/activity?snapshot=true"));
     assert_eq!(
@@ -1058,7 +1132,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     assert_eq!(receipt["outcome"], "progress");
     assert_eq!(finish(), receipt);
     let current = cli(&url, &["show", &issue]);
-    assert_eq!(current["status"], "external_wait");
+    assert_eq!(current["status"], "waiting");
     assert_eq!(agent_history(&url, run)["stop_pending"], true);
     let version = current["version"].as_i64().unwrap();
     let digest = hex::encode(ring::digest::digest(&ring::digest::SHA256, b"evidence"));
@@ -1091,13 +1165,30 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         .status(),
         409
     );
-    let observed = actor_observation(&url, &issue);
+    let current_observation = actor_observation(&url, &issue);
+    let current_body =
+        json!({"base_version":current_observation["version"],"evidence_version":evidence});
+    let mut stale_route = current_observation.clone();
+    stale_route["route_decision"] = observed["route_decision"].clone();
+    let mut stale_revision = current_observation.clone();
+    stale_revision["workflow_revision"] = json!(12);
+    for stale in [stale_route, stale_revision] {
+        assert_eq!(
+            post(
+                &issue_action("accept"),
+                EXTERNAL,
+                guarded(current_body.clone(), &stale),
+            )
+            .status(),
+            409
+        );
+    }
     let accept = actor_take(
         &url,
         &issue,
         "accept",
         version + 1,
-        &observed,
+        &current_observation,
         &["--evidence-version", evidence],
     );
     assert!(
@@ -1106,7 +1197,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         String::from_utf8_lossy(&accept.stderr)
     );
     let done = cli(&url, &["show", &issue]);
-    assert_eq!(done["workflow_state"], "accepted");
+    assert_eq!(done["workflow_state"], ACCEPTED);
     assert_eq!(done["transition_evidence"]["actor"], "external:tracer");
     assert_eq!(done["transition_evidence"]["version_id"], evidence);
     assert_eq!(
