@@ -309,7 +309,7 @@ impl Store {
     }
 }
 
-fn workflow_head(db: &Connection, id: Uuid) -> Result<u32> {
+pub(super) fn workflow_head(db: &Connection, id: Uuid) -> Result<u32> {
     db.query_row(
         "SELECT revision FROM workflow_heads WHERE id=?",
         [id.to_string()],

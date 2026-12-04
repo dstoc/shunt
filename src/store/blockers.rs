@@ -283,39 +283,39 @@ impl Store {
         let intention =
             serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
         let tx = self.db.transaction()?;
-        // Resolve the existing revision selector to an identity. Exact create
-        // retries compare the identity without rereading the initial state.
-        let workflow = match request.workflow_revision {
+        // Resolve explicit selectors using immutable revisions. An omitted
+        // selector remains omitted when comparing the original create intent.
+        let selected = match request.workflow_revision {
             Some(revision) => tx
                 .query_row(
                     "SELECT workflow_id FROM workflow_definitions WHERE revision=?",
                     [revision],
                     |row| row.get::<_, String>(0),
                 )
-                .optional()?
-                .ok_or(Error::Invalid("unknown workflow revision"))?,
-            None => tx.query_row(
-                "SELECT default_workflow_id FROM projects WHERE id=?",
-                [project],
-                |row| row.get(0),
-            )?,
+                .optional()?,
+            None => None,
         };
         let existing = tx
             .query_row(
-                "SELECT id,task,initial_links,workflow_id FROM issues WHERE project_id=? AND request_id=?",
+                "SELECT id,create_task,initial_links,create_workflow_id FROM issues WHERE project_id=? AND request_id=?",
                 params![project, request.request_id.to_string()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((id, task, links, original_workflow)) = existing {
-            if workflow != original_workflow || task != request.task || intention != links {
+        let unknown_selector = request.workflow_revision.is_some() && selected.is_none();
+        if let Some((id, task, links, original_selector)) = existing {
+            if unknown_selector
+                || selected != original_selector
+                || task != request.task
+                || intention != links
+            {
                 return Err(Error::Conflict(
                     "request ID already used for a different create",
                 ));
@@ -324,6 +324,17 @@ impl Store {
                 issue_id: parse_id(&id)?,
             });
         }
+        if unknown_selector {
+            return Err(Error::Invalid("unknown workflow revision"));
+        }
+        let workflow = match &selected {
+            Some(workflow) => workflow.clone(),
+            None => tx.query_row(
+                "SELECT default_workflow_id FROM projects WHERE id=?",
+                [project],
+                |row| row.get(0),
+            )?,
+        };
         let expired = !request.blocks.is_empty() && recovery::expire(&tx, (self.clock)())?;
         let issue_id = Uuid::new_v4();
         let issue = issue_id.to_string();
@@ -342,14 +353,14 @@ impl Store {
             .ok_or(Error::Invalid("unknown current workflow revision"))?;
         let number = issues::next_issue_number(&tx, project)?;
         tx.execute(
-            "INSERT INTO issues(project_id,number,id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state)
-             VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO issues(project_id,number,id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state,create_workflow_id,create_task)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 project, number, issue,
                 request.request_id.to_string(),
                 request.task,
                 intention,
-                duplicate, workflow, initial
+                duplicate, workflow, initial, selected, request.task
             ],
         )?;
         for prerequisite in &request.blocked_by {

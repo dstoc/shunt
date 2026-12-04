@@ -55,7 +55,8 @@ CREATE TABLE workflow_edge_gates (
 
 CREATE TABLE projects (
     id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9_-]*'),
-    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id)
+    default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
+    default_workflow_revision INTEGER NOT NULL DEFAULT 1 CHECK(default_workflow_revision>=1)
 ) STRICT;
 
 CREATE TABLE configured_project (
@@ -73,12 +74,15 @@ CREATE TABLE issues (
     strikes INTEGER NOT NULL DEFAULT 0,
     workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
+    create_task TEXT,
+    create_workflow_id TEXT REFERENCES workflow_heads(id) CHECK(create_workflow_id IS NULL OR request_id IS NOT NULL),
     initial_links TEXT NOT NULL DEFAULT '[[],[],null]',
     duplicate_of TEXT REFERENCES issues(id) CHECK(duplicate_of != id),
     workflow_id TEXT NOT NULL DEFAULT '66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d' REFERENCES workflow_heads(id),
     project_id TEXT NOT NULL DEFAULT 'default' REFERENCES projects(id),
     UNIQUE(project_id,number),
     UNIQUE(project_id,request_id),
+    CHECK((request_id IS NULL) = (create_task IS NULL)),
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
 
@@ -249,16 +253,26 @@ CREATE TABLE activity (
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
     project_id TEXT REFERENCES configured_project(id),
     project_pickup_revision INTEGER,
+    project_default_workflow_revision INTEGER,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN kind='project_default_workflow_changed' THEN
+            project_id IS NOT NULL AND project_default_workflow_revision IS NOT NULL
+            AND project_default_workflow_revision>=2 AND actor='user'
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND definition_revision IS NOT NULL AND project_pickup_revision IS NULL
+            AND route_actor IS NULL AND workflow_state IS NULL
+            AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
+            AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('project_pickup_paused','project_pickup_resumed') THEN
             project_id IS NOT NULL AND project_pickup_revision IS NOT NULL
-            AND project_pickup_revision>=2 AND actor='user'
+            AND project_pickup_revision>=2 AND project_default_workflow_revision IS NULL AND actor='user'
             AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
             AND definition_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
-        WHEN project_id IS NOT NULL OR project_pickup_revision IS NOT NULL THEN 0
+        WHEN project_id IS NOT NULL OR project_pickup_revision IS NOT NULL
+            OR project_default_workflow_revision IS NOT NULL THEN 0
         WHEN kind='workflow_definition_published' THEN
             issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL AND actor='user'
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
@@ -274,7 +288,9 @@ CREATE TABLE activity (
     END) VIRTUAL,
     CHECK (
         (project_id IS NULL AND project_pickup_revision IS NULL
-         AND kind NOT IN ('project_pickup_paused','project_pickup_resumed')) OR valid_subject
+         AND project_default_workflow_revision IS NULL
+         AND kind NOT IN ('project_pickup_paused','project_pickup_resumed','project_default_workflow_changed'))
+         OR valid_subject
     ),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
 ) STRICT;
@@ -287,7 +303,10 @@ BEGIN
 END;
 
 CREATE UNIQUE INDEX project_pickup_activity ON activity(project_id,project_pickup_revision)
-    WHERE project_id IS NOT NULL;
+    WHERE project_pickup_revision IS NOT NULL;
+
+CREATE UNIQUE INDEX project_default_workflow_activity ON activity(project_id,project_default_workflow_revision)
+    WHERE project_default_workflow_revision IS NOT NULL;
 
 CREATE INDEX owner_claim_revocation ON activity(claim_id)
     WHERE kind='claim_revoked' AND actor='user';

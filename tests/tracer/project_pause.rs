@@ -37,7 +37,7 @@ fn events(fixture: &Fixture) -> Vec<(String, String, i64)> {
         .unwrap()
         .prepare(
             "SELECT kind,project_id,project_pickup_revision FROM activity
-             WHERE project_id IS NOT NULL AND actor='user' ORDER BY sequence",
+             WHERE project_pickup_revision IS NOT NULL AND actor='user' ORDER BY sequence",
         )
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -284,4 +284,173 @@ fn pickup_pause_and_restore_hold_release_independently() {
         issue
     );
     assert_eq!(fs::read_to_string(calls).unwrap(), "invoked\n");
+}
+
+#[test]
+fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts() {
+    const ALTERNATE: &str = "10000000-0000-4000-8000-000000000020";
+    const INTAKE: &str = "10000000-0000-4000-8000-000000000001";
+    let mut fixture = Fixture::new();
+    let (server, url) = activation::installed(&fixture);
+    install_agent_policy(&url);
+    let initial = project(&url, &["show"]);
+    let starter = initial["default_workflow_id"].as_str().unwrap();
+    let starter_revision = shunt::workflow::WORKFLOW_REVISION.to_string();
+    let request = Uuid::new_v4().to_string();
+    let create = [
+        "create",
+        "--task",
+        "original task",
+        "--request-id",
+        &request,
+    ];
+    let original = cli(&url, &create);
+    let issue = original["issue_id"].as_str().unwrap();
+    let agent = blockers::Agent::start(&url);
+    let claim = agent.claim(&url, issue);
+    let inspect = || {
+        http()
+            .get(format!(
+                "{url}/v1/agents/{}/claims/{claim}/workflow",
+                agent.id()
+            ))
+            .bearer_auth(agent.key())
+            .query(&[("execution_id", agent.execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let claimed = inspect();
+    let update = |url: &str, key: &str, version: i64, workflow: &str| {
+        http()
+            .put(format!("{url}/v1/project/default-workflow"))
+            .bearer_auth(key)
+            .json(&json!({"base_revision":version,"workflow_id":workflow}))
+            .send()
+            .unwrap()
+    };
+    for denied in [RUNNER, EXTERNAL, agent.key()] {
+        assert_eq!(update(&url, denied, 1, ALTERNATE).status(), 403);
+    }
+    assert_eq!(
+        update(&url, USER, 1, &Uuid::new_v4().to_string()).status(),
+        404
+    );
+    assert_eq!(project(&url, &["show"]), initial);
+    let changed = project(
+        &url,
+        &["set-default-workflow", ALTERNATE, "--base-revision", "1"],
+    );
+    assert_eq!(changed["default_workflow_id"], ALTERNATE);
+    assert_eq!(changed["default_workflow_revision"], 2);
+    assert_eq!(changed["revision"], initial["revision"]);
+    assert_eq!(
+        update(&url, USER, 1, ALTERNATE).json::<Value>().unwrap(),
+        changed
+    );
+    assert_eq!(update(&url, USER, 1, starter).status(), 409);
+    assert_eq!(inspect(), claimed);
+    assert_eq!(cli(&url, &create), original);
+
+    let new = new_issue(&url, "use the new default");
+    assert_eq!(cli(&url, &["show", &new])["workflow_state"], INTAKE);
+    let explicit = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "choose the old workflow",
+            "--workflow-revision",
+            &starter_revision,
+        ],
+    );
+    let explicit_issue = explicit["issue_id"].as_str().unwrap();
+    assert_eq!(
+        cli(&url, &["show", explicit_issue])["workflow_state"],
+        shunt::workflow::WorkflowStateId::IMPLEMENT.as_str()
+    );
+
+    // The old claim can still use its previously observed action and entry.
+    post(&format!("{url}/v1/agents/{}/claims/{claim}/action", agent.id()), agent.key(), json!({
+        "execution_id":agent.execution,"action":"complete",
+        "body":{"base_version":claimed["version"], "workflow_revision":claimed["workflow_revision"]},
+    })).error_for_status().unwrap();
+    assert_eq!(
+        agent.finish(&url, &fixture.revision, 0)["outcome"],
+        "progress"
+    );
+    agent.stop(&url);
+    drop(agent);
+
+    let base = cli(&url, &["show", issue])["version"].to_string();
+    assert!(
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server",
+                &url,
+                "issue",
+                "edit",
+                issue,
+                "--base-version",
+                &base,
+                "--task",
+                "edited task"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(cli(&url, &["show", issue])["task"], "edited task");
+    let check_replay = |url: &str| {
+        assert_eq!(cli(url, &create), original);
+        let body = json!({"request_id":request,"task":"original task"});
+        for (field, value) in [
+            ("task", json!("different task")),
+            ("blocked_by", json!([new])),
+            (
+                "workflow_revision",
+                json!(shunt::workflow::WORKFLOW_REVISION),
+            ),
+            ("workflow_revision", json!(13)),
+        ] {
+            let mut changed_request = body.clone();
+            changed_request[field] = value;
+            assert_eq!(
+                post(&format!("{url}/v1/issues"), USER, changed_request).status(),
+                409
+            );
+        }
+    };
+    let counts = |db: &Path| {
+        Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT count(*) FROM issues), (SELECT max(number) FROM issues),
+              (SELECT count(*) FROM activity WHERE kind='issue_created'),
+              (SELECT count(*) FROM activity WHERE kind='project_default_workflow_changed'
+                 AND actor='user' AND project_id='default' AND project_default_workflow_revision=2
+                 AND definition_revision=13)",
+                [],
+                |row| Ok([row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+            )
+            .unwrap()
+    };
+    activity::stop_activity_server(server);
+    assert_eq!(counts(&fixture.db), [3, 3, 3, 1]);
+    let (server, url) = fixture.server("");
+    assert_eq!(project(&url, &["show"]), changed);
+    check_replay(&url);
+    let restored = restore::restore_copy(&fixture, server);
+    assert_eq!(counts(&fixture.db), [3, 3, 3, 1]);
+    fixture.db = restored.join("shunt.sqlite");
+    let (server, url) = fixture.server("");
+    assert_eq!(project(&url, &["show"]), changed);
+    assert_eq!(update(&url, USER, 2, starter).status(), 409);
+    check_replay(&url);
+    activity::stop_activity_server(server);
+    assert_eq!(counts(&fixture.db), [3, 3, 3, 1]);
 }

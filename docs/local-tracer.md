@@ -286,7 +286,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 37 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 38 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -493,6 +493,14 @@ Use the direct user key to inspect folder metadata. Both commands accept an issu
 ```
 
 `current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.
+
+## Change the project default workflow
+
+Use the direct owner key. Run `shunt project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
+
+The default applies to new owner-created issues that omit `--workflow-revision`. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID and original task, links, and workflow selector. If the original used the default, leave the selector omitted on retry.
+
+The HTTP update uses `PUT /v1/project/default-workflow` with `base_revision` and `workflow_id`.
 
 ## Pause project pickup
 

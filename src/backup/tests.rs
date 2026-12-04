@@ -24,7 +24,7 @@ impl Fixture {
             ),
             "fixture copy incomplete"
         );
-        db.execute_batch("INSERT INTO issues(number,id,request_id,task) VALUES(1,'i','q','fixture');
+        db.execute_batch("INSERT INTO issues(number,id,request_id,task,create_task) VALUES(1,'i','q','fixture','fixture');
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES('r','i','runner','fingerprint','{}',15);
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
         VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);
