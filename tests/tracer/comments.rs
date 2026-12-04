@@ -1,4 +1,5 @@
-use super::activation::{imported, installed};
+use super::activation::imported;
+use super::activity::{QUEUE_INITIAL, queue_workflow};
 use super::blockers::{issue_activity, new_issue};
 use super::declarations::{agent_history, claim_fixture, install_agent_policy, launch_fixture};
 use super::quarantine::post;
@@ -149,14 +150,17 @@ fn stdin_comment_rejects_invalid_input_without_mutating_issue() {
 #[test]
 fn abandoned_response_replays_original_comment_after_later_write_and_restart() {
     let f = Fixture::new();
-    let (server, url) = installed(&f);
+    let definition = queue_workflow(&f);
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     let issue = imported(&url, "commented issue");
     let other = new_issue(&url, "unrelated issue");
     super::activity::install_policy(
         &url,
-        r#"package shunt.routing
-destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "intake"
-"#,
+        &format!(
+            r#"package shunt.routing
+destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{QUEUE_INITIAL}"
+"#
+        ),
     );
     wait_until(|| {
         let view: Value = http()
@@ -249,14 +253,14 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.state.id == "
             assert_eq!(event[field], item[field]);
         }
         assert_eq!(event["actor"], "user");
-        assert_eq!(event["workflow_state"], "intake");
+        assert_eq!(event["workflow_state"], QUEUE_INITIAL);
         assert!(event["run_id"].is_null());
         assert!(event.get("body").is_none());
         assert!(!event.to_string().contains("private text"));
     }
     let after = first["sequence"].as_i64().unwrap() - 1;
     let mut queue = sse_stream(
-        &format!("{url}/v1/activity?state=intake&kind=comment_added&after={after}"),
+        &format!("{url}/v1/activity?state={QUEUE_INITIAL}&kind=comment_added&after={after}"),
         EXTERNAL,
         WAIT,
     );
