@@ -1425,16 +1425,16 @@ fn advance_starter_head(store: &mut Store, initial: Option<&str>) {
     .unwrap();
     tx.execute(
         "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
-                                    run,external,evidence_kind,evidence_name)
-         SELECT 13,source,action,destination,id,actors_unrestricted,run,external,evidence_kind,evidence_name
+                                    run,external,user_action,evidence_kind,evidence_name)
+         SELECT 13,source,action,destination,id,actors_unrestricted,run,external,user_action,evidence_kind,evidence_name
          FROM workflow_edges WHERE revision=2",
         [],
     )
     .unwrap();
     if let Some(initial) = initial {
         tx.execute(
-            "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external)
-             VALUES(13,?,'activate',?,'00000000-0000-0000-0000-000000000014',0,0,1)",
+            "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,user_action)
+             VALUES(13,?,'activate',?,'00000000-0000-0000-0000-000000000014',0,0,1,0)",
             params![initial, WorkflowStateId::IMPLEMENT.as_str()],
         )
         .unwrap();
