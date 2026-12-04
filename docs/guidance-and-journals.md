@@ -2,6 +2,34 @@
 
 The local tracer has one configured project. The server records an instance activity cutoff when it admits an agent. The launch combines the server's `--guidance` with prompts resolved from scoped context at that cutoff. The agent reads the live journal for its registered project and state separately.
 
+## Maintain scoped context
+
+Use the direct user key in `SHUNT_USER_KEY`. Choose a non-nil UUID for a new context item. Save one item in a JSON file, for example:
+
+```json
+{
+  "scope": {"scope": "project", "project_id": "default"},
+  "position": 0,
+  "name": "implementation guidance",
+  "payload": {"kind": "prompt", "body": "Run the focused tests before finishing."}
+}
+```
+
+```sh
+item=fe137938-f7bf-4f72-9d00-a18e245cc144
+shunt context put "$item" --base-revision 0 --file context.json
+shunt context list
+shunt context show "$item"
+shunt context show "$item" --revision 1
+shunt context delete "$item" --base-revision 1
+```
+
+Use the observed revision for a replacement or deletion. Read the current record again after a stale write returns HTTP 409. A deletion records a new revision with a null payload. Older revisions remain readable.
+
+The API uses `GET /v1/context/items` for metadata pages and `GET /v1/context/items/{item}` for exact records. Pass `revision` to inspect a retained version. Use `PUT` on the item path with `{"base_revision":0,"item":{...}}`, where `item` has the file format above. Use `DELETE` on the same path with `base_revision` in the query. The metadata list returns up to 32 items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt context list --cursor CURSOR` to continue at the same activity cutoff.
+
+The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the configured project ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
+
 ## Inspect or edit a legacy prompt record
 
 Use the direct user key with `PUT /v1/prompts/{item}`. Choose a UUID for the item. Send a JSON object with these fields.
@@ -20,7 +48,7 @@ Use `GET /v1/prompts` with the direct user key to find item IDs. Each row gives 
 
 The response contains up to 32 `items` in item creation order. Pass `next_cursor` back as `cursor` to read the next page of the same snapshot. Continue until `next_cursor` is null. Begin a new listing to see edits and new items.
 
-These endpoints use the legacy prompt record store. Edits here do not change an agent's scoped launch context. Use `--guidance` for the operator-configured baseline in this checkpoint.
+These endpoints use the legacy prompt record store. Edits here do not change an agent's scoped launch context. Use `shunt context` to edit scoped launch context and `--guidance` to set baseline instructions.
 
 ## Read and update the live journal
 
@@ -34,7 +62,7 @@ Use the same request ID and intent to retry an append or rewrite from the same r
 
 ## Scoped launch context storage
 
-Schema 32 uses the [proposal's context and journal model](proposal.md#guidance-and-journals) for agent launches. Scoped context writes are internal. Only resolved prompt items contribute to the launch guidance text alongside the server's `--guidance`. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor uses the server-configured checkout and leaves scoped skill files uninstalled. A resolved scoped repository holds admission.
+Schema 32 uses the [proposal's context and journal model](proposal.md#guidance-and-journals) for agent launches. Only resolved prompt items contribute to the launch guidance text alongside the server's `--guidance`. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor uses the server-configured checkout and leaves scoped skill files uninstalled. A resolved scoped repository holds admission.
 
 The executor clears the inherited environment, sets `PATH` and `SHUNT_USAGE_FILE`, and injects resolved scoped environment variables from the frozen launch. It also sets `SHUNT_SERVER`, `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, `SHUNT_AGENT_CLI`, and the run-scoped `SHUNT_RUN_KEY`. Keep the run key out of logs and untrusted subprocesses.
 
@@ -58,6 +86,6 @@ Each `(project_id, state_id)` pair has at most one live journal row in `journals
 ### Pending cutover seams
 
 - Add `projects` and live-reference delete guards in the project and workflow slices without adding foreign keys from immutable context/journal revision tables to deletable live state rows.
-- Expose operator access to scoped context and live journals as their authority model is implemented.
+- Expose operator access to live journals.
 
 

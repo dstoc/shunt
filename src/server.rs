@@ -1,6 +1,7 @@
 mod activity;
 mod artifacts;
 mod comments;
+mod context;
 mod folders;
 mod guidance;
 mod health;
@@ -124,6 +125,11 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let routes = Router::new()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
+        .route(crate::owner_context::ITEMS, get(context::list))
+        .route(
+            "/v1/context/items/{item}",
+            get(context::show).put(context::put).delete(context::delete),
+        )
         .route("/v1/prompts", get(guidance::prompts))
         .route(
             "/v1/prompts/{item}",
