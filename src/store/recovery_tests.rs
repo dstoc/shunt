@@ -902,7 +902,7 @@ fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
     s.confirm_handoff(
         run,
         &key,
-        claim,
+        parent,
         ConfirmHandoff {
             execution_id: execution,
             base_version: observed,
@@ -1011,14 +1011,14 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
         base_version,
     };
     assert!(
-        s.confirm_handoff(run, &key, claim, confirm(wrong, observed))
+        s.confirm_handoff(run, &key, parent, confirm(wrong, observed))
             .is_err()
     );
     assert!(
-        s.confirm_handoff(run, &key, claim, confirm(owner, observed - 1))
+        s.confirm_handoff(run, &key, parent, confirm(owner, observed - 1))
             .is_err()
     );
-    s.confirm_handoff(run, &key, claim, confirm(owner, observed))
+    s.confirm_handoff(run, &key, parent, confirm(owner, observed))
         .unwrap();
     let released = s.show(USER, parent).unwrap();
     assert_eq!(
@@ -1035,7 +1035,7 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     f.at(300);
     assert!(s.propose(run, &key, claim, body(owner)).is_err());
     assert!(
-        s.confirm_handoff(run, &key, claim, confirm(owner, observed))
+        s.confirm_handoff(run, &key, parent, confirm(owner, observed))
             .is_err()
     );
     let stopped = s.agent_history(USER, run).unwrap();
@@ -1713,4 +1713,60 @@ fn workflow_head_keeps_guidance_scope_and_frozen_run_entry() {
     assert_eq!(next.prompt_versions.unwrap()[0].item, item);
     assert_eq!(next.journal_revision, Some(1));
     assert_eq!(s.show(USER, first).unwrap()["run"]["launch"], original);
+}
+
+#[test]
+fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let parent = issue(&mut store);
+    let (run, key) = register_proposal_agent(&mut store);
+    let (execution, claim) = admit_and_claim(&mut store, parent, run, &key);
+    store
+        .propose(
+            run,
+            &key,
+            claim,
+            ProposeChild {
+                execution_id: execution,
+                request_id: Uuid::new_v4(),
+                task: "fixture blocker".into(),
+                requested_state: None,
+                blocks_parent: true,
+            },
+        )
+        .unwrap();
+    let observed = store.show(USER, parent).unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    let confirm = || ConfirmHandoff {
+        execution_id: execution,
+        base_version: observed,
+    };
+    store.confirm_handoff(run, &key, parent, confirm()).unwrap();
+
+    let duplicate = Uuid::new_v4().to_string();
+    store
+        .db
+        .execute(
+            "INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,outcome)
+         SELECT ?1,run_id,issue_id,state_entry,observed_version,?1,outcome FROM claims WHERE id=?2",
+            params![duplicate, claim.to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO claim_handoffs(claim_id,base_version,blockers)
+         SELECT ?1,base_version,blockers FROM claim_handoffs WHERE claim_id=?2",
+            params![duplicate, claim.to_string()],
+        )
+        .unwrap();
+    let before = store.show(USER, parent).unwrap();
+    assert!(matches!(
+        store.confirm_handoff(run, &key, parent, confirm()),
+        Err(Error::Conflict("ambiguous handoff receipt"))
+    ));
+    assert_eq!(store.show(USER, parent).unwrap(), before);
+    assert_eq!(events(&store, "claim_handoff_confirmed"), 1);
 }

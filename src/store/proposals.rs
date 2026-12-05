@@ -212,31 +212,46 @@ impl Store {
         &mut self,
         id: Uuid,
         key: &str,
-        claim: Uuid,
+        issue: Uuid,
         body: ConfirmHandoff,
     ) -> Result<AgentHandoff> {
         self.agent_transaction(id, key, body.execution_id, |tx, run| {
-            let claim = claim.to_string();
+            let issue = issue.to_string();
             let (project, _) = agents::agent_scope(tx, run)?;
-            let prior: Option<(i64, String)> = tx
+            let prior = {
+                // The run/issue prefix and state-entry upper bound narrow the
+                // history scan. A second exact row indicates inconsistent history.
+                let mut statement = tx.prepare(
+                    "SELECT h.blockers FROM claims c
+                     JOIN issues i ON i.id=c.issue_id JOIN claim_handoffs h ON h.claim_id=c.id
+                     WHERE c.run_id=?1 AND c.issue_id=?2 AND i.project_id=?3
+                       AND c.state_entry<=?4 AND c.outcome='handed_off' AND h.base_version=?4
+                     LIMIT 2",
+                )?;
+                let mut rows = statement.query(params![run, issue, project, body.base_version])?;
+                let prior = rows
+                    .next()?
+                    .map(|row| row.get::<_, String>(0))
+                    .transpose()?;
+                if rows.next()?.is_some() {
+                    return Err(Error::Conflict("ambiguous handoff receipt"));
+                }
+                prior
+            };
+            if let Some(blockers) = prior {
+                return agent_handoff(tx, &project, decode_handoff(body.base_version, &blockers)?);
+            }
+
+            let (claim, version): (String, i64) = tx
                 .query_row(
-                    "SELECT h.base_version,h.blockers FROM claim_handoffs h
-                 JOIN claims c ON c.id=h.claim_id JOIN issues i ON i.id=c.issue_id
-                 WHERE c.id=? AND c.run_id=? AND c.outcome='handed_off' AND i.project_id=?",
-                    params![claim, run, project],
+                    "SELECT c.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
+                     WHERE c.issue_id=?1 AND c.run_id=?2 AND c.outcome IS NULL
+                       AND i.project_id=?3 AND c.state_entry=i.state_entry_version",
+                    params![issue, run, project],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()?;
-            if let Some((base_version, blockers)) = prior {
-                if base_version == body.base_version {
-                    return agent_handoff(tx, &project, decode_handoff(base_version, &blockers)?);
-                }
-                return Err(Error::Conflict(
-                    "handoff already confirmed at a different version",
-                ));
-            }
-            let (issue, version) = agents::current_claim(tx, run, &claim)?;
-            issues::require_project_issue(tx, &project, &issue)?;
+                .optional()?
+                .ok_or(Error::Unauthorized)?;
             restore::allow_work(tx)?;
             if version != body.base_version {
                 return Err(Error::Conflict(

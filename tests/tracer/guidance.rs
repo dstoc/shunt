@@ -750,19 +750,13 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
     );
     let child = child["issue_id"].as_str().unwrap();
     let parent = cli(&url, &["show", issue]);
-    let receipt = run_cli(
+    let receipt = super::quarantine::handoff_cli(
         &url,
         key,
-        &[
-            "handoff",
-            run,
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &execution_text,
-            "--base-version",
-            &parent["version"].to_string(),
-        ],
+        run,
+        &execution_text,
+        issue,
+        &parent["version"].to_string(),
     );
     assert_eq!(
         receipt["blockers"],

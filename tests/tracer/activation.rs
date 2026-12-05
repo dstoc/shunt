@@ -447,20 +447,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
         ],
     )["version"]
         .to_string();
-    let confirmed = run_cli(
-        &url,
-        key,
-        &[
-            "handoff",
-            run,
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &owner,
-            "--base-version",
-            &base,
-        ],
-    );
+    let confirmed = super::quarantine::handoff_cli(&url, key, run, &owner, &parent, &base);
     let ver = cli(&url, &["show", child])["version"].to_string();
     let reject = command()
         .env("SHUNT_USER_KEY", USER)

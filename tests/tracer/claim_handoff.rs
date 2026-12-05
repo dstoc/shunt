@@ -44,15 +44,15 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     let first_claim = first_route.rsplit('/').next().unwrap();
     let second_claim = second_route.rsplit('/').next().unwrap();
     let base = cli(&url, &["show", &first]);
-    let handoff = |route: &str, credential: &str, execution: Uuid, base_version: &Value| {
+    let handoff = |issue: &str, credential: &str, execution: Uuid, base_version: &Value| {
         post(
-            &format!("{route}/handoff"),
+            &format!("{url}/v1/agents/{run}/issues/{issue}/handoff"),
             credential,
             json!({"execution_id":execution,"base_version":base_version}),
         )
     };
     assert_eq!(
-        handoff(&first_route, key, execution, &base["version"]).status(),
+        handoff(&first, key, execution, &base["version"]).status(),
         409
     );
 
@@ -63,33 +63,46 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     let first_before = cli(&url, &["show", &first]);
     let second_before = cli(&url, &["show", &second]);
     assert_eq!(
-        handoff(&first_route, key, execution, &base["version"]).status(),
+        handoff(&first, key, execution, &base["version"]).status(),
         409
     );
     assert_eq!(
-        handoff(&first_route, USER, execution, &first_before["version"]).status(),
+        handoff(&first, USER, execution, &first_before["version"]).status(),
         403
     );
     assert_eq!(
-        handoff(&first_route, key, Uuid::new_v4(), &first_before["version"]).status(),
+        handoff(&first, key, Uuid::new_v4(), &first_before["version"]).status(),
         403
     );
 
     let first_version = first_before["version"].to_string();
-    let first_receipt = run_cli(
-        &url,
-        key,
-        &[
-            "handoff",
-            run,
-            "--claim-id",
-            first_claim,
-            "--execution-id",
-            &execution_text,
-            "--base-version",
-            &first_version,
-        ],
-    );
+    for (missing, diagnostic) in [
+        ("SHUNT_AGENT_RUN", "configure SHUNT_AGENT_RUN"),
+        ("SHUNT_AGENT_EXECUTION", "configure SHUNT_AGENT_EXECUTION"),
+        ("SHUNT_RUN_KEY", "configure SHUNT_RUN_KEY"),
+    ] {
+        let output = command()
+            .env("SHUNT_AGENT_RUN", run)
+            .env("SHUNT_AGENT_EXECUTION", &execution_text)
+            .env("SHUNT_RUN_KEY", key)
+            .env("SHUNT_USER_KEY", USER)
+            .env_remove(missing)
+            .args([
+                "--server",
+                &url,
+                "run",
+                "handoff",
+                &first,
+                "--base-version",
+                &first_version,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+    }
+    assert_eq!(cli(&url, &["show", &first]), first_before);
+    let first_receipt = handoff_cli(&url, key, run, &execution_text, &first, &first_version);
     assert_eq!(
         first_receipt["blockers"],
         json!([{"issue_id":first_child,"canonical_issue_id":first_child}])
@@ -103,7 +116,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     );
     assert!(blocked["claim"].is_null());
     assert_eq!(cli(&url, &["show", &second]), second_before);
-    let second_receipt = handoff(&second_route, key, execution, &second_before["version"])
+    let second_receipt = handoff(&second, key, execution, &second_before["version"])
         .error_for_status()
         .unwrap()
         .json::<Value>()
@@ -145,7 +158,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     );
     assert_eq!(cli(&url, &["show", &second])["status"], "blocked");
     assert_eq!(
-        handoff(&first_route, key, execution, &first_before["version"])
+        handoff(&first, key, execution, &first_before["version"])
             .error_for_status()
             .unwrap()
             .json::<Value>()
@@ -153,11 +166,11 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
         first_receipt
     );
     assert_eq!(
-        handoff(&first_route, key, execution, &cleared["version"]).status(),
-        409
+        handoff(&first, key, execution, &cleared["version"]).status(),
+        403
     );
     assert_eq!(
-        handoff(&second_route, key, execution, &second_before["version"])
+        handoff(&second, key, execution, &second_before["version"])
             .error_for_status()
             .unwrap()
             .json::<Value>()
@@ -169,7 +182,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     let next_route = claim_issue(&url, &agent, execution, &first);
     assert_ne!(next_route, first_route);
     assert_eq!(
-        handoff(&next_route, key, execution, &cleared["version"]).status(),
+        handoff(&first, key, execution, &cleared["version"]).status(),
         409
     );
     post(
@@ -179,7 +192,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     let done = cli(&url, &["show", &first]);
     assert_ne!(done["state_entry_version"], cleared["state_entry_version"]);
     assert_eq!(
-        handoff(&next_route, key, execution, &done["version"]).status(),
+        handoff(&first, key, execution, &done["version"]).status(),
         403
     );
     let events = issue_activity(&url, &first, 0);
@@ -249,20 +262,7 @@ fn admitted_agent_advances_one_live_claim_and_hands_off_the_other() {
     let blocker = propose_blocker(&url, key, run, second_claim, &execution_text);
     let blocker = blocker["issue_id"].as_str().unwrap();
     let second_version = cli(&url, &["show", &second])["version"].to_string();
-    run_cli(
-        &url,
-        key,
-        &[
-            "handoff",
-            run,
-            "--claim-id",
-            second_claim,
-            "--execution-id",
-            &execution_text,
-            "--base-version",
-            &second_version,
-        ],
-    );
+    handoff_cli(&url, key, run, &execution_text, &second, &second_version);
 
     let blocked = cli(&url, &["show", &second]);
     assert_eq!(blocked["status"], "blocked");
@@ -306,7 +306,6 @@ fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
     let key = agent["run_key"].as_str().unwrap();
     let run = agent["run_id"].as_str().unwrap();
     let route = claim_issue(&url, &agent, execution, &parent);
-    let claim_path = route.strip_prefix(&url).unwrap();
     let claim = route.rsplit('/').next().unwrap();
     propose_blocker(&url, key, run, claim, &execution.to_string());
     drop(stream);
@@ -337,7 +336,7 @@ fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
     let before = cli(&url, &["show", &parent]);
     let handoff = |url: &str| {
         post(
-            &format!("{url}{claim_path}/handoff"),
+            &format!("{url}/v1/agents/{run}/issues/{parent}/handoff"),
             key,
             json!({"execution_id":execution,"base_version":before["version"]}),
         )

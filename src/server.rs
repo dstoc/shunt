@@ -236,7 +236,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             post(propose_child),
         )
         .route(
-            "/v1/agents/{id}/claims/{claim}/handoff",
+            "/v1/agents/{id}/issues/{issue}/handoff",
             post(confirm_handoff),
         )
         .route("/v1/activity", get(activity::subscribe_actor))
@@ -569,13 +569,13 @@ async fn propose_child(
 
 async fn confirm_handoff(
     State(app): State<App>,
-    Path((id, claim)): Path<(Uuid, Uuid)>,
+    Path((id, issue)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
     Json(req): Json<ConfirmHandoff>,
 ) -> Result<Json<AgentHandoff>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
-        app.change(move |db| db.confirm_handoff(id, &key, claim, req))
+        app.change(move |db| db.confirm_handoff(id, &key, issue, req))
             .await?,
     ))
 }

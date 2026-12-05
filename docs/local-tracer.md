@@ -459,9 +459,10 @@ Approval enters the requested state. Rejection retains the issue and withdraws i
 To hand work off, inspect the current parent version through `run inspect`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish.
 
 ```bash
-"$bin" --server "$url" run handoff "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
-    --base-version "$parent_version"
+"$bin" --server "$url" run handoff "$issue_uuid" --base-version "$parent_version"
 ```
+
+Use the issue UUID and version you observed. The command reads `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and `SHUNT_RUN_KEY` from the agent environment. The HTTP equivalent is `POST /v1/agents/{run}/issues/{issue}/handoff` with `execution_id` and `base_version`.
 
 A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 

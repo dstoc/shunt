@@ -433,25 +433,17 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         assert_eq!(running["workflow_state"], WorkflowStateId::DONE.as_str());
         assert!(running["claim"].is_null());
         assert_eq!(agent_history(&url, &agent.id)["stop_pending"], true);
-        for (operation, body) in [
+        for (path, body) in [
             (
-                "proposals",
+                format!("{url}/v1/agents/{}/claims/{claim}/proposals", agent.id),
                 json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"late proposal","blocks_parent":false}),
             ),
             (
-                "handoff",
+                format!("{url}/v1/agents/{}/issues/{issue}/handoff", agent.id),
                 json!({"execution_id":agent.execution,"base_version":running["version"]}),
             ),
         ] {
-            assert_eq!(
-                post(
-                    &format!("{url}/v1/agents/{}/claims/{claim}/{operation}", agent.id),
-                    &agent.key,
-                    body
-                )
-                .status(),
-                403
-            );
+            assert_eq!(post(&path, &agent.key, body).status(), 403);
         }
         assert_eq!(cli(&url, &["show", &issue]), running);
         fs::write(release, "").unwrap();

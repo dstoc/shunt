@@ -27,6 +27,31 @@ pub(super) fn run_cli(url: &str, key: &str, args: &[&str]) -> Value {
     full.extend_from_slice(args);
     ok(invoke(url, "SHUNT_RUN_KEY", key, &full))
 }
+pub(super) fn handoff_cli(
+    url: &str,
+    key: &str,
+    run: &str,
+    execution: &str,
+    issue: &str,
+    version: &str,
+) -> Value {
+    ok(command()
+        .env("SHUNT_RUN_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", execution)
+        .args([
+            "--server",
+            url,
+            "run",
+            "handoff",
+            issue,
+            "--base-version",
+            version,
+        ])
+        .output()
+        .unwrap())
+}
+
 pub(super) fn post(url: &str, key: &str, body: Value) -> reqwest::blocking::Response {
     http()
         .post(url)
@@ -581,13 +606,14 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
             .json()
             .unwrap()
     };
-    let handoff = |claim: &str, key, execution, version| {
+    let handoff = |issue: &str, key, execution, version| {
         post(
-            &format!("{claim}/handoff"),
+            &format!("{url}/v1/agents/{run_id}/issues/{issue}/handoff"),
             key,
             json!({"execution_id":execution,"base_version":version}),
         )
     };
+    assert_eq!(handoff(foreign, key, execution, 1).status(), 403);
     let assert_private = |value: &Value| {
         let payload = value.to_string();
         for private in [
@@ -603,7 +629,7 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
     assert_eq!(first_before["has_effective_blocker"], false);
     assert_eq!(
         handoff(
-            &first_claim,
+            &first,
             key,
             execution,
             first_before["version"].as_i64().unwrap()
@@ -652,25 +678,19 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
             (USER, execution, version, 403),
         ] {
             assert_eq!(
-                handoff(claim, authority, attempt, observed).status(),
+                handoff(issue, authority, attempt, observed).status(),
                 status
             );
         }
         assert_eq!(cli(&url, &["show", issue]), owned);
         let claim_id = claim.rsplit('/').next().unwrap();
-        let receipt = run_cli(
+        let receipt = handoff_cli(
             &url,
             key,
-            &[
-                "handoff",
-                run_id,
-                "--claim-id",
-                claim_id,
-                "--execution-id",
-                &execution.to_string(),
-                "--base-version",
-                &version.to_string(),
-            ],
+            run_id,
+            &execution.to_string(),
+            issue,
+            &version.to_string(),
         );
         let visible = if mixed {
             local_proof.clone()
@@ -717,13 +737,26 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
         if mixed {
             assert_eq!(set(&url, reqwest::Method::DELETE, issue, &local, USER), 204);
         }
-        let replay: Value = handoff(claim, key, execution, version)
+        let reacquired = claim_issue(&url, &run, execution, issue);
+        let before_replay = inspect(&reacquired);
+        let replay: Value = handoff(issue, key, execution, version)
             .error_for_status()
             .unwrap()
             .json()
             .unwrap();
         assert_eq!(replay, receipt);
-        assert_eq!(handoff(claim, key, execution, version + 1).status(), 409);
+        assert_eq!(inspect(&reacquired), before_replay);
+        assert_eq!(handoff(issue, key, execution, version + 1).status(), 409);
+        post(
+            &format!(
+                "{url}/v1/issues/{issue}/claims/{}/revoke",
+                reacquired.rsplit('/').next().unwrap()
+            ),
+            USER,
+            json!(null),
+        )
+        .error_for_status()
+        .unwrap();
     }
     let finished: Value = post(&format!("{url}/v1/runs/{run_id}/finish"), key,
         json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"}}}))
