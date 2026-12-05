@@ -213,7 +213,13 @@ impl Agent {
 }
 
 pub(super) fn assert_no_available_work(url: &str) {
-    let stream = declarations::availability_stream(url, Duration::from_millis(250));
+    assert_no_offer(declarations::availability_stream(
+        url,
+        Duration::from_millis(250),
+    ));
+}
+
+pub(super) fn assert_no_offer(stream: BufReader<reqwest::blocking::Response>) {
     let error = stream
         .lines()
         .find_map(|line| match line {

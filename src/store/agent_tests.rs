@@ -176,6 +176,16 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
         rejected(&store.db, sql, expected)?;
     }
 
+    for sql in [
+        "DELETE FROM activity WHERE kind='issue_claimed' AND run_id=?",
+        "UPDATE activity SET actor='user' WHERE kind='issue_claimed' AND run_id=?",
+        "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
+         SELECT kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
+         FROM activity WHERE kind='issue_claimed' AND run_id=?",
+    ] {
+        rejected(&store.db, sql, LIFECYCLE)?;
+    }
+
     let late_registration = "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
          WHERE kind='agent_registered' AND run_id=?";
     rejected(&store.db, late_registration, LIFECYCLE)?;
@@ -193,6 +203,12 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
         },
     )?;
     verify_persisted_runs(&store.db)?;
+    rejected(
+        &store.db,
+        "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+         WHERE kind='issue_claimed' AND run_id=?",
+        LIFECYCLE,
+    )?;
     for (sql, expected) in [
         (
             "UPDATE runs SET settlement_sequence=NULL,settlement_timestamp=NULL WHERE id=?",

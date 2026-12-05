@@ -56,6 +56,8 @@ impl AgentLaunch {
     }
 }
 
+pub(crate) const REPOSITORY_DECLARATION_REQUIRED: &str =
+    "launch requires one project-scoped local repository with an explicit reference";
 const REPOSITORY_LOOKUP_FAILED: &str = "declared local repository or reference is unavailable";
 
 pub(crate) enum Admission {
@@ -124,10 +126,24 @@ fn local_repository(context: &ResolvedLaunchContext) -> Result<Option<&ResolvedR
         {
             Ok(Some(entry))
         }
-        _ => Err(Error::Conflict(
-            "launch requires one project-scoped local repository with an explicit reference",
-        )),
+        _ => Err(Error::Conflict(REPOSITORY_DECLARATION_REQUIRED)),
     }
+}
+
+// Reuse launch precedence and repository validation without decoding other
+// context kinds or probing Git during offer selection.
+pub(super) fn sibling_repository_declaration(
+    db: &Connection,
+    project: &str,
+    state: &str,
+    cutoff: i64,
+) -> Result<Option<ResolvedRepository>> {
+    let LaunchContextOutcome::Resolved(resolved) =
+        context::resolve_repository_context(db, project, parse_id(state)?, cutoff)?
+    else {
+        return Ok(None);
+    };
+    Ok(local_repository(&resolved).ok().flatten().cloned())
 }
 
 fn matches_repository(entry: &ResolvedRepository, repository: &Repository) -> bool {
@@ -285,17 +301,9 @@ impl Store {
         project: &str,
         state: &str,
     ) -> Result<Option<&'static str>> {
-        let current = resolve_context_at(
-            db,
-            project.into(),
-            parse_id(state)?,
-            activity::high_water(db)?,
-            self.guidance.clone(),
-        )?;
-        let LaunchContextOutcome::Resolved(context) = current else {
-            return Ok(None);
-        };
-        let Ok(Some(entry)) = local_repository(&context) else {
+        let Some(entry) =
+            sibling_repository_declaration(db, project, state, activity::high_water(db)?)?
+        else {
             return Ok(Some("repository_declaration_required"));
         };
         let Some((id, source)) = &self.repository_lookup_failure else {

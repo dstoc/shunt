@@ -1,5 +1,5 @@
 use super::activity::stop_activity_server;
-use super::blockers::{assert_no_available_work, issue_activity, run_executor};
+use super::blockers::{assert_no_available_work, assert_no_offer, issue_activity, run_executor};
 use super::declarations::{agent_history, connect_work, install_routing_policy, register};
 use super::quarantine::{post, stop};
 use super::restore::restore_copy;
@@ -143,10 +143,50 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
                 .unwrap(),
         )
     };
+    let explicit_no_work = |url: &str| {
+        assert_no_offer(BufReader::new(
+            connect_work(url, RUNNER, &declaration, Duration::from_millis(250))
+                .error_for_status()
+                .unwrap(),
+        ));
+    };
+    explicit_no_work(&url);
+    let default = create(&url, "default", "default-complete");
+    let default_later = create(&url, "default", "default-fifo");
+    let mut pending_stream = connect(&url);
+    let default_offer = frame(&mut pending_stream);
+    assert_eq!(default_offer["project_id"], "default");
+    let mut forged = default_offer.clone();
+    forged["project_id"] = json!("ops");
+    let denied = register(&url, Uuid::new_v4(), &forged);
+    assert_eq!(denied.status(), 409);
+    assert_eq!(
+        denied.text().unwrap(),
+        "launch requires one project-scoped local repository with an explicit reference"
+    );
+
+    assert_eq!(frame(&mut pending_stream)["project_id"], "default");
+    // Isolate the sibling attempt. Only its metadata changes after reservation.
+    owner(&url, &["project", "pause", "--base-revision", "1"]);
+    drop(pending_stream);
+    let item = Uuid::new_v4();
+    let set_repo = |base, reference| {
+        let response = http().put(format!("{url}/v1/projects/ops/context/items/{item}"))
+            .bearer_auth(USER).json(&json!({"base_revision":base,"item":{
+                "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"ops-repo",
+                "payload":{"kind":"repository","source":other.repo,"reference":reference,"checkout_dir":"ops"}
+            }})).send().unwrap();
+        let status = response.status();
+        let body = response.text().unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    set_repo(0, json!("ops-work"));
     let mut pending_stream = connect(&url);
     let available = frame(&mut pending_stream);
     assert_eq!(available["project_id"], "ops");
-    let pending: Value = register(&url, Uuid::new_v4(), &available)
+    let pending_request = Uuid::new_v4();
+    let pending: Value = register(&url, pending_request, &available)
         .error_for_status()
         .unwrap()
         .json()
@@ -176,28 +216,25 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
             assert!(record[key].is_null(), "{key}");
         }
     };
+    set_repo(1, Value::Null);
+    assert_eq!(
+        register(&url, pending_request, &available)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        pending
+    );
     refused(
         "launch requires one project-scoped local repository with an explicit reference",
         "repository_declaration_required",
     );
-    let item = Uuid::new_v4();
-    let set_repo = |base, reference| {
-        let response = http().put(format!("{url}/v1/projects/ops/context/items/{item}"))
-            .bearer_auth(USER).json(&json!({"base_revision":base,"item":{
-                "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"ops-repo",
-                "payload":{"kind":"repository","source":other.repo,"reference":reference,"checkout_dir":"ops"}
-            }})).send().unwrap();
-        let status = response.status();
-        let body = response.text().unwrap();
-        assert!(status.is_success(), "{status}: {body}");
-        serde_json::from_str::<Value>(&body).unwrap()
-    };
-    set_repo(0, "unresolvable-fixture-ref");
+    set_repo(2, json!("unresolvable-fixture-ref"));
     refused(
         "declared local repository or reference is unavailable",
         "repository_unavailable",
     );
-    let repo = set_repo(1, "ops-work");
+    let repo = set_repo(3, json!("ops-work"));
     assert!(cli(&url, &["show", "ops/1"])["hold_reason"].is_null());
     post(
         &format!("{url}/v1/agents/{pending_run}/cancel"),
@@ -216,8 +253,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     forged["generation"] = json!(declarations::generation(implicit.get_ref()));
     assert_eq!(register(&url, Uuid::new_v4(), &forged).status(), 409);
     drop(implicit);
-    let default = create(&url, "default", "default-complete");
-    let default_later = create(&url, "default", "default-fifo");
+    owner(&url, &["project", "resume", "--base-revision", "2"]);
     wait_until(|| {
         [&default, &default_later]
             .into_iter()
@@ -355,16 +391,64 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
             .unwrap()
             .success()
     );
+    let invalid_bundle = fixture.root.path().join("missing-claim-bundle");
+    fs::create_dir(&invalid_bundle).unwrap();
+    let image = invalid_bundle.join("shunt.sqlite");
+    fs::copy(fixture.root.path().join("bundle/shunt.sqlite"), &image).unwrap();
+    {
+        let db = Connection::open(&image).unwrap();
+        assert_eq!(
+            db.execute(
+                "DELETE FROM activity WHERE kind='issue_claimed' AND run_id=?",
+                [barrier_run],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let image_bytes = fs::read(&image).unwrap();
+    let mut invalid_manifest: Value = serde_json::from_slice(
+        &fs::read(fixture.root.path().join("bundle/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    invalid_manifest["bytes"] = json!(image_bytes.len());
+    invalid_manifest["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &image_bytes
+    )));
+    fs::write(
+        invalid_bundle.join("manifest.json"),
+        invalid_manifest.to_string(),
+    )
+    .unwrap();
+    let invalid_restore = fixture.root.path().join("rejected-restore");
+    for (action, paths) in [
+        ("verify", vec![&invalid_bundle]),
+        ("restore", vec![&invalid_bundle, &invalid_restore]),
+    ] {
+        let rejected = command()
+            .args(["backup", action])
+            .args(paths)
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("inconsistent sibling run lifecycle")
+        );
+    }
+    assert!(!invalid_restore.exists());
+    assert_eq!(fs::read(image).unwrap(), image_bytes);
     fixture.db = restored.join("shunt.sqlite");
     let (server, url) = fixture.server("");
     assert_eq!(agent_history(&url, &sibling_run), settled);
     assert_eq!(agent_history(&url, barrier_run), barrier_history);
     stop(&url, barrier_run, &Uuid::new_v4().to_string());
     assert_eq!(agent_history(&url, barrier_run)["stop_pending"], true);
-    assert_no_available_work(&url);
+    explicit_no_work(&url);
     stop(&url, barrier_run, &exact);
     assert_eq!(agent_history(&url, barrier_run)["stop_pending"], false);
-    assert_no_available_work(&url);
+    explicit_no_work(&url);
     let manifest: Value =
         serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
     post(

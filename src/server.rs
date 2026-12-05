@@ -37,7 +37,7 @@ use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::store::agent_work::{Act, Claim, Register};
-use crate::store::agents::{ActionReceipt, Admission};
+use crate::store::agents::{ActionReceipt, Admission, REPOSITORY_DECLARATION_REQUIRED};
 use crate::{
     auth::Keys,
     store::{Error, Store},
@@ -353,31 +353,40 @@ impl App {
     }
 
     async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        for project in self.db(|db| Ok(db.dispatch_projects())).await? {
-            loop {
-                let project = project.clone();
-                let Some((work, project)) = self
-                    .db(move |db| Ok(db.next_destination(&project)?.map(|work| (work, project))))
-                    .await?
-                else {
-                    break;
-                };
-                let result = tokio::task::spawn_blocking(move || work.evaluate())
-                    .await
-                    .map_err(|_| ApiError::Internal)?
-                    .ok_or(ApiError::Busy)?;
-                let stopped = self.stopped.clone();
-                self.db(move |db| {
-                    if stopped.is_stopped() {
-                        return Ok(());
-                    }
-                    db.publish_destination(&project, result)
-                })
-                .await?;
-            }
-        }
-        self.delivery.send_replace(Delivery::Ready);
+        while self.dispatch_round().await? {}
         Ok(())
+    }
+
+    async fn dispatch_round(&self) -> Result<bool, ApiError> {
+        let mut worked = false;
+        for project in self.db(|db| Ok(db.dispatch_projects())).await? {
+            if self.stopped.is_stopped() {
+                return Ok(false);
+            }
+            let Some((work, project)) = self
+                .db(move |db| Ok(db.next_destination(&project)?.map(|work| (work, project))))
+                .await?
+            else {
+                continue;
+            };
+            let result = tokio::task::spawn_blocking(move || work.evaluate())
+                .await
+                .map_err(|_| ApiError::Internal)?
+                .ok_or(ApiError::Busy)?;
+            let stopped = self.stopped.clone();
+            self.db(move |db| {
+                if stopped.is_stopped() {
+                    return Ok(());
+                }
+                db.publish_destination(&project, result)
+            })
+            .await?;
+            worked = true;
+        }
+        // Coalesce progress once per round. A declared sibling gets a turn
+        // even while the configured project keeps producing new work.
+        self.delivery.send_replace(Delivery::Ready);
+        Ok(worked)
     }
 
     // A request may disappear after SQLite commits. Wake from the same
@@ -881,7 +890,10 @@ async fn register_agent(
                 return Err(Error::Conflict("server is stopping"));
             }
             let result = db.register_available(&key, body);
-            if matches!(result, Err(Error::OfferProjectChanged)) {
+            if matches!(
+                result,
+                Err(Error::OfferProjectChanged | Error::Conflict(REPOSITORY_DECLARATION_REQUIRED))
+            ) {
                 // The runner may have buffered the previous offer while its
                 // slot was busy. Republish the current choice.
                 delivery.send_replace(Delivery::Ready);
@@ -1105,4 +1117,123 @@ async fn claim_workflow(
         app.db(move |db| db.claim_workflow(id, &key, execution.execution_id, claim))
             .await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
+
+    #[tokio::test]
+    async fn routing_round_publishes_sibling_readiness_before_default_backlog_drains() {
+        const OWNER: &str = "test-user";
+        const RUNNER: &str = "test-runner";
+        let mut store = Store::open(
+            std::path::Path::new(":memory:"),
+            crate::auth::Keys::new(&"ab".repeat(32), OWNER, RUNNER, None).unwrap(),
+            Err("no configured checkout for this fixture".into()),
+            String::new(),
+            None,
+        )
+        .unwrap();
+        let workflow = Uuid::parse_str(
+            &store
+                .project_pickup(OWNER, None)
+                .unwrap()
+                .default_workflow_id,
+        )
+        .unwrap();
+        store
+            .owner_create_project(
+                OWNER,
+                crate::project_pause::CreateProject {
+                    id: "ops".into(),
+                    name: "Ops".into(),
+                    workflow_id: workflow,
+                    workflow_revision: WORKFLOW_REVISION,
+                },
+            )
+            .unwrap();
+        for (project, task) in [
+            ("default", "first"),
+            ("default", "second"),
+            ("ops", "sibling"),
+        ] {
+            store
+                .create_in_project(
+                    project,
+                    CreateIssue {
+                        task: task.into(),
+                        request_id: Uuid::new_v4(),
+                        workflow_revision: None,
+                        blocked_by: Default::default(),
+                        blocks: Default::default(),
+                        duplicate_of: None,
+                    },
+                )
+                .unwrap();
+        }
+        use shunt::context::{ContextPayload, ContextScope, RepositorySpec};
+        store
+            .owner_context_put(
+                OWNER,
+                Some("ops"),
+                crate::store::context::UpsertContextItem {
+                    item_id: Uuid::new_v4(),
+                    base_revision: 0,
+                    position: 0,
+                    name: "ops".into(),
+                    scope: ContextScope::Project {
+                        project_id: "ops".into(),
+                    },
+                    payload: ContextPayload::Repository(RepositorySpec {
+                        source: "/synthetic-scan-repository".into(),
+                        reference: Some("main".into()),
+                        checkout_dir: "ops".into(),
+                    }),
+                },
+            )
+            .unwrap();
+        store
+            .install_destination(
+                OWNER,
+                ReplacePolicy {
+                    base_revision: 1,
+                    source: r#"package shunt.routing
+destination := {"kind":"agent"}
+"#
+                    .into(),
+                },
+            )
+            .unwrap();
+        let state = WorkflowStateId::IMPLEMENT.as_str();
+        let generation = store
+            .declare(
+                RUNNER,
+                None,
+                Declaration::local_command().with_enabled_agents(Some(vec![
+                    format!("ops/{workflow}/{state}").parse().unwrap(),
+                ])),
+            )
+            .unwrap();
+        assert!(store.availability(generation).unwrap().is_none());
+        let (_shutdown, stopped) = watch::channel(());
+        let (delivery, ready) = watch::channel(Delivery::Ready);
+        let app = App {
+            store: Arc::new(Mutex::new(store)),
+            repository_lookups: Arc::new(Semaphore::new(1)),
+            stopped: Stopped(stopped),
+            wake: watch::channel(()).0,
+            delivery,
+        };
+        assert!(app.dispatch_round().await.ok().unwrap());
+        assert!(ready.has_changed().unwrap());
+        let mut store = app.store.lock().unwrap();
+        assert!(store.next_destination("default").unwrap().is_some());
+        assert!(store.next_destination("ops").unwrap().is_none());
+        assert_eq!(
+            store.availability(generation).unwrap().unwrap().project_id,
+            "ops"
+        );
+    }
 }

@@ -286,7 +286,25 @@ fn next_project_offer(
         {
             continue;
         }
-        if let Some(offer) = first_availability(db, generation, &project, scopes)? {
+        let mut sibling_scopes = Vec::new();
+        let eligible_scopes = if project == PROJECT {
+            scopes
+        } else {
+            let cutoff = activity::high_water(db)?;
+            for scope in scopes
+                .into_iter()
+                .flatten()
+                .filter(|scope| scope.project_id == project)
+            {
+                if agents::sibling_repository_declaration(db, &project, &scope.state, cutoff)?
+                    .is_some()
+                {
+                    sibling_scopes.push(scope.clone());
+                }
+            }
+            Some(sibling_scopes.as_slice())
+        };
+        if let Some(offer) = first_availability(db, generation, &project, eligible_scopes)? {
             return Ok(Some(offer));
         }
     }
@@ -554,6 +572,17 @@ impl Store {
                     .is_some_and(|d| permits_agent(d, project, &workflow, &state))
                 {
                     return Err(Error::Conflict("work is no longer available"));
+                }
+                if project != PROJECT
+                    && agents::sibling_repository_declaration(
+                        tx,
+                        project,
+                        &state,
+                        activity::high_water(tx)?,
+                    )?
+                    .is_none()
+                {
+                    return Err(Error::Conflict(agents::REPOSITORY_DECLARATION_REQUIRED));
                 }
                 if projects.len() > 1
                     && next_project_offer(
@@ -872,6 +901,62 @@ mod tests {
         assert!(steps < 1_000, "exhausted project prefix: {steps} VM steps");
         assert_eq!(metrics(&store, &seek)?, (0, 0));
         eprintln!("shared-state sibling backlog without a match: {steps} VM steps");
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_offers_skip_an_earlier_tuple_without_repository_metadata() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        let first_state = WorkflowStateId::IMPLEMENT.as_str();
+        let later_state = Uuid::from_u128(73);
+        store.db.execute(
+            "INSERT INTO projects(id,name,default_workflow_id) VALUES('ops','Ops',?)",
+            [&workflow],
+        )?;
+        store.db.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,?,'active','Second state',2 FROM workflow_heads WHERE id=?",
+            params![later_state.to_string(), workflow],
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task,workflow_state)
+             VALUES('ops',1,?1,'invalid tuple',?2),('ops',2,?3,'eligible tuple',?4)",
+            params![
+                Uuid::from_u128(1).to_string(),
+                first_state,
+                Uuid::from_u128(2).to_string(),
+                later_state.to_string()
+            ],
+        )?;
+        let mut repo = recovery_tests::repository_fixture_item(
+            "ops",
+            Path::new("/synthetic-repository"),
+            Some("main"),
+        );
+        repo.scope = shunt::context::ContextScope::ProjectState {
+            project_id: "ops".into(),
+            state_id: later_state,
+        };
+        store.owner_context_put("test-user", Some("ops"), repo)?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+            },
+        )?;
+        while let Some(work) = store.next_destination("ops")? {
+            store.publish_destination("ops", work.evaluate().unwrap())?;
+        }
+        let declaration = Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{first_state}").parse().unwrap(),
+            format!("ops/{workflow}/{later_state}").parse().unwrap(),
+        ]));
+        let generation = store.declare("test-runner", None, declaration)?;
+        let offer = store.availability(generation)?.unwrap();
+        assert_eq!(offer.state, later_state.to_string());
         Ok(())
     }
 
