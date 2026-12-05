@@ -1,6 +1,6 @@
 use super::*;
-use serde::Deserialize;
-use serde_json::json;
+use crate::store::actor_activity::{ActorEvent, ActorIssue};
+use serde::{Deserialize, Serialize};
 use shunt::{activity::IssueQuery, workflow::WorkflowStateId};
 
 #[derive(Default, Deserialize)]
@@ -38,6 +38,58 @@ pub(super) async fn subscribe_actor(
 enum Feed {
     Issue(crate::store::activity::Subscription),
     Actor(crate::store::actor_activity::ActorActivity),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Frame<'a> {
+    Opened {
+        high_water: i64,
+    },
+    Snapshot {
+        high_water: i64,
+        #[serde(flatten)]
+        snapshot: Snapshot<'a>,
+    },
+    Replay {
+        event: WatchEvent,
+    },
+    Tail {
+        event: WatchEvent,
+    },
+    Checkpoint {
+        phase: Phase,
+        through: i64,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum Snapshot<'a> {
+    Issue { issue: &'a Option<WorkflowView> },
+    Queue { issues: &'a [ActorIssue] },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum WatchEvent {
+    Issue(IssueActivity),
+    Queue(ActorEvent),
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    Replay,
+    Tail,
+}
+
+fn sse_frame(frame: Frame<'_>) -> std::io::Result<Event> {
+    // Keep the existing JSON object ordering, including nested projections.
+    let data = serde_json::to_value(frame).map_err(std::io::Error::other)?;
+    Event::default()
+        .json_data(data)
+        .map_err(std::io::Error::other)
 }
 
 async fn subscribe_feed(
@@ -97,14 +149,15 @@ async fn subscribe_feed(
     let stopped = app.stopped.clone();
     let stream = async_stream::stream! {
         let opened = if options.snapshot {
-            match subscription.as_ref() {
-                Feed::Issue(s) => json!({"type":"snapshot","high_water":high_water,"issue":s.issue}),
-                Feed::Actor(s) => json!({"type":"snapshot","high_water":high_water,"issues":s.issues}),
-            }
+            let snapshot = match subscription.as_ref() {
+                Feed::Issue(s) => Snapshot::Issue { issue: &s.issue },
+                Feed::Actor(s) => Snapshot::Queue { issues: &s.issues },
+            };
+            Frame::Snapshot { high_water, snapshot }
         } else {
-            json!({"type":"opened","high_water":high_water})
+            Frame::Opened { high_water }
         };
-        yield Event::default().json_data(opened).map_err(std::io::Error::other);
+        yield sse_frame(opened);
         let mut partial=None;
         loop {
             // The connection's replay ends at its opening high water. The original
@@ -123,7 +176,7 @@ async fn subscribe_feed(
                 match sub.as_ref() {
                     Feed::Issue(s)=>{
                         let page=db.activity_page(s,cursor,ceiling,since,until)?;
-                        let events=page.events.into_iter().map(serde_json::to_value).collect::<serde_json::Result<Vec<_>>>()?;
+                        let events=page.events.into_iter().map(WatchEvent::Issue).collect::<Vec<_>>();
                         Ok((events,page.through,None))
                     }
                     Feed::Actor(s)=>{
@@ -132,7 +185,8 @@ async fn subscribe_feed(
                             None=>(db.activity_page_end(cursor,ceiling)?,None)
                         };
                         let page=db.actor_activity_page(s,cursor,window,position,since,until)?;
-                        Ok((page.events,page.through,page.more.map(|position|(window,position))))
+                        let events=page.events.into_iter().map(WatchEvent::Queue).collect();
+                        Ok((events,page.through,page.more.map(|position|(window,position))))
                     }
                 }
             }).await;
@@ -140,10 +194,13 @@ async fn subscribe_feed(
                 yield Err(std::io::Error::other("activity read failed"));
                 break;
             };
-            let phase = if replay { "replay" } else { "tail" };
+            let phase = if replay { Phase::Replay } else { Phase::Tail };
             for activity in events {
-                let message = json!({"type": phase, "event": activity});
-                yield Event::default().json_data(message).map_err(std::io::Error::other);
+                let message = match phase {
+                    Phase::Replay => Frame::Replay { event: activity },
+                    Phase::Tail => Frame::Tail { event: activity },
+                };
+                yield sse_frame(message);
             }
             if let Some(more)=more {
                 partial=Some(more);
@@ -151,8 +208,7 @@ async fn subscribe_feed(
             }
             if through > cursor {
                 cursor = through;
-                let checkpoint = json!({"type": "checkpoint", "phase": phase, "through": cursor});
-                yield Event::default().json_data(checkpoint).map_err(std::io::Error::other);
+                yield sse_frame(Frame::Checkpoint { phase, through: cursor });
             } else {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
