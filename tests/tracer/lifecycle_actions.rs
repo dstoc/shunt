@@ -478,3 +478,201 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     ).unwrap();
     assert_eq!(event, (1, "user".into(), slug.into()));
 }
+
+#[test]
+fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
+    use super::blockers::run_executor;
+    use super::declarations::{agent_history, connect_work, register};
+    use shunt::runner_declaration::Declaration;
+
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let definition = root.join("proposal-lifecycle.json");
+    let (mut graph, backlog, active, terminal) = lifecycle_definition("activate-open");
+    graph["initial_state_id"] = json!(active);
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    let workflow = graph["id"].as_str().unwrap();
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Ops Team","workflow_id":workflow,"workflow_revision":80}),
+    )
+    .error_for_status()
+    .unwrap();
+    http().put(format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4()))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"repo",
+            "payload":{"kind":"repository","source":fixture.repo,"reference":"HEAD","checkout_dir":"ops"}
+        }})).send().unwrap().error_for_status().unwrap();
+    allow_fixed_pair(&url, "ops", &active.to_string());
+    install_agent_policy(&url);
+    let parent: Value = post(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({"task":"propose a child","request_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let parent = parent["issue_id"].as_str().unwrap();
+    let declaration =
+        serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{active}").parse().unwrap(),
+        ])))
+        .unwrap();
+    let mut stream = BufReader::new(
+        connect_work(&url, RUNNER, &declaration, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let offer = frame(&mut stream);
+    assert_eq!(offer["project_id"], "ops");
+    let assignment: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run = assignment["run_id"].as_str().unwrap();
+    let mut executor = run_executor(
+        &url,
+        &assignment,
+        r#"
+        jq -e '.context.project_id == "ops"' >/dev/null
+        test "$(cat fixture)" = "committed fixture"
+        agent() { "$SHUNT_AGENT_CLI" agent "$@"; }
+        candidate() { agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)'; }
+        complete() {
+            observed=$(agent inspect "$1")
+            base=$(printf '%s' "$observed" | jq -er .version)
+            revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
+            agent take "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
+        }
+        parent_claim=$(agent claim --candidate "$(candidate "$2")" | jq -er .)
+        child=$("$SHUNT_AGENT_CLI" run propose "$SHUNT_AGENT_RUN" --claim-id "$parent_claim" \
+            --execution-id "$SHUNT_AGENT_EXECUTION" --requested-state "$3" \
+            --task 'child needs evidence' | jq -er .issue_id)
+        complete "$parent_claim"
+        printf '%s\n' "$child" > "$1/proposed.tmp"
+        mv "$1/proposed.tmp" "$1/proposed"
+        for attempt in $(seq 1 300); do
+            test ! -f "$1/approved" || break
+            sleep .05
+        done
+        test -f "$1/approved"
+        agent queue | jq -e --arg id "$child" 'all(.[]; .issue != $id)' >/dev/null
+        touch "$1/backlog-checked"
+        for attempt in $(seq 1 300); do
+            if selected=$(candidate "$child"); then
+                claim=$(agent claim --candidate "$selected" | jq -er .)
+                complete "$claim"
+                exit 0
+            fi
+            sleep .05
+        done
+        exit 98
+        "#,
+        &[root, Path::new(parent), Path::new(&backlog.to_string())],
+    );
+    let execution = executor.execution_id();
+    wait_until_named("sibling proposal", || root.join("proposed").exists());
+    let child = fs::read_to_string(root.join("proposed")).unwrap();
+    let child = child.trim();
+    let reference = "Ops Team/2";
+    let proposed = cli(&url, &["show", reference]);
+    assert_eq!(proposed["issue_id"], child);
+    assert_eq!(proposed["status"], "quarantined");
+
+    let owner_command = |args: &[&str]| {
+        let output = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", &url])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    owner_command(&[
+        "issue",
+        "approve",
+        reference,
+        "--base-version",
+        &proposed["version"].to_string(),
+    ]);
+    let approved = cli(&url, &["show", reference]);
+    assert_eq!(approved["workflow_state"], backlog.to_string());
+    fs::write(root.join("approved"), "").unwrap();
+    wait_until_named("approved child absent from pickup", || {
+        root.join("backlog-checked").exists()
+    });
+
+    let evidence = root.join("evidence.txt");
+    fs::write(&evidence, "owner evidence for this backlog visit").unwrap();
+    let receipt: Value = serde_json::from_slice(&owner_command(&[
+        "artifact",
+        "upload",
+        reference,
+        "proof",
+        evidence.to_str().unwrap(),
+        "--base-version",
+        &approved["version"].to_string(),
+    ]))
+    .unwrap();
+    let observed = cli(&url, &["workflow", reference]);
+    assert_eq!(observed["version"], receipt["issue_version"]);
+    assert_eq!(
+        observed["state_entry_version"],
+        approved["state_entry_version"]
+    );
+    assert_eq!(
+        observed["artifact_gates"]["activate"][0]["version_id"],
+        receipt["version_id"]
+    );
+    let activated = cli(
+        &url,
+        &[
+            "activate",
+            reference,
+            "activate",
+            "--base-version",
+            &observed["version"].to_string(),
+            "--workflow-revision",
+            &observed["workflow_revision"].to_string(),
+            "--evidence-version",
+            receipt["version_id"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(activated["workflow_state"], active.to_string());
+    assert_ne!(
+        activated["state_entry_version"],
+        observed["state_entry_version"]
+    );
+    assert!(executor.wait_for_exit().success());
+    stop(&url, run, &execution);
+
+    let completed = cli(&url, &["show", reference]);
+    assert_eq!(completed["workflow_state"], terminal.to_string());
+    let pin = &completed["transition_evidence"];
+    assert_eq!(pin["actor"], "user");
+    assert_eq!(pin["action"], "activate");
+    assert_eq!(pin["from_entry_version"], approved["state_entry_version"]);
+    assert_eq!(pin["artifacts"][0]["version_id"], receipt["version_id"]);
+    let history = agent_history(&url, run);
+    assert_eq!(history["project_id"], "ops");
+    assert_eq!(history["settlement"]["outcome"], "progress");
+    let claims = history["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 2);
+    let child_claim = claims
+        .iter()
+        .find(|claim| claim["issue_id"] == child)
+        .unwrap();
+    assert_eq!(child_claim["state_entry"], activated["state_entry_version"]);
+    assert_eq!(child_claim["outcome"], "transitioned");
+}
