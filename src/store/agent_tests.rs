@@ -1108,6 +1108,15 @@ fn expiry_and_stop_are_independent_and_wrong_execution_cannot_release_capacity()
 
 #[test]
 fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
+    owner_revocation_during_grace(None);
+}
+
+#[test]
+fn owner_direct_move_stays_final_through_agent_reconnect_or_grace_expiry() {
+    owner_revocation_during_grace(Some(Uuid::from_u128(0x1234)));
+}
+
+fn owner_revocation_during_grace(destination: Option<Uuid>) {
     const USER: &str = "test-user";
 
     for reconnect in [true, false] {
@@ -1127,7 +1136,35 @@ fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
 
         // The execution sends no ownership renewals while the owner revokes one claim.
         fixture.at(recovery::GRACE / 2);
-        store.revoke_claim(USER, issues[0], claims[0]).unwrap();
+        if let Some(state) = destination {
+            store
+                .db
+                .execute(
+                    "INSERT INTO workflow_states(revision,id,kind,name,position)
+                     VALUES(?1,?2,'active','Move destination',2)",
+                    params![WORKFLOW_REVISION, state.to_string()],
+                )
+                .unwrap();
+            store
+                .move_issue(
+                    USER,
+                    issues[0],
+                    DirectMove {
+                        state,
+                        base_version: 1,
+                        workflow_revision: WORKFLOW_REVISION,
+                    },
+                )
+                .unwrap();
+            let moved = store.show(USER, issues[0]).unwrap();
+            assert_eq!(moved["workflow_state"], state.to_string());
+            assert_eq!(moved["state_entry_version"], 2);
+            assert!(moved["claim"].is_null());
+            assert_eq!(moved["recent_claims"][0]["id"], claims[0].to_string());
+            assert_eq!(moved["recent_claims"][0]["outcome"], "revoked");
+        } else {
+            store.revoke_claim(USER, issues[0], claims[0]).unwrap();
+        }
         fixture.at(recovery::GRACE - 1);
         store.tick().unwrap();
         assert_eq!(
@@ -1176,7 +1213,20 @@ fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
             };
             assert_eq!(row["issue_id"], issue.to_string());
             assert_eq!(row["outcome"], json!(outcome));
-            assert_eq!(store.show(USER, issue).unwrap()["strikes"], 0);
+            let view = store.show(USER, issue).unwrap();
+            let moved_to = destination.filter(|_| index == 0).map(|id| id.to_string());
+            assert_eq!(
+                view["workflow_state"],
+                moved_to
+                    .as_deref()
+                    .unwrap_or(WorkflowStateId::IMPLEMENT.as_str())
+            );
+            assert_eq!(
+                view["state_entry_version"],
+                if moved_to.is_some() { 2 } else { 1 }
+            );
+            assert_eq!(view["version"], if index == 0 { 2 } else { 1 });
+            assert_eq!(view["strikes"], 0);
             let access = store.claim_workflow(run, &key, execution, claim);
             if outcome.is_none() {
                 assert!(access.is_ok());
