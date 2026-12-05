@@ -135,6 +135,11 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
     let snapshot = fs::read(&image)?;
     let manifest = bundle.join(MANIFEST);
     let mut metadata: Manifest = serde_json::from_slice(&fs::read(&manifest)?)?;
+    // Moving only the sibling's creation leaves its pickup revisions in order.
+    // Both pickup events still follow the configured project's creation.
+    let creation_after_pickup =
+        "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+        WHERE project_id='ops' AND kind='project_created'";
     for (change, expected) in [
         (
             "UPDATE projects SET name='ops' WHERE id='default'",
@@ -166,6 +171,7 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
              WHERE project_id='ops' AND kind='project_pickup_resumed'",
             "inconsistent project pickup history",
         ),
+        (creation_after_pickup, "inconsistent project pickup history"),
     ] {
         fs::write(&image, &snapshot)?;
         assert_eq!(Connection::open(&image)?.execute(change, [])?, 1);
@@ -178,6 +184,20 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
             assert_eq!(result.unwrap_err().to_string(), expected, "{change}");
         }
         assert!(!refused.exists());
+        if change == creation_after_pickup {
+            let before_start = fs::read(&image)?;
+            let keys = crate::auth::Keys::new(&"ab".repeat(32), "test-user", "test-runner", None)?;
+            let start =
+                store::Store::open(&image, keys, Err("fixture".into()), String::new(), None);
+            assert_eq!(
+                start
+                    .err()
+                    .context("startup accepted invalid pickup history")?
+                    .to_string(),
+                expected
+            );
+            assert_eq!(fs::read(&image)?, before_start);
+        }
     }
     assert_eq!(fs::read(source)?, original);
     Ok(())

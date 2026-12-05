@@ -152,6 +152,8 @@ pub(crate) fn verify_pickup_history(db: &Connection) -> anyhow::Result<()> {
         "SELECT NOT EXISTS (
             SELECT 1 FROM projects p LEFT JOIN activity a ON a.project_id=p.id
                 AND a.project_pickup_revision IS NOT NULL
+            LEFT JOIN activity creation ON creation.project_id=p.id
+                AND creation.project_default_workflow_revision=1 AND creation.kind='project_created'
             LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
                 AND predecessor.project_pickup_revision=a.project_pickup_revision-1
             GROUP BY p.id
@@ -161,6 +163,7 @@ pub(crate) fn verify_pickup_history(db: &Connection) -> anyhow::Result<()> {
                 OR count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
                     a.kind IS NOT CASE a.project_pickup_revision%2
                         WHEN 0 THEN 'project_pickup_paused' ELSE 'project_pickup_resumed' END
+                    OR creation.sequence IS NULL OR creation.sequence>=a.sequence
                     OR predecessor.sequence>=a.sequence))<>0
         )",
         [],
