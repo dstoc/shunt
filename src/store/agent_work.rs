@@ -1803,8 +1803,8 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         assert!(project_event(&store, issue)?.1.is_none());
         let tx = store.db.unchecked_transaction()?;
         assert_eq!(
-            agent_routes::check(&tx, issue, "ops", IssueStatus::Ready, parse_id(&first.0)?)?,
-            None
+            agent_routes::inspect(&tx, issue, "ops", IssueStatus::Ready)?,
+            RouteView::Held(Hold::Pending)
         );
         tx.commit()?;
         let regrant = store
