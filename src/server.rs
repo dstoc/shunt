@@ -174,6 +174,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/workflows/{id}",
             get(owner_workflow)
                 .put(edit_workflow)
+                .delete(retire_workflow)
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
         .merge(owner_projects::routes())
@@ -451,10 +452,9 @@ impl IntoResponse for ApiError {
                     }
                     Error::Conflict(_)
                     | Error::WorkflowStateInUse { .. }
+                    | Error::WorkflowInUse { .. }
                     | Error::ArtifactGates(_)
                     | Error::OfferProjectChanged => StatusCode::CONFLICT,
-                    #[cfg(test)]
-                    Error::WorkflowInUse { .. } => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable | Error::OfferPairWithdrawn => {
                         StatusCode::SERVICE_UNAVAILABLE
@@ -830,6 +830,23 @@ async fn edit_workflow(
         app.change(move |db| db.edit_workflow(&key, id, &bytes))
             .await?,
     ))
+}
+
+#[derive(serde::Deserialize)]
+struct WorkflowRetirement {
+    base_revision: u32,
+}
+
+async fn retire_workflow(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<WorkflowRetirement>,
+    h: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&h)?;
+    app.change(move |db| db.retire_workflow(&key, id, query.base_revision))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn replace_policy(

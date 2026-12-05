@@ -347,8 +347,7 @@ impl Store {
         Ok(published)
     }
 
-    #[cfg(test)]
-    fn retire_workflow(&mut self, key: &str, id: Uuid, observed: u32) -> Result<()> {
+    pub(crate) fn retire_workflow(&mut self, key: &str, id: Uuid, observed: u32) -> Result<()> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
@@ -791,18 +790,27 @@ mod tests {
         let mut store = fixture.open();
         let workflow = Uuid::from_u128(713);
         let state = Uuid::from_u128(714);
+        let terminal = Uuid::from_u128(717);
         let input = serde_json::to_vec(&WorkflowDefinition {
             id: workflow,
             revision: 0,
             name: "Retirement fixture".into(),
             description: None,
             initial_state_id: state,
-            states: vec![State {
-                id: state,
-                category: StateCategory::Active,
-                name: "Run".into(),
-                position: 0,
-            }],
+            states: vec![
+                State {
+                    id: state,
+                    category: StateCategory::Active,
+                    name: "Run".into(),
+                    position: 0,
+                },
+                State {
+                    id: terminal,
+                    category: StateCategory::Terminal,
+                    name: "Done".into(),
+                    position: 1,
+                },
+            ],
             transitions: vec![],
         })?;
         let published = store.create_workflow(USER, &input)?;
@@ -831,6 +839,28 @@ mod tests {
             Err(Error::Conflict(_))
         ));
         blocked(retire(&mut store), "project default", "ops");
+        store.set_project_pickup(
+            USER,
+            Some("ops"),
+            crate::project_pause::SetPickup {
+                base_revision: 1,
+                paused: true,
+            },
+        )?;
+        store.set_project_archived(USER, Some("ops"), 1, true)?;
+        blocked(retire(&mut store), "project default", "ops");
+        assert!(matches!(
+            store.set_project_default_workflow(
+                USER,
+                Some("ops"),
+                crate::project_pause::SetDefaultWorkflow {
+                    base_revision: 1,
+                    workflow_id: STARTER_WORKFLOW,
+                },
+            ),
+            Err(Error::Conflict("project is archived"))
+        ));
+        store.set_project_archived(USER, Some("ops"), 2, false)?;
         store.set_project_default_workflow(
             USER,
             Some("ops"),
@@ -846,6 +876,11 @@ mod tests {
             "INSERT INTO issues(project_id,number,id,task,workflow_id,workflow_state,state_entry_version)
              VALUES('ops',1,?1,'quarantined fixture',?2,NULL,NULL)",
             params![issue, workflow.to_string()],
+        )?;
+        blocked(retire(&mut store), "issue", &issue);
+        store.db.execute(
+            "UPDATE issues SET workflow_state=?, state_entry_version=1 WHERE id=?",
+            params![terminal.to_string(), issue],
         )?;
         blocked(retire(&mut store), "issue", &issue);
         store

@@ -63,7 +63,6 @@ pub enum Error {
         kind: String,
         reference: String,
     },
-    #[cfg(test)]
     #[error("cannot retire workflow {workflow}: referenced by {kind} {reference}")]
     WorkflowInUse {
         workflow: Uuid,

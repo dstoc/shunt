@@ -162,6 +162,12 @@ enum WorkflowDefinitionCommand {
     Create { file: std::path::PathBuf },
     /// Publish an edited JSON definition at its observed revision.
     Edit { id: Uuid, file: std::path::PathBuf },
+    /// Retire an unused workflow at its observed revision.
+    Retire {
+        id: Uuid,
+        #[arg(long)]
+        base_revision: u32,
+    },
 }
 
 impl WorkflowDefinitionCommand {
@@ -178,11 +184,23 @@ impl WorkflowDefinitionCommand {
                     None => request,
                 }
             }
+            Self::Retire { id, base_revision } => {
+                client::request_bounded(
+                    api.request(
+                        reqwest::Method::DELETE,
+                        &format!("/v1/workflows/{id}"),
+                        &key,
+                    )
+                    .query(&[("base_revision", base_revision)]),
+                    MAX_WORKFLOW_EDIT_BYTES as u64,
+                )?;
+                return Ok(());
+            }
             Self::Create { ref file } | Self::Edit { ref file, .. } => {
                 let (method, path) = match self {
                     Self::Create { .. } => (reqwest::Method::POST, "/v1/workflows".into()),
                     Self::Edit { id, .. } => (reqwest::Method::PUT, format!("/v1/workflows/{id}")),
-                    Self::Show { .. } => unreachable!(),
+                    Self::Show { .. } | Self::Retire { .. } => unreachable!(),
                 };
                 let limit = MAX_WORKFLOW_EDIT_BYTES * 4;
                 let mut bytes = Vec::new();

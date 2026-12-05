@@ -681,6 +681,69 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
 }
 
 #[test]
+fn owner_retires_unused_definition_and_reads_it_under_held_restore() {
+    let mut fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let id = Uuid::new_v4();
+    let state = Uuid::new_v4();
+    let definition = json!({
+        "id":id,"revision":0,"name":"Retire this workflow","initial_state_id":state,
+        "states":[{"id":state,"name":"Work","position":0,"category":"active"}],"transitions":[]
+    });
+    let create = |url: &str| -> Value {
+        quarantine::post(&format!("{url}/v1/workflows"), USER, definition.clone())
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let published = create(&url);
+    let revision = published["revision"].as_u64().unwrap() as u32;
+    let retire = |key, base_revision| {
+        http()
+            .delete(format!("{url}/v1/workflows/{id}"))
+            .bearer_auth(key)
+            .query(&[("base_revision", base_revision)])
+            .send()
+            .unwrap()
+    };
+    assert_eq!(retire(RUNNER, revision).status(), 403);
+    assert_eq!(retire(USER, revision + 1).status(), 409);
+
+    let result = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server",
+            &url,
+            "workflow",
+            "definition",
+            "retire",
+            &id.to_string(),
+            "--base-revision",
+            &revision.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let check_history = |url: &str| {
+        assert_eq!(read(url, &id.to_string(), None, USER).status(), 404);
+        let recorded: Value = read(url, &id.to_string(), Some(revision), USER)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(recorded, published);
+        assert_eq!(create(url), published);
+    };
+    check_history(&url);
+
+    let restored = restore::restore_copy(&fixture, server);
+    fixture.db = restored.join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    check_history(&url);
+}
+
+#[test]
 fn owner_creates_shared_workflow_and_replays_original_after_edit_and_restore() {
     let mut f = Fixture::new();
     let (server, url) = f.server("");
