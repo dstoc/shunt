@@ -151,33 +151,58 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
          )"), [], |r| r.get(0),
     )?;
     anyhow::ensure!(valid, "inconsistent project archive history or quiescence");
-    let history: bool = db.query_row(
+    let history_error: Option<String> = db.query_row(
         "WITH archives AS MATERIALIZED (
-            SELECT project_id,sequence FROM activity
-            WHERE project_archive_revision IS NOT NULL AND kind='project_archived'
-         ), ownership AS (
+            SELECT a.project_id,a.sequence,ending.sequence AS unarchived
+            FROM activity a LEFT JOIN activity ending
+              ON ending.project_id=a.project_id AND ending.kind='project_unarchived'
+              AND ending.project_archive_revision=a.project_archive_revision+1
+            WHERE a.project_archive_revision IS NOT NULL AND a.kind='project_archived'
+         ), archived_runs AS MATERIALIZED (
+            SELECT r.id,r.agent_project,r.settlement_sequence,r.execution_id,r.runner
+            FROM runs r WHERE r.issue_id IS NULL AND r.agent_project IN (SELECT project_id FROM archives)
+         ), ownership AS MATERIALIZED (
             SELECT r.id,r.agent_project,r.settlement_sequence,r.execution_id,
-                min(a.sequence) FILTER (WHERE a.kind='agent_registered') AS registered,
-                min(a.sequence) FILTER (WHERE a.kind='local_stop_verified'
+                count(*) FILTER (WHERE a.kind='agent_registered') AS registrations,
+                min(a.sequence) FILTER (WHERE a.kind='agent_registered' AND a.actor=r.runner
+                  AND a.issue_id IS NULL AND a.claim_id IS NULL) AS registered,
+                min(a.sequence) FILTER (WHERE a.kind='local_stop_verified' AND a.actor=r.runner
+                  AND a.issue_id IS NULL AND a.claim_id IS NULL
                   AND a.sequence>r.settlement_sequence) AS stopped
-            FROM runs r JOIN activity a ON a.run_id=r.id AND a.actor=r.runner
-            WHERE r.issue_id IS NULL AND r.agent_project IN (SELECT project_id FROM archives)
-               AND a.issue_id IS NULL AND a.claim_id IS NULL
+            FROM archived_runs r LEFT JOIN activity a ON a.run_id=r.id
                AND a.kind IN ('agent_registered','local_stop_verified')
             GROUP BY r.id
          )
-         SELECT NOT EXISTS (
-            SELECT 1 FROM archives a JOIN ownership r ON r.agent_project=a.project_id
-            WHERE r.registered<a.sequence
-              AND (r.settlement_sequence IS NULL OR r.settlement_sequence>=a.sequence
-                OR (r.execution_id IS NOT NULL AND (r.stopped IS NULL OR r.stopped>=a.sequence)))
-         )",
+         SELECT CASE
+           WHEN EXISTS (
+             SELECT 1 FROM agent_routes r JOIN issues i ON i.id=r.issue_id
+             JOIN projects p ON p.id=i.project_id WHERE p.archived
+           ) THEN 'archived project retains a route decision'
+           WHEN EXISTS (
+             SELECT 1 FROM ownership WHERE registrations<>1 OR registered IS NULL
+           ) THEN 'inconsistent run registration for project with archive history'
+           WHEN EXISTS (
+             SELECT 1 FROM archives a JOIN activity pickup ON pickup.project_id=a.project_id
+             WHERE pickup.kind='project_pickup_resumed' AND pickup.project_pickup_revision IS NOT NULL
+               AND pickup.sequence>a.sequence AND (a.unarchived IS NULL OR pickup.sequence<a.unarchived)
+           ) THEN 'project pickup resumed while archived'
+           WHEN EXISTS (
+             SELECT 1 FROM archives a JOIN ownership r ON r.agent_project=a.project_id
+             WHERE r.registered>a.sequence
+               AND (a.unarchived IS NULL OR r.registered<a.unarchived)
+           ) THEN 'project had a run registered while archived'
+           WHEN EXISTS (
+             SELECT 1 FROM archives a JOIN ownership r ON r.agent_project=a.project_id
+             WHERE r.registered<a.sequence
+               AND (r.settlement_sequence IS NULL OR r.settlement_sequence>=a.sequence
+                 OR (r.execution_id IS NOT NULL AND (r.stopped IS NULL OR r.stopped>=a.sequence)))
+           ) THEN 'project was archived before its runs were quiescent'
+         END",
         [],
         |r| r.get(0),
     )?;
-    anyhow::ensure!(
-        history,
-        "project was archived before its runs were quiescent"
-    );
+    if let Some(error) = history_error {
+        anyhow::bail!(error);
+    }
     Ok(())
 }

@@ -919,16 +919,22 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
             .unwrap()
     };
     let pairs = read_pairs();
-    let put_pairs = |pairs: &Value| {
+    let put_pairs = |base_revision, pairs: &Value| {
         http()
             .put(&pair_path)
             .bearer_auth(USER)
-            .json(&json!({"base_revision":1,"pairs":pairs}))
+            .json(&json!({"base_revision":base_revision,"pairs":pairs}))
             .send()
             .unwrap()
     };
-    assert_eq!(put_pairs(&pairs["pairs"]).json::<Value>().unwrap(), pairs);
-    let declined = put_pairs(&json!([]));
+    assert_eq!(
+        put_pairs(1, &pairs["pairs"]).json::<Value>().unwrap(),
+        pairs
+    );
+    let stale = put_pairs(0, &pairs["pairs"]);
+    assert_eq!(stale.status(), 409);
+    assert_eq!(stale.text().unwrap(), "stale project/state agent setting");
+    let declined = put_pairs(1, &json!([]));
     assert_eq!(declined.status(), 409);
     assert_eq!(declined.text().unwrap(), "project is archived");
     assert_eq!(read_pairs(), pairs);

@@ -2035,3 +2035,217 @@ destination := {"kind":"external_actor","actor":"tracer"}
     assert_eq!(std::fs::read(&image)?, changed);
     Ok(())
 }
+
+#[test]
+fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result<()> {
+    use crate::backup::{backup, restore, verify};
+    use crate::project_pause::SetPickup;
+    use std::fs;
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let owner = "test-user";
+    let mut tx = store.db.transaction()?;
+    project_registry::create(
+        &mut tx,
+        "ops",
+        "Operations",
+        definitions::STARTER_WORKFLOW,
+        WORKFLOW_REVISION,
+    )?;
+    project_registry::create(
+        &mut tx,
+        "cold",
+        "Cold storage",
+        definitions::STARTER_WORKFLOW,
+        WORKFLOW_REVISION,
+    )?;
+    tx.commit()?;
+    for project in [Some("default"), Some("ops")] {
+        store.set_project_pickup(
+            owner,
+            project,
+            SetPickup {
+                base_revision: 1,
+                paused: true,
+            },
+        )?;
+        store.set_project_archived(owner, project, 1, true)?;
+        store.set_project_archived(owner, project, 2, false)?;
+        store.set_project_pickup(
+            owner,
+            project,
+            SetPickup {
+                base_revision: 2,
+                paused: false,
+            },
+        )?;
+    }
+    // A genuine post-unarchive run is fully quiescent in the saved image.
+    issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    store.finish(run, &key, execution, finish_report())?;
+    store.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: execution,
+            observation: Ownership::Stopped,
+        },
+    )?;
+    for project in [None, Some("ops")] {
+        store.set_project_pickup(
+            owner,
+            project,
+            SetPickup {
+                base_revision: 3,
+                paused: true,
+            },
+        )?;
+    }
+    let archived_issue = store
+        .create_in_project(
+            "cold",
+            CreateIssue {
+                workflow_revision: None,
+                request_id: Uuid::new_v4(),
+                task: "retain this issue".into(),
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?
+        .issue_id;
+    store.set_project_pickup(
+        owner,
+        Some("cold"),
+        SetPickup {
+            base_revision: 1,
+            paused: true,
+        },
+    )?;
+    store.set_project_archived(owner, Some("cold"), 1, true)?;
+    drop(store);
+    drop(fixture.open());
+
+    let root = tempfile::tempdir()?;
+    let bundle = root.path().join("bundle");
+    let reference = schema_reference()?;
+    let report = backup(&fixture.path(), &bundle, &reference)?;
+    assert_eq!((report.live_claims, report.stop_holds), (0, 0));
+    verify(&bundle, &reference)?;
+    restore(&bundle, &root.path().join("genuine"), &reference)?;
+
+    let image = bundle.join("shunt.sqlite");
+    let pristine = fs::read(&image)?;
+    let manifest_path = bundle.join("manifest.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    for (defect, error) in [
+        ("resume", "project pickup resumed while archived"),
+        ("run", "project had a run registered while archived"),
+        (
+            "missing-registration",
+            "inconsistent run registration for project with archive history",
+        ),
+        (
+            "duplicate-registration",
+            "inconsistent run registration for project with archive history",
+        ),
+        (
+            "retained-route",
+            "archived project retains a route decision",
+        ),
+    ] {
+        fs::write(&image, &pristine)?;
+        let db = Connection::open(&image)?;
+        // Move a boundary around valid events. Keep the resume/repause pair
+        // outside the run case's archived interval to isolate the two checks.
+        let move_event = |project, kind| -> anyhow::Result<()> {
+            assert_eq!(
+                db.execute(
+                    "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+                 WHERE project_id=?1 AND kind=?2
+                   AND (kind<>'project_pickup_paused' OR project_pickup_revision=4)",
+                    params![project, kind],
+                )?,
+                1
+            );
+            Ok(())
+        };
+        match defect {
+            "resume" => move_event("ops", "project_unarchived")?,
+            "run" => {
+                for kind in [
+                    "project_unarchived",
+                    "project_pickup_resumed",
+                    "project_pickup_paused",
+                ] {
+                    move_event("default", kind)?;
+                }
+            }
+            "missing-registration" => {
+                assert_eq!(
+                    db.execute(
+                        "DELETE FROM activity WHERE kind='agent_registered' AND run_id=?",
+                        [run.to_string()],
+                    )?,
+                    1
+                );
+            }
+            "duplicate-registration" => {
+                assert_eq!(db.execute(
+                    "INSERT INTO activity(kind,actor,run_id)
+                     SELECT kind,actor,run_id FROM activity WHERE kind='agent_registered' AND run_id=?",
+                    [run.to_string()],
+                )?, 1);
+            }
+            "retained-route" => {
+                assert_eq!(
+                    db.execute(
+                        "INSERT INTO agent_routes
+                     SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,
+                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL
+                     FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                     JOIN routing_policy p ON p.singleton=1 WHERE i.id=?1",
+                        params![archived_issue.to_string(), Uuid::new_v4().to_string()],
+                    )?,
+                    1
+                );
+            }
+            _ => unreachable!(),
+        }
+        drop(db);
+        let changed = fs::read(&image)?;
+        let mut metadata = manifest.clone();
+        metadata["bytes"] = json!(changed.len());
+        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &changed
+        )));
+        fs::write(&manifest_path, serde_json::to_vec(&metadata)?)?;
+        let refused = root.path().join(defect);
+        let startup = Store::open(
+            &image,
+            Keys::new(&"ab".repeat(32), owner, RUNNER, None)?,
+            Err("fixture repository unavailable".into()),
+            String::new(),
+            None,
+        );
+        assert!(matches!(startup, Err(failure) if failure.to_string().contains(error)));
+        assert!(
+            verify(&bundle, &reference)
+                .unwrap_err()
+                .to_string()
+                .contains(error)
+        );
+        assert!(
+            restore(&bundle, &refused, &reference)
+                .unwrap_err()
+                .to_string()
+                .contains(error)
+        );
+        assert!(!refused.exists());
+        assert_eq!(fs::read(&image)?, changed);
+    }
+    Ok(())
+}
