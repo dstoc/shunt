@@ -109,16 +109,18 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                 SELECT issue_id,count(*) AS n,min(sequence) AS sequence FROM activity
                 WHERE kind='issue_proposed' GROUP BY issue_id
             ) a ON a.issue_id=p.child
+            LEFT JOIN activity_related ar ON ar.sequence=a.sequence AND ar.issue_id=parent.id
             WHERE c.run_id IS NOT p.creator_run OR child.workflow_id IS NOT parent.workflow_id
                OR child.project_id IS NOT parent.project_id
                OR p.child IS c.issue_id OR a.n IS NOT 1
                OR p.parent_base_version<=0 OR p.parent_base_version<c.observed_version
                OR p.parent_base_version>parent.version
-               OR (p.blocks_parent AND (p.parent_base_version>=parent.version OR NOT EXISTS (
-                    SELECT 1 FROM activity_related ar
-                    WHERE ar.sequence=a.sequence AND ar.issue_id=parent.id
-                      AND ar.kind='blocking_relations_added' AND ar.run_id=p.creator_run
-                      AND ar.issue_version=p.parent_base_version+1)))
+               OR (ar.issue_id IS NOT NULL) IS NOT p.blocks_parent
+               OR (ar.issue_id IS NOT NULL AND (
+                    p.parent_base_version>=parent.version
+                    OR ar.kind<>'blocking_relations_added'
+                    OR ar.run_id IS NOT p.creator_run
+                    OR ar.issue_version<>p.parent_base_version+1))
         )",
         [],
         |row| row.get(0),

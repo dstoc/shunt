@@ -1140,6 +1140,23 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
         store.show(USER, child).unwrap()["proposal"]["requested_state"],
         WorkflowStateId::IMPLEMENT.as_str()
     );
+    let proposal_actor = |store: &Store, actor: &str| {
+        store
+            .db
+            .execute(
+                "UPDATE activity SET actor=? WHERE kind='issue_proposed' AND issue_id=?",
+                params![actor, child.to_string()],
+            )
+            .unwrap()
+    };
+    assert_eq!(proposal_actor(&store, USER), 1);
+    assert!(matches!(
+        store.propose(run, &key, parent, request()),
+        Err(Error::Conflict(
+            "request ID already used for a different proposal"
+        ))
+    ));
+    assert_eq!(proposal_actor(&store, &run.to_string()), 1);
     let mut explicit = request();
     explicit.requested_state = Some(WorkflowStateId::IMPLEMENT);
     assert!(matches!(

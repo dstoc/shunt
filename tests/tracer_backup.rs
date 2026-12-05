@@ -868,6 +868,7 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
             ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
                SELECT 20,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
                FROM activity WHERE sequence=18", ERROR),
+            ("UPDATE proposals SET blocks_parent=0 WHERE child='child'", ERROR),
             ("UPDATE proposals SET parent_base_version=2 WHERE child='child'", ERROR),
             ("UPDATE activity_related SET issue_version=1 WHERE sequence=19", ERROR),
             ("UPDATE activity_related SET issue_id='peer' WHERE sequence=19", ERROR),

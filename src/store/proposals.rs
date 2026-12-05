@@ -87,9 +87,9 @@ impl Store {
             let request_id = body.request_id.to_string();
             let existing = tx.query_row(
                 "SELECT child,initial_task,requested_state_input,blocks_parent,
-                    c.issue_id=?3 AND p.parent_base_version=?4 AND EXISTS(
+                    c.run_id=p.creator_run AND c.issue_id=?3 AND p.parent_base_version=?4 AND EXISTS(
                         SELECT 1 FROM activity WHERE kind='issue_proposed' AND issue_id=p.child
-                            AND run_id=p.creator_run AND claim_id=p.creator_claim)
+                            AND actor=p.creator_run AND run_id=p.creator_run AND claim_id=p.creator_claim)
                  FROM proposals p JOIN claims c ON c.id=p.creator_claim
                  WHERE p.creator_run=?1 AND p.request_id=?2",
                 params![run, request_id, parent, body.parent_base_version],
