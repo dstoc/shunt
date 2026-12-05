@@ -340,6 +340,9 @@ fn next_project_offer(
 pub(super) const ACTOR_NAME: &str = "tracer";
 
 pub(super) fn actor_route(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Uuid>> {
+    if project_archive::archived(tx, PROJECT)? {
+        return Ok(None);
+    }
     Ok(
         match agent_routes::inspect(tx, issue, PROJECT, route_status(tx, issue)?)? {
             RouteView::Routed {
@@ -402,6 +405,9 @@ impl Store {
 
     pub(crate) fn next_destination(&mut self, project: &str) -> Result<Option<Evaluation>> {
         let tx = self.db.transaction()?;
+        if project_archive::archived(&tx, project)? {
+            return Ok(None);
+        }
         let next: Option<String> = tx
             .query_row(&next_destination_sql(), [project], |row| row.get(0))
             .optional()?;
@@ -431,6 +437,9 @@ impl Store {
         };
         let issue = evaluated.issue();
         let tx = self.db.transaction()?;
+        if project_archive::archived(&tx, project)? {
+            return Ok(());
+        }
         if let Published::Current(Some(change)) =
             agent_routes::publish(&tx, project, route_status(&tx, issue)?, evaluated)?
         {
@@ -495,6 +504,9 @@ impl Store {
         state: &str,
     ) -> Result<Option<&'static str>> {
         let tx = self.db.unchecked_transaction()?;
+        if project_archive::archived(&tx, project)? {
+            return Ok(Some("project_archived"));
+        }
         let issue = parse_id(issue)?;
         let route = agent_routes::inspect(&tx, issue, project, route_status(&tx, issue)?)?;
         let agent = matches!(

@@ -18,6 +18,7 @@ pub(super) fn routes() -> Router<App> {
             "/v1/projects/{project}/default-workflow",
             put(set_project_default_workflow),
         )
+        .route("/v1/projects/{project}/archive", put(set_project_archived))
         .route(
             "/v1/projects/{project}/pickup",
             get(project_pickup).put(set_project_pickup),

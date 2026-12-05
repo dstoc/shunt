@@ -38,6 +38,7 @@ impl Store {
             });
         }
 
+        project_archive::allow_issue_write(&tx, &issue)?;
         let (base, entry): (i64, Option<i64>) = tx
             .query_row(
                 "SELECT version,state_entry_version FROM issues WHERE id=?",

@@ -3,9 +3,10 @@ use super::*;
 use crate::project_pause::{ProjectView, SetDefaultWorkflow, SetPickup};
 use rusqlite::TransactionBehavior;
 
-fn read(db: &Connection, project: &str, pickup_supported: bool) -> Result<ProjectView> {
+pub(super) fn read(db: &Connection, project: &str, pickup_supported: bool) -> Result<ProjectView> {
     Ok(db.query_row(
-        "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision,name
+        "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision,name,
+                archived,archive_revision
          FROM projects WHERE id=?",
         [project],
         |row| {
@@ -17,6 +18,8 @@ fn read(db: &Connection, project: &str, pickup_supported: bool) -> Result<Projec
                 agent_pickup_supported: pickup_supported,
                 paused: row.get(2)?,
                 revision: row.get(3)?,
+                archived: row.get(6)?,
+                archive_revision: row.get(7)?,
             })
         },
     )?)
@@ -73,6 +76,7 @@ impl Store {
                 "stale default workflow revision; inspect the project again",
             ));
         }
+        project_archive::allow_write(&tx, project)?;
         restore::allow_work(&tx)?;
         let revision = definitions::workflow_head(&tx, body.workflow_id)?;
         let next = next.ok_or(Error::Conflict("default workflow revision exhausted"))?;
@@ -127,6 +131,7 @@ pub(super) fn set_pickup(
             "stale pickup revision; inspect the project again",
         ));
     }
+    project_archive::allow_write(&tx, project)?;
     let next = next.ok_or(Error::Conflict("pickup revision exhausted"))?;
     tx.execute(
         "UPDATE projects SET pickup_paused=?,pickup_revision=? WHERE id=?",

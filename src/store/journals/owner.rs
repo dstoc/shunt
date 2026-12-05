@@ -32,6 +32,7 @@ fn current_state(db: &Connection, state: Uuid) -> Result<bool> {
 }
 
 fn fresh_owner_write(tx: &Transaction<'_>, state: Uuid) -> Result<()> {
+    project_archive::allow_write(tx, &owner_project(tx)?)?;
     restore::allow_work(tx)?;
     if !current_state(tx, state)? {
         return Err(Error::Invalid("unknown current workflow state"));

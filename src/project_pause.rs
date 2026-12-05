@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::{client, issue_reference::ConfiguredProject, print_json, secret};
 
 pub(crate) const PATH: &str = "/v1/project/pickup";
+pub(crate) const ARCHIVE_PATH: &str = "/v1/project/archive";
 pub(crate) const DEFAULT_WORKFLOW_PATH: &str = "/v1/project/default-workflow";
 
 pub(crate) const PROJECTS: &str = "/v1/projects";
@@ -43,6 +44,8 @@ pub(crate) struct ProjectView {
     pub agent_pickup_supported: bool,
     pub paused: bool,
     pub revision: i64,
+    pub archived: bool,
+    pub archive_revision: i64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -50,6 +53,13 @@ pub(crate) struct ProjectView {
 pub(crate) struct SetPickup {
     pub base_revision: i64,
     pub paused: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetArchive {
+    pub base_revision: i64,
+    pub archived: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,7 +86,7 @@ pub(crate) enum Command {
         #[arg(long)]
         workflow_revision: u32,
     },
-    /// Inspect the selected project's default workflow and pickup setting.
+    /// Inspect the selected project's default workflow, pickup, and archive settings.
     Show,
     /// Set the shared workflow used for new issues.
     SetDefaultWorkflow {
@@ -108,6 +118,16 @@ pub(crate) enum Command {
     },
     /// Resume agent pickup for the selected project.
     Resume {
+        #[arg(long)]
+        base_revision: i64,
+    },
+    /// Archive the selected project after pausing pickup and verified stop.
+    Archive {
+        #[arg(long)]
+        base_revision: i64,
+    },
+    /// Restore project writes while keeping pickup paused.
+    Unarchive {
         #[arg(long)]
         base_revision: i64,
     },
@@ -197,6 +217,19 @@ impl Command {
                     base_revision,
                     paused: matches!(self, Self::Pause { .. }),
                 }),
+            Self::Archive { base_revision } | Self::Unarchive { base_revision } => {
+                let request = api
+                    .request(
+                        reqwest::Method::PUT,
+                        &project_path("archive", ARCHIVE_PATH),
+                        &key,
+                    )
+                    .json(&SetArchive {
+                        base_revision,
+                        archived: matches!(self, Self::Archive { .. }),
+                    });
+                return print_json(&client::request_project_archive(request)?);
+            }
         };
         print_json(&client::request(request)?)
     }

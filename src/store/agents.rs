@@ -717,6 +717,42 @@ pub(super) fn current_claim(tx: &Transaction<'_>, run: &str, claim: &str) -> Res
     .ok_or(Error::Unauthorized)
 }
 
+// Both archive and sibling history use the same typed lifecycle evidence.
+pub(crate) const LIFECYCLE_EVIDENCE: &str = "
+    SELECT a.run_id,
+           count(*) FILTER (WHERE a.kind='agent_registered') AS registrations,
+           min(a.sequence) FILTER (WHERE a.kind='agent_registered'
+               AND a.actor=r.runner AND a.issue_id IS NULL AND a.claim_id IS NULL) AS registered,
+           count(*) FILTER (WHERE a.kind='agent_started') AS starts,
+           min(a.sequence) FILTER (WHERE a.kind='agent_started'
+               AND a.actor=r.id AND a.issue_id IS NULL AND a.claim_id IS NULL
+               AND a.sequence>r.agent_activity_cutoff) AS started,
+           count(*) FILTER (WHERE a.kind='local_stop_verified') AS stops,
+           min(a.sequence) FILTER (WHERE a.kind='local_stop_verified' AND a.actor=r.runner
+               AND a.issue_id IS NULL AND a.claim_id IS NULL
+               AND a.sequence>r.settlement_sequence) AS stopped
+    FROM activity a JOIN lifecycle_runs r ON r.id=a.run_id
+    WHERE a.kind IN ('agent_registered','agent_started','local_stop_verified')
+    GROUP BY a.run_id";
+
+pub(crate) const INVALID_LIFECYCLE: &str = "
+    e.registrations IS NOT 1 OR e.registered IS NULL
+    OR e.registered>=r.settlement_sequence
+    OR CASE WHEN r.execution_id IS NULL THEN coalesce(e.starts,0)<>0
+        ELSE e.starts<>1 OR e.started IS NULL OR e.registered>r.agent_activity_cutoff
+          OR e.registered>=e.started OR r.settlement_sequence<=e.started END
+    OR ((r.finished OR r.recovery IS NOT NULL) <> (r.settlement_sequence IS NOT NULL))
+    OR (r.settlement_sequence IS NOT NULL AND (
+        terminal.run_id IS NOT r.id OR terminal.issue_id IS NOT NULL OR terminal.claim_id IS NOT NULL
+        OR terminal.timestamp IS NOT r.settlement_timestamp
+        OR terminal.kind IS NOT CASE WHEN r.recovery='cancelled'
+            THEN 'agent_cancelled' ELSE 'run_finished' END
+        OR terminal.actor IS NOT CASE WHEN r.finished THEN r.id
+            WHEN r.recovery='cancelled' THEN 'user' ELSE 'server' END
+    ))
+    OR (CASE WHEN r.execution_id IS NOT NULL AND NOT r.stop_pending
+        THEN e.stops=1 AND e.stopped IS NOT NULL ELSE coalesce(e.stops,0)=0 END) IS NOT TRUE";
+
 pub(super) fn run_event(tx: &Transaction<'_>, kind: &str, actor: &str, run: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO activity(kind,actor,run_id) VALUES(?,?,?)",
