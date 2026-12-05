@@ -11,6 +11,7 @@ pub struct Keys {
     user_tag: hmac::Tag,
     runner_tag: hmac::Tag,
     external_tag: Option<hmac::Tag>,
+    external_audit_id: Option<Uuid>,
     fingerprint: String,
 }
 
@@ -42,6 +43,15 @@ impl Keys {
         let user_tag = hmac::sign(&seed, user.as_bytes());
         let runner_tag = hmac::sign(&seed, runner.as_bytes());
         let external_tag = external.map(|key| hmac::sign(&seed, key.as_bytes()));
+        let external_audit_id = external.map(|key| {
+            let mut audit = hmac::Context::with_key(&seed);
+            audit.update(b"shunt/external-audit-id/v1\0");
+            audit.update(key.as_bytes());
+            let tag = audit.sign();
+            let mut id = [0; 16];
+            id.copy_from_slice(&tag.as_ref()[..16]);
+            uuid::Builder::from_custom_bytes(id).into_uuid()
+        });
         let check = hmac::sign(&seed, b"shunt/seed-check/v1");
         let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, check.as_ref()));
         Ok(Self {
@@ -49,6 +59,7 @@ impl Keys {
             user_tag,
             runner_tag,
             external_tag,
+            external_audit_id,
             fingerprint,
         })
     }
@@ -65,6 +76,20 @@ impl Keys {
         self.external_tag
             .as_ref()
             .is_some_and(|tag| hmac::verify(&self.seed, key.as_bytes(), tag.as_ref()).is_ok())
+    }
+
+    pub(crate) fn external_audit_id(&self) -> Option<Uuid> {
+        self.external_audit_id
+    }
+
+    pub(crate) fn qualified_resume_key(&self, salt: &[u8]) -> ring::aead::LessSafeKey {
+        let mut derivation = hmac::Context::with_key(&self.seed);
+        derivation.update(b"shunt/qualified-actor-resume/aead/v1\0");
+        derivation.update(salt);
+        let tag = derivation.sign();
+        let key = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, tag.as_ref())
+            .expect("HMAC-SHA256 produces a 32-byte AEAD key");
+        ring::aead::LessSafeKey::new(key)
     }
 
     fn input(id: Uuid) -> Vec<u8> {

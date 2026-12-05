@@ -2,7 +2,7 @@
 pub(crate) mod activity;
 pub(crate) mod actor_activity;
 mod agent_controls;
-mod agent_routes;
+pub(crate) mod agent_routes;
 pub(crate) mod agent_settings;
 pub(crate) mod agent_work;
 #[allow(dead_code)]
@@ -14,6 +14,7 @@ mod comments;
 pub(crate) mod context;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
+pub(crate) mod external_project_grants;
 pub(crate) mod folders;
 pub(crate) mod gates;
 mod guidance;
@@ -91,7 +92,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 52;
+pub(crate) const SCHEMA_VERSION: u32 = 53;
 
 #[cfg(test)]
 enum RunAccess {
@@ -233,6 +234,8 @@ impl Store {
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;
         project_archive::verify(&tx)?;
+        external_project_grants::verify(&tx)?;
+        external_project_grants::reconcile_credential(&tx, keys.external_audit_id())?;
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;
         }
