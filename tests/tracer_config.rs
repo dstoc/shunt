@@ -609,6 +609,56 @@ fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
     assert!(!short.contains("JSON Output"), "{short}");
 }
 
+#[test]
+fn issue_output_help_uses_the_selected_key_kind() {
+    let render = |key, verb| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        let output = command.args(["issue", verb, "--help"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let owner = Some("sk-shu-synthetic-owner");
+    let run = Some("sk-shr-synthetic-run");
+    let integration = Some("sk-she-synthetic-integration");
+    for key in [owner, run] {
+        assert!(render(key, "create").contains("type Created ="));
+        assert!(render(key, "comment").contains("type CommentReceipt ="));
+    }
+    for (key, verb, expected) in [
+        (owner, "comments", "type CommentPage ="),
+        (run, "comments", "type AgentCommentPage ="),
+        (run, "show", "type AgentIssueView ="),
+        (run, "transition", "type ActionReceipt ="),
+        (run, "handoff", "type AgentHandoff ="),
+        (owner, "usage", "usage: JsonValue | null"),
+        (
+            owner,
+            "actions",
+            "route_decision is null with an owner key.",
+        ),
+        (run, "actions", "Run-key responses omit route_decision."),
+        (integration, "actions", "or null when unavailable."),
+        (
+            integration,
+            "transition",
+            "The transition response omits route_decision.",
+        ),
+    ] {
+        let contextual = render(key, verb);
+        assert!(contextual.contains(expected), "{contextual}");
+        assert!(!render(None, verb).contains("JSON Output"));
+    }
+    assert!(!render(owner, "show").contains("type AgentIssueView"));
+    assert_eq!(
+        render(owner, "usage").matches("type JsonValue =").count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn typed_help_is_offline_and_preserves_the_full_parser() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

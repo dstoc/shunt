@@ -569,7 +569,7 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
         .unwrap()
         .json()
         .unwrap();
-    assert!(owner_view["route_decision"].is_null());
+    assert_eq!(owner_view.get("route_decision"), Some(&Value::Null));
     assert_eq!(owner_view["available_actions"], json!([]));
     for wrong in [RUNNER, &agent.key] {
         assert_eq!(

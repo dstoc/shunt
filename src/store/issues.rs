@@ -12,7 +12,7 @@ const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflo
      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
      ORDER BY number LIMIT ?6";
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct AgentIssueView {
     issue_id: Uuid,
     number: i64,

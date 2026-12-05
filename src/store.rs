@@ -106,7 +106,7 @@ pub struct Settlement {
     pub recorded: bool,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct IssueUsage {
     issue_id: Uuid,
     run_id: Uuid,
