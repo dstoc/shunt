@@ -138,7 +138,7 @@ A member can archive or unarchive any project in the instance. Pause project pic
 
 In one transaction, require pickup to be paused and check that the project has no active claims, pending reservations, running agents, or unresolved verified-stop holds. If any condition fails, leave the project unchanged and report which condition blocks archive.
 
-Archived work is read-only. Issues, links, artifacts, and run history remain accessible to authorized readers. A late exact retry of a successful request can return its recorded result under the existing replay rules without repeating the write or reopening work. Unarchiving restores writes and leaves pickup paused until an operator explicitly resumes pickup.
+Archived work is read-only. Editing a cross-project relation writes to both endpoint issues, so both projects must be unarchived. Issues, links, artifacts, and run history remain accessible to authorized readers. A late exact retry of a successful request can return its recorded result under the existing replay rules without repeating the write or reopening work. Unarchiving restores writes and leaves pickup paused until an operator explicitly resumes pickup.
 
 ### Workflow schema
 
@@ -327,7 +327,7 @@ Prepare the configured repository checkout when the agent starts and record the 
 
 ### Pause and cancel controls
 
-A user can pause and resume their own runners. A member can pause and resume agent pickup for any project in the instance. Persist both settings and check them when advertising available work, admitting an agent launch, and committing a claim. Either pause holds new agent work. Existing claims can finish, and ordinary authorized actor actions and project edits remain available. Resume rechecks current eligibility.
+A user can pause and resume their own runners. A member can pause and resume agent pickup for any project in the instance. Persist both settings and check them when advertising available work, admitting an agent launch, and committing a claim. Either pause holds new agent work. Existing claims can finish. Ordinary project edits and authorized actor actions remain available while a project is paused and unarchived. Unarchive a project before resuming its pickup. Resume rechecks current eligibility.
 
 Users can list and cancel agent runs on their own runners. On cancellation, record the acting user, revoke the agent credential, and end its live claims without strikes. Recheck each issue's eligibility in its current workflow state. The runner stops the matching process and acknowledges the stop before reusing that local slot. A disconnected runner reconciles the canceled run before allowing a surviving process to continue. Replaying cancellation preserves the recorded outcome.
 
