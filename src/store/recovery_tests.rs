@@ -73,6 +73,48 @@ pub(super) fn issue(s: &mut Store) -> Uuid {
     .unwrap()
     .issue_id
 }
+pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, u32)> {
+    let fixture = Fixture::new();
+    let mut store = fixture.open_path(path);
+    let primary = issue(&mut store);
+    let workflow_id = Uuid::new_v4();
+    let state = Uuid::new_v4();
+    let workflow = store.create_workflow(
+        USER,
+        &serde_json::to_vec(&json!({
+            "id": workflow_id, "name": "Operations", "initial_state_id": state,
+            "states": [{"id": state, "name": "Work", "category": "active", "position": 0}],
+            "transitions": []
+        }))?,
+    )?;
+    let mut tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    project_registry::create(&mut tx, "ops", "Ops / West", workflow_id, workflow.revision)?;
+    tx.commit()?;
+    let sibling = store
+        .create_in_project(
+            "ops",
+            CreateIssue {
+                workflow_revision: None,
+                request_id: Uuid::new_v4(),
+                task: "check operations".into(),
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?
+        .issue_id;
+    store.set_project_pickup(
+        USER,
+        crate::project_pause::SetPickup {
+            base_revision: 1,
+            paused: true,
+        },
+    )?;
+    Ok((primary, sibling, workflow.revision))
+}
+
 // Each fixture models an independent server. Unit tests share one host
 // evaluator, so serialize their policy calls even on high-core test machines.
 fn policy_call<T>(operation: impl FnOnce() -> T) -> T {

@@ -946,6 +946,8 @@ fn event(
 
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+pub(crate) use recovery_tests::project_backup_source;
 
 #[cfg(test)]
 mod agent_tests;
