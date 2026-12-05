@@ -439,11 +439,13 @@ issue show "$alias"
 issue duplicate remove "$alias" "$second"
 ```
 
+With a run key, use issue UUIDs from the admitted execution’s project. The CLI reads the run and execution from the runner environment. Add and remove require a live claim on either endpoint in its current state entry. Move requires a live claim on the alias or live claims on both the old and new direct targets.
+
 To create an alias, include `--duplicate-of ID` with the task and any initial blocker links. A create retry must use the original declared target. The server commits the issue and all its links together.
 
 A move requires the observed direct target. Repeating a move that has already reached its destination succeeds silently. A different current target returns HTTP 409. Removing a pair that is already absent succeeds silently and preserves any replacement. Each write checks for cycles through both kinds of relation and rejects a blocking edge whose endpoints would resolve to the same canonical issue.
 
-Inspect `duplicate_of` for the declared pointer. Each entry in `blockers` has a declared `issue_id`, a `canonical_issue_id` and a `complete` flag. A real duplicate edit emits one activity sequence. The alias, the old and new direct targets, and any issue whose displayed blocker rows changed advance once each. Their workflow entry versions stay fixed.
+Inspect `duplicate_of` for the declared pointer. Each entry in `blockers` has a declared `issue_id`, a `canonical_issue_id` and a `complete` flag. An edit records the relation change under one activity sequence. The alias, the old and new direct targets, and any issue whose displayed blocker rows changed advance once each. Their workflow entry versions stay fixed. If a run-authored edit fences an unadmitted reservation, the reservation’s settlement is recorded separately from the editor’s claim.
 
 Changing a duplicate can remove an issue or a dependent from an agent queue. An admitted execution can still report its result and must provide verified stop before the runner slot is free. Editing a relation earns no run progress.
 

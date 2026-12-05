@@ -393,6 +393,10 @@ enum Issue {
     /// Remove the first issue as a blocker of the second.
     Unblock(BlockerArgs),
     /// Manage declared duplicate relations.
+    ///
+    /// With a run key, use issue UUIDs from the run's project. Add and remove
+    /// require a live claim on either endpoint. Move requires a claim on the
+    /// alias or on both targets.
     Duplicate {
         #[command(subcommand)]
         command: Duplicate,
@@ -948,32 +952,48 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Duplicate { command } => {
+                    let agent = agent_issue_selected()
+                        .then(require_agent_work_credentials)
+                        .transpose()?;
+                    let resolve = |label, reference: &IssueReference| {
+                        if agent.is_some() {
+                            let IssueReference::Id(id) = reference else {
+                                anyhow::bail!("agent duplicate edits require issue UUIDs");
+                            };
+                            Ok(*id)
+                        } else {
+                            project.resolve_relation(label, reference)
+                        }
+                    };
                     let (issue, edit) = match command {
                         Duplicate::Add { issue, target } => (
-                            project.resolve_relation("alias", &issue)?,
+                            resolve("alias", &issue)?,
                             ChangeDuplicate::Add {
-                                target: project.resolve_relation("target", &target)?,
+                                target: resolve("target", &target)?,
                             },
                         ),
                         Duplicate::Move { issue, from, to } => (
-                            project.resolve_relation("alias", &issue)?,
+                            resolve("alias", &issue)?,
                             ChangeDuplicate::Move {
-                                from: project.resolve_relation("from", &from)?,
-                                to: project.resolve_relation("to", &to)?,
+                                from: resolve("from", &from)?,
+                                to: resolve("to", &to)?,
                             },
                         ),
                         Duplicate::Remove { issue, target } => (
-                            project.resolve_relation("alias", &issue)?,
+                            resolve("alias", &issue)?,
                             ChangeDuplicate::Remove {
-                                target: project.resolve_relation("target", &target)?,
+                                target: resolve("target", &target)?,
                             },
                         ),
                     };
-                    client::request(api.post(
-                        &format!("/v1/issues/{issue}/duplicate"),
-                        &key,
-                        &edit,
-                    ))?;
+                    let path = format!("/v1/issues/{issue}/duplicate");
+                    let request = match agent {
+                        Some((run, execution, key)) => api
+                            .post(&path, &key, &edit)
+                            .query(&[("run_id", run), ("execution_id", execution)]),
+                        None => api.post(&path, &key, &edit),
+                    };
+                    client::request(request)?;
                     return Ok(());
                 }
                 Issue::Usage { id, run } => {

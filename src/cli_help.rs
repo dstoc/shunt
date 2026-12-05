@@ -52,7 +52,8 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
         .mut_subcommand("issue", |sub| {
             sub.mut_subcommands(|verb| {
                 let visible = match verb.get_name() {
-                    "create" | "list" | "show" | "comments" | "comment" | "block" | "unblock" => {
+                    "create" | "list" | "show" | "comments" | "comment" | "block" | "unblock"
+                    | "duplicate" => {
                         matches!(kind, Owner | Run)
                     }
                     "handoff" | "queue" | "claim" => kind == Run,

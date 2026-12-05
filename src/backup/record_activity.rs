@@ -78,10 +78,20 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
             SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
             WHERE (a.kind IN ('issue_claimed','claim_revoked','claim_expired','claim_stalled',
                               'claim_handoff_confirmed','issue_proposed') AND a.claim_id IS NULL)
+               OR (a.kind='duplicate_changed' AND a.actor<>'user' AND a.claim_id IS NULL)
                OR (a.claim_id IS NOT NULL AND (
                       c.id IS NULL OR a.run_id IS NOT c.run_id
                       OR (a.issue_id IS NOT c.issue_id AND a.kind NOT IN
-                          ('blocking_relations_added','blocking_relations_removed','issue_proposed'))
+                          ('blocking_relations_added','blocking_relations_removed','issue_proposed','duplicate_changed'))
+                      OR (a.kind='duplicate_changed' AND (
+                          a.actor IS NOT c.run_id
+                          OR (a.issue_id IS NOT c.issue_id AND NOT EXISTS (
+                              SELECT 1 FROM activity_related ar
+                              JOIN issues alias ON alias.id=a.issue_id
+                              JOIN issues target ON target.id=ar.issue_id
+                              WHERE ar.sequence=a.sequence AND ar.issue_id=c.issue_id
+                                AND ar.kind='duplicate_changed' AND ar.run_id=c.run_id
+                                AND alias.project_id=target.project_id))))
                       OR (a.kind='issue_proposed' AND (a.actor IS NOT c.run_id OR NOT EXISTS (
                           SELECT 1 FROM proposals p WHERE p.child=a.issue_id
                           AND p.creator_run=a.run_id AND p.creator_claim=a.claim_id)))

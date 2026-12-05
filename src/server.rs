@@ -577,11 +577,16 @@ async fn change_duplicate(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
     Json(edit): Json<ChangeDuplicate>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
-    app.change(move |db| db.change_duplicate(&key, id, edit))
-        .await?;
+    let actor = issue_actor(actor)?;
+    app.change(move |db| match actor {
+        Some(scope) => db.change_agent_duplicate(&key, scope, id, edit),
+        None => db.change_duplicate(&key, id, edit),
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
