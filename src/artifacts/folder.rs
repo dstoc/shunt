@@ -2,6 +2,7 @@
 //! Paths identify virtual members. Content is always opaque bytes.
 
 mod cli;
+mod source;
 pub(crate) use cli::Command;
 
 use std::collections::BTreeSet;
@@ -40,6 +41,13 @@ struct Payload {
     files: Vec<UploadFile>,
 }
 
+impl Payload {
+    fn sort(&mut self) {
+        self.files
+            .sort_unstable_by(|a, b| a.entry.path.cmp(&b.entry.path));
+    }
+}
+
 pub(crate) struct CheckedFile {
     pub entry: Entry,
     pub digest: [u8; 32],
@@ -55,9 +63,7 @@ impl CheckedFolder {
     pub(crate) fn validate(body: &[u8]) -> Result<Self> {
         ensure!(body.len() <= MAX_PAYLOAD, "folder payload exceeds 512 KiB");
         let mut payload: Payload = serde_json::from_slice(body)?;
-        payload
-            .files
-            .sort_unstable_by(|a, b| a.entry.path.cmp(&b.entry.path));
+        payload.sort();
         let manifest_hash = manifest_digest(payload.files.iter().map(|file| &file.entry))?;
 
         let files = payload
@@ -120,7 +126,7 @@ impl Entry {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Publish {
     pub name: String,
@@ -156,10 +162,7 @@ fn validate_manifest<'a>(entries: impl ExactSizeIterator<Item = &'a Entry>) -> R
     let mut total = 0;
     for entry in entries {
         let path = entry.path.as_str();
-        ensure!(
-            path.len() <= MAX_PATH && path.split('/').all(valid_component),
-            "invalid folder member path"
-        );
+        validate_path(path)?;
         ensure!(
             last.is_none_or(|prior| prior < path),
             "folder member paths must be unique and sorted"
@@ -184,6 +187,14 @@ fn validate_manifest<'a>(entries: impl ExactSizeIterator<Item = &'a Entry>) -> R
             "folder member requires a lowercase SHA-256 digest"
         );
     }
+    Ok(())
+}
+
+fn validate_path(path: &str) -> Result<()> {
+    ensure!(
+        path.len() <= MAX_PATH && path.split('/').all(valid_component),
+        "invalid folder member path"
+    );
     Ok(())
 }
 

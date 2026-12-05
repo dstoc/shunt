@@ -524,6 +524,17 @@ The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current vers
 
 ## Publish a folder snapshot
 
+Use the direct-user key and the observed issue version from `issue show`. The upload returns the immutable `version_id` and the issue version at publication.
+
+```bash
+"$bin" --server "$url" artifact folder upload "$id" proof ./results \
+    --base-version "$issue_version" --request-id "$request_id"
+```
+
+On Linux with procfs mounted at `/proc`, choose a directory you control and keep its path and contents stable during the upload. Shunt recursively reads regular files, including dotfiles and zero-byte files. It rejects symlinks, special files, empty directories, invalid member paths, and sources over the limits below. Use a directory containing only the files you intend to publish.
+
+If the response is lost, retry with the same issue, name, base version, request UUID, member paths, and bytes. Supply and retain your own `--request-id` for this purpose. Omitting it generates a new UUID on each invocation. An exact retry returns the original receipt, even after a later upload. A changed upload with the same request ID or a new upload with a stale issue version returns HTTP 409.
+
 Use the direct-user key to send a single JSON body to `POST /v1/issues/{issue_id}/folders`. Supply `name`, `base_version` and `request_id` as query parameters. The body contains a `files` array. Each file has an `entry` object with `path`, `bytes` and lowercase `sha256`, and a `content_base64` string with standard padded Base64. The server sorts paths and validates the entire payload before publishing it. Paths are case-sensitive relative names with ASCII letters, digits, underscores, hyphens and periods in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB decoded content and 512 KiB on the wire.
 
 Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version receipt. Use `GET /v1/issues/{issue_id}/folders/{version_id}` to read the exact sorted manifest. Add `/member?path=...` to download one member as an opaque attachment. File and folder names and request IDs have separate namespaces. Both publication operations use the issue's current version.
