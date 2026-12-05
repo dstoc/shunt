@@ -633,6 +633,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         );
     };
     check_actor(&url);
+    allow_fixed_pair(&url, "default", QUEUE_INITIAL);
     let own_agent = cli(
         &url,
         &[

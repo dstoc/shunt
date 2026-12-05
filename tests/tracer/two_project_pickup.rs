@@ -54,6 +54,35 @@ agent("take", claim, "complete", "--base-version", str(observed["version"]),
 print(project + ":" + expected[project])
 "#;
 
+fn allow_sibling_fixed_pair(url: &str) {
+    let state = WorkflowStateId::IMPLEMENT.as_str();
+    let path = format!("{url}/v1/projects/ops/states/{state}/agent-pairs");
+    let view: Value = http()
+        .get(&path)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(view, json!({"revision":0,"pairs":null}));
+    let response: Value = http()
+        .put(&path)
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        response,
+        json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]})
+    );
+}
+
 #[test]
 fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
     let mut fixture = Fixture::new();
@@ -105,6 +134,7 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
             &revision,
         ],
     );
+    allow_sibling_fixed_pair(&url);
     let state = WorkflowStateId::IMPLEMENT.as_str();
     let default_scope = format!("default/{workflow}/{state}");
     let sibling_scope = format!("ops/{workflow}/{state}");
@@ -441,6 +471,30 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(fs::read(image).unwrap(), image_bytes);
     fixture.db = restored.join("shunt.sqlite");
     let (server, url) = fixture.server("");
+    let pair_path = format!("{url}/v1/projects/ops/states/{state}/agent-pairs");
+    let restored_setting: Value = http()
+        .get(&pair_path)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        restored_setting,
+        json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]})
+    );
+    assert_eq!(
+        http()
+            .put(&pair_path)
+            .bearer_auth(USER)
+            .json(&json!({"base_revision":1,"pairs":[]}))
+            .send()
+            .unwrap()
+            .status(),
+        409
+    );
     assert_eq!(agent_history(&url, &sibling_run), settled);
     assert_eq!(agent_history(&url, barrier_run), barrier_history);
     stop(&url, barrier_run, &Uuid::new_v4().to_string());
@@ -544,6 +598,7 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         ],
     );
 
+    allow_sibling_fixed_pair(&url);
     let projects = [
         ("default", default["name"].as_str().unwrap(), "primary"),
         ("ops", "Ops Team", "operations"),

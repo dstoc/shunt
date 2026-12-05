@@ -39,6 +39,7 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     .unwrap();
 
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", &active.to_string());
     install_agent_policy(&url);
     let create = |task| {
         cli(

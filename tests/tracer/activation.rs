@@ -106,7 +106,9 @@ fn finish_agent(
 pub(super) fn installed(f: &Fixture) -> (Process, String) {
     let file = f.root.path().join("definition.json");
     fs::write(&file, DEFINITION).unwrap();
-    f.server_with_workflow("", "127.0.0.1:0", Some(&file))
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&file));
+    allow_fixed_pair(&url, "default", BUILD);
+    (server, url)
 }
 
 pub(super) fn imported(url: &str, task: &str) -> String {
@@ -1124,6 +1126,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     )
     .unwrap();
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&path));
+    allow_fixed_pair(&url, "default", BUILD);
     route_wait_state(&url, CHECK);
     let issue = imported(&url, "ordinary decision");
     let (mut stream, assignment) = launch_fixture(&url);
@@ -1397,6 +1400,7 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
     }));
     fs::write(&definition, graph.to_string()).unwrap();
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", BUILD);
     route_wait_state(&url, CHECK);
     let issue = imported(&url, "mixed gate trace");
     let owner_inspect = |url: &str| -> Value {

@@ -210,10 +210,6 @@ fn availability_seek_sql() -> String {
     )
 }
 
-fn availability_default_sql() -> String {
-    candidate_sql("i.workflow_id,i.workflow_state", "issues i", "", 1)
-}
-
 fn availability_with_settings_sql() -> String {
     // Resolve the set of eligible workflow states before touching issue rows.
     // Each state seeks its first candidate in the existing ordered range.
@@ -250,23 +246,12 @@ fn first_availability(
         })
     };
     let Some(scopes) = scopes else {
-        let has_settings: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM project_state_agent_settings WHERE project_id=?)",
-            [project],
-            |row| row.get(0),
-        )?;
-        if has_settings {
-            return Ok(db
-                .prepare_cached(&availability_with_settings_sql())?
-                .query_row(
-                    params![project, FIXED_CHOICE.model, FIXED_CHOICE.effort],
-                    read_offer,
-                )
-                .optional()?);
-        }
         return Ok(db
-            .prepare_cached(&availability_default_sql())?
-            .query_row([project], read_offer)
+            .prepare_cached(&availability_with_settings_sql())?
+            .query_row(
+                params![project, FIXED_CHOICE.model, FIXED_CHOICE.effort],
+                read_offer,
+            )
             .optional()?);
     };
     if scopes.is_empty() {
@@ -526,6 +511,9 @@ impl Store {
             if project_pause::paused(&tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
+            if agent && let Some(hold) = agent_settings::hold(&tx, project, state)? {
+                return Ok(Some(hold));
+            }
             if project != PROJECT {
                 if self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
                     || !self
@@ -774,6 +762,24 @@ impl Store {
 mod tests {
     use super::*;
 
+    fn allow_fixed_fixture(store: &mut Store, project: &str, states: &[&str]) -> Result<()> {
+        for state in states {
+            store.set_agent_pairs(
+                "test-user",
+                project,
+                parse_id(state)?,
+                agent_settings::SetPairs {
+                    base_revision: 0,
+                    pairs: vec![agent_settings::Pair {
+                        model: FIXED_CHOICE.model.into(),
+                        effort: FIXED_CHOICE.effort.into(),
+                    }],
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn omitted_declaration_seeks_past_withdrawn_state_backlog() -> anyhow::Result<()> {
         use rusqlite::StatementStatus::{Run, Sort, VmStep};
@@ -789,13 +795,12 @@ mod tests {
             params![allowed, workflow],
         )?;
         store.db.execute(
-            "INSERT INTO project_state_agent_settings VALUES(?1,?2,2,'[]'),(?1,?3,1,?4)",
-            params![
-                PROJECT,
-                withdrawn,
-                allowed,
-                serde_json::to_string(&[FIXED_CHOICE])?
-            ],
+            "UPDATE project_state_agent_settings SET revision=2,pairs='[]' WHERE project_id=?1 AND state_id=?2",
+            params![PROJECT, withdrawn],
+        )?;
+        store.db.execute(
+            "INSERT INTO project_state_agent_settings VALUES(?1,?2,1,?3)",
+            params![PROJECT, allowed, serde_json::to_string(&[FIXED_CHOICE])?],
         )?;
         let generation = store.declare("test-runner", None, Declaration::local_command())?;
         let sql = availability_with_settings_sql();
@@ -837,13 +842,17 @@ mod tests {
                  WHERE i.number>=?1",
                  [from],
             )?;
+            let start = std::time::Instant::now();
             assert_eq!(store.availability(generation)?.unwrap().state, allowed);
+            let elapsed = start.elapsed();
             let stmt = store.db.prepare_cached(&sql)?;
             assert_eq!(stmt.reset_status(Run), 1);
             assert_eq!(stmt.reset_status(Sort), 0);
             let steps = stmt.reset_status(VmStep);
             measurements.push(steps);
-            eprintln!("omitted declaration, {through} withdrawn issues: {steps} VM steps");
+            eprintln!(
+                "omitted declaration, {through} withdrawn issues: {steps} VM steps, {elapsed:?} end to end"
+            );
             // Leave room for the next batch of withdrawn issues.
             store.db.execute(
                 "UPDATE issues SET number=100000 WHERE workflow_state=?",
@@ -872,6 +881,11 @@ mod tests {
                 params![state.to_string(), name, position, workflow],
             )?;
         }
+        allow_fixed_fixture(
+            &mut store,
+            PROJECT,
+            &[&enabled.to_string(), &later.to_string()],
+        )?;
         store.db.execute(
             "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<65538)
              INSERT INTO issues(number,id,task,workflow_state)
@@ -890,7 +904,7 @@ mod tests {
         )?;
         let prefix = availability_prefix_sql();
         let seek = availability_seek_sql();
-        let implicit = availability_default_sql();
+        let implicit = availability_with_settings_sql();
         let metrics = |store: &Store, sql: &str| -> anyhow::Result<(i32, i32)> {
             let stmt = store.db.prepare_cached(sql)?;
             Ok((stmt.reset_status(Run), stmt.reset_status(VmStep)))
@@ -1060,6 +1074,7 @@ mod tests {
                 later_state.to_string()
             ],
         )?;
+        allow_fixed_fixture(&mut store, "ops", &[first_state, &later_state.to_string()])?;
         let mut repo = recovery_tests::repository_fixture_item(
             "ops",
             Path::new("/synthetic-repository"),
@@ -1241,6 +1256,11 @@ mod tests {
             )
         };
 
+        allow_fixed_fixture(
+            &mut store,
+            "sibling",
+            &[WorkflowStateId::IMPLEMENT.as_str()],
+        )?;
         let candidates = queue(&mut store)?;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].issue, issue);

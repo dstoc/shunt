@@ -342,6 +342,18 @@ SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue resume "$id" --base-vers
 
 Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. A stale version or a restore hold returns HTTP 409. After a lost response, read the current issue and its activity before attempting another resume.
 
+## Configure project agent pairs
+
+A fresh database enables `local-command` with effort `fixed` for the default project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. The local command runner only supports the fixed pair.
+
+As the owner, use `GET /v1/projects/{project}/states/{state}/agent-pairs` with the stable project ID and state UUID. The response contains `revision` and `pairs`. An unconfigured state has revision 0 and `pairs: null`. To replace the set, send `PUT` to the same URL with the observed `base_revision` and the complete `pairs` list. For example, the first write can send:
+
+```json
+{"base_revision":0,"pairs":[{"model":"local-command","effort":"fixed"}]}
+```
+
+A stale revision returns HTTP 409. Read the setting again before retrying a changed write. A change affects fresh launches and claims. Existing claims can finish. A restored instance holds these writes until owner activation.
+
 ## Declare capacity and launch an agent
 
 The daemon uses its runner key to open `POST /v1/work-availability` with a full declaration.

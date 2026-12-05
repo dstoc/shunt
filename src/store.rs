@@ -3,7 +3,7 @@ pub(crate) mod activity;
 pub(crate) mod actor_activity;
 mod agent_controls;
 mod agent_routes;
-mod agent_settings;
+pub(crate) mod agent_settings;
 pub(crate) mod agent_work;
 #[allow(dead_code)]
 pub(crate) mod agents;
@@ -134,6 +134,7 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("store/claim_handoffs.sql"))?;
     tx.execute_batch(include_str!("store/agent_routes.sql"))?;
     tx.execute_batch(include_str!("store/agent_settings.sql"))?;
+    agent_settings::seed_starter(tx)?;
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
     tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

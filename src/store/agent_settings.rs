@@ -1,15 +1,13 @@
-//! Private prototype of current project/state pair settings.
+//! Current project/state pair settings.
 use super::*;
 use shunt::routing::ModelEffort;
 
-// An explicit setting is authoritative. Absent rows keep the current prototype
-// running on the existing fixed pair; public omission policy is undecided.
 pub(super) fn allows_sql(project: &str, state: &str) -> String {
     format!(
-        "NOT EXISTS (
+        "EXISTS (
              SELECT 1 FROM project_state_agent_settings setting
              WHERE setting.project_id={project} AND setting.state_id={state}
-             AND NOT EXISTS (
+             AND EXISTS (
                  SELECT 1 FROM json_each(setting.pairs) pair
                  WHERE pair.value->>'model'=?2 AND pair.value->>'effort'=?3
              )
@@ -39,14 +37,48 @@ fn valid(pairs: &[ModelEffort<'_>]) -> bool {
         })
 }
 
-pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Pair {
-        model: String,
-        effort: String,
-    }
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pair {
+    pub(crate) model: String,
+    pub(crate) effort: String,
+}
 
+impl Pair {
+    fn borrowed(&self) -> ModelEffort<'_> {
+        ModelEffort {
+            model: &self.model,
+            effort: &self.effort,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Setting {
+    revision: i64,
+    pairs: Option<Vec<Pair>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetPairs {
+    pub(crate) base_revision: i64,
+    pub(crate) pairs: Vec<Pair>,
+}
+
+pub(super) fn seed_starter(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "INSERT INTO project_state_agent_settings VALUES(?,?,1,?)",
+        params![
+            agent_work::PROJECT,
+            WorkflowStateId::IMPLEMENT.as_str(),
+            serde_json::to_string(&[FIXED_CHOICE])?
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
     let mut scan = db.prepare(
         "SELECT pairs, revision>0 AND length(CAST(pairs AS BLOB)) BETWEEN 2 AND 16384
             AND EXISTS(SELECT 1 FROM projects p WHERE p.id=setting.project_id)
@@ -62,60 +94,130 @@ pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
         let stored: String = row.get(0)?;
         let pairs: Vec<Pair> = serde_json::from_str(&stored)
             .map_err(|_| anyhow::anyhow!("invalid project/state agent pairs"))?;
-        let pairs: Vec<_> = pairs
-            .iter()
-            .map(|pair| ModelEffort {
-                model: &pair.model,
-                effort: &pair.effort,
-            })
-            .collect();
+        let pairs: Vec<_> = pairs.iter().map(Pair::borrowed).collect();
         anyhow::ensure!(valid(&pairs), "invalid project/state agent pairs");
     }
+    let invalid_event: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM activity a
+            WHERE a.kind='project_agent_pairs_changed'
+            AND (NOT a.valid_subject OR NOT EXISTS(
+                SELECT 1 FROM workflow_states s WHERE s.revision=a.definition_revision
+                AND s.id=a.workflow_state AND s.kind='active'
+            ))
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !invalid_event,
+        "invalid project/state agent setting activity"
+    );
     Ok(())
 }
 
-#[cfg(test)]
-fn replace(
-    db: &mut Connection,
-    project: &str,
-    state: &str,
-    observed: Option<i64>,
-    pairs: &[ModelEffort<'_>],
-) -> Result<i64> {
-    if !valid(pairs) {
-        return Err(Error::Invalid("invalid project/state agent pairs"));
-    }
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let existing: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1)
-            AND EXISTS(SELECT 1 FROM current_workflow_states WHERE id=?2 AND kind='active')",
-        params![project, state],
+fn active_revision(db: &Connection, state: Uuid) -> Result<u32> {
+    db.query_row(
+        "SELECT revision FROM current_workflow_states WHERE id=? AND kind='active'",
+        [state.to_string()],
         |row| row.get(0),
-    )?;
-    if !existing {
-        return Err(Error::Missing);
+    )
+    .optional()?
+    .ok_or(Error::Missing)
+}
+
+fn read(db: &Connection, project: &str, state: &str) -> Result<Setting> {
+    let row: Option<(i64, String)> = db.query_row(
+        "SELECT revision,pairs FROM project_state_agent_settings WHERE project_id=? AND state_id=?",
+        params![project, state], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?;
+    match row {
+        Some((revision, pairs)) => Ok(Setting {
+            revision,
+            pairs: Some(serde_json::from_str(&pairs)?),
+        }),
+        None => Ok(Setting {
+            revision: 0,
+            pairs: None,
+        }),
     }
-    let current: Option<i64> = tx
-        .query_row(
-            "SELECT revision FROM project_state_agent_settings WHERE project_id=? AND state_id=?",
-            params![project, state],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if current != observed {
-        return Err(Error::Conflict("stale project/state agent setting"));
+}
+
+pub(super) fn hold(db: &Connection, project: &str, state: &str) -> Result<Option<&'static str>> {
+    let setting = read(db, project, state)?;
+    Ok(match setting.pairs {
+        None => Some("agent_pairs_unconfigured"),
+        Some(pairs) if pairs.is_empty() => Some("agent_pickup_disabled"),
+        Some(pairs) if !pairs.iter().any(|pair| pair.borrowed() == FIXED_CHOICE) => {
+            Some("agent_pair_unavailable")
+        }
+        Some(_) => None,
+    })
+}
+
+impl Store {
+    pub(crate) fn agent_setting(&self, key: &str, project: &str, state: Uuid) -> Result<Setting> {
+        self.owner_registry_project(key, project)?;
+        active_revision(&self.db, state)?;
+        read(&self.db, project, &state.to_string())
     }
-    let revision = current
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or(Error::InvalidActivity)?;
-    tx.execute(
-        "INSERT INTO project_state_agent_settings VALUES(?,?,?,?)
-         ON CONFLICT(project_id,state_id) DO UPDATE SET revision=excluded.revision,pairs=excluded.pairs",
-        params![project, state, revision, serde_json::to_string(pairs)?],
-    )?;
-    tx.commit()?;
-    Ok(revision)
+
+    pub(crate) fn set_agent_pairs(
+        &mut self,
+        key: &str,
+        project: &str,
+        state: Uuid,
+        mut body: SetPairs,
+    ) -> Result<(Setting, bool)> {
+        self.owner_registry_project(key, project)?;
+        if body.pairs.len() > MAX_PAIRS
+            || !valid(&body.pairs.iter().map(Pair::borrowed).collect::<Vec<_>>())
+        {
+            return Err(Error::Invalid("invalid project/state agent pairs"));
+        }
+        body.pairs
+            .sort_unstable_by(|a, b| a.borrowed().cmp(&b.borrowed()));
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        restore::allow_work(&tx)?;
+        let definition_revision = active_revision(&tx, state)?;
+        let state = state.to_string();
+        let current = read(&tx, project, &state)?;
+        if current.revision != body.base_revision {
+            return Err(Error::Conflict("stale project/state agent setting"));
+        }
+        if current.pairs.as_ref().is_some_and(|pairs| {
+            pairs
+                .iter()
+                .map(Pair::borrowed)
+                .eq(body.pairs.iter().map(Pair::borrowed))
+        }) {
+            return Ok((current, false));
+        }
+        let revision = current
+            .revision
+            .checked_add(1)
+            .ok_or(Error::InvalidActivity)?;
+        tx.execute(
+            "INSERT INTO project_state_agent_settings VALUES(?,?,?,?)
+             ON CONFLICT(project_id,state_id) DO UPDATE SET revision=excluded.revision,pairs=excluded.pairs",
+            params![project, state, revision, serde_json::to_string(&body.pairs)?],
+        )?;
+        tx.execute(
+            "INSERT INTO activity(kind,actor,project_id,workflow_state,definition_revision)
+             VALUES('project_agent_pairs_changed','user',?,?,?)",
+            params![project, state, definition_revision],
+        )?;
+        tx.commit()?;
+        Ok((
+            Setting {
+                revision,
+                pairs: Some(body.pairs),
+            },
+            true,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +229,31 @@ mod tests {
 
     const USER: &str = "test-user";
     const RUNNER: &str = "test-runner";
+
+    fn replace(
+        store: &mut Store,
+        project: &str,
+        state: &str,
+        observed: Option<i64>,
+        pairs: &[ModelEffort<'_>],
+    ) -> Result<i64> {
+        let (setting, _) = store.set_agent_pairs(
+            USER,
+            project,
+            parse_id(state)?,
+            SetPairs {
+                base_revision: observed.unwrap_or(0),
+                pairs: pairs
+                    .iter()
+                    .map(|pair| Pair {
+                        model: pair.model.into(),
+                        effort: pair.effort.into(),
+                    })
+                    .collect(),
+            },
+        )?;
+        Ok(setting.revision)
+    }
 
     #[test]
     fn withdrawal_rechecks_pickup_without_rewriting_committed_outcomes() -> anyhow::Result<()> {
@@ -147,12 +274,12 @@ mod tests {
         }
         let local = [FIXED_CHOICE];
         let generation = store.declare(RUNNER, None, Declaration::local_command())?;
-        let mut revision = replace(&mut store.db, PROJECT, state, None, &local)?;
+        let mut revision = replace(&mut store, PROJECT, state, Some(1), &local)?;
         let register = Register {
             request: Uuid::new_v4(),
             available: store.availability(generation)?.unwrap(),
         };
-        revision = replace(&mut store.db, PROJECT, state, Some(revision), &[])?;
+        revision = replace(&mut store, PROJECT, state, Some(revision), &[])?;
         assert!(store.availability(generation)?.is_none());
         assert!(matches!(
             store.register_available(RUNNER, register.clone()),
@@ -165,7 +292,7 @@ mod tests {
             0
         );
 
-        revision = replace(&mut store.db, PROJECT, state, Some(revision), &local)?;
+        revision = replace(&mut store, PROJECT, state, Some(revision), &local)?;
         let assignment = store.register_available(RUNNER, register.clone())?;
         let run = assignment.run_id;
         let key = &assignment.run_key;
@@ -175,7 +302,7 @@ mod tests {
         else {
             anyhow::bail!("expected a pending admission");
         };
-        revision = replace(&mut store.db, PROJECT, state, Some(revision), &[])?;
+        revision = replace(&mut store, PROJECT, state, Some(revision), &[])?;
         assert_eq!(
             store.register_available(RUNNER, register.clone())?.run_id,
             run
@@ -189,7 +316,7 @@ mod tests {
             Err(Error::CapabilityUnavailable)
         ));
 
-        revision = replace(&mut store.db, PROJECT, state, Some(revision), &local)?;
+        revision = replace(&mut store, PROJECT, state, Some(revision), &local)?;
         store.admit_registered(run, key, execution)?;
         let mut queue = store.agent_candidates(key, run, execution)?.into_iter();
         let first_request = serde_json::to_value(Claim {
@@ -206,7 +333,7 @@ mod tests {
         assert_eq!(second_request.candidate.issue, second);
         let claim =
             store.take_published_claim(key, run, serde_json::from_value(first_request.clone())?)?;
-        replace(&mut store.db, PROJECT, state, Some(revision), &[])?;
+        replace(&mut store, PROJECT, state, Some(revision), &[])?;
         assert!(matches!(
             store.plan_registered_admission(run, key, execution)?,
             agents::Admission::Replay(_)
@@ -266,15 +393,38 @@ mod tests {
             },
         )?;
         let local = [FIXED_CHOICE];
-        assert_eq!(replace(&mut store.db, "ops", state, None, &[])?, 1);
+        assert_eq!(
+            hold(&store.db, "ops", state)?,
+            Some("agent_pairs_unconfigured")
+        );
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER reject_agent_setting_event BEFORE INSERT ON activity
+             WHEN NEW.kind='project_agent_pairs_changed' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )?;
         assert!(matches!(
-            replace(&mut store.db, "ops", state, None, &local),
+            replace(&mut store, "ops", state, None, &[]),
+            Err(Error::Database(_))
+        ));
+        assert_eq!(
+            hold(&store.db, "ops", state)?,
+            Some("agent_pairs_unconfigured")
+        );
+        store
+            .db
+            .execute_batch("DROP TRIGGER reject_agent_setting_event")?;
+        assert_eq!(replace(&mut store, "ops", state, None, &[])?, 1);
+        assert_eq!(
+            hold(&store.db, "ops", state)?,
+            Some("agent_pickup_disabled")
+        );
+        assert!(matches!(
+            replace(&mut store, "ops", state, None, &local),
             Err(Error::Conflict(_))
         ));
-        assert_eq!(replace(&mut store.db, PROJECT, state, None, &local)?, 1);
+        assert_eq!(replace(&mut store, PROJECT, state, Some(1), &local)?, 1);
         assert!(matches!(
             replace(
-                &mut store.db,
+                &mut store,
                 "ops",
                 state,
                 Some(1),
@@ -349,13 +499,21 @@ mod tests {
             Declaration::local_command().with_enabled_agents(Some(scopes.into())),
         )?;
         assert_eq!(store.availability(generation)?.unwrap().project_id, PROJECT);
-        replace(&mut store.db, "ops", state, Some(1), &local)?;
-        replace(&mut store.db, PROJECT, state, Some(1), &[])?;
+        replace(&mut store, "ops", state, Some(1), &local)?;
+        replace(&mut store, PROJECT, state, Some(1), &[])?;
         assert_eq!(store.availability(generation)?.unwrap().project_id, "ops");
-        replace(&mut store.db, "ops", state, Some(2), &[])?;
+        let other = [ModelEffort {
+            model: FIXED_CHOICE.model,
+            effort: "fixture-other",
+        }];
+        replace(&mut store, "ops", state, Some(2), &other)?;
+        assert_eq!(
+            hold(&store.db, "ops", state)?,
+            Some("agent_pair_unavailable")
+        );
         assert!(store.availability(generation)?.is_none());
-        replace(&mut store.db, PROJECT, state, Some(2), &local)?;
-        let empty = Some((3, "[]".to_owned()));
+        replace(&mut store, PROJECT, state, Some(2), &local)?;
+        let ops_setting = Some((3, serde_json::to_string(&other)?));
         drop(store);
 
         let store = fixture.open();
@@ -375,7 +533,7 @@ mod tests {
         );
         let store = fixture.open_path(&restored.join("shunt.sqlite"));
         assert!(restore::identity(&store.db)?.is_some());
-        assert_eq!(read(&store, "ops")?, empty);
+        assert_eq!(read(&store, "ops")?, ops_setting);
         assert_eq!(
             read(&store, PROJECT)?,
             Some((3, serde_json::to_string(&local)?))

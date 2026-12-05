@@ -154,6 +154,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             crate::project_pause::DEFAULT_WORKFLOW_PATH,
             put(set_project_default_workflow),
         )
+        .route(
+            "/v1/projects/{project}/states/{state}/agent-pairs",
+            get(agent_pairs)
+                .put(set_agent_pairs)
+                .layer(DefaultBodyLimit::max(17 * 1024)),
+        )
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route(
@@ -631,6 +637,38 @@ async fn show_run(
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.show_run(&key, issue, run)).await?))
+}
+
+async fn agent_pairs(
+    State(app): State<App>,
+    Path((project, state)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Json<crate::store::agent_settings::Setting>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.agent_setting(&key, &project, state))
+            .await?,
+    ))
+}
+
+async fn set_agent_pairs(
+    State(app): State<App>,
+    Path((project, state)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<crate::store::agent_settings::SetPairs>,
+) -> Result<Json<crate::store::agent_settings::Setting>, ApiError> {
+    let key = bearer(&headers)?;
+    let wake = app.wake.clone();
+    Ok(Json(
+        app.db(move |db| {
+            let (setting, changed) = db.set_agent_pairs(&key, &project, state, body)?;
+            if changed {
+                wake.send_replace(());
+            }
+            Ok(setting)
+        })
+        .await?,
+    ))
 }
 
 async fn project_pickup(
@@ -1220,18 +1258,56 @@ destination := {"kind":"agent"}
         assert!(store.availability(generation).unwrap().is_none());
         let (_shutdown, stopped) = watch::channel(());
         let (delivery, ready) = watch::channel(Delivery::Ready);
+        let (wake, mut notified) = watch::channel(());
         let app = App {
             store: Arc::new(Mutex::new(store)),
             repository_lookups: Arc::new(Semaphore::new(1)),
             stopped: Stopped(stopped),
-            wake: watch::channel(()).0,
+            wake,
             delivery,
         };
         assert!(app.dispatch_round().await.ok().unwrap());
         assert!(ready.has_changed().unwrap());
-        let mut store = app.store.lock().unwrap();
-        assert!(store.next_destination("default").unwrap().is_some());
-        assert!(store.next_destination("ops").unwrap().is_none());
+        {
+            let mut store = app.store.lock().unwrap();
+            assert!(store.next_destination("default").unwrap().is_some());
+            assert!(store.next_destination("ops").unwrap().is_none());
+            assert!(store.availability(generation).unwrap().is_none());
+        }
+        let update = |key: &str, revision| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {key}").parse().unwrap(),
+            );
+            set_agent_pairs(
+                State(app.clone()),
+                Path(("ops".into(), Uuid::parse_str(state).unwrap())),
+                headers,
+                Json(crate::store::agent_settings::SetPairs {
+                    base_revision: revision,
+                    pairs: vec![crate::store::agent_settings::Pair {
+                        model: FIXED_CHOICE.model.into(),
+                        effort: FIXED_CHOICE.effort.into(),
+                    }],
+                }),
+            )
+        };
+        assert!(matches!(
+            update(RUNNER, 0).await,
+            Err(ApiError::Domain(Error::Unauthorized))
+        ));
+        assert!(!notified.has_changed().unwrap());
+        assert!(update(OWNER, 0).await.is_ok());
+        assert!(notified.has_changed().unwrap());
+        notified.borrow_and_update();
+        assert!(matches!(
+            update(OWNER, 0).await,
+            Err(ApiError::Domain(Error::Conflict(_)))
+        ));
+        assert!(update(OWNER, 1).await.is_ok());
+        assert!(!notified.has_changed().unwrap());
+        let store = app.store.lock().unwrap();
         assert_eq!(
             store.availability(generation).unwrap().unwrap().project_id,
             "ops"
