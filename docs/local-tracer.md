@@ -346,19 +346,17 @@ Resume clears that issue's strikes, advances its version once, and records `issu
 
 A fresh database enables `local-command` with effort `fixed` for the default project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. The local command runner only supports the fixed pair.
 
-Find the project ID and default workflow with `shunt --project "$project" project show`. Run `shunt workflow definition show "$workflow_id"` to find the state UUID. The commands use the existing direct-user key.
-
-Use `GET /v1/projects/{project}/states/{state}/agent-pairs` to read the current `revision` and `pairs`. An unconfigured state has revision 0 and `pairs: null`. For example, to configure an unconfigured state:
+Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt workflow definition show "$workflow_id"`. Select a project by exact name or ID, or omit `--project` to use the configured project. This example starts with an unconfigured state.
 
 ```bash
-pairs_url="$url/v1/projects/$project_id/states/$state_id/agent-pairs"
-curl --fail-with-body -sS -H "Authorization: Bearer $SHUNT_USER_KEY" "$pairs_url"
-curl --fail-with-body -sS -X PUT -H "Authorization: Bearer $SHUNT_USER_KEY" \
-  -H 'Content-Type: application/json' \
-  --data '{"base_revision":0,"pairs":[{"model":"local-command","effort":"fixed"}]}' "$pairs_url"
+shunt --project "$project" project agent-pairs "$state_id"
+shunt --project "$project" project set-agent-pairs "$state_id" --base-revision 0 \
+  --pair local-command fixed
 ```
 
-Replace `base_revision` with the value from your GET response when a setting already exists. Send `"pairs":[]` to clear the setting.
+Both commands return JSON. An unconfigured state has `revision: 0` and `pairs: null`. Pass the observed setting revision to `--base-revision`. Repeat `--pair MODEL EFFORT` to replace the setting with several pairs, or use `--clear` without any pairs to write `pairs: []`.
+
+The HTTP equivalents are `GET` and `PUT /v1/projects/{project}/states/{state}/agent-pairs`. The PUT body contains `base_revision` and a `pairs` array of model and effort objects.
 
 A stale revision returns HTTP 409. Read the setting again before retrying a changed write. A change affects fresh launches and claims. Existing claims can finish. If a pair is withdrawn before admission, the pending reservation still holds the slot until cancellation or expiry. An admitted execution retains its existing stop obligation. A restored instance holds these writes until owner activation.
 

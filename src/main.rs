@@ -453,9 +453,11 @@ fn main() -> Result<()> {
                             | project_pause::Command::Archive { .. }
                             | project_pause::Command::Unarchive { .. }
                             | project_pause::Command::SetDefaultWorkflow { .. }
+                            | project_pause::Command::AgentPairs { .. }
+                            | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, issue list/create, and project show/pause/resume/archive/unarchive/set-default-workflow"
+        "--project is supported only by context, issue list/create, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),

@@ -1,5 +1,6 @@
 //! Owner project registry and pickup controls.
 use serde::{Deserialize, Serialize};
+use shunt::routing::ModelEffort;
 use uuid::Uuid;
 
 use crate::{client, issue_reference::ConfiguredProject, print_json, secret};
@@ -93,6 +94,23 @@ pub(crate) enum Command {
         #[arg(long)]
         base_revision: i64,
     },
+    /// Read allowed model and effort pairs for a project state.
+    AgentPairs { state: Uuid },
+    /// Replace allowed pairs for a project state at the observed setting revision.
+    SetAgentPairs {
+        /// Workflow state UUID.
+        state: Uuid,
+        /// Setting revision returned by project agent-pairs.
+        #[arg(long)]
+        base_revision: i64,
+        /// Allow one model and effort pair. Repeat to allow more pairs.
+        #[arg(long = "pair", num_args = 2, value_names = ["MODEL", "EFFORT"],
+              required_unless_present = "clear", conflicts_with = "clear")]
+        pairs: Vec<String>,
+        /// Disable pickup for this state by setting an empty pair list.
+        #[arg(long)]
+        clear: bool,
+    },
     /// Pause agent pickup for the selected project.
     Pause {
         #[arg(long)]
@@ -131,6 +149,10 @@ impl Command {
                 || shorthand.to_owned(),
                 |id| format!("/v1/projects/{id}/{operation}"),
             )
+        };
+        let agent_pairs_path = |state: Uuid| {
+            let id = project_id.as_deref().unwrap_or("default");
+            format!("{PROJECTS}/{id}/states/{state}/agent-pairs")
         };
         let request = match self {
             Self::List { after } => {
@@ -173,6 +195,21 @@ impl Command {
                         base_revision,
                         workflow_id,
                     })
+            }
+            Self::AgentPairs { state } => api.get(&agent_pairs_path(state), &key),
+            Self::SetAgentPairs {
+                state,
+                base_revision,
+                pairs,
+                ..
+            } => {
+                let (pairs, _) = pairs.as_chunks::<2>();
+                let pairs: Vec<_> = pairs
+                    .iter()
+                    .map(|[model, effort]| ModelEffort { model, effort })
+                    .collect();
+                api.request(reqwest::Method::PUT, &agent_pairs_path(state), &key)
+                    .json(&serde_json::json!({"base_revision":base_revision,"pairs":pairs}))
             }
             Self::Pause { base_revision } | Self::Resume { base_revision } => api
                 .request(reqwest::Method::PUT, &project_path("pickup", PATH), &key)
