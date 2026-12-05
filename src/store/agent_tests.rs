@@ -149,9 +149,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
         store.append_agent_comment(&key, scope, target, comment(format!("comment {index}")))?;
     }
     store.append_agent_comment(&key, scope, peer, comment("unclaimed comment".into()))?;
-    let version = store.show_for_agent(&key, scope, target)?["version"]
-        .as_i64()
-        .unwrap();
+    let version = store.show_for_agent(&key, scope, target)?.version;
     store.claim_issue(
         run,
         &key,
@@ -163,8 +161,8 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
         |_, _| Ok(None),
     )?;
 
-    assert_eq!(store.show_for_agent(&key, scope, target)?["claimed"], true);
-    assert_eq!(store.show_for_agent(&key, scope, peer)?["claimed"], false);
+    assert!(store.show_for_agent(&key, scope, target)?.claimed);
+    assert!(!store.show_for_agent(&key, scope, peer)?.claimed);
     let first = store.list_issues_for_agent(&key, scope, query(json!({"limit": 1})))?;
     assert_eq!(first.items.len(), 1);
     assert_eq!(
@@ -239,6 +237,10 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
             .is_empty()
     );
     for issue in [foreign, Uuid::new_v4()] {
+        assert!(matches!(
+            store.show_for_agent(&key, scope, issue),
+            Err(Error::Missing)
+        ));
         assert!(matches!(
             store.list_comments_for_agent(&key, scope, issue, history(Some(33))),
             Err(Error::Missing)

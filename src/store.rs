@@ -17,7 +17,7 @@ pub(crate) mod dispatch;
 pub(crate) mod folders;
 pub(crate) mod gates;
 mod guidance;
-mod issues;
+pub(crate) mod issues;
 pub(crate) mod journals;
 #[cfg(test)]
 #[path = "store/owner_project_tests.rs"]
@@ -104,6 +104,15 @@ enum RunAccess {
 pub struct Settlement {
     pub receipt: Receipt,
     pub recorded: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct IssueUsage {
+    issue_id: Uuid,
+    run_id: Uuid,
+    phase: &'static str,
+    usage_scope: &'static str,
+    usage: Option<Value>,
 }
 
 pub struct Store {
@@ -536,7 +545,7 @@ impl Store {
         })
     }
 
-    pub fn run_usage(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
+    pub(crate) fn run_usage(&self, user: &str, issue: Uuid, id: Uuid) -> Result<IssueUsage> {
         self.require_issue_agent_run(user, issue, id)?;
         let (settled, admitted, usage): (bool, bool, Option<String>) = self.db.query_row(
             "SELECT finish IS NOT NULL OR recovery IS NOT NULL, execution_id IS NOT NULL,
@@ -545,10 +554,13 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let usage = usage_export::decode_usage(usage.as_deref())?;
-        Ok(json!({
-            "issue_id":issue, "run_id":id, "phase":run_phase(settled, admitted),
-            "usage_scope":"agent_run", "usage":usage,
-        }))
+        Ok(IssueUsage {
+            issue_id: issue,
+            run_id: id,
+            phase: run_phase(settled, admitted),
+            usage_scope: "agent_run",
+            usage,
+        })
     }
 
     pub fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {

@@ -12,13 +12,25 @@ const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflo
      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
      ORDER BY number LIMIT ?6";
 
+#[derive(serde::Serialize)]
+pub(crate) struct AgentIssueView {
+    issue_id: Uuid,
+    number: i64,
+    task: String,
+    pub(crate) version: i64,
+    workflow_state: Option<String>,
+    state_entry_version: Option<i64>,
+    workflow_revision: i64,
+    pub(crate) claimed: bool,
+}
+
 impl Store {
     pub(crate) fn show_for_agent(
         &mut self,
         key: &str,
         (run, execution): (Uuid, Uuid),
         id: Uuid,
-    ) -> Result<Value> {
+    ) -> Result<AgentIssueView> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let issue = id.to_string();
             require_agent_issue(tx, run, &issue)?;
@@ -27,16 +39,16 @@ impl Store {
                         EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=?",
                 [&issue],
-                |row| Ok(json!({
-                    "issue_id": id,
-                    "number": row.get::<_, i64>(0)?,
-                    "task": row.get::<_, String>(1)?,
-                    "version": row.get::<_, i64>(2)?,
-                    "workflow_state": row.get::<_, Option<String>>(3)?,
-                    "state_entry_version": row.get::<_, Option<i64>>(4)?,
-                    "workflow_revision": row.get::<_, i64>(5)?,
-                    "claimed": row.get::<_, bool>(6)?,
-                })),
+                |row| Ok(AgentIssueView {
+                    issue_id: id,
+                    number: row.get(0)?,
+                    task: row.get(1)?,
+                    version: row.get(2)?,
+                    workflow_state: row.get(3)?,
+                    state_entry_version: row.get(4)?,
+                    workflow_revision: row.get(5)?,
+                    claimed: row.get(6)?,
+                }),
             )?)
         })
     }
