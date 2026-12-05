@@ -644,20 +644,84 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(valid, "missing workflow head or scoped state");
-    let missing: Option<(String, String)> = db
-        .query_row(
-            &format!(
-                "SELECT kind,reference FROM ({LIVE_STATE_REFERENCES}) AS refs
-                 WHERE NOT EXISTS (SELECT 1 FROM current_workflow_states s
-                    WHERE s.id=refs.state AND (refs.workflow_id IS NULL OR s.workflow_id=refs.workflow_id))
-                 LIMIT 1"
-            ),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let missing: Option<(String, String)> = prepare_missing_live_state_reference(db)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((kind, reference)) = missing {
         anyhow::bail!("missing current workflow state for {kind} {reference}");
     }
     Ok(())
+}
+
+fn prepare_missing_live_state_reference(
+    db: &Connection,
+) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    // A scoped reference seeks the head and then the exact state in that revision.
+    // UUID-only references share a lookup set made from current states once.
+    db.prepare(&format!(
+        "SELECT kind,reference FROM ({LIVE_STATE_REFERENCES}) AS refs
+         WHERE CASE WHEN refs.workflow_id IS NULL THEN
+             refs.state IS NULL OR refs.state NOT IN (
+                 SELECT s.id FROM workflow_heads h
+                 CROSS JOIN workflow_states s ON s.revision=h.revision
+             )
+         ELSE NOT EXISTS (
+             SELECT 1 FROM workflow_heads h
+             CROSS JOIN workflow_states s ON s.revision=h.revision AND s.id=refs.state
+             WHERE h.id=refs.workflow_id
+         ) END LIMIT 1"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus::VmStep;
+
+    #[test]
+    fn live_reference_verification_work_does_not_grow_with_archived_revisions() -> anyhow::Result<()>
+    {
+        let mut db = crate::store::schema_reference()?;
+        db.execute_batch(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<2000)
+             INSERT INTO issues(number,id,task)
+             SELECT n,printf('00000000-0000-0000-0000-%012d',n),'fixture' FROM numbers;",
+        )?;
+        let grow_history = |db: &mut Connection, start: u32, end: u32| -> anyhow::Result<()> {
+            let tx = db.transaction()?;
+            for revision in start..=end {
+                tx.execute(
+                    "INSERT INTO workflow_states
+                     SELECT ?1,id,kind,name,position FROM workflow_states WHERE revision=?2",
+                    params![revision, WORKFLOW_REVISION],
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_definitions
+                     SELECT ?1,initial,workflow_id,name,description
+                     FROM workflow_definitions WHERE revision=?2",
+                    params![revision, WORKFLOW_REVISION],
+                )?;
+            }
+            tx.execute(
+                "UPDATE workflow_heads SET revision=? WHERE id=?",
+                params![end, STARTER_WORKFLOW.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        };
+        grow_history(&mut db, WORKFLOW_REVISION + 1, 8)?;
+        let measure = |db: &Connection| -> anyhow::Result<i32> {
+            let mut statement = prepare_missing_live_state_reference(db)?;
+            assert!(statement.query([])?.next()?.is_none());
+            Ok(statement.get_status(VmStep))
+        };
+        let small = measure(&db)?;
+        grow_history(&mut db, 9, 800)?;
+        let large = measure(&db)?;
+        assert!(
+            large <= small + 100,
+            "VM steps grew from {small} to {large}"
+        );
+        Ok(())
+    }
 }
