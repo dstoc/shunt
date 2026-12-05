@@ -394,9 +394,17 @@ fn route_event(
         _ => None,
     };
     tx.execute(
-        "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
-         SELECT ?1,'server',id,?2,version,?3 FROM issues WHERE id=?4",
-        params![kind, membership.state, actor, issue.to_string()],
+        "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,
+                              route_project_id,route_grant_id)
+         SELECT ?1,'server',id,?2,version,?3,?4,?5 FROM issues WHERE id=?6",
+        params![
+            kind,
+            membership.state,
+            actor,
+            membership.grant_id.map(|_| membership.project),
+            membership.grant_id.map(|id| id.to_string()),
+            issue.to_string(),
+        ],
     )?;
     Ok(())
 }
@@ -1743,35 +1751,47 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
             "actor_pickup_unsupported"
         );
 
-        let capture = |store: &Store, issue: Uuid| -> anyhow::Result<Option<String>> {
-            store.db.execute(
-                "INSERT INTO activity(kind,actor,issue_id,issue_version,workflow_state)
+        let capture =
+            |store: &Store, issue: Uuid| -> anyhow::Result<Option<(String, String, String)>> {
+                store.db.execute(
+                    "INSERT INTO activity(kind,actor,issue_id,issue_version,workflow_state)
                  SELECT 'comment_added','user',id,version,workflow_state FROM issues WHERE id=?",
-                [issue.to_string()],
-            )?;
-            Ok(store.db.query_row(
-                "SELECT route_actor FROM activity WHERE sequence=?",
-                [store.db.last_insert_rowid()],
-                |row| row.get(0),
-            )?)
-        };
-        let project_event = |store: &Store, issue: Uuid| -> anyhow::Result<Option<String>> {
-            capture(store, foreign)?;
-            let sequence = store.db.last_insert_rowid();
-            store.db.execute(
+                    [issue.to_string()],
+                )?;
+                Ok(store
+                    .db
+                    .query_row(
+                        "SELECT route_actor,route_project_id,route_grant_id FROM activity
+                 WHERE sequence=? AND route_actor IS NOT NULL",
+                        [store.db.last_insert_rowid()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?)
+            };
+        let project_event =
+            |store: &Store, issue: Uuid| -> anyhow::Result<_> {
+                capture(store, foreign)?;
+                let sequence = store.db.last_insert_rowid();
+                store.db.execute(
                 "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
                  SELECT ?1,id,'blocker_changed',workflow_state,version FROM issues WHERE id=?2",
                 params![sequence, issue.to_string()],
             )?;
-            Ok(store.db.query_row(
-                "SELECT route_actor FROM route_activity_related WHERE sequence=? AND issue_id=?",
-                params![sequence, issue.to_string()], |row| row.get(0),
-            ).optional()?)
-        };
-        assert_eq!(capture(&store, issue)?.as_deref(), Some(ACTOR_NAME));
+                let attribution = store.db.query_row(
+                "SELECT route_actor,route_project_id,route_grant_id FROM route_activity_related
+                 WHERE sequence=? AND issue_id=?",
+                params![sequence, issue.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?;
+                Ok((sequence, attribution))
+            };
+        let lineage =
+            |grant: Uuid| Some((ACTOR_NAME.to_owned(), "ops".to_owned(), grant.to_string()));
+        assert_eq!(capture(&store, issue)?, lineage(original.grant_id));
         let original_event = store.db.last_insert_rowid();
         assert!(capture(&store, foreign)?.is_none());
-        assert_eq!(project_event(&store, issue)?.as_deref(), Some(ACTOR_NAME));
+        let (related_event, related_lineage) = project_event(&store, issue)?;
+        assert_eq!(related_lineage, lineage(original.grant_id));
         assert!(
             store
                 .open_actor_activity("sk-she-test", true, None, None)?
@@ -1782,7 +1802,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         store.set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
         assert!(route(&store, issue)?.is_none());
         assert!(capture(&store, issue)?.is_none());
-        assert!(project_event(&store, issue)?.is_none());
+        assert!(project_event(&store, issue)?.1.is_none());
         let tx = store.db.unchecked_transaction()?;
         assert_eq!(
             agent_routes::check(&tx, issue, "ops", IssueStatus::Ready, parse_id(&first.0)?)?,
@@ -1813,21 +1833,55 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
             route(&store, foreign)?.unwrap().1,
             regrant.grant_id.to_string()
         );
-        assert_eq!(capture(&store, issue)?.as_deref(), Some(ACTOR_NAME));
+        assert_eq!(capture(&store, issue)?, lineage(regrant.grant_id));
         assert_eq!(
             store.db.query_row(
-                "SELECT route_actor FROM activity WHERE sequence=?",
+                "SELECT route_actor,route_project_id,route_grant_id FROM activity
+                 WHERE sequence=? AND route_actor IS NOT NULL",
                 [original_event],
-                |row| row.get::<_, String>(0),
+                |row| Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
             )?,
-            ACTOR_NAME
+            lineage(original.grant_id)
+        );
+        store.edit_issue_in_project(
+            "ops",
+            issue,
+            Ok(crate::issue_edit::EditIssue {
+                task: "named".into(),
+                base_version: 1,
+            }),
+        )?;
+        assert_eq!(
+            store.db.query_row(
+                "SELECT route_actor,route_project_id,route_grant_id FROM activity
+             WHERE issue_id=? AND kind='route_exited'",
+                [issue.to_string()],
+                |row| Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
+            )?,
+            lineage(regrant.grant_id)
         );
         assert_eq!(store.db.query_row(
             "SELECT group_concat(kind, ',') FROM (
                 SELECT kind FROM activity WHERE issue_id=? AND kind IN ('route_entered','route_exited')
                 ORDER BY sequence
              )", [issue.to_string()], |row| row.get::<_, String>(0),
-        )?, "route_entered,route_entered");
+        )?, "route_entered,route_entered,route_exited");
+        external_project_grants::verify(&store.db)?;
+        let tamper = store.db.unchecked_transaction()?;
+        assert_eq!(
+            tamper.execute(
+                "UPDATE route_activity_related SET route_grant_id=? WHERE sequence=?",
+                params![regrant.grant_id.to_string(), related_event],
+            )?,
+            1
+        );
+        assert!(
+            external_project_grants::verify(&tamper)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid qualified actor activity lineage")
+        );
+        tamper.rollback()?;
         assert_eq!(store.dispatch_projects(), [PROJECT]);
         Ok(())
     }

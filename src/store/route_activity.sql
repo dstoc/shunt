@@ -10,8 +10,9 @@ WHEN (OLD.version,OLD.task,OLD.workflow_id,OLD.workflow_state,OLD.state_entry_ve
      OR NOT EXISTS(SELECT 1 FROM agent_routes WHERE issue_id=NEW.id AND issue_version=NEW.version)
   )
 BEGIN
-    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
-    SELECT 'route_exited','server',NEW.id,OLD.workflow_state,NEW.version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END FROM agent_routes
+    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,route_project_id,route_grant_id)
+    SELECT 'route_exited','server',NEW.id,OLD.workflow_state,NEW.version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END,
+           CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id FROM agent_routes
     WHERE issue_id=NEW.id AND outcome IN ('agent','external_actor','user','any_user','any_actor');
     DELETE FROM agent_routes WHERE issue_id=NEW.id;
 END;
@@ -19,16 +20,18 @@ END;
 CREATE TRIGGER withdraw_changed_policy_routes AFTER UPDATE OF revision,source ON routing_policy
 WHEN (OLD.revision,OLD.source) IS NOT (NEW.revision,NEW.source)
 BEGIN
-    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
-    SELECT 'route_exited','server',issue_id,state_id,issue_version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END FROM agent_routes
+    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,route_project_id,route_grant_id)
+    SELECT 'route_exited','server',issue_id,state_id,issue_version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END,
+           CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id FROM agent_routes
     WHERE outcome IN ('agent','external_actor','user','any_user','any_actor');
     DELETE FROM agent_routes;
 END;
 
 CREATE TRIGGER withdraw_removed_policy_routes AFTER DELETE ON routing_policy
 BEGIN
-    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
-    SELECT 'route_exited','server',issue_id,state_id,issue_version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END FROM agent_routes
+    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,route_project_id,route_grant_id)
+    SELECT 'route_exited','server',issue_id,state_id,issue_version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END,
+           CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id FROM agent_routes
     WHERE outcome IN ('agent','external_actor','user','any_user','any_actor');
     DELETE FROM agent_routes;
 END;
@@ -36,8 +39,9 @@ END;
 CREATE TRIGGER withdraw_changed_workflow_routes AFTER UPDATE OF revision ON workflow_heads
 WHEN OLD.revision != NEW.revision
 BEGIN
-    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
-    SELECT 'route_exited','server',issue_id,state_id,issue_version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END FROM agent_routes
+    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,route_project_id,route_grant_id)
+    SELECT 'route_exited','server',issue_id,state_id,issue_version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END,
+           CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id FROM agent_routes
     WHERE workflow_id=NEW.id AND outcome IN ('agent','external_actor','user','any_user','any_actor');
     DELETE FROM agent_routes WHERE workflow_id=NEW.id;
 END;
@@ -45,9 +49,10 @@ END;
 CREATE TRIGGER withdraw_archived_project_routes AFTER UPDATE OF archived ON projects
 WHEN OLD.archived=0 AND NEW.archived=1
 BEGIN
-    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,route_project_id,route_grant_id)
     SELECT 'route_exited','server',issue_id,state_id,issue_version,
-           CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END
+           CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END,
+           CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id
     FROM agent_routes WHERE project_id=NEW.id
       AND outcome IN ('agent','external_actor','user','any_user','any_actor');
     DELETE FROM agent_routes WHERE project_id=NEW.id;
@@ -75,15 +80,16 @@ CREATE TRIGGER capture_activity_route_actor AFTER INSERT ON activity
 WHEN NEW.route_actor IS NULL AND NEW.issue_id IS NOT NULL
   AND NEW.kind NOT IN ('route_entered','route_exited')
 BEGIN
-    UPDATE activity SET route_actor=(
-        SELECT route_actor FROM actor_route_projection
+    UPDATE activity SET (route_actor,route_project_id,route_grant_id)=(
+        SELECT route_actor,CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id
+        FROM actor_route_projection
         WHERE issue_id=NEW.issue_id AND version=NEW.issue_version AND workflow_state IS NEW.workflow_state
     ) WHERE sequence=NEW.sequence;
 END;
 
 -- The live queue and activity capture share the same freshness checks.
 CREATE VIEW actor_route_projection AS
-SELECT i.project_id,i.id AS issue_id,i.number,h.revision,i.workflow_state,i.state_entry_version,i.version,
+SELECT i.project_id,i.id AS issue_id,i.number,h.revision,i.workflow_state,i.state_entry_version,i.version,r.grant_id,
        CASE r.outcome WHEN 'external_actor' THEN r.target WHEN 'any_actor' THEN 'tracer' END AS route_actor
 FROM agent_routes r JOIN issues i ON i.id=r.issue_id
 JOIN projects metadata ON metadata.id=i.project_id AND metadata.archived=0
@@ -123,13 +129,25 @@ CREATE TABLE route_activity_related (
     issue_id TEXT NOT NULL,
     sequence INTEGER NOT NULL,
     route_actor TEXT NOT NULL,
+    route_project_id TEXT REFERENCES projects(id),
+    route_grant_id TEXT REFERENCES external_project_grants(grant_id),
+    CHECK ((route_project_id IS NULL AND route_grant_id IS NULL)
+        OR (route_project_id IS NOT NULL AND route_project_id<>'default'
+            AND route_grant_id IS NOT NULL AND route_actor='tracer')),
     PRIMARY KEY(issue_id,sequence),
     FOREIGN KEY(issue_id,sequence) REFERENCES activity_related(issue_id,sequence) ON DELETE CASCADE
 ) STRICT;
 
 CREATE TRIGGER capture_related_route_actor AFTER INSERT ON activity_related
 BEGIN
-    INSERT INTO route_activity_related(issue_id,sequence,route_actor)
-    SELECT NEW.issue_id,NEW.sequence,route_actor FROM actor_route_projection
+    INSERT INTO route_activity_related(issue_id,sequence,route_actor,route_project_id,route_grant_id)
+    SELECT NEW.issue_id,NEW.sequence,route_actor,CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id
+    FROM actor_route_projection
     WHERE issue_id=NEW.issue_id AND version=NEW.issue_version AND workflow_state IS NEW.workflow_state;
 END;
+
+-- Each branch can seek by exact scope and resume in its own stable order.
+CREATE INDEX qualified_primary_actor_activity ON activity(route_project_id,route_grant_id,sequence)
+    WHERE route_grant_id IS NOT NULL;
+CREATE INDEX qualified_related_actor_activity ON route_activity_related(route_project_id,route_grant_id,sequence,issue_id)
+    WHERE route_grant_id IS NOT NULL;

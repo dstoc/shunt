@@ -352,6 +352,38 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     anyhow::ensure!(!invalid_route, "invalid persisted qualified actor route");
+    // Historical events retain their grant after withdrawal or held restore.
+    // Check the projected issue, the grant's lifetime and the project's birth.
+    let invalid_lineage: bool = db.query_row(
+        "WITH provenance AS (
+            SELECT sequence,issue_id,route_actor,route_project_id,route_grant_id FROM activity
+            WHERE route_actor IS NOT NULL OR route_project_id IS NOT NULL OR route_grant_id IS NOT NULL
+            UNION ALL
+            SELECT sequence,issue_id,route_actor,route_project_id,route_grant_id
+            FROM route_activity_related
+         )
+         SELECT EXISTS(
+            SELECT 1 FROM provenance r
+            LEFT JOIN issues i ON i.id=r.issue_id
+            LEFT JOIN external_project_grants g ON g.grant_id=r.route_grant_id
+            LEFT JOIN external_project_grants next ON next.generation=g.generation+1
+            LEFT JOIN activity created ON created.project_id=i.project_id
+              AND created.project_default_workflow_revision=1 AND created.kind='project_created'
+            WHERE i.id IS NULL
+              OR (i.project_id='default' AND (r.route_project_id IS NOT NULL OR r.route_grant_id IS NOT NULL))
+              OR (i.project_id<>'default' AND (
+                   r.route_actor IS NOT 'tracer' OR r.route_project_id IS NOT i.project_id
+                   OR g.sequence IS NULL OR r.sequence<=g.sequence
+                   OR created.sequence IS NULL OR r.sequence<=created.sequence
+                   OR r.sequence>=next.sequence
+                   OR NOT (g.scope='all' OR (g.scope='selected' AND EXISTS(
+                        SELECT 1 FROM external_project_grant_members m
+                        WHERE (m.generation,m.project_id)=(g.generation,i.project_id))))))
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(!invalid_lineage, "invalid qualified actor activity lineage");
     anyhow::ensure!(
         restore::identity(db)?.is_none() || !latest(db)?.is_some_and(|grant| grant.scope.active()),
         "held restore contains an active explicit external project grant"
@@ -649,7 +681,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             },
         )?;
         set(&mut store, 0, &["ops"])?;
-        set(&mut store, 1, &["ops", "peer"])?;
+        let grant = set(&mut store, 1, &["ops", "peer"])?.unwrap();
         let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
         store.publish_destination("ops", route)?;
         drop(store);
@@ -667,29 +699,63 @@ destination := {"kind":"external_actor","actor":"tracer"}
             [],
             |row| row.get::<_, bool>(0),
         )?);
+        assert_eq!(
+            restored_store.db.query_row(
+                "SELECT route_grant_id FROM activity WHERE kind='route_entered' AND route_project_id='ops'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?,
+            grant.grant_id.to_string()
+        );
         drop(restored_store);
 
         let image = bundle.join("shunt.sqlite");
         let manifest_path = bundle.join("manifest.json");
         let original = std::fs::read(&image)?;
         let metadata = std::fs::read(&manifest_path)?;
-        for (case, defect) in [
+        for (case, defect, expected) in [
             (
-                "historical grant",
+                "historical route grant",
                 "UPDATE agent_routes SET grant_id=
                   (SELECT grant_id FROM external_project_grants WHERE generation=1)",
+                ERROR,
             ),
             (
                 "out of scope",
                 "DELETE FROM external_project_grant_members
                   WHERE generation=2 AND project_id='ops'",
+                ERROR,
             ),
             (
                 "wrong issue project",
                 "UPDATE agent_routes SET project_id='peer'",
+                ERROR,
             ),
-            ("restore hold", "UPDATE restore_control SET restore_id=?1"),
-            ("latest grant revoked", ""),
+            (
+                "restore hold",
+                "UPDATE restore_control SET restore_id=?1",
+                ERROR,
+            ),
+            ("latest grant revoked", "", ERROR),
+            (
+                "activity under a superseded grant",
+                "UPDATE activity SET route_grant_id=
+                  (SELECT grant_id FROM external_project_grants WHERE generation=1)
+                 WHERE kind='route_entered' AND route_project_id='ops'",
+                "invalid qualified actor activity lineage",
+            ),
+            (
+                "activity attributed to the wrong granted project",
+                "UPDATE activity SET route_project_id='peer'
+                 WHERE kind='route_entered' AND route_project_id='ops'",
+                "invalid qualified actor activity lineage",
+            ),
+            (
+                "missing activity lineage",
+                "UPDATE activity SET route_project_id=NULL,route_grant_id=NULL
+                 WHERE kind='route_entered' AND route_project_id='ops'",
+                "invalid qualified actor activity lineage",
+            ),
         ] {
             std::fs::write(&image, &original)?;
             let mut db = Connection::open(&image)?;
@@ -716,7 +782,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                     .is_none()
             );
             assert!(
-                verify(&db).unwrap_err().to_string().contains(ERROR),
+                verify(&db).unwrap_err().to_string().contains(expected),
                 "{case}"
             );
             drop(db);
@@ -730,14 +796,14 @@ destination := {"kind":"external_actor","actor":"tracer"}
             )));
             std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
             match open(&image, Some(KEY)) {
-                Err(error) => assert!(error.to_string().contains(ERROR), "{case}: {error}"),
+                Err(error) => assert!(error.to_string().contains(expected), "{case}: {error}"),
                 Ok(_) => anyhow::bail!("{case}: startup accepted invalid route"),
             }
             for result in [
                 backup::verify(&bundle, &reference),
                 backup::restore(&bundle, &refused, &reference),
             ] {
-                assert!(result.unwrap_err().to_string().contains(ERROR), "{case}");
+                assert!(result.unwrap_err().to_string().contains(expected), "{case}");
             }
             assert!(!refused.exists(), "{case}: invalid restore published");
             assert_eq!(std::fs::read(&image)?, bytes, "{case}: source changed");

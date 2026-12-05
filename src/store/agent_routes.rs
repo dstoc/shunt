@@ -226,6 +226,7 @@ pub(crate) struct Membership {
     pub(crate) project: String,
     pub(crate) state: String,
     pub(crate) destination: Destination,
+    pub(crate) grant_id: Option<Uuid>,
 }
 
 impl Stored {
@@ -235,6 +236,7 @@ impl Stored {
                 project: self.observed.project_id,
                 state: self.observed.state_id,
                 destination,
+                grant_id: self.grant_id,
             }),
             Outcome::Held(_) => None,
         }
@@ -254,7 +256,7 @@ fn change(before: Option<Membership>, after: Option<Membership>) -> Option<Membe
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Published {
     Stale,
-    Current(Option<MembershipChange>),
+    Current(Option<Box<MembershipChange>>),
 }
 
 /// The caller appends any returned membership change in this transaction.
@@ -322,10 +324,9 @@ pub(crate) fn publish(
         grant_id,
         outcome,
     };
-    Ok(Published::Current(change(
-        previous.and_then(Stored::membership),
-        next.membership(),
-    )))
+    Ok(Published::Current(
+        change(previous.and_then(Stored::membership), next.membership()).map(Box::new),
+    ))
 }
 
 /// Withdraw the published membership when a mutation makes the route unavailable.

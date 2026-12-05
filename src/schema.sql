@@ -260,7 +260,10 @@ CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
     kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
     run_id TEXT REFERENCES runs(id), claim_id TEXT REFERENCES claims(id),
-    route_actor TEXT, workflow_state TEXT, issue_version INTEGER, action TEXT,
+    route_actor TEXT,
+    route_project_id TEXT REFERENCES projects(id),
+    route_grant_id TEXT REFERENCES external_project_grants(grant_id),
+    workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
     project_id TEXT REFERENCES projects(id),
@@ -332,6 +335,9 @@ CREATE TABLE activity (
                           'project_archived','project_unarchived','workflow_definition_retired'))
          OR valid_subject
     ),
+    CHECK ((route_project_id IS NULL AND route_grant_id IS NULL)
+        OR (route_project_id IS NOT NULL AND route_project_id<>'default'
+            AND route_grant_id IS NOT NULL AND route_actor IS 'tracer' AND issue_id IS NOT NULL)),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
 ) STRICT;
 
