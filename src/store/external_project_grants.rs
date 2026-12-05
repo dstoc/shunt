@@ -399,6 +399,10 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                     OR exit.kind IS NOT 'route_exited' OR exit.actor IS NOT 'server'
                     OR exit.issue_id IS NOT a.issue_id OR exit.issue_version IS NOT a.issue_version
                     OR exit.workflow_state IS NOT a.from_state
+                    OR exit.definition_revision IS NOT a.workflow_revision
+                    OR a.definition_revision IS NOT a.workflow_revision
+                    OR (a.from_entry_version>0 AND a.from_entry_version<a.issue_version
+                        AND a.issue_version<=i.version) IS NOT TRUE
                     OR exit.route_project_id IS NOT a.route_project_id
                     OR exit.route_grant_id IS NOT a.route_grant_id
                     OR NOT EXISTS (

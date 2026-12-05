@@ -372,7 +372,12 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
 
 #[tokio::test]
 async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> anyhow::Result<()> {
-    use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
+    use crate::artifacts::Upload;
+    use ring::digest::{SHA256, digest};
+    use shunt::{
+        workflow::{WORKFLOW_REVISION, WorkflowStateId},
+        workflow_graph::{ArtifactKind, ArtifactRequirement},
+    };
 
     let scratch = tempfile::tempdir()?;
     let source = scratch.path().join("transition-source");
@@ -388,12 +393,26 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             },
         )?;
     }
-    let issue = |store: &mut Store, project| -> anyhow::Result<Uuid> {
+    let mut definition = store.owner_workflow(OWNER, WORKFLOW, None)?;
+    definition
+        .transitions
+        .iter_mut()
+        .find(|edge| edge.action == "complete")
+        .unwrap()
+        .requirements
+        .push(ArtifactRequirement {
+            name: "proof".into(),
+            kind: Some(ArtifactKind::File),
+            content_type_prefix: None,
+        });
+    let mut definition = store.edit_workflow(OWNER, WORKFLOW, &serde_json::to_vec(&definition)?)?;
+    let observed_revision = definition.revision;
+    let issue = |store: &mut Store, project, task: &str| -> anyhow::Result<Uuid> {
         Ok(store
             .create_in_project(
                 project,
                 CreateIssue {
-                    task: "qualified transition fixture".into(),
+                    task: task.into(),
                     request_id: Uuid::new_v4(),
                     workflow_revision: None,
                     blocked_by: Default::default(),
@@ -403,14 +422,34 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             )?
             .issue_id)
     };
-    let first = issue(&mut store, "ops")?;
-    let next = issue(&mut store, "ops")?;
-    let outside = issue(&mut store, "outside")?;
-    let local = issue(&mut store, "default")?;
+    let first = issue(&mut store, "ops", "qualified transition fixture")?;
+    let next = issue(&mut store, "ops", "qualified transition fixture")?;
+    let outside = issue(&mut store, "outside", "qualified transition fixture")?;
+    let local = issue(&mut store, "default", "qualified transition fixture")?;
+    let unrouted = issue(&mut store, "ops", "no route")?;
+    let mut publish = |base_version, bytes: &'static [u8]| -> anyhow::Result<_> {
+        let upload = Upload {
+            name: "proof".into(),
+            request_id: Uuid::new_v4(),
+            base_version,
+            sha256: hex::encode(digest(&SHA256, bytes)),
+        };
+        Ok(store.publish_artifact_in_scope(
+            OWNER,
+            Some("ops"),
+            first,
+            upload.check(bytes.into())?,
+        )?)
+    };
+    let stale_proof = publish(1, b"original")?;
+    let proof = publish(stale_proof.issue_version, b"replacement")?;
+    assert_ne!(stale_proof.version_id, proof.version_id);
+    let first_version = proof.issue_version;
+    let completed_version = first_version + 1;
     store.set_external_project_grant(OWNER, 0, GrantRequest::Selected(&["ops".into()]))?;
     store.install_destination(OWNER, ReplacePolicy {
         base_revision: 1,
-        source: "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"}".into(),
+        source: "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"} if input.issue.task != \"no route\"".into(),
     })?;
     let (app, url, server, _shutdown) = start(store).await?;
     let client = Client::builder()
@@ -426,7 +465,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             .json(&body)
     };
     let ready =
-        |base_version| json!({"base_version":base_version,"workflow_revision":WORKFLOW_REVISION});
+        |base_version| json!({"base_version":base_version,"workflow_revision":observed_revision});
     let refresh = |app: App| async move {
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -450,20 +489,19 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
         ("outside", outside, INTEGRATION, ready(1), 403),
         ("outside", Uuid::new_v4(), INTEGRATION, ready(1), 403),
         ("default", local, INTEGRATION, ready(1), 403),
-        ("ops", outside, INTEGRATION, ready(1), 404),
-        ("ops", first, INTEGRATION, ready(2), 409),
+        ("ops", first, INTEGRATION, ready(first_version - 1), 409),
         (
             "ops",
             first,
             INTEGRATION,
-            json!({"base_version":1,"workflow_revision":WORKFLOW_REVISION+1}),
+            json!({"base_version":first_version,"workflow_revision":observed_revision+1}),
             409,
         ),
         (
             "ops",
             first,
             INTEGRATION,
-            json!({"base_version":1,"workflow_revision":WORKFLOW_REVISION,"evidence_versions":[Uuid::new_v4()]}),
+            json!({"base_version":first_version,"workflow_revision":observed_revision,"evidence_versions":[stale_proof.version_id]}),
             409,
         ),
     ] {
@@ -474,6 +512,17 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
         }
         assert_eq!(current(app.clone(), first, "ops").await?, before);
     }
+    for id in [Uuid::new_v4(), outside, unrouted] {
+        for body in [ready(1), json!({"base_version":99,"workflow_revision":99})] {
+            let reply = post(&url, "ops", id, INTEGRATION, body).send().await?;
+            assert_eq!(reply.status(), 409);
+            assert_eq!(
+                reply.text().await?,
+                "issue is not currently routed to this integration"
+            );
+        }
+    }
+    assert_eq!(current(app.clone(), first, "ops").await?, before);
     let mut feed = Feed::new(
         client
             .get(format!("{url}/v1/projects/ops/activity"))
@@ -483,20 +532,32 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
     );
     let (_, snapshot) = feed.frame().await?;
     assert_eq!(snapshot["issues"].as_array().unwrap().len(), 2);
-    let updated: Value = post(&url, "ops", first, INTEGRATION, ready(1))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let updated: Value = post(
+        &url,
+        "ops",
+        first,
+        INTEGRATION,
+        json!({
+            "base_version":first_version,"workflow_revision":observed_revision,
+            "evidence_versions":[proof.version_id],
+        }),
+    )
+    .send()
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
     assert_eq!(updated["workflow_state"], WorkflowStateId::DONE.as_str());
-    assert_eq!(updated["version"], 2);
+    assert_eq!(updated["version"], completed_version);
+    let pin = current(app.clone(), first, "ops").await?["transition_evidence"].clone();
+    assert_eq!(pin["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(pin["artifacts"][0]["version_id"], json!(proof.version_id));
     let (_, page) = feed.frame().await?;
     assert_eq!(
         page["events"],
         json!([{
-            "issue_id":first,"membership":"exited","workflow_revision":WORKFLOW_REVISION,
-            "workflow_state":WorkflowStateId::IMPLEMENT,"issue_version":2,
+            "issue_id":first,"membership":"exited","workflow_revision":observed_revision,
+            "workflow_state":WorkflowStateId::IMPLEMENT,"issue_version":completed_version,
         }])
     );
     drop(feed);
@@ -556,6 +617,20 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
     );
     refresh(app.clone()).await?;
 
+    definition.description = Some("Later revision for offline history checks".into());
+    let bytes = serde_json::to_vec(&definition)?;
+    let later_revision = app
+        .db(move |db| db.edit_workflow(OWNER, WORKFLOW, &bytes))
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "fixture workflow edit failed with {}",
+                e.into_response().status()
+            )
+        })?
+        .revision;
+    assert_ne!(later_revision, observed_revision);
+
     server.abort();
     let _ = server.await;
     drop(app);
@@ -565,11 +640,11 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
         .query_row(
             "SELECT g.generation,g.key_audit_id IS NOT NULL,
                 a.route_project_id='ops' AND a.actor='external:tracer' AND a.issue_id=?1
-                    AND a.issue_version=2 AND a.workflow_revision=?2 AND a.action='complete',
+                    AND a.issue_version=?3 AND a.workflow_revision=?2 AND a.action='complete',
                 (SELECT count(*) FROM activity WHERE kind='issue_transitioned')
          FROM activity a JOIN external_project_grants g ON g.grant_id=a.route_grant_id
          WHERE a.kind='issue_transitioned'",
-            rusqlite::params![first.to_string(), WORKFLOW_REVISION],
+            rusqlite::params![first.to_string(), observed_revision, completed_version],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
     assert_eq!(
@@ -593,7 +668,14 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             .status(),
         403
     );
-    assert_eq!(current(restored_app, next, "ops").await?["version"], 2);
+    assert_eq!(
+        current(restored_app.clone(), next, "ops").await?["version"],
+        2
+    );
+    assert_eq!(
+        current(restored_app, first, "ops").await?["transition_evidence"],
+        pin
+    );
     restored_server.abort();
     let _ = restored_server.await;
 
@@ -607,6 +689,32 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
     let unpublished = scratch.path().join("invalid-transition-bundle");
     let rejection = backup::backup(&corrupted, &unpublished, &reference).unwrap_err();
     assert!(format!("{rejection:#}").contains("invalid qualified actor transition attribution"));
+    assert!(!unpublished.exists());
+
+    let image = bundle.join("shunt.sqlite");
+    assert_eq!(
+        rusqlite::Connection::open(&image)?.execute(
+            "UPDATE activity SET definition_revision=?1 WHERE sequence=(
+                SELECT sequence-1 FROM activity WHERE kind='issue_transitioned' AND issue_id=?2)",
+            rusqlite::params![later_revision, first.to_string()],
+        )?,
+        1
+    );
+    let manifest = bundle.join("manifest.json");
+    let mut metadata: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    let changed = std::fs::read(&image)?;
+    metadata["bytes"] = json!(changed.len());
+    metadata["sha256"] = json!(hex::encode(digest(&SHA256, &changed)));
+    std::fs::write(manifest, serde_json::to_vec(&metadata)?)?;
+    let unpublished = scratch.path().join("invalid-transition-restore");
+    for rejection in [
+        backup::verify(&bundle, &reference).unwrap_err(),
+        backup::restore(&bundle, &unpublished, &reference).unwrap_err(),
+    ] {
+        assert!(
+            format!("{rejection:#}").contains("invalid qualified actor transition attribution")
+        );
+    }
     assert!(!unpublished.exists());
     Ok(())
 }

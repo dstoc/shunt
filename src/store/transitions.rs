@@ -161,9 +161,6 @@ impl Store {
             .ok_or(Error::Unauthorized)?;
         let grant_id = scope.grant.grant_id;
         let issue = id.to_string();
-        issues::require_project_issue(&tx, project, &issue)?;
-        let current = workflow(&tx, &issue, Actor::External)?;
-        check_versions(&current, body.workflow_revision, body.base_version)?;
         let eligible: bool = tx.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM actor_route_projection route
@@ -182,9 +179,12 @@ impl Store {
         )?;
         if !eligible {
             return Err(Error::Conflict(
-                "stale or unauthorized route. GET the workflow again",
+                "issue is not currently routed to this integration",
             ));
         }
+        issues::require_project_issue(&tx, project, &issue)?;
+        let current = workflow(&tx, &issue, Actor::External)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
         let result = change_state(
             &tx,
             &issue,
@@ -680,7 +680,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
                 }
             ),
             Err(Error::Conflict(
-                "stale or unauthorized route. GET the workflow again"
+                "issue is not currently routed to this integration"
             ))
         ));
         assert_eq!(activity::high_water(&store.db)?, before);
