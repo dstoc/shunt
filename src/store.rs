@@ -190,6 +190,13 @@ impl Store {
             bootstrap_schema(&mut tx)?;
         } else {
             require_current_schema(&tx)?;
+            anyhow::ensure!(
+                tx.prepare("PRAGMA foreign_key_check(workflow_states)")?
+                    .query([])?
+                    .next()?
+                    .is_none(),
+                "workflow state revision has no definition"
+            );
         }
         definitions::verify(&tx)?;
         definitions::verify_project_references(&tx)?;

@@ -235,22 +235,22 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     assert_eq!(held.text().unwrap(), "dispatch held after restore");
 }
 
-fn rejected_startup(f: &Fixture, path: &Path) -> String {
-    let mut rejected = Process(
-        command()
-            .env("SHUNT_USER_KEY", USER)
-            .env("SHUNT_RUNNER_KEY", RUNNER)
-            .env("SHUNT_SERVER_SEED", SEED)
-            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-            .arg(&f.db)
-            .arg("--repository")
-            .arg(&f.repo)
-            .args(["--revision", "main", "--workflow-definition"])
-            .arg(path)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+fn rejected_startup(f: &Fixture, database: &Path, definition: Option<&Path>) -> String {
+    let mut serve = command();
+    serve
+        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_RUNNER_KEY", RUNNER)
+        .env("SHUNT_SERVER_SEED", SEED)
+        .args(["serve", "--listen", "127.0.0.1:0", "--database"])
+        .arg(database)
+        .arg("--repository")
+        .arg(&f.repo)
+        .args(["--revision", "main"])
+        .stderr(Stdio::piped());
+    if let Some(definition) = definition {
+        serve.arg("--workflow-definition").arg(definition);
+    }
+    let mut rejected = Process(serve.spawn().unwrap());
     assert!(!rejected.wait_for_exit().success());
     std::io::read_to_string(rejected.0.stderr.take().unwrap()).unwrap()
 }
@@ -337,7 +337,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let mut startup = published;
     startup["revision"] = json!(90);
     fs::write(&path, startup.to_string()).unwrap();
-    let stderr = rejected_startup(&f, &path);
+    let stderr = rejected_startup(&f, &f.db, Some(&path));
     assert!(
         stderr.contains("startup installation cannot edit an existing workflow"),
         "{stderr}"
@@ -446,7 +446,7 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
     imported_again["transitions"][0]["destination_state_id"] = json!(terminal);
     let path = f.root.path().join("reuse.json");
     fs::write(&path, imported_again.to_string()).unwrap();
-    let stderr = rejected_startup(&f, &path);
+    let stderr = rejected_startup(&f, &f.db, Some(&path));
     assert!(
         stderr.contains("transition ID belongs to another workflow"),
         "{stderr}"
@@ -472,7 +472,7 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
         .unwrap()
         .push(retired.clone());
     fs::write(&path, imported_again.to_string()).unwrap();
-    let stderr = rejected_startup(&f, &path);
+    let stderr = rejected_startup(&f, &f.db, Some(&path));
     assert!(
         stderr.contains("state ID belongs to another workflow"),
         "{stderr}"
@@ -573,6 +573,29 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
     let manifest = bundle.join("manifest.json");
     let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     let rejected = f.root.path().join("rejected-restore");
+    let mut assert_rejected = |expected: &str| {
+        let bytes = fs::read(&image).unwrap();
+        metadata["bytes"] = json!(bytes.len());
+        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &bytes
+        )));
+        let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
+        fs::write(&manifest, &manifest_bytes).unwrap();
+        for (op, paths) in [
+            ("verify", vec![bundle.as_path()]),
+            ("restore", vec![bundle.as_path(), &rejected]),
+        ] {
+            let result = backup(op, &paths);
+            assert!(!result.status.success());
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(!rejected.exists());
+        assert_eq!(fs::read(&image).unwrap(), bytes);
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+        assert_eq!(fs::read(&f.db).unwrap(), source);
+    };
     for (sql, parameter, expected) in [
         (
             "UPDATE workflow_edges SET id=? WHERE revision=13 AND action='activate'",
@@ -628,28 +651,29 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
             1
         );
         drop(db);
-        let bytes = fs::read(&image).unwrap();
-        metadata["bytes"] = json!(bytes.len());
-        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
-            &ring::digest::SHA256,
-            &bytes
-        )));
-        let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
-        fs::write(&manifest, &manifest_bytes).unwrap();
-        for (op, paths) in [
-            ("verify", vec![bundle.as_path()]),
-            ("restore", vec![bundle.as_path(), &rejected]),
-        ] {
-            let result = backup(op, &paths);
-            assert!(!result.status.success());
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            assert!(stderr.contains(expected), "{stderr}");
-        }
-        assert!(!rejected.exists());
-        assert_eq!(fs::read(&image).unwrap(), bytes);
-        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
-        assert_eq!(fs::read(&f.db).unwrap(), source);
+        assert_rejected(expected);
     }
+
+    fs::write(&image, &original_image).unwrap();
+    {
+        // Simulate a database written without SQLite enforcing foreign keys.
+        let db = Connection::open(&image).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        assert_eq!(
+            db.execute(
+                "INSERT INTO workflow_states VALUES (15, ?, 'active', 'Orphan state', 0)",
+                [Uuid::new_v4().to_string()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    assert_rejected("unresolved database references");
+    let stderr = rejected_startup(&f, &image, None);
+    assert!(
+        stderr.contains("workflow state revision has no definition"),
+        "{stderr}"
+    );
 }
 
 #[test]

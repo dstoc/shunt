@@ -5,7 +5,9 @@ CREATE TABLE workflow_states (
     id TEXT NOT NULL CHECK (length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9_-]*'),
     kind TEXT NOT NULL CHECK (kind IN ('backlog','active','terminal')),
     name TEXT NOT NULL, position INTEGER NOT NULL CHECK(position>=0),
-    PRIMARY KEY(revision,id)
+    PRIMARY KEY(revision,id),
+    FOREIGN KEY(revision) REFERENCES workflow_definitions(revision)
+        DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
 
 CREATE INDEX workflow_state_history ON workflow_states(id,revision);
