@@ -257,6 +257,26 @@ impl ConfiguredProject<'_> {
         log_relation(argument, reference, id);
         Ok(id)
     }
+
+    pub(crate) fn resolve_blocker_relation(
+        &self,
+        argument: &str,
+        reference: &IssueReference,
+    ) -> Result<Uuid> {
+        let id = match reference {
+            IssueReference::Number {
+                project: Some(selector),
+                number,
+            } => {
+                let path = self.owner_collection_path(Some(selector))?;
+                self.lookup_number(&path, Some(selector), *number)
+            }
+            reference => self.resolve(reference),
+        }
+        .with_context(|| format!("resolve {argument}"))?;
+        log_relation(argument, reference, id);
+        Ok(id)
+    }
 }
 
 fn log_relation(argument: &str, reference: &IssueReference, id: Uuid) {

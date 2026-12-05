@@ -318,7 +318,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
 }
 
 #[test]
-fn proposal_review_rejects_foreign_targets_and_crossed_blocker_graphs() {
+fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
     let fixture = Fixture::new();
     let mut store = fixture.open();
     let parent = issue(&mut store);
@@ -364,7 +364,7 @@ fn proposal_review_rejects_foreign_targets_and_crossed_blocker_graphs() {
         .unwrap();
 
     let before = activity::high_water(&store.db).unwrap();
-    let review = |store: &mut Store, id| {
+    for id in [foreign, Uuid::nil()] {
         for decision in [ReviewDecision::Approve, ReviewDecision::Reject] {
             assert!(matches!(
                 store.review(
@@ -378,59 +378,44 @@ fn proposal_review_rejects_foreign_targets_and_crossed_blocker_graphs() {
                 Err(Error::Missing)
             ));
         }
-    };
-    review(&mut store, foreign);
-    review(&mut store, Uuid::nil());
-
-    // A sibling dependent reached through a local alias must not be skipped.
-    store
-        .db
-        .execute(
-            "UPDATE issues SET duplicate_of=? WHERE id=?",
-            params![child.to_string(), alias.to_string()],
-        )
-        .unwrap();
-    store
-        .db
-        .execute(
-            "INSERT INTO issue_blockers VALUES(?,?)",
-            params![peer.to_string(), alias.to_string()],
-        )
-        .unwrap();
-    review(&mut store, child);
-    store
-        .db
-        .execute(
-            "DELETE FROM issue_blockers WHERE dependent=?",
-            [peer.to_string()],
-        )
-        .unwrap();
-
-    // Comparing a local dependent's blockers also resolves its other prerequisites.
-    store
-        .db
-        .execute(
-            "UPDATE issues SET duplicate_of=? WHERE id=?",
-            params![peer.to_string(), alias.to_string()],
-        )
-        .unwrap();
-    store
-        .db
-        .execute(
-            "INSERT INTO issue_blockers VALUES(?,?)",
-            params![parent.to_string(), alias.to_string()],
-        )
-        .unwrap();
-    review(&mut store, child);
+    }
     assert_eq!(activity::high_water(&store.db).unwrap(), before);
+
+    // One local alias reaches the reviewed child. The sibling depends on that
+    // alias, and the parent has a separate foreign prerequisite.
+    store
+        .change_duplicate("test-user", alias, ChangeDuplicate::Add { target: child })
+        .unwrap();
+    store.set_blocker("test-user", peer, alias, true).unwrap();
+    store
+        .set_blocker("test-user", parent, foreign, true)
+        .unwrap();
+    let view = store
+        .claim_workflow(run, &key, execution, claim)
+        .unwrap()
+        .view;
+    assert_eq!(view.effective_blockers.len(), 1);
+    assert_eq!(view.effective_blockers[0].issue_id, child.to_string());
+    let child_version = store.show("test-user", child).unwrap()["version"]
+        .as_i64()
+        .unwrap();
+    let peer_before = store.show_in_project("sibling", peer).unwrap();
+    store
+        .review(
+            "test-user",
+            child,
+            Review {
+                base_version: child_version,
+                decision: ReviewDecision::Reject,
+            },
+        )
+        .unwrap();
+    let current = store.show_in_project("sibling", peer).unwrap();
+    assert_eq!(current["blockers"][0]["withdrawn"], true);
     assert_eq!(
-        count(
-            &store,
-            "SELECT count(*) FROM proposals WHERE decision IS NOT NULL"
-        ),
-        0
+        current["version"].as_i64().unwrap(),
+        peer_before["version"].as_i64().unwrap() + 1
     );
-    assert_eq!(count(&store, "SELECT sum(version) FROM issues"), 6);
 }
 
 #[test]

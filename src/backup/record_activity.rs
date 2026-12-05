@@ -117,6 +117,7 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent claim activity");
+    crate::store::agents::verify_handoff_selectors(db)?;
     verify_handoff_blockers(db)
 }
 
@@ -135,8 +136,9 @@ fn verify_handoff_blockers(db: &Connection) -> Result<()> {
          FROM claim_handoffs h JOIN claims c ON c.id=h.claim_id",
     )?;
     let mut references = db.prepare(
-        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?1)
-            AND EXISTS(SELECT 1 FROM issues WHERE id=?2)",
+        "SELECT EXISTS(SELECT 1 FROM issues direct JOIN issues canonical
+             ON direct.project_id=canonical.project_id
+             WHERE direct.id=?1 AND canonical.id=?2)",
     )?;
     let mut rows = snapshots.query([limit])?;
     const ERROR: &str = "invalid claim handoff blockers";

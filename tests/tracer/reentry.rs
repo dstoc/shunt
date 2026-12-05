@@ -1503,3 +1503,362 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
         assert!(!output.exists());
     }
 }
+
+#[test]
+fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
+    let mut f = Fixture::new();
+    let (server_process, url) = server(&f);
+    policy(
+        &url,
+        1,
+        r#"package shunt.routing
+        destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "default"
+        destination := {"kind":"agent"} if input.project.id == "ops""#,
+    );
+    let owner = |url: &str, args: &[&str]| {
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", url])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let read_result = |output: std::process::Output| -> Value {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let project = |url: &str, args: &[&str]| {
+        read_result(owner(
+            url,
+            &[&["--project", "Ops / Night", "project"], args].concat(),
+        ))
+    };
+    let workflow = "00000000-0000-0000-0000-000000000061";
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Ops / Night","workflow_id":workflow,"workflow_revision":13}),
+    )
+    .error_for_status()
+    .unwrap();
+    http()
+        .put(format!(
+            "{url}/v1/projects/ops/context/items/{}",
+            Uuid::new_v4()
+        ))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"ops-repo",
+            "payload":{"kind":"repository","source":f.repo,"reference":"HEAD","checkout_dir":"ops"}
+        }}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    allow_fixed_pair(&url, "ops", BUILD);
+    let prerequisite = create(&url, &["--workflow-revision", "13"]);
+    let control = create(&url, &["--blocked-by", &prerequisite]);
+    let dependent = read_result(owner(
+        &url,
+        &[
+            "--project",
+            "Ops / Night",
+            "issue",
+            "create",
+            "--task",
+            "sibling dependent",
+        ],
+    ));
+    let id = dependent["issue_id"].as_str().unwrap();
+    let sibling = |url: &str| read_result(owner(url, &["issue", "show", "Ops / Night/1"]));
+    assert_eq!(show(&url, &prerequisite)["number"], 1);
+    assert_eq!(sibling(&url)["number"], 1);
+    assert_eq!(sibling(&url)["issue_id"], id);
+    assert_ne!(id, prerequisite);
+
+    let link = |url: &str, verb: &str| owner(url, &["issue", verb, "default/1", "Ops / Night/1"]);
+    let denied = |status, output: std::process::Output| {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("HTTP {status}")),
+            "{output:?}"
+        );
+    };
+    for key in [EXTERNAL, RUNNER] {
+        assert_eq!(
+            http()
+                .put(format!("{url}/v1/issues/{id}/blockers/{prerequisite}"))
+                .bearer_auth(key)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    assert_eq!(
+        post(&format!("{url}/v1/projects/ops/issues"), USER,
+             json!({"request_id":Uuid::new_v4(),"task":"foreign initial","blocked_by":[prerequisite]})).status(),
+        404
+    );
+    let edited = link(&url, "block");
+    assert!(edited.status.success(), "{edited:?}");
+    let linked = sibling(&url);
+    assert_eq!(linked["blockers"][0]["issue_id"], prerequisite);
+    let edited = link(&url, "block");
+    assert!(edited.status.success(), "{edited:?}");
+    assert_eq!(sibling(&url)["version"], linked["version"]);
+    denied(
+        422,
+        owner(&url, &["issue", "block", "Ops / Night/1", "default/1"]),
+    );
+    let edited = link(&url, "unblock");
+    assert!(edited.status.success(), "{edited:?}");
+    assert!(sibling(&url)["blockers"].as_array().unwrap().is_empty());
+    let edited = link(&url, "block");
+    assert!(edited.status.success(), "{edited:?}");
+
+    project(&url, &["pause", "--base-revision", "1"]);
+    project(&url, &["archive", "--base-revision", "1"]);
+    let frozen = sibling(&url);
+    let initial_control = show(&url, &control);
+    assert_eq!(frozen["status"], "blocked");
+    assert!(link(&url, "block").status.success());
+    denied(409, link(&url, "unblock"));
+    denied(
+        409,
+        owner(&url, &["issue", "block", "Ops / Night/1", "default/2"]),
+    );
+    let complete = |url: &str| {
+        for action in ["send", "accept"] {
+            issue_action(
+                url,
+                &prerequisite,
+                action,
+                json!({"base_version":version(url,&prerequisite)}),
+            )
+            .error_for_status()
+            .unwrap();
+        }
+    };
+    complete(&url);
+    let cleared = sibling(&url);
+    assert_eq!(cleared["blockers"][0]["complete"], true);
+    assert_ne!(cleared["status"], "blocked");
+    assert_eq!(cleared["version"], frozen["version"]);
+    assert_eq!(
+        show(&url, &control)["version"],
+        initial_control["version"].as_i64().unwrap() + 1
+    );
+    let proof = publish(&url, &prerequisite);
+    take(
+        &url,
+        &prerequisite,
+        "reopen",
+        version(&url, &prerequisite),
+        &proof,
+    );
+    assert_eq!(sibling(&url), frozen);
+    assert_eq!(
+        show(&url, &control)["version"],
+        initial_control["version"].as_i64().unwrap() + 2
+    );
+
+    let restored = restore::restore_copy(&f, server_process);
+    let restore_receipt: Value =
+        serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
+    f.db = restored.join("shunt.sqlite");
+    let (server_process, url) = f.server("");
+    assert_eq!(sibling(&url), frozen);
+    denied(
+        409,
+        owner(
+            &url,
+            &[
+                "--project",
+                "ops",
+                "project",
+                "unarchive",
+                "--base-revision",
+                "2",
+            ],
+        ),
+    );
+    post(
+        &format!("{url}/v1/restore"),
+        USER,
+        json!({
+            "restore_id":restore_receipt["restore"]["restore_id"],"original_fenced":true
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let opened = project(&url, &["unarchive", "--base-revision", "2"]);
+    assert_eq!(
+        (opened["archived"].as_bool(), opened["paused"].as_bool()),
+        (Some(false), Some(true))
+    );
+    let after = sibling(&url);
+    assert_eq!(after["blockers"], frozen["blockers"]);
+    assert_eq!(after["version"], frozen["version"].as_i64().unwrap() + 1);
+    let stale = http()
+        .patch(format!("{url}/v1/projects/ops/issues/{id}"))
+        .bearer_auth(USER)
+        .json(&json!({"base_version":frozen["version"],"task":"stale edit"}))
+        .send()
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+    let paused = project(&url, &["show"]);
+    assert_eq!(paused["paused"], true);
+    project(&url, &["resume", "--base-revision", "2"]);
+    assert_eq!(sibling(&url)["status"], "blocked");
+    complete(&url);
+
+    let declaration =
+        shunt::runner_declaration::Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{BUILD}").parse().unwrap(),
+        ]));
+    let mut stream = BufReader::new(
+        super::declarations::connect_work(
+            &url,
+            RUNNER,
+            &serde_json::to_value(declaration).unwrap(),
+            WAIT,
+        )
+        .error_for_status()
+        .unwrap(),
+    );
+    let offer = frame(&mut stream);
+    assert_eq!(offer["project_id"], "ops");
+    assert_eq!(sibling(&url)["blockers"][0]["complete"], true);
+    drop(stream);
+    shutdown(server_process);
+
+    let db = Connection::open(&f.db).unwrap();
+    let changes: Vec<String> = db
+        .prepare(
+            "SELECT kind FROM activity_related WHERE issue_id=?
+         AND kind IN ('blocker_completed','blocker_reopened','project_unarchived')
+         ORDER BY sequence",
+        )
+        .unwrap()
+        .query_map([id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(changes, ["project_unarchived", "blocker_completed"]);
+    drop(db);
+    let bundle = f.root.path().join("after-unarchive");
+    for (action, paths) in [("create", vec![&f.db, &bundle]), ("verify", vec![&bundle])] {
+        let output = command()
+            .args(["backup", action])
+            .args(paths)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[test]
+fn unarchive_rejects_old_workflow_action_while_pickup_stays_paused() {
+    let mut f = Fixture::new();
+    let (process, url) = server(&f);
+    policy(&url, 1, ACTOR);
+    let local = create(&url, &["--workflow-revision", "13"]);
+    for action in ["send", "accept"] {
+        issue_action(
+            &url,
+            &local,
+            action,
+            json!({"base_version":version(&url,&local)}),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({
+            "id":"ops","name":"Ops","workflow_id":"00000000-0000-0000-0000-000000000061",
+            "workflow_revision":13
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+    let foreign: Value = post(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({
+            "request_id": Uuid::new_v4(), "task": "foreign prerequisite"
+        }),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let foreign = foreign["issue_id"].as_str().unwrap();
+    assert_eq!(
+        super::blockers::set(&url, reqwest::Method::PUT, &local, foreign, USER),
+        204
+    );
+    let proof = publish(&url, &local);
+    let pre_archive = show(&url, &local);
+    let control = |url: &str, resource, body: Value| -> Value {
+        http()
+            .put(format!("{url}/v1/project/{resource}"))
+            .bearer_auth(USER)
+            .json(&body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    control(&url, "pickup", json!({"base_revision":1,"paused":true}));
+    control(&url, "archive", json!({"base_revision":1,"archived":true}));
+    let restored = restore::restore_copy(&f, process);
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
+    f.db = restored.join("shunt.sqlite");
+    let (_process, url) = f.server("");
+    post(
+        &format!("{url}/v1/restore"),
+        USER,
+        json!({
+            "restore_id":receipt["restore"]["restore_id"],"original_fenced":true
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+    let unarchived = control(&url, "archive", json!({"base_revision":2,"archived":false}));
+    assert_eq!(unarchived["paused"], true);
+    assert_eq!(unarchived["archived"], false);
+    let after = show(&url, &local);
+    assert_eq!(
+        after["version"],
+        pre_archive["version"].as_i64().unwrap() + 1
+    );
+    assert_eq!(
+        after["state_entry_version"],
+        pre_archive["state_entry_version"]
+    );
+    let reopen = |view: &Value| {
+        terminal_write(
+            &url,
+            &local,
+            "reopen",
+            USER,
+            view,
+            json!({
+                "base_version":view["version"],"evidence_versions":[proof]
+            }),
+        )
+    };
+    let refused = reopen(&pre_archive);
+    assert_eq!(refused.status(), 409);
+    assert!(refused.text().unwrap().contains("stale base_version"));
+    let result: Value = reopen(&after).error_for_status().unwrap().json().unwrap();
+    assert_eq!(result["workflow_state"], BUILD);
+    assert_eq!(show(&url, &local)["status"], "blocked");
+}

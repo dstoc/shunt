@@ -12,6 +12,39 @@ pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<Han
         .collect())
 }
 
+pub(super) fn visible_blockers(
+    db: &Connection,
+    project: &str,
+    blockers: Vec<HandoffBlocker>,
+) -> Result<Vec<HandoffBlocker>> {
+    let mut same_project = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?1 AND project_id=?3)
+            AND EXISTS(SELECT 1 FROM issues WHERE id=?2 AND project_id=?3)",
+    )?;
+    let mut visible = Vec::new();
+    for blocker in blockers {
+        if same_project.query_row(
+            params![blocker.issue_id, blocker.canonical_issue_id, project],
+            |row| row.get(0),
+        )? {
+            visible.push(blocker);
+        }
+    }
+    Ok(visible)
+}
+
+fn agent_handoff(db: &Connection, project: &str, proof: Handoff) -> Result<AgentHandoff> {
+    let total = proof.blockers.len();
+    let blockers = visible_blockers(db, project, proof.blockers)?;
+    Ok(AgentHandoff {
+        has_hidden_blocker: blockers.len() < total,
+        proof: Handoff {
+            base_version: proof.base_version,
+            blockers,
+        },
+    })
+}
+
 pub(super) fn decode_handoff(base_version: i64, blockers: &str) -> Result<Handoff> {
     Ok(Handoff {
         base_version,
@@ -128,7 +161,6 @@ impl Store {
             ));
         }
         project_archive::allow_write(&tx, agent_work::PROJECT)?;
-        blockers::require_review_project(&tx, &child)?;
         let before = blockers::affected_rows(&tx, &child)?;
         let (decision, kind) = match body.decision {
             ReviewDecision::Approve => {
@@ -180,26 +212,46 @@ impl Store {
         &mut self,
         id: Uuid,
         key: &str,
-        claim: Uuid,
+        issue: Uuid,
         body: ConfirmHandoff,
-    ) -> Result<Handoff> {
+    ) -> Result<AgentHandoff> {
         self.agent_transaction(id, key, body.execution_id, |tx, run| {
-            let claim = claim.to_string();
-            let prior: Option<(i64, String)> = tx.query_row(
-                "SELECT h.base_version,h.blockers FROM claim_handoffs h
-                 JOIN claims c ON c.id=h.claim_id WHERE c.id=? AND c.run_id=? AND c.outcome='handed_off'",
-                params![claim, run],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()?;
-            if let Some((base_version, blockers)) = prior {
-                if base_version == body.base_version {
-                    return decode_handoff(base_version, &blockers);
+            let issue = issue.to_string();
+            let (project, _) = agents::agent_scope(tx, run)?;
+            let prior = {
+                // The run/issue prefix and state-entry upper bound narrow the
+                // history scan. A second exact row indicates inconsistent history.
+                let mut statement = tx.prepare(
+                    "SELECT h.blockers FROM claims c
+                     JOIN issues i ON i.id=c.issue_id JOIN claim_handoffs h ON h.claim_id=c.id
+                     WHERE c.run_id=?1 AND c.issue_id=?2 AND i.project_id=?3
+                       AND c.state_entry<=?4 AND c.outcome='handed_off' AND h.base_version=?4
+                     LIMIT 2",
+                )?;
+                let mut rows = statement.query(params![run, issue, project, body.base_version])?;
+                let prior = rows
+                    .next()?
+                    .map(|row| row.get::<_, String>(0))
+                    .transpose()?;
+                if rows.next()?.is_some() {
+                    return Err(Error::Conflict("ambiguous handoff receipt"));
                 }
-                return Err(Error::Conflict(
-                    "handoff already confirmed at a different version",
-                ));
+                prior
+            };
+            if let Some(blockers) = prior {
+                return agent_handoff(tx, &project, decode_handoff(body.base_version, &blockers)?);
             }
-            let (issue, version) = agents::current_claim(tx, run, &claim)?;
+
+            let (claim, version): (String, i64) = tx
+                .query_row(
+                    "SELECT c.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
+                     WHERE c.issue_id=?1 AND c.run_id=?2 AND c.outcome IS NULL
+                       AND i.project_id=?3 AND c.state_entry=i.state_entry_version",
+                    params![issue, run, project],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or(Error::Unauthorized)?;
             restore::allow_work(tx)?;
             if version != body.base_version {
                 return Err(Error::Conflict(
@@ -214,13 +266,23 @@ impl Store {
                 "INSERT INTO claim_handoffs(claim_id,base_version,blockers) VALUES(?,?,?)",
                 params![claim, version, serde_json::to_string(&blockers)?],
             )?;
-            tx.execute("UPDATE claims SET outcome='handed_off' WHERE id=?", [&claim])?;
-            tx.execute("UPDATE issues SET strikes=0,version=version+1 WHERE id=?", [&issue])?;
+            tx.execute(
+                "UPDATE claims SET outcome='handed_off' WHERE id=?",
+                [&claim],
+            )?;
+            tx.execute(
+                "UPDATE issues SET strikes=0,version=version+1 WHERE id=?",
+                [&issue],
+            )?;
             agents::claim_event(tx, "claim_handoff_confirmed", &claim)?;
-            Ok(Handoff {
-                base_version: version,
-                blockers,
-            })
+            agent_handoff(
+                tx,
+                &project,
+                Handoff {
+                    base_version: version,
+                    blockers,
+                },
+            )
         })
     }
 }

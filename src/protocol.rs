@@ -98,6 +98,14 @@ pub struct Handoff {
     pub blockers: Vec<HandoffBlocker>,
 }
 
+#[derive(Serialize)]
+pub struct AgentHandoff {
+    #[serde(flatten)]
+    pub proof: Handoff,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_hidden_blocker: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assignment {
@@ -185,6 +193,7 @@ pub struct WorkflowView {
 pub struct ClaimWorkflow {
     #[serde(flatten)]
     pub view: WorkflowView,
+    pub has_effective_blocker: bool,
     pub task: String,
 }
 

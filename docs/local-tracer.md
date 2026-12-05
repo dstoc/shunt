@@ -389,7 +389,7 @@ A successful replacement returns its revision and source. HTTP 409 means the bas
 
 ## Direct blockers
 
-Use the direct user key to create and edit blocking relations. Pass the blocker first and the blocked issue second. In the existing shell, set `p` to the prerequisite and `d` to the issue it blocks. Each can be a project-local issue number or a UUID.
+Use the direct user key to create and edit blocking relations. Pass the blocker first and the blocked issue second. In the existing shell, set `p` to the prerequisite and `d` to the issue it blocks. Each can be a project-local issue number, a qualified reference such as `"Ops / Night/42"`, or a UUID.
 
 ```bash
 issue block "$p" "$d"
@@ -400,7 +400,7 @@ issue unblock "$p" "$d"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-Both endpoints of a direct-user blocker or duplicate edit must be in the configured project. An admitted execution can add or remove a blocker when both endpoints are in its run's project and one is covered by its live claim in the current state entry. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
+The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. An admitted execution can add or remove a blocker when both endpoints are in its run's project and one is covered by its live claim in the current state entry. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
 
 ```bash
 "$bin" --server "$url" issue block "$p" "$d" \
@@ -413,7 +413,7 @@ For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisit
 
 Owner issue detail lists each declared prerequisite in `blockers`, with its current canonical issue and effective completion, in prerequisite-ID order. The `blocks` field lists UUIDs of issues that directly name this issue as a prerequisite. These are declared links, so a link to a duplicate alias appears on that alias. The list contains at most 32 UUIDs in ascending order. If more direct dependents exist, `blocks_truncated` is true.
 
-A prerequisite clears its hold when the canonical issue reaches its terminal state. The dependent stays out of the agent queue while a prerequisite is open. A registered agent cannot start for a state with no remaining eligible candidates. An existing claim retains its execution ownership. The issue can still show the active claim and the blocker. A blocker edit earns no workflow progress.
+A prerequisite clears its hold when the canonical issue reaches its terminal state. The dependent stays out of the agent queue while a prerequisite is open. A registered agent cannot start for a state with no remaining eligible candidates. An existing claim retains its execution ownership. The issue can still show the active claim and the blocker. A blocker edit earns no workflow progress. An archived dependent displays its prerequisite’s current completion without advancing the dependent version or activity. Unarchive refreshes the observations of dependents with cross-project prerequisites and leaves pickup paused.
 
 ## Duplicate issues
 
@@ -456,14 +456,15 @@ issue "$decision" "$child" --base-version "$child_version"
 
 Approval enters the requested state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field continues to describe the canonical workflow. Review records the local direct owner as `user`. The tracer operates in one never-shared instance. Review does not change execution consent.
 
-To hand work off, inspect the current parent version and its effective blockers through `run inspect`. Confirm before finish.
+To hand work off, inspect the current parent version through `run inspect`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish.
 
 ```bash
-"$bin" --server "$url" run handoff "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
-    --base-version "$parent_version"
+"$bin" --server "$url" issue handoff "$issue_uuid" --base-version "$parent_version"
 ```
 
-A handoff records the effective blockers and releases that claim in one transaction. An identical retry while the run remains active returns the recorded blockers even after they clear. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
+Use the issue UUID and version you observed. The command reads `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and `SHUNT_RUN_KEY` from the agent environment. The HTTP equivalent is `POST /v1/agents/{run}/issues/{issue}/handoff` with `execution_id` and `base_version`.
+
+A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
 Use `agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. The usage API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
 

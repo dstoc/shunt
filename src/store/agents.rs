@@ -208,9 +208,25 @@ fn has_sibling_runs(db: &Connection) -> anyhow::Result<bool> {
     )?)
 }
 
+pub(crate) fn verify_handoff_selectors(db: &Connection) -> anyhow::Result<()> {
+    // Exact issue handoff replay must select at most one durable receipt.
+    let unique: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM claim_handoffs h JOIN claims c ON c.id=h.claim_id
+             GROUP BY c.run_id,c.issue_id,h.base_version HAVING count(*)>1
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(unique, "ambiguous handoff receipt history");
+    Ok(())
+}
+
 pub(super) fn verify_startup_project_scope(db: &Connection) -> anyhow::Result<()> {
     if has_sibling_runs(db)? {
         crate::backup::verify_persisted_runs(db)?;
+    } else {
+        verify_handoff_selectors(db)?;
     }
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (
@@ -666,12 +682,21 @@ impl Store {
     ) -> Result<ClaimWorkflow> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let (issue, _) = current_claim(tx, run, &claim.to_string())?;
+            let (project, _) = agent_scope(tx, run)?;
+            issues::require_project_issue(tx, &project, &issue)?;
             let task = tx.query_row("SELECT task FROM issues WHERE id=?", [&issue], |row| {
                 row.get(0)
             })?;
             let mut view = transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)?;
             gates::preflight(tx, &issue, &mut view)?;
-            Ok(ClaimWorkflow { view, task })
+            let blockers = proposals::effective_blockers(tx, &issue)?;
+            let has_effective_blocker = !blockers.is_empty();
+            view.effective_blockers = proposals::visible_blockers(tx, &project, blockers)?;
+            Ok(ClaimWorkflow {
+                view,
+                task,
+                has_effective_blocker,
+            })
         })
     }
 

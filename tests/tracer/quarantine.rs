@@ -27,6 +27,31 @@ pub(super) fn run_cli(url: &str, key: &str, args: &[&str]) -> Value {
     full.extend_from_slice(args);
     ok(invoke(url, "SHUNT_RUN_KEY", key, &full))
 }
+pub(super) fn handoff_cli(
+    url: &str,
+    key: &str,
+    run: &str,
+    execution: &str,
+    issue: &str,
+    version: &str,
+) -> Value {
+    ok(command()
+        .env("SHUNT_RUN_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", execution)
+        .args([
+            "--server",
+            url,
+            "issue",
+            "handoff",
+            issue,
+            "--base-version",
+            version,
+        ])
+        .output()
+        .unwrap())
+}
+
 pub(super) fn post(url: &str, key: &str, body: Value) -> reqwest::blocking::Response {
     http()
         .post(url)
@@ -521,4 +546,266 @@ fn failed_parent_activity_rolls_back_proposal_and_link() {
     assert_eq!(linked["kind"], "blocking_relations_added");
     assert_eq!(linked["sequence"], child_events[0]["sequence"]);
     assert_eq!(linked["run_id"], run);
+}
+
+#[test]
+fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let first = new_issue(&url, "foreign-only parent");
+    let second = new_issue(&url, "mixed parent");
+    let (stream, run, execution) = admit_agent(&url);
+    let first_claim = claim_issue(&url, &run, execution, &first);
+    let second_claim = claim_issue(&url, &run, execution, &second);
+    let run_id = run["run_id"].as_str().unwrap();
+    let key = run["run_key"].as_str().unwrap();
+    let project: Value = http()
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({
+            "id":"ops","name":"Ops","workflow_id":project["default_workflow_id"],
+            "workflow_revision":shunt::workflow::WORKFLOW_REVISION
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+    let create = |body| -> Value {
+        post(&format!("{url}/v1/projects/ops/issues"), USER, body)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let canonical = create(json!({
+        "request_id":Uuid::new_v4(), "task":"foreign canonical task"
+    }));
+    let alias = create(json!({
+        "request_id":Uuid::new_v4(), "task":"foreign alias task",
+        "duplicate_of":canonical["issue_id"]
+    }));
+    let foreign = alias["issue_id"].as_str().unwrap();
+    let local = new_issue(&url, "local prerequisite");
+    let inspect = |claim: &str| -> Value {
+        http()
+            .get(format!("{claim}/workflow"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let handoff = |issue: &str, key, execution, version| {
+        post(
+            &format!("{url}/v1/agents/{run_id}/issues/{issue}/handoff"),
+            key,
+            json!({"execution_id":execution,"base_version":version}),
+        )
+    };
+    assert_eq!(handoff(foreign, key, execution, 1).status(), 403);
+    let assert_private = |value: &Value| {
+        let payload = value.to_string();
+        for private in [
+            foreign,
+            canonical["issue_id"].as_str().unwrap(),
+            "foreign alias task",
+            "foreign canonical task",
+        ] {
+            assert!(!payload.contains(private));
+        }
+    };
+    let first_before = inspect(&first_claim);
+    assert_eq!(first_before["has_effective_blocker"], false);
+    assert_eq!(
+        handoff(
+            &first,
+            key,
+            execution,
+            first_before["version"].as_i64().unwrap()
+        )
+        .status(),
+        409
+    );
+    assert_eq!(inspect(&first_claim), first_before);
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/projects/ops/issues/{foreign}"))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(set(&url, reqwest::Method::PUT, &first, foreign, key), 403);
+    assert_eq!(set(&url, reqwest::Method::PUT, &second, &local, USER), 204);
+    let local_proof = json!([{"issue_id":local,"canonical_issue_id":local}]);
+    let history = |url: &str| super::declarations::agent_history(url, run_id);
+    let mut retained = Vec::new();
+
+    for (issue, claim, mixed) in [
+        (&first, &first_claim, false),
+        (&second, &second_claim, true),
+    ] {
+        let before = inspect(claim);
+        assert_eq!(set(&url, reqwest::Method::PUT, issue, foreign, USER), 204);
+        let view = inspect(claim);
+        let version = view["version"].as_i64().unwrap();
+        assert_eq!(version, before["version"].as_i64().unwrap() + 1);
+        assert_eq!(view["available_actions"], before["available_actions"]);
+        assert_eq!(view["has_effective_blocker"], true);
+        assert_private(&view);
+        if mixed {
+            assert_eq!(view["effective_blockers"], local_proof);
+        } else {
+            assert!(view.get("effective_blockers").is_none());
+        }
+        let owned = cli(&url, &["show", issue]);
+        assert_eq!(owned["status"], "claimed");
+        for (authority, attempt, observed, status) in [
+            (key, execution, version - 1, 409),
+            (key, Uuid::new_v4(), version, 403),
+            (USER, execution, version, 403),
+        ] {
+            assert_eq!(
+                handoff(issue, authority, attempt, observed).status(),
+                status
+            );
+        }
+        assert_eq!(cli(&url, &["show", issue]), owned);
+        let claim_id = claim.rsplit('/').next().unwrap();
+        let receipt = handoff_cli(
+            &url,
+            key,
+            run_id,
+            &execution.to_string(),
+            issue,
+            &version.to_string(),
+        );
+        let visible = if mixed {
+            local_proof.clone()
+        } else {
+            json!([])
+        };
+        assert_eq!(
+            receipt,
+            json!({"base_version":version,"blockers":visible,"has_hidden_blocker":true})
+        );
+        assert_private(&receipt);
+        let released = cli(&url, &["show", issue]);
+        assert_eq!(released["status"], "blocked");
+        assert_eq!(released["state_entry_version"], view["state_entry_version"]);
+        assert_eq!(released["version"], version + 1);
+        assert_eq!(released["strikes"], 0);
+        if !mixed {
+            assert_eq!(cli(&url, &["show", &second])["status"], "claimed");
+        }
+        let history_now = history(&url);
+        let stored = history_now["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["id"] == claim_id)
+            .unwrap();
+        assert_eq!(stored["outcome"], "handed_off");
+        let mut proof =
+            vec![json!({"issue_id":foreign,"canonical_issue_id":canonical["issue_id"]})];
+        if mixed {
+            proof.push(local_proof[0].clone());
+        }
+        proof.sort_by_key(|item| item["issue_id"].as_str().unwrap().to_owned());
+        assert_eq!(
+            stored["handoff"],
+            json!({"base_version":version,"blockers":proof})
+        );
+        retained.push((claim_id.to_owned(), stored["handoff"].clone()));
+
+        assert_eq!(
+            set(&url, reqwest::Method::DELETE, issue, foreign, USER),
+            204
+        );
+        if mixed {
+            assert_eq!(set(&url, reqwest::Method::DELETE, issue, &local, USER), 204);
+        }
+        let reacquired = claim_issue(&url, &run, execution, issue);
+        let before_replay = inspect(&reacquired);
+        let replay: Value = handoff(issue, key, execution, version)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(replay, receipt);
+        assert_eq!(inspect(&reacquired), before_replay);
+        assert_eq!(handoff(issue, key, execution, version + 1).status(), 409);
+        if mixed {
+            post(
+                &format!(
+                    "{url}/v1/issues/{issue}/claims/{}/revoke",
+                    reacquired.rsplit('/').next().unwrap()
+                ),
+                USER,
+                json!(null),
+            )
+            .error_for_status()
+            .unwrap();
+        } else {
+            assert_eq!(set(&url, reqwest::Method::PUT, issue, &local, USER), 204);
+            let later_version = inspect(&reacquired)["version"].as_i64().unwrap();
+            assert!(later_version > version);
+            let later: Value = handoff(issue, key, execution, later_version)
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert_eq!(
+                later,
+                json!({"base_version":later_version,"blockers":local_proof})
+            );
+            let earlier: Value = handoff(issue, key, execution, version)
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert_eq!(earlier, receipt);
+            retained.push((reacquired.rsplit('/').next().unwrap().to_owned(), later));
+        }
+    }
+    let finished: Value = post(&format!("{url}/v1/runs/{run_id}/finish"), key,
+        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"}}}))
+        .error_for_status().unwrap().json().unwrap();
+    assert_eq!(finished["outcome"], "progress");
+    stop(&url, run_id, &execution.to_string());
+    drop(stream);
+    let restored = super::restore::restore_copy(&f, server);
+    f.db = restored.join("shunt.sqlite");
+    let db = Connection::open(&f.db).unwrap();
+    for (claim, _) in &retained {
+        let (actor, count): (String, i64) = db.query_row(
+            "SELECT actor,count(*) FROM activity WHERE kind='claim_handoff_confirmed' AND claim_id=?",
+            [claim], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).unwrap();
+        assert_eq!((actor.as_str(), count), (run_id, 1));
+    }
+    drop(db);
+    let (_server, url) = f.server("");
+    let record = history(&url);
+    for (claim, proof) in retained {
+        let stored = record["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == claim)
+            .unwrap();
+        assert_eq!(stored["handoff"], proof);
+    }
 }

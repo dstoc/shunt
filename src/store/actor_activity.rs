@@ -69,7 +69,7 @@ pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
              WHERE d.workflow_id IS NOT i.workflow_id)
          AND NOT EXISTS (
              SELECT 1 FROM activity_related r JOIN activity a ON a.sequence=r.sequence
-             WHERE a.issue_id IS NULL
+             WHERE a.issue_id IS NULL AND (a.kind<>'project_unarchived' OR r.kind<>a.kind)
          )",
         [],
         |row| row.get(0),

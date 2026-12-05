@@ -108,7 +108,8 @@ impl Store {
              SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
                     CASE WHEN a.run_id=a.actor AND r.run_id IS NOT a.run_id THEN 'run' ELSE a.actor END,
                     r.run_id,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL,NULL
-             FROM activity_related r JOIN activity a ON a.sequence=r.sequence AND a.issue_id IS NOT NULL
+             FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+               AND (a.issue_id IS NOT NULL OR (a.kind='project_unarchived' AND r.kind=a.kind))
              WHERE r.sequence>?1 AND r.sequence<=?2 AND r.issue_id=?3
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              ORDER BY sequence",

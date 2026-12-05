@@ -271,15 +271,6 @@ enum RunCommand {
         #[arg(long, default_value_t=Uuid::new_v4())]
         request_id: Uuid,
     },
-    Handoff {
-        id: Uuid,
-        #[arg(long)]
-        claim_id: Uuid,
-        #[arg(long)]
-        execution_id: Uuid,
-        #[arg(long)]
-        base_version: i64,
-    },
 }
 
 #[derive(Subcommand)]
@@ -325,6 +316,13 @@ enum Issue {
         id: IssueReference,
         #[arg(long)]
         claim: Uuid,
+    },
+    /// Release this execution's claim on an issue with an effective blocker.
+    Handoff {
+        #[arg(value_name = "ISSUE_UUID")]
+        issue: Uuid,
+        #[arg(long)]
+        base_version: i64,
     },
     Approve {
         id: IssueReference,
@@ -426,15 +424,7 @@ fn agent_issue_selected() -> bool {
         .any(|name| std::env::var_os(name).is_some())
 }
 
-fn agent_issue_request(
-    api: &client::Api,
-    id: IssueReference,
-    method: reqwest::Method,
-    suffix: &str,
-) -> Result<reqwest::blocking::RequestBuilder> {
-    let IssueReference::Id(id) = id else {
-        anyhow::bail!("agent issue commands require an issue UUID");
-    };
+fn agent_issue_credentials() -> Result<(Uuid, Uuid, String)> {
     let read = |name| {
         std::env::var(name)
             .map_err(|_| anyhow::anyhow!("configure {name} as UTF-8 in the environment"))
@@ -446,6 +436,19 @@ fn agent_issue_request(
     let execution = parse_id(execution)?;
     let key = read(key)?;
     anyhow::ensure!(!key.trim().is_empty(), "SHUNT_RUN_KEY must be nonblank");
+    Ok((run, execution, key))
+}
+
+fn agent_issue_request(
+    api: &client::Api,
+    id: IssueReference,
+    method: reqwest::Method,
+    suffix: &str,
+) -> Result<reqwest::blocking::RequestBuilder> {
+    let IssueReference::Id(id) = id else {
+        anyhow::bail!("agent issue commands require an issue UUID");
+    };
+    let (run, execution, key) = agent_issue_credentials()?;
     Ok(api
         .request(method, &format!("/v1/issues/{id}{suffix}"), &key)
         .query(&[("run_id", run), ("execution_id", execution)]))
@@ -607,21 +610,26 @@ fn main() -> Result<()> {
                         blocks_parent,
                     },
                 ),
-                RunCommand::Handoff {
-                    id,
-                    claim_id,
-                    execution_id,
-                    base_version,
-                } => api.post(
-                    &format!("/v1/agents/{id}/claims/{claim_id}/handoff"),
-                    &key,
-                    &ConfirmHandoff {
-                        execution_id,
-                        base_version,
-                    },
-                ),
             };
             print_json(&client::request_action(request)?)
+        }
+        Command::Issue {
+            command:
+                Issue::Handoff {
+                    issue,
+                    base_version,
+                },
+        } => {
+            let api = client::Api::new(&cli.server)?;
+            let (run, execution_id, key) = agent_issue_credentials()?;
+            print_json(&client::request_action(api.post(
+                &format!("/v1/agents/{run}/issues/{issue}/handoff"),
+                &key,
+                &ConfirmHandoff {
+                    execution_id,
+                    base_version,
+                },
+            ))?)
         }
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
@@ -710,6 +718,7 @@ fn main() -> Result<()> {
                     ))?;
                     return Ok(());
                 }
+                Issue::Handoff { .. } => unreachable!(),
                 Issue::Revoke { id, claim } => {
                     let id = project.resolve(&id)?;
                     client::request(api.post(
@@ -784,8 +793,8 @@ fn main() -> Result<()> {
                         (args.blocker.run_scoped_id()?, args.blocked.run_scoped_id()?)
                     } else {
                         (
-                            project.resolve_relation("blocker", &args.blocker)?,
-                            project.resolve_relation("blocked", &args.blocked)?,
+                            project.resolve_blocker_relation("blocker", &args.blocker)?,
+                            project.resolve_blocker_relation("blocked", &args.blocked)?,
                         )
                     };
                     let request = api.request(
