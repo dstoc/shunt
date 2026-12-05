@@ -89,6 +89,175 @@ fn add_sibling_project(store: &Store) {
 }
 
 #[test]
+fn private_empty_archive_and_unarchive_preserve_project_pause_and_scope() -> anyhow::Result<()> {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let mut tx = store.db.transaction()?;
+    project_registry::create(
+        &mut tx,
+        "ops",
+        "Operations",
+        definitions::STARTER_WORKFLOW,
+        WORKFLOW_REVISION,
+    )?;
+    tx.commit()?;
+    store.set_project_pickup(
+        "test-user",
+        Some("ops"),
+        crate::project_pause::SetPickup {
+            base_revision: 1,
+            paused: true,
+        },
+    )?;
+    assert!(matches!(
+        store.set_project_archived(RUNNER, "ops", 1, true),
+        Err(Error::Unauthorized)
+    ));
+    store.set_project_archived("test-user", "ops", 1, true)?;
+    store.set_project_archived("test-user", "ops", 1, true)?;
+    assert_eq!(archive_status(&store, "ops")?, ("archived".into(), 2));
+    assert_eq!(archive_status(&store, "default")?, ("open".into(), 1));
+    assert!(matches!(
+        store.set_project_archived("test-user", "ops", 1, false),
+        Err(Error::Conflict(_))
+    ));
+    store.set_project_archived("test-user", "ops", 2, false)?;
+    store.set_project_archived("test-user", "ops", 2, false)?;
+    assert_eq!(archive_status(&store, "ops")?, ("open".into(), 3));
+    let pause = store.project_pickup("test-user", Some("ops"))?;
+    assert_eq!((pause.paused, pause.revision), (true, 2));
+    project_archive::verify_history(&store.db)?;
+    Ok(())
+}
+
+fn archive_status(store: &Store, project: &str) -> rusqlite::Result<(String, i64)> {
+    store.db.query_row(
+        "SELECT archive_state,archive_revision FROM projects WHERE id=?",
+        [project],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+#[test]
+fn private_archive_completes_on_last_claim_and_preserves_verified_stop() -> anyhow::Result<()> {
+    use crate::backup::{backup, restore};
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let first = issue(&mut store);
+    let second = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let first_claim = store.claim_issue(run, &key, execution, request(first), |_, _| Ok(()))?;
+    store.claim_issue(run, &key, execution, request(second), |_, _| Ok(()))?;
+
+    store.set_project_archived("test-user", "default", 1, true)?;
+    assert!(matches!(
+        store.set_project_archived("test-user", "default", 2, false),
+        Err(Error::Conflict(_))
+    ));
+    drop(store);
+    let mut store = fixture.open();
+    assert_eq!(archive_status(&store, "default")?, ("draining".into(), 2));
+    store.revoke_claim("test-user", first, first_claim)?;
+    assert_eq!(archive_status(&store, "default")?, ("draining".into(), 2));
+
+    store.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_archive BEFORE INSERT ON activity
+         WHEN NEW.kind='project_archived' BEGIN SELECT RAISE(ABORT,'fixture rollback'); END;",
+    )?;
+    assert!(store.finish(run, &key, execution, finish_report()).is_err());
+    assert_eq!(archive_status(&store, "default")?, ("draining".into(), 2));
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM claims WHERE outcome IS NULL"),
+        1
+    );
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM runs WHERE finish IS NOT NULL"),
+        0
+    );
+    store.db.execute_batch("DROP TRIGGER fail_archive")?;
+
+    assert!(
+        store
+            .finish(run, &key, execution, finish_report())?
+            .recorded
+    );
+    assert!(
+        !store
+            .finish(run, &key, execution, finish_report())?
+            .recorded
+    );
+    store.set_project_archived("test-user", "default", 1, true)?;
+    assert_eq!(archive_status(&store, "default")?, ("archived".into(), 3));
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='project_archived'"
+        ),
+        1
+    );
+    assert_eq!(store.holds(RUNNER)?, [run.to_string()]);
+    assert!(matches!(
+        store.register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            (
+                "default",
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str(),
+            ),
+            "local",
+            |_| Ok(()),
+        ),
+        Err(Error::Conflict("runner slot is occupied"))
+    ));
+    project_archive::verify_history(&store.db)?;
+
+    let check = store.db.unchecked_transaction()?;
+    check.execute(
+        "UPDATE activity SET actor='user' WHERE kind='project_archived'",
+        [],
+    )?;
+    assert!(project_archive::verify_history(&check).is_err());
+    check.rollback()?;
+    drop(store);
+
+    let root = tempfile::tempdir()?;
+    let reference = schema_reference()?;
+    let bundle = root.path().join("bundle");
+    let copy = root.path().join("copy");
+    let report = backup(&fixture.path(), &bundle, &reference)?;
+    assert_eq!((report.live_claims, report.stop_holds), (0, 1));
+    let restored = restore(&bundle, &copy, &reference)?.restore.unwrap();
+    let hold = restored.restore_id;
+    let mut store = fixture.open_path(&copy.join("shunt.sqlite"));
+    assert_eq!(archive_status(&store, "default")?, ("archived".into(), 3));
+    assert!(matches!(
+        store.activate_restored("test-user", hold, true),
+        Err(Error::Conflict(_))
+    ));
+    store.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: Uuid::new_v4(),
+            observation: Ownership::Stopped,
+        },
+    )?;
+    assert_eq!(store.holds(RUNNER)?, [run.to_string()]);
+    store.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: execution,
+            observation: Ownership::Stopped,
+        },
+    )?;
+    store.activate_restored("test-user", hold, true)?;
+    assert_eq!(archive_status(&store, "default")?, ("archived".into(), 3));
+    Ok(())
+}
+
+#[test]
 fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> {
     use crate::backup::{backup, verify_persisted_runs};
     const LIFECYCLE: &str = "inconsistent sibling run lifecycle";

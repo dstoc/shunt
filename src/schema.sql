@@ -59,7 +59,9 @@ CREATE TABLE projects (
     default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
     default_workflow_revision INTEGER NOT NULL DEFAULT 1 CHECK(default_workflow_revision>=1),
     pickup_paused INTEGER NOT NULL DEFAULT 0 CHECK(pickup_paused IN (0,1)),
-    pickup_revision INTEGER NOT NULL DEFAULT 1 CHECK(pickup_revision>=1)
+    pickup_revision INTEGER NOT NULL DEFAULT 1 CHECK(pickup_revision>=1),
+    archive_state TEXT NOT NULL DEFAULT 'open' CHECK(archive_state IN ('open','draining','archived')),
+    archive_revision INTEGER NOT NULL DEFAULT 1 CHECK(archive_revision>=1)
 ) STRICT;
 
 CREATE TABLE configured_project (
@@ -254,9 +256,19 @@ CREATE TABLE activity (
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
     project_id TEXT REFERENCES projects(id),
     project_pickup_revision INTEGER,
+    project_archive_revision INTEGER,
     project_default_workflow_revision INTEGER,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN project_archive_revision IS NOT NULL OR kind IN ('project_draining','project_archived','project_unarchived') THEN
+            project_id IS NOT NULL AND project_archive_revision IS NOT NULL AND project_archive_revision>=2
+            AND ((kind IN ('project_draining','project_unarchived') AND actor='user')
+                OR (kind='project_archived' AND actor IN ('user','server')))
+            AND project_pickup_revision IS NULL AND project_default_workflow_revision IS NULL
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND definition_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
+            AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
+            AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('project_created','project_default_workflow_changed') THEN
             project_id IS NOT NULL AND project_default_workflow_revision IS NOT NULL
             AND (
@@ -293,8 +305,9 @@ CREATE TABLE activity (
     END) VIRTUAL,
     CHECK (
         (project_id IS NULL AND project_pickup_revision IS NULL
-         AND project_default_workflow_revision IS NULL
-         AND kind NOT IN ('project_created','project_pickup_paused','project_pickup_resumed','project_default_workflow_changed'))
+         AND project_default_workflow_revision IS NULL AND project_archive_revision IS NULL
+         AND kind NOT IN ('project_created','project_pickup_paused','project_pickup_resumed',
+                          'project_default_workflow_changed','project_draining','project_archived','project_unarchived'))
          OR valid_subject
     ),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
@@ -306,6 +319,9 @@ WHEN NOT NEW.valid_subject
 BEGIN
     SELECT RAISE(ABORT,'invalid activity subject');
 END;
+
+CREATE UNIQUE INDEX project_archive_activity ON activity(project_id,project_archive_revision)
+    WHERE project_archive_revision IS NOT NULL;
 
 CREATE UNIQUE INDEX project_pickup_activity ON activity(project_id,project_pickup_revision)
     WHERE project_pickup_revision IS NOT NULL;
