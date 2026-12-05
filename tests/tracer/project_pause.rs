@@ -854,6 +854,8 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
         "{}",
         repository.text().unwrap()
     );
+    let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
+    allow_fixed_pair(&url, "ops", state);
     let scope = format!(
         "ops/{}/{}",
         initial["default_workflow_id"].as_str().unwrap(),
@@ -904,6 +906,32 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
     assert_eq!(archived["archive_revision"], 2);
     assert_eq!(archive(USER, 1, true).json::<Value>().unwrap(), archived);
     assert_eq!(archive(USER, 1, false).status(), 409);
+    let pair_path = format!("{url}/v1/projects/default/states/{state}/agent-pairs");
+    let read_pairs = || {
+        http()
+            .get(&pair_path)
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let pairs = read_pairs();
+    let put_pairs = |pairs: &Value| {
+        http()
+            .put(&pair_path)
+            .bearer_auth(USER)
+            .json(&json!({"base_revision":1,"pairs":pairs}))
+            .send()
+            .unwrap()
+    };
+    assert_eq!(put_pairs(&pairs["pairs"]).json::<Value>().unwrap(), pairs);
+    let declined = put_pairs(&json!([]));
+    assert_eq!(declined.status(), 409);
+    assert_eq!(declined.text().unwrap(), "project is archived");
+    assert_eq!(read_pairs(), pairs);
     assert_eq!(cli(&url, &["show", &first])["task"], "archive fixture");
     assert_eq!(
         post(

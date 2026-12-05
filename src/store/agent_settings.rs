@@ -225,6 +225,7 @@ impl Store {
         }) {
             return Ok((current, false));
         }
+        project_archive::allow_write(&tx, project)?;
         let revision = current
             .revision
             .checked_add(1)

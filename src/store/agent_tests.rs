@@ -1987,6 +1987,11 @@ destination := {"kind":"external_actor","actor":"tracer"}
     assert!(restored.project_pickup(owner, None)?.paused);
     assert!(!project_archive::archived(&restored.db, "ops")?);
     assert_eq!(restored.show(owner, first)?["task"], "verify recovery");
+    let state = Uuid::parse_str(WorkflowStateId::IMPLEMENT.as_str())?;
+    assert_eq!(
+        serde_json::to_value(restored.agent_setting(owner, "default", state)?)?,
+        json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]}),
+    );
     drop(restored);
 
     let image = bundle.join("shunt.sqlite");

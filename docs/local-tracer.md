@@ -309,7 +309,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 49 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 50 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -574,6 +574,6 @@ A pause holds new agent work. Existing claims can finish, and authorized actor a
 
 Pause pickup first. Use `shunt --project NAME project show` to read `archived` and `archive_revision`. Run `shunt --project NAME project archive --base-revision N` with that archive revision. Archive refuses while the project has a pending reservation, live claim, running agent, or unresolved verified-stop hold. Let the existing run finish or cancel it explicitly with `shunt agent cancel RUN`. For an admitted run, wait for its supervising runner to verify stop. Omitting the project selector targets the configured project.
 
-Archived projects remain readable. They accept no fresh work or project writes. Run `shunt --project NAME project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `project resume --base-revision N` with the pickup `revision` from `project show`.
+Archived projects remain readable, including their agent-pair settings. They accept no fresh work or project writes, including changes to agent-pair settings. Run `shunt --project NAME project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `project resume --base-revision N` with the pickup `revision` from `project show`.
 
 The HTTP update uses `PUT /v1/projects/{project_id}/archive` or `PUT /v1/project/archive` with `base_revision` and `archived`. An exact retry of a committed change returns the current project status without repeating the update.
