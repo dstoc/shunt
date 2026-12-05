@@ -197,12 +197,19 @@ impl Store {
         })
     }
 
-    pub fn artifact_content(&self, key: &str, issue: Uuid, version: Uuid) -> Result<Vec<u8>> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+    pub fn artifact_content(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        version: Uuid,
+    ) -> Result<Vec<u8>> {
+        let project = match project {
+            Some(project) => self.owner_registry_project(key, project)?,
+            None => self.owner_issue_project(key, None)?,
+        };
         let issue = issue.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project, &issue)?;
         self.db
             .query_row(
                 "SELECT b.content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
@@ -337,7 +344,7 @@ mod tests {
             1
         );
 
-        assert_eq!(store.artifact_content(USER, local, file)?, b"local");
+        assert_eq!(store.artifact_content(USER, None, local, file)?, b"local");
         assert_eq!(
             store.folder_member(USER, local, folder, MEMBER.into())?,
             b"local"
@@ -442,7 +449,9 @@ mod tests {
                 ),
                 (
                     "file bytes",
-                    store.artifact_content(USER, issue, foreign_file).map(drop),
+                    store
+                        .artifact_content(USER, None, issue, foreign_file)
+                        .map(drop),
                 ),
                 (
                     "current folder",
@@ -469,7 +478,9 @@ mod tests {
             store
                 .find_artifact_version(USER, local, NAME, Some(foreign_file))
                 .map(drop),
-            store.artifact_content(USER, local, foreign_file).map(drop),
+            store
+                .artifact_content(USER, None, local, foreign_file)
+                .map(drop),
             store.folder_manifest(USER, local, foreign_folder).map(drop),
             store
                 .folder_member(USER, local, foreign_folder, MEMBER.into())

@@ -509,9 +509,9 @@ A direct user can publish a named file of up to 64 KiB. Use the issue version fr
 "$bin" --server "$url" artifact download "$id" "$version_id" ./saved-result.txt
 ```
 
-Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue ID and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
+Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue reference, the exact version UUID, and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
 
-Use `PROJECT/NUMBER` with `artifact upload` to publish in a selected project. The HTTP form is `POST /v1/projects/{project}/issues/{id}/artifacts` with the same upload parameters and body as the configured-project route. Retain the returned version UUID for evidence selection. Artifact read commands use the configured project.
+Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish or download a file in a selected project. The HTTP forms are `POST /v1/projects/{project}/issues/{id}/artifacts` and `GET /v1/projects/{project}/issues/{id}/artifacts/{version}`. Retain the returned version UUID for evidence selection and historical downloads. Other artifact read commands use the configured project.
 
 Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.
 
