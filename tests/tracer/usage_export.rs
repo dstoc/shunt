@@ -290,6 +290,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     let key = offer["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     let path = format!("{url}/v1/runs/{run}");
+    assert_eq!(agent_history(&url, run)["project_id"], "default");
     post(
         &format!("{path}/start"),
         key,
@@ -304,6 +305,23 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     let history = agent_history(&url, run);
     assert_eq!(history["claims"].as_array().unwrap().len(), 2);
     assert_eq!(history["phase"], "running");
+    assert_eq!(history["project_id"], "default");
+    for unauthorized in [RUNNER, EXTERNAL, key] {
+        for path in [
+            format!("/v1/agents/{run}"),
+            format!("/v1/issues/{first}/runs/{run}"),
+        ] {
+            assert_eq!(
+                http()
+                    .get(format!("{url}{path}"))
+                    .bearer_auth(unauthorized)
+                    .send()
+                    .unwrap()
+                    .status(),
+                403
+            );
+        }
+    }
 
     let inspect = |url: &str, issue: &str, key| {
         http()
@@ -343,12 +361,21 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     assert!(item.get("issue_id").is_none());
     assert_eq!(item["usage"], receipt["usage"]);
     let scope = |url: &str, issue: &str| {
+        let output = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", url, "agent", "history", run])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let history: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(history["project_id"], "default");
+        assert_eq!(history, agent_history(url, run));
         let usage = cli(url, &["usage", issue, "--run", run]);
         assert_eq!(usage["usage_scope"], "agent_run");
         assert_eq!(usage["phase"], "settled");
         assert_eq!(usage["usage"], receipt["usage"]);
         let detail = cli(url, &["show", issue, "--run", run]);
-        assert_eq!(detail["run"], agent_history(url, run));
+        assert_eq!(detail["run"], history);
         let view = cli(url, &["show", issue]);
         assert_eq!(view["recent_claims"][0]["run_id"], run);
         assert_eq!(view["recent_claims"][0]["outcome"], "stalled");
@@ -358,6 +385,14 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     drop(stream);
 
     f.db = restore_copy(&f, server).join("shunt.sqlite");
+    let persisted_project: String =
+        Connection::open_with_flags(&f.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT agent_project FROM runs WHERE id=?", [run], |row| {
+                row.get(0)
+            })
+            .unwrap();
+    assert_eq!(before_stop["project_id"], persisted_project);
     let (_server, url) = f.server("");
     assert_eq!(window(&url), expected);
     assert_eq!(
