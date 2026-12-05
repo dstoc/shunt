@@ -579,3 +579,204 @@ fn assert_stream_deadline(
         assert!(start.elapsed() < Duration::from_secs(3));
     });
 }
+
+#[test]
+fn run_duplicate_edits_require_claims_for_each_changed_edge() {
+    let fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    routing(&url, &[]);
+    let old = new_issue(&url, "claimed old target");
+    let new = new_issue(&url, "new target");
+    let unclaimed = new_issue(&url, "unclaimed old target");
+    let alias = new_issue(&url, "unclaimed alias");
+    let other_alias = new_issue(&url, "another unclaimed alias");
+    let claimed_alias = new_issue(&url, "claimed alias");
+    duplicate_cli(&url, &["add", &other_alias, &unclaimed]);
+
+    let owner = |args: &[&str]| {
+        let output = command()
+            .env("SHUNT_API_KEY", USER)
+            .args(["--server", &url])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let project = owner(&["project", "show"]);
+    owner(&[
+        "project",
+        "create",
+        "ops",
+        "--name",
+        "Ops",
+        "--workflow-id",
+        project["default_workflow_id"].as_str().unwrap(),
+        "--workflow-revision",
+        &shunt::workflow::WORKFLOW_REVISION.to_string(),
+    ]);
+    let sibling = owner(&["--project", "Ops", "issue", "create", "--task", "sibling"]);
+    let sibling = sibling["issue_id"].as_str().unwrap();
+
+    let agent = Agent::start(&url);
+    let old_claim = agent.claim(&url, &old);
+    let alias_claim = agent.claim(&url, &claimed_alias);
+    let run_cli = |args: &[&str], status: Option<u16>| {
+        let output = command()
+            .env("SHUNT_API_KEY", agent.key())
+            .env("SHUNT_AGENT_RUN", agent.id())
+            .env("SHUNT_AGENT_EXECUTION", agent.execution.to_string())
+            .args(["--server", &url, "issue", "duplicate"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        if let Some(status) = status {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(&format!("HTTP {status}")),
+                "{output:?}"
+            );
+        } else {
+            assert!(output.status.success(), "{output:?}");
+        }
+    };
+
+    let before = view(&url, &alias);
+    for (key, execution, expected) in [(USER, None, 422), (agent.key(), Some(Uuid::new_v4()), 403)]
+    {
+        let request = http()
+            .post(format!("{url}/v1/issues/{alias}/duplicate"))
+            .bearer_auth(key)
+            .query(&[("run_id", agent.id())])
+            .json(&json!({"action":"add", "target":old}));
+        let request = match execution {
+            Some(id) => request.query(&[("execution_id", id)]),
+            None => request,
+        };
+        assert_eq!(request.send().unwrap().status(), expected);
+    }
+    assert_eq!(view(&url, &alias), before);
+    run_cli(&["add", &alias, &old], None);
+    assert_eq!(view(&url, &alias)["duplicate_of"], old);
+    let duplicate_event = |issue| {
+        issue_activity(&url, issue, 0)
+            .into_iter()
+            .rfind(|event| event["kind"] == "duplicate_changed")
+            .unwrap()
+    };
+    let alias_event = duplicate_event(&alias);
+    assert_eq!(alias_event["actor"], "run");
+    assert!(alias_event["run_id"].is_null());
+    let target_event = duplicate_event(&old);
+    assert_eq!(target_event["sequence"], alias_event["sequence"]);
+    assert_eq!(target_event["run_id"], agent.id());
+    let before = view(&url, &alias);
+    let sequence = last_sequence(&url, &alias);
+    run_cli(&["add", &alias, &old], None);
+    run_cli(&["move", &alias, &old, &new], Some(403));
+    run_cli(&["move", &alias, &old, sibling], Some(404));
+    assert_eq!(view(&url, &alias), before);
+    assert_eq!(last_sequence(&url, &alias), sequence);
+
+    let new_claim = agent.claim(&url, &new);
+    let other_before = view(&url, &other_alias);
+    let other_sequence = last_sequence(&url, &other_alias);
+    run_cli(&["move", &other_alias, &unclaimed, &new], Some(403));
+    assert_eq!(view(&url, &other_alias), other_before);
+    assert_eq!(last_sequence(&url, &other_alias), other_sequence);
+    run_cli(&["move", &alias, &old, &new], None);
+    assert_eq!(view(&url, &alias)["duplicate_of"], new);
+    run_cli(&["remove", &alias, &new], None);
+    assert!(view(&url, &alias)["duplicate_of"].is_null());
+
+    run_cli(&["add", &claimed_alias, &unclaimed], None);
+    run_cli(&["move", &claimed_alias, &unclaimed, &alias], None);
+    assert_eq!(view(&url, &claimed_alias)["duplicate_of"], alias);
+    run_cli(&["remove", &claimed_alias, &alias], None);
+    assert_eq!(view(&url, &claimed_alias)["claim"]["id"], alias_claim);
+    assert_eq!(view(&url, &old)["claim"]["id"], old_claim);
+    let authored = duplicate_event(&claimed_alias);
+    assert_eq!(authored["run_id"], agent.id());
+    assert_eq!(authored["claim_id"], alias_claim);
+
+    duplicate_cli(&url, &["remove", &other_alias, &unclaimed]);
+    assert!(view(&url, &other_alias)["duplicate_of"].is_null());
+
+    // The old target can be claimed again by the same run in the same entry.
+    let revoke = |issue: &str, claim: &str| {
+        let output = command()
+            .env("SHUNT_API_KEY", USER)
+            .args(["--server", &url, "issue", "revoke", issue, "--claim", claim])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    revoke(&old, &old_claim);
+    revoke(&new, &new_claim);
+    let replacement_claim = agent.claim(&url, &old);
+    assert_ne!(replacement_claim, old_claim);
+    run_cli(&["add", &alias, &old], None);
+    let replacement_event = duplicate_event(&alias);
+    revoke(&old, &replacement_claim);
+    super::activity::stop_activity_server(server);
+    let bundle = fixture.root.path().join("duplicate-backup");
+    let backup = |action, paths: &[&Path]| {
+        command()
+            .args(["backup", action])
+            .args(paths)
+            .output()
+            .unwrap()
+    };
+    let output = backup("create", &[&fixture.db, &bundle]);
+    assert!(output.status.success(), "{output:?}");
+    let output = backup("verify", &[&bundle]);
+    assert!(output.status.success(), "{output:?}");
+
+    let restored = fixture.root.path().join("restored-duplicate-backup");
+    let output = backup("restore", &[&bundle, &restored]);
+    assert!(output.status.success(), "{output:?}");
+
+    let rejected = |name, sql, parameters: &[&dyn rusqlite::ToSql], error: &str| {
+        let source = fixture.root.path().join(format!("{name}.sqlite"));
+        fs::copy(&fixture.db, &source).unwrap();
+        let db = rusqlite::Connection::open(&source).unwrap();
+        assert_eq!(db.execute(sql, parameters).unwrap(), 1);
+        drop(db);
+        let invalid = fixture.root.path().join(format!("{name}-backup"));
+        let output = backup("create", &[&source, &invalid]);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{output:?}"
+        );
+        assert!(!invalid.exists());
+    };
+    let original_sequence = alias_event["sequence"].as_i64().unwrap();
+    let replacement_sequence = replacement_event["sequence"].as_i64().unwrap();
+    let replace_witness = "UPDATE activity SET claim_id=? WHERE sequence=?";
+    rejected(
+        "wrong-issue",
+        replace_witness,
+        &[&alias_claim, &original_sequence],
+        "inconsistent claim activity",
+    );
+    rejected(
+        "missing-second-authorization",
+        "DELETE FROM activity WHERE kind='issue_claimed' AND claim_id=?",
+        &[&new_claim],
+        "inconsistent duplicate claim lifetime",
+    );
+    rejected(
+        "future-witness",
+        replace_witness,
+        &[&replacement_claim, &original_sequence],
+        "inconsistent duplicate claim lifetime",
+    );
+    rejected(
+        "ended-witness",
+        replace_witness,
+        &[&old_claim, &replacement_sequence],
+        "inconsistent duplicate claim lifetime",
+    );
+}

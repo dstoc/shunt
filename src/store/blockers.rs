@@ -581,81 +581,161 @@ impl Store {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
-        let (expected, target) = match edit {
-            ChangeDuplicate::Add { target } => (None, Some(target)),
-            ChangeDuplicate::Move { from, to } => (Some(from), Some(to)),
-            ChangeDuplicate::Remove { target } => (Some(target), None),
-        };
         let tx = self.db.transaction()?;
-        let alias = id.to_string();
-        let expected = expected.map(|id| id.to_string());
-        let target = target.map(|id| id.to_string());
-        for endpoint in std::iter::once(&alias)
-            .chain(expected.iter())
-            .chain(target.iter())
-        {
-            issues::require_project_issue(&tx, agent_work::PROJECT, endpoint)?;
-        }
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT duplicate_of FROM issues WHERE id=?",
-                [&alias],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
-        if current == target || (target.is_none() && current != expected) {
-            return Ok(());
-        }
-        if current != expected {
-            return Err(Error::Conflict(
-                "duplicate target changed; inspect the issue",
-            ));
-        }
-        for endpoint in std::iter::once(&alias)
-            .chain(expected.iter())
-            .chain(target.iter())
-        {
-            project_archive::allow_issue_write(&tx, endpoint)?;
-        }
-        if target.as_ref() == Some(&alias) {
-            return Err(Error::Invalid("an issue cannot duplicate itself"));
-        }
-        let expired = recovery::expire(&tx, (self.clock)())?;
-        let before = affected_rows(&tx, &alias)?;
-        tx.execute(
-            "UPDATE issues SET duplicate_of=?,version=version+1 WHERE id=?",
-            params![target, alias],
-        )?;
-        if target.is_some() {
-            validate(&tx, &alias)?;
-        }
-        let mut changes = BTreeMap::new();
-        for (dependent, rows) in before {
-            if direct(&tx, &dependent)? != rows {
-                changes.insert(dependent, "blocker_resolution_changed");
-            }
-        }
-        for peer in current.into_iter().chain(target) {
-            changes.insert(peer, "duplicate_changed");
-        }
-        let run = fence_unstarted(&tx, &alias)?;
-        event(&tx, "duplicate_changed", "user", &alias, run.as_deref())?;
-        let sequence = tx.last_insert_rowid();
-        if let Some(run) = run {
-            record_settlement(&tx, &run, sequence)?;
-        }
-        for (peer, kind) in changes {
-            let run = fence_unstarted(&tx, &peer)?;
-            related(&tx, sequence, &peer, kind, run.as_deref())?;
-            if let Some(run) = run {
-                record_settlement(&tx, &run, sequence)?;
-            }
-        }
+        let expired = edit_duplicate(&tx, agent_work::PROJECT, id, edit, None, (self.clock)())?;
         tx.commit()?;
         self.dispatch_changed |= expired;
         Ok(())
     }
+
+    pub(crate) fn change_agent_duplicate(
+        &mut self,
+        key: &str,
+        (run, execution): (Uuid, Uuid),
+        id: Uuid,
+        edit: ChangeDuplicate,
+    ) -> Result<()> {
+        let now = (self.clock)();
+        self.agent_transaction(run, key, execution, |tx, run| {
+            restore::allow_work(tx)?;
+            let (project, _) = agents::agent_scope(tx, run)?;
+            edit_duplicate(tx, &project, id, edit, Some(run), now)?;
+            Ok(())
+        })
+    }
+}
+
+fn edit_duplicate(
+    tx: &Transaction<'_>,
+    project: &str,
+    id: Uuid,
+    edit: ChangeDuplicate,
+    author: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    let (expected, target) = match edit {
+        ChangeDuplicate::Add { target } => (None, Some(target)),
+        ChangeDuplicate::Move { from, to } => (Some(from), Some(to)),
+        ChangeDuplicate::Remove { target } => (Some(target), None),
+    };
+    let alias = id.to_string();
+    let expected = expected.map(|id| id.to_string());
+    let target = target.map(|id| id.to_string());
+    let endpoints = || {
+        std::iter::once(&alias)
+            .chain(expected.iter())
+            .chain(target.iter())
+    };
+    for endpoint in endpoints() {
+        issues::require_project_issue(tx, project, endpoint)?;
+    }
+    let witness = author
+        .map(|run| duplicate_claim(tx, run, &alias, expected.as_deref(), target.as_deref()))
+        .transpose()?;
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT duplicate_of FROM issues WHERE id=?",
+            [&alias],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Missing)?;
+    if current == target || (target.is_none() && current != expected) {
+        return Ok(false);
+    }
+    if current != expected {
+        return Err(Error::Conflict(
+            "duplicate target changed; inspect the issue",
+        ));
+    }
+    for endpoint in endpoints() {
+        project_archive::allow_issue_write(tx, endpoint)?;
+    }
+    if target.as_ref() == Some(&alias) {
+        return Err(Error::Invalid("an issue cannot duplicate itself"));
+    }
+    let expired = author.is_none() && recovery::expire(tx, now)?;
+    let before = affected_rows(tx, &alias)?;
+    tx.execute(
+        "UPDATE issues SET duplicate_of=?,version=version+1 WHERE id=?",
+        params![target, alias],
+    )?;
+    if target.is_some() {
+        validate(tx, &alias)?;
+    }
+    let mut changes = BTreeMap::new();
+    for (dependent, rows) in before {
+        if direct(tx, &dependent)? != rows {
+            changes.insert(dependent, "blocker_resolution_changed");
+        }
+    }
+    for peer in current.into_iter().chain(target.iter().cloned()) {
+        changes.insert(peer, "duplicate_changed");
+    }
+    let reservation = if author.is_none() {
+        fence_unstarted(tx, &alias)?
+    } else {
+        None
+    };
+    event(
+        tx,
+        "duplicate_changed",
+        author.unwrap_or("user"),
+        &alias,
+        author.or(reservation.as_deref()),
+    )?;
+    let sequence = tx.last_insert_rowid();
+    if let Some((_, claim)) = &witness {
+        tx.execute(
+            "UPDATE activity SET claim_id=? WHERE sequence=?",
+            params![claim, sequence],
+        )?;
+    }
+    if let Some(run) = reservation {
+        record_settlement(tx, &run, sequence)?;
+    }
+    for (peer, kind) in &changes {
+        let reservation = if author.is_none() {
+            fence_unstarted(tx, peer)?
+        } else {
+            None
+        };
+        let attributed =
+            author.filter(|_| witness.as_ref().is_some_and(|(issue, _)| *issue == peer));
+        related(
+            tx,
+            sequence,
+            peer,
+            kind,
+            attributed.or(reservation.as_deref()),
+        )?;
+        if let Some(run) = reservation {
+            record_settlement(tx, &run, sequence)?;
+        }
+    }
+    Ok(expired)
+}
+
+// Prefer the alias claim. When both targets are required, attribute the edit
+// to the claim on the target of the removed edge.
+fn duplicate_claim<'a>(
+    tx: &Transaction<'_>,
+    run: &str,
+    alias: &'a str,
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+) -> Result<(&'a str, String)> {
+    match agents::live_claim_for_issue(tx, run, alias) {
+        Ok(claim) => return Ok((alias, claim)),
+        Err(Error::Unauthorized) => {}
+        Err(error) => return Err(error),
+    }
+    let endpoint = from.or(to).ok_or(Error::Unauthorized)?;
+    let claim = agents::live_claim_for_issue(tx, run, endpoint)?;
+    if let (Some(_), Some(target)) = (from, to) {
+        agents::live_claim_for_issue(tx, run, target)?;
+    }
+    Ok((endpoint, claim))
 }
 
 #[cfg(test)]
