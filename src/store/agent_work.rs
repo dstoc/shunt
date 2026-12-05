@@ -283,12 +283,13 @@ impl Store {
         project: &str,
         evaluated: Evaluated,
     ) -> Result<()> {
-        // Withdrawal triggers also emit actor exits from stored decisions.
-        // Keep sibling actor outcomes out of this projection while actor pickup is configured-only.
-        // A scan loop must not retry suppressed outcomes as fresh, unpublished work.
-        if project != PROJECT && evaluated.targets_external_actor() {
-            return Ok(());
-        }
+        // A held observation completes the scan without creating actor membership
+        // that withdrawal triggers would later treat as an actor exit.
+        let evaluated = if project == PROJECT {
+            evaluated
+        } else {
+            evaluated.hold_external_actor()
+        };
         let issue = evaluated.issue();
         let tx = self.db.transaction()?;
         if let Published::Current(Some(change)) =
@@ -349,6 +350,7 @@ impl Store {
                 RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
                 RouteView::Held(Hold::Invalid) => Some("route_invalid"),
                 RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
+                RouteView::Held(Hold::ActorPickupUnsupported) => Some("actor_pickup_unsupported"),
                 RouteView::Routed {
                     destination: Destination::Agent,
                     ..
@@ -814,6 +816,29 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
             "external_actor".into(),
         );
         assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+        let hold_configured_route = "UPDATE agent_routes
+            SET outcome='actor_pickup_unsupported',target=NULL WHERE issue_id=?";
+        let error = store
+            .db
+            .execute(hold_configured_route, [local_issue.to_string()])
+            .expect_err("the configured project supports actor pickup");
+        assert!(matches!(
+            error,
+            rusqlite::Error::SqliteFailure(error, _)
+                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        ));
+        assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+
+        // Backup verification runs the full SQLite integrity check.
+        {
+            let tx = store.db.unchecked_transaction()?;
+            tx.pragma_update(None, "ignore_check_constraints", true)?;
+            let written = tx.execute(hold_configured_route, [local_issue.to_string()]);
+            tx.pragma_update(None, "ignore_check_constraints", false)?;
+            assert_eq!(written?, 1);
+            let integrity: String = tx.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            assert_eq!(integrity, "CHECK constraint failed in agent_routes");
+        }
 
         let foreign = evaluate(&mut store, SIBLING, sibling_issue)?;
         store.publish_destination(PROJECT, foreign)?;
@@ -858,6 +883,11 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                 (sibling_issue.to_string(), None)
             ]
         );
+        let later_issue = Uuid::from_u128(3);
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task) VALUES (?,2,?,'later agent work')",
+            params![SIBLING, later_issue.to_string()],
+        )?;
         for (base_revision, destination) in [
             (2, r#"{"kind":"any_actor"}"#),
             (3, r#"{"kind":"external_actor","actor":"tracer"}"#),
@@ -866,13 +896,68 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                 "test-user",
                 ReplacePolicy {
                     base_revision,
-                    source: format!("package shunt.routing\ndestination := {destination}"),
+                    source: format!(
+                        r#"package shunt.routing
+destination := {destination} if input.issue.task == "shared state and issue number"
+destination := {{"kind":"agent"}} if input.issue.task != "shared state and issue number"
+"#
+                    ),
                 },
             )?;
             let actor = evaluate(&mut store, SIBLING, sibling_issue)?;
+            let replay = evaluate(&mut store, SIBLING, sibling_issue)?;
             store.publish_destination(SIBLING, actor)?;
-            assert!(routes(&store.db)?.is_empty());
+            let held = |db: &Connection| -> Result<(String, i64, Option<String>)> {
+                Ok(db.query_row(
+                    "SELECT decision_id,policy_revision,target FROM agent_routes
+                     WHERE issue_id=? AND project_id=? AND outcome='actor_pickup_unsupported'",
+                    params![sibling_issue.to_string(), SIBLING],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            };
+            let before = held(&store.db)?;
+            assert_eq!(before.1, base_revision + 1);
+            assert_eq!(before.2, None);
+            store.publish_destination(SIBLING, replay)?;
+            assert_eq!(held(&store.db)?, before);
+            {
+                let tx = store.db.unchecked_transaction()?;
+                assert_eq!(
+                    agent_routes::inspect(&tx, sibling_issue, SIBLING, IssueStatus::Ready)?,
+                    RouteView::Held(Hold::ActorPickupUnsupported)
+                );
+            }
+
+            let agent = evaluate(&mut store, SIBLING, later_issue)?;
+            store.publish_destination(SIBLING, agent)?;
+            assert!(store.next_destination(SIBLING)?.is_none());
+            assert_eq!(
+                routes(&store.db)?,
+                [
+                    (
+                        sibling_issue.to_string(),
+                        SIBLING.into(),
+                        "actor_pickup_unsupported".into()
+                    ),
+                    (later_issue.to_string(), SIBLING.into(), "agent".into()),
+                ]
+            );
         }
+        store.db.execute(
+            "UPDATE issues SET task='now agent work',version=version+1 WHERE id=?",
+            [sibling_issue.to_string()],
+        )?;
+        let changed = evaluate(&mut store, SIBLING, sibling_issue)?;
+        store.publish_destination(SIBLING, changed)?;
+        assert!(store.next_destination(SIBLING)?.is_none());
+        assert_eq!(
+            routes(&store.db)?,
+            [
+                (sibling_issue.to_string(), SIBLING.into(), "agent".into()),
+                (later_issue.to_string(), SIBLING.into(), "agent".into()),
+            ]
+        );
+
         let actor_events: i64 = store.db.query_row(
             "SELECT count(*) FROM activity WHERE issue_id=? AND route_actor IS NOT NULL",
             [sibling_issue.to_string()],
