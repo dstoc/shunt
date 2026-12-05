@@ -273,7 +273,7 @@ mod tests {
                 ("ops-7".into(), "dispatch".into(), head),
             ]
         );
-        assert_eq!(store.project_pickup(owner)?.name, "default");
+        assert_eq!(store.project_pickup(owner, None)?.name, "default");
         project_pause::verify_default_workflow_history(&store.db)?;
         Ok(())
     }

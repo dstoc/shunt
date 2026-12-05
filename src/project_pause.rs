@@ -1,8 +1,8 @@
-//! Owner project registry and configured-project controls.
+//! Owner project registry and pickup controls.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{client, print_json, secret};
+use crate::{client, issue_reference::ConfiguredProject, print_json, secret};
 
 pub(crate) const PATH: &str = "/v1/project/pickup";
 pub(crate) const DEFAULT_WORKFLOW_PATH: &str = "/v1/project/default-workflow";
@@ -39,6 +39,7 @@ pub(crate) struct ProjectView {
     pub name: String,
     pub default_workflow_id: String,
     pub default_workflow_revision: i64,
+    pub agent_pickup_supported: bool,
     pub paused: bool,
     pub revision: i64,
 }
@@ -74,7 +75,7 @@ pub(crate) enum Command {
         #[arg(long)]
         workflow_revision: u32,
     },
-    /// Inspect the configured project's default workflow and pickup setting.
+    /// Inspect the selected project's default workflow and pickup setting.
     Show,
     /// Set the shared workflow used for new issues.
     SetDefaultWorkflow {
@@ -82,12 +83,12 @@ pub(crate) enum Command {
         #[arg(long)]
         base_revision: i64,
     },
-    /// Pause fresh agent work in the configured project.
+    /// Pause agent pickup for the selected project.
     Pause {
         #[arg(long)]
         base_revision: i64,
     },
-    /// Resume fresh agent work in the configured project.
+    /// Resume agent pickup for the selected project.
     Resume {
         #[arg(long)]
         base_revision: i64,
@@ -95,9 +96,20 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    pub(crate) fn run(self, endpoint: &str) -> anyhow::Result<()> {
+    pub(crate) fn run(self, endpoint: &str, selector: Option<&str>) -> anyhow::Result<()> {
         let api = client::Api::new(endpoint)?;
         let key = secret("SHUNT_USER_KEY")?;
+        let pickup_path = selector
+            .map(|selector| {
+                let project = ConfiguredProject {
+                    api: &api,
+                    owner_key: &key,
+                }
+                .resolve_owner_project(selector)?;
+                Ok::<_, anyhow::Error>(format!("/v1/projects/{project}/pickup"))
+            })
+            .transpose()?;
+        let pickup_path = pickup_path.as_deref().unwrap_or(PATH);
         let request = match self {
             Self::List { after } => {
                 let request = api.get(PROJECTS, &key);
@@ -128,7 +140,7 @@ impl Command {
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(bytes)
             }
-            Self::Show => api.get(PATH, &key),
+            Self::Show => api.get(pickup_path, &key),
             Self::SetDefaultWorkflow {
                 workflow_id,
                 base_revision,
@@ -139,7 +151,7 @@ impl Command {
                     workflow_id,
                 }),
             Self::Pause { base_revision } | Self::Resume { base_revision } => api
-                .request(reqwest::Method::PUT, PATH, &key)
+                .request(reqwest::Method::PUT, pickup_path, &key)
                 .json(&SetPickup {
                     base_revision,
                     paused: matches!(self, Self::Pause { .. }),

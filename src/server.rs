@@ -618,23 +618,30 @@ async fn show_run(
 
 async fn project_pickup(
     State(app): State<App>,
+    project: Option<Path<String>>,
     h: HeaderMap,
 ) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.db(move |db| db.project_pickup(&key)).await?))
+    let project = project.map(|Path(project)| project);
+    Ok(Json(
+        app.db(move |db| db.project_pickup(&key, project.as_deref()))
+            .await?,
+    ))
 }
 
 async fn set_project_pickup(
     State(app): State<App>,
+    project: Option<Path<String>>,
     h: HeaderMap,
     Json(body): Json<crate::project_pause::SetPickup>,
 ) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
     let key = bearer(&h)?;
+    let project = project.map(|Path(project)| project);
     let wake = app.wake.clone();
     Ok(Json(
         app.db(move |db| {
-            let (control, changed) = db.set_project_pickup(&key, body)?;
-            if changed {
+            let (control, changed) = db.set_project_pickup(&key, project.as_deref(), body)?;
+            if changed && control.agent_pickup_supported {
                 wake.send_replace(());
             }
             Ok(control)

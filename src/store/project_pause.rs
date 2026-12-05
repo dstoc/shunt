@@ -1,4 +1,4 @@
-//! Persist project controls. The public pickup adapter selects the configured project.
+//! Persist project controls. Dispatch uses the configured project.
 use super::*;
 use crate::project_pause::{ProjectView, SetDefaultWorkflow, SetPickup};
 use rusqlite::TransactionBehavior;
@@ -14,6 +14,7 @@ fn read(db: &Connection, project: &str) -> Result<ProjectView> {
                 project_id: row.get(0)?,
                 default_workflow_id: row.get(1)?,
                 default_workflow_revision: row.get(4)?,
+                agent_pickup_supported: project == agent_work::PROJECT,
                 paused: row.get(2)?,
                 revision: row.get(3)?,
             })
@@ -37,11 +38,9 @@ pub(super) fn allow_pickup(db: &Connection) -> Result<()> {
 }
 
 impl Store {
-    pub(crate) fn project_pickup(&self, key: &str) -> Result<ProjectView> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        read(&self.db, agent_work::PROJECT)
+    pub(crate) fn project_pickup(&self, key: &str, project: Option<&str>) -> Result<ProjectView> {
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        read(&self.db, project)
     }
 
     pub(crate) fn set_project_default_workflow(
@@ -95,12 +94,11 @@ impl Store {
     pub(crate) fn set_project_pickup(
         &mut self,
         key: &str,
+        project: Option<&str>,
         body: SetPickup,
     ) -> Result<(ProjectView, bool)> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        set_pickup(&mut self.db, agent_work::PROJECT, body)
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        set_pickup(&mut self.db, project, body)
     }
 }
 
