@@ -255,8 +255,8 @@ mod tests {
         let project = owner_project(&store.db)?;
         let state = parse_canonical_uuid(WorkflowStateId::IMPLEMENT.as_str()).unwrap();
         store.db.execute(
-            "INSERT INTO projects(id,default_workflow_id)
-             SELECT 'sibling',default_workflow_id FROM projects WHERE id=?",
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id=?",
             [&project],
         )?;
         for _ in 0..=JOURNAL_PAGE_LIMIT {

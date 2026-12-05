@@ -586,7 +586,7 @@ mod tests {
         let local_peer = issue(&mut store);
         let workflow = definitions::STARTER_WORKFLOW.to_string();
         store.db.execute(
-            "INSERT INTO projects(id,default_workflow_id) VALUES(?,?)",
+            "INSERT INTO projects(id,name,default_workflow_id) VALUES(?1,?1,?2)",
             params![SIBLING, workflow],
         )?;
         let mut sibling_issue = || {

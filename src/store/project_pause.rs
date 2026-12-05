@@ -5,14 +5,13 @@ use rusqlite::TransactionBehavior;
 
 fn read(db: &Connection) -> Result<ProjectView> {
     Ok(db.query_row(
-        "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision
+        "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision,name
          FROM configured_project JOIN projects USING(id) WHERE id=?",
         [agent_work::PROJECT],
         |row| {
-            let project_id: String = row.get(0)?;
             Ok(ProjectView {
-                name: project_id.clone(),
-                project_id,
+                name: row.get(5)?,
+                project_id: row.get(0)?,
                 default_workflow_id: row.get(1)?,
                 default_workflow_revision: row.get(4)?,
                 paused: row.get(2)?,
@@ -246,19 +245,32 @@ mod tests {
                 "transitions": []
             }))?,
         )?;
-        let db = &store.db;
-        let starter = definitions::STARTER_WORKFLOW.to_string();
-        db.execute(
-            "INSERT INTO projects(id,default_workflow_id,default_workflow_revision)
-             VALUES('sibling',?,2)",
-            [&starter],
+        let mut tx = store
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        project_registry::create(
+            &mut tx,
+            "sibling",
+            "Ops / Night Shift ",
+            workflow_id,
+            workflow.revision,
         )?;
-        db.execute(
+        tx.execute(
+            "UPDATE projects SET default_workflow_id=?,default_workflow_revision=2 WHERE id='sibling'",
+            [definitions::STARTER_WORKFLOW.to_string()],
+        )?;
+        tx.execute(
             "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
-             VALUES('project_created','server','sibling',1,?),
-                   ('project_default_workflow_changed','user','sibling',2,?)",
-            [workflow.revision, WORKFLOW_REVISION],
+             VALUES('project_default_workflow_changed','user','sibling',2,?)",
+            [WORKFLOW_REVISION],
         )?;
+        tx.commit()?;
+        let db = &store.db;
+        let name: String =
+            db.query_row("SELECT name FROM projects WHERE id='sibling'", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(name, "Ops / Night Shift ");
         verify_default_workflow_history(db)?;
 
         let inconsistent = "inconsistent project default workflow history";
@@ -313,8 +325,8 @@ mod tests {
         let issue = recovery_tests::issue(&mut store);
         let db = &store.db;
         db.execute_batch(
-            "INSERT INTO projects(id,default_workflow_id)
-             SELECT 'sibling',default_workflow_id FROM projects WHERE id='default';
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default';
              INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
              SELECT kind,actor,'sibling',project_default_workflow_revision,definition_revision
              FROM activity WHERE kind='project_created' AND project_id='default';",

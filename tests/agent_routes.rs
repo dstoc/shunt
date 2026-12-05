@@ -56,7 +56,7 @@ fn fixture() -> (Connection, Uuid, Uuid) {
     )
     .unwrap();
     tx.execute(
-        "INSERT INTO projects(id,default_workflow_id) VALUES (?1,?2)",
+        "INSERT INTO projects(id,name,default_workflow_id) VALUES (?1,?1,?2)",
         (PROJECT, WORKFLOW),
     )
     .unwrap();

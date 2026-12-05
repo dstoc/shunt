@@ -53,8 +53,8 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
     // The offline ownership check is exercised directly. The public backup
     // boundary still rejects any database with a second project.
     db.execute_batch(
-        "INSERT INTO projects(id,default_workflow_id)
-         SELECT 'sibling',default_workflow_id FROM projects WHERE id='default';
+        "INSERT INTO projects(id,name,default_workflow_id)
+         SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default';
          INSERT INTO issues(number,id,task,project_id) VALUES
              (1,'parent','local issue','default'),(1,'sibling-issue','sibling issue','sibling');
          INSERT INTO issues(number,id,task,workflow_state,state_entry_version)

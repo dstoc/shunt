@@ -514,7 +514,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
 
 pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
     let configured_only: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM configured_project JOIN projects USING(id) WHERE id='default')
+        "SELECT EXISTS(SELECT 1 FROM configured_project JOIN projects USING(id)
+             WHERE id='default' AND projects.name='default')
          AND NOT EXISTS(SELECT 1 FROM projects WHERE id<>'default')",
         [],
         |row| row.get(0),

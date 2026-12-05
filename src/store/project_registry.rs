@@ -1,0 +1,170 @@
+//! Internal project records and their initial workflow assignment.
+use super::*;
+
+pub(super) fn create(
+    tx: &mut Transaction<'_>,
+    id: &str,
+    name: &str,
+    workflow: Uuid,
+    observed_revision: u32,
+) -> Result<()> {
+    shunt::context::validate_id(id, "invalid project ID").map_err(Error::Invalid)?;
+    if name.is_empty() {
+        return Err(Error::Invalid("expected a nonempty project name"));
+    }
+    let write = tx.savepoint()?;
+    let revision = definitions::workflow_head(&write, workflow)?;
+    if revision != observed_revision {
+        return Err(Error::Conflict("selected workflow revision changed"));
+    }
+    let published = write.query_row(
+        "SELECT EXISTS(SELECT 1 FROM activity
+         WHERE kind='workflow_definition_published' AND definition_revision=?)",
+        [revision],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !published {
+        return Err(Error::InvalidActivity);
+    }
+    let collision = write.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id IN (?1,?2) OR name IN (?1,?2))",
+        params![id, name],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if collision {
+        return Err(Error::Conflict("project name or ID already in use"));
+    }
+    write.execute(
+        "INSERT INTO projects(id,name,default_workflow_id) VALUES (?,?,?)",
+        params![id, name, workflow.to_string()],
+    )?;
+    write.execute(
+        "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
+         VALUES('project_created','server',?,1,?)",
+        params![id, revision],
+    )?;
+    write.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_creation_uses_the_observed_published_head_and_is_atomic() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let owner = "test-user";
+        let starter = definitions::STARTER_WORKFLOW;
+        let mut edited = store.owner_workflow(owner, starter, None)?;
+        let original = edited.revision;
+        edited.name = "Revised Starter".into();
+        let head = store
+            .edit_workflow(owner, starter, &serde_json::to_vec(&edited)?)?
+            .revision;
+        assert_ne!(head, original);
+
+        // Letter case is significant, even when the alternate spelling is an existing ID.
+        let mut tx = store.db.transaction()?;
+        create(&mut tx, "case-check", "Default", starter, head)?;
+        tx.rollback()?;
+
+        let mut tx = store.db.transaction()?;
+        assert_eq!(tx.execute(
+            "DELETE FROM activity WHERE kind='workflow_definition_published' AND definition_revision=?",
+            [head],
+        )?, 1);
+        assert!(matches!(
+            create(&mut tx, "ops-7", "dispatch", starter, head),
+            Err(Error::InvalidActivity)
+        ));
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM projects", [], |row| row
+                .get::<_, i64>(0))?,
+            1
+        );
+        tx.rollback()?;
+
+        let mut tx = store.db.transaction()?;
+        assert!(matches!(
+            create(&mut tx, "ops-7", "dispatch", starter, original),
+            Err(Error::Conflict("selected workflow revision changed"))
+        ));
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_fixture_creation BEFORE INSERT ON activity
+             WHEN NEW.kind='project_created' AND NEW.project_id='ops-7'
+             BEGIN SELECT RAISE(ABORT,'fixture event failure'); END;",
+        )?;
+        assert!(matches!(
+            create(&mut tx, "ops-7", "dispatch", starter, head),
+            Err(Error::Database(_))
+        ));
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM projects", [], |row| row
+                .get::<_, i64>(0))?,
+            1
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*) FROM activity WHERE kind='project_created'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            1
+        );
+        tx.execute_batch("DROP TRIGGER reject_fixture_creation")?;
+        create(&mut tx, "ops-7", "dispatch", starter, head)?;
+        for (id, name) in [
+            ("ops-7", "other name"),
+            ("other-id", "dispatch"),
+            ("dispatch", "other name"),
+            ("other-id", "ops-7"),
+        ] {
+            assert!(matches!(
+                create(&mut tx, id, name, starter, head),
+                Err(Error::Conflict("project name or ID already in use"))
+            ));
+        }
+        tx.commit()?;
+        let counts = store.db.query_row(
+            "SELECT (SELECT count(*) FROM projects),
+                    (SELECT count(*) FROM configured_project),
+                    (SELECT count(*) FROM activity WHERE kind='project_created')",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(counts, (2, 1, 2));
+
+        let mut query = store.db.prepare(
+            "SELECT p.id,p.name,a.definition_revision FROM projects p
+             JOIN activity a ON a.project_id=p.id AND a.kind='project_created'
+             ORDER BY a.sequence",
+        )?;
+        let records = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            records,
+            [
+                ("default".into(), "default".into(), original),
+                ("ops-7".into(), "dispatch".into(), head),
+            ]
+        );
+        assert_eq!(store.project_pickup(owner)?.name, "default");
+        project_pause::verify_default_workflow_history(&store.db)?;
+        Ok(())
+    }
+}

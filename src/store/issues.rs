@@ -303,7 +303,7 @@ mod tests {
         store
             .db
             .execute(
-                "INSERT INTO projects(id,default_workflow_id) VALUES (?,?)",
+                "INSERT INTO projects(id,name,default_workflow_id) VALUES (?1,?1,?2)",
                 params![sibling, workflow],
             )
             .unwrap();

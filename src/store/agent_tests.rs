@@ -72,8 +72,8 @@ fn add_sibling_project(store: &Store) {
     store
         .db
         .execute(
-            "INSERT INTO projects(id,default_workflow_id)
-         SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            "INSERT INTO projects(id,name,default_workflow_id)
+         SELECT 'sibling','sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
             [],
         )
         .unwrap();
@@ -1217,7 +1217,7 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
     let target = Uuid::new_v4();
     let workflow = definitions::STARTER_WORKFLOW.to_string();
     store.db.execute(
-        "INSERT INTO projects(id,default_workflow_id) VALUES(?,?)",
+        "INSERT INTO projects(id,name,default_workflow_id) VALUES(?1,?1,?2)",
         params![SIBLING, workflow],
     )?;
     store.db.execute(
