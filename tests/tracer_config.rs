@@ -1169,3 +1169,74 @@ async fn typed_placeholders_are_forwarded_verbatim() {
     }
     server.abort();
 }
+
+#[test]
+fn owner_history_help_distinguishes_issue_and_run_shapes() {
+    let render = |key: Option<&str>, args: &[&str], flag| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        let result = command.args(args).arg(flag).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let owner = Some("sk-shu-synthetic-owner");
+    let show = ["issue", "show"];
+    let history = ["agent", "history"];
+    let detail = render(owner, &show, "--help");
+    assert!(detail.contains("Without --run, returns OwnerIssueDetail."));
+    assert!(detail.contains("With --run, returns IssueRunHistory"));
+    for fragment in [
+        "type OwnerIssueDetail =",
+        "type IssueRunHistory =",
+        "type IssueBoundAttempt =",
+        "transition_evidence?: TransitionEvidence",
+        "claim: IssueClaim | null",
+        "run: IssueBoundAttempt | null",
+        "withdrawn?: true",
+        "prompt_versions?: Array<PromptVersion>",
+        "journal_revision?: number",
+        "policy_revision?: number",
+        "raw: JsonValue",
+    ] {
+        assert!(
+            detail.contains(fragment),
+            "{fragment:?} missing from {detail}"
+        );
+    }
+    for shared in [
+        "AgentHistory",
+        "Repository",
+        "Receipt",
+        "Usage",
+        "JsonValue",
+    ] {
+        assert_eq!(detail.matches(&format!("type {shared} =")).count(), 1);
+    }
+    assert_eq!(detail, render(owner, &show, "--help"));
+    let agent = render(owner, &history, "--help");
+    for fragment in [
+        "type AgentHistory =",
+        "activity_cutoff: number | null",
+        "launch_context: ResolvedLaunchContext | null",
+        "settlement: Receipt | null",
+        "handoff: Handoff | null",
+        "raw: JsonValue",
+    ] {
+        assert!(
+            agent.contains(fragment),
+            "{fragment:?} missing from {agent}"
+        );
+    }
+    assert!(!agent.contains("type OwnerIssueDetail ="));
+    assert_eq!(agent, render(owner, &history, "--help"));
+    let run = Some("sk-shr-synthetic-run");
+    assert!(render(run, &show, "--help").contains("type AgentIssueView ="));
+    for args in [&show, &history] {
+        assert!(!render(owner, args, "-h").contains("JSON Output"));
+        assert!(!render(None, args, "--help").contains("JSON Output"));
+        assert!(!render(run, args, "--help").contains("type AgentHistory ="));
+    }
+}

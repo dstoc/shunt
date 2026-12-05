@@ -106,7 +106,7 @@ pub struct Settlement {
     pub recorded: bool,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct OwnerIssueDetail {
     proposal: Option<proposals::ProposalView>,
     duplicate_of: Option<String>,
@@ -130,10 +130,11 @@ pub(crate) struct OwnerIssueDetail {
     recent_claims: Vec<RecentIssueClaim>,
     run: Option<IssueBoundAttempt>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     transition_evidence: Option<TransitionEvidence>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct PreviousAttempt {
     id: String,
     recovery: Option<String>,
@@ -141,7 +142,7 @@ struct PreviousAttempt {
     launch: Launch,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct IssueBoundAttempt {
     id: String,
     runner: &'static str,
@@ -153,14 +154,14 @@ struct IssueBoundAttempt {
     stop_pending: bool,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct IssueClaim {
     id: String,
     run_id: String,
     state_entry: i64,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct RecentIssueClaim {
     #[serde(flatten)]
     claim: IssueClaim,
@@ -177,7 +178,7 @@ impl IssueClaim {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct TransitionEvidence {
     actor: String,
     action: String,
@@ -187,14 +188,14 @@ struct TransitionEvidence {
     artifacts: Vec<PinnedArtifact>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct PinnedArtifact {
     version_id: String,
     name: String,
     kind: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct IssueRunHistory {
     issue_id: Uuid,
     run: agents::AgentHistory,

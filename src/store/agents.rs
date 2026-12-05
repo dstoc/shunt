@@ -18,13 +18,13 @@ pub(crate) struct AgentLaunch<R = Option<Repository>> {
     pub admitted_at: Option<i64>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, ts_rs::TS)]
 pub(crate) struct RepositoryContext {
     pub source: ContextSource,
     pub checkout_dir: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct AgentHistory {
     run_id: Uuid,
     project_id: String,
@@ -49,7 +49,7 @@ pub(crate) struct AgentHistory {
     settlement_sequence: Option<i64>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct HistoryClaim {
     id: String,
     issue_id: String,

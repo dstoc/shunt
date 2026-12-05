@@ -52,7 +52,7 @@ pub(super) fn decode_handoff(base_version: i64, blockers: &str) -> Result<Handof
     })
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(super) struct ProposalView {
     creator_run: String,
     requested_state: String,
