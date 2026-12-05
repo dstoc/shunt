@@ -138,7 +138,7 @@ A member can archive or unarchive any project in the instance. Pause project pic
 
 In one transaction, require pickup to be paused and check that the project has no active claims, pending reservations, running agents, or unresolved verified-stop holds. If any condition fails, leave the project unchanged and report which condition blocks archive.
 
-Archived work is read-only. Editing a cross-project relation writes to both endpoint issues, so both projects must be unarchived. Issues, links, artifacts, and run history remain accessible to authorized readers. A late exact retry of a successful request can return its recorded result under the existing replay rules without repeating the write or reopening work. Unarchiving restores writes and leaves pickup paused until an operator explicitly resumes pickup.
+Archived work is read-only. Editing a cross-project relation writes to both endpoint issues, so both projects must be unarchived. Issues, links, artifacts, and run history remain accessible to authorized readers. A late exact retry of a successful request can return its recorded result under the existing replay rules without repeating the write or reopening work. An archived issue’s displayed blocker status follows its live prerequisites. Changes to those prerequisites do not advance the archived issue’s version or write activity for it. Unarchiving rechecks dependencies and invalidates stale observations before fresh work can act on them. It restores writes and leaves pickup paused until an operator explicitly resumes pickup.
 
 ### Workflow schema
 

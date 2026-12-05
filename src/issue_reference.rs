@@ -251,9 +251,17 @@ impl ConfiguredProject<'_> {
         argument: &str,
         reference: &IssueReference,
     ) -> Result<Uuid> {
-        let id = self
-            .resolve(reference)
-            .with_context(|| format!("resolve {argument}"))?;
+        let id = match reference {
+            IssueReference::Number {
+                project: Some(selector),
+                number,
+            } => {
+                let path = self.owner_collection_path(Some(selector))?;
+                self.lookup_number(&path, Some(selector), *number)
+            }
+            reference => self.resolve(reference),
+        }
+        .with_context(|| format!("resolve {argument}"))?;
         log_relation(argument, reference, id);
         Ok(id)
     }

@@ -9,11 +9,6 @@ const DIRECT_DEPENDENT_LIMIT: usize = 32;
 pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (
-             SELECT 1 FROM issue_blockers b
-             JOIN issues dependent ON dependent.id=b.dependent
-             JOIN issues prerequisite ON prerequisite.id=b.prerequisite
-             WHERE dependent.project_id<>prerequisite.project_id
-         ) AND NOT EXISTS (
              SELECT 1 FROM issues alias
              JOIN issues target ON target.id=alias.duplicate_of
              WHERE alias.project_id<>target.project_id
@@ -22,6 +17,44 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "issue relation crosses projects");
+    let consistent: bool = db.query_row(
+        "WITH RECURSIVE crossing(dependent,prerequisite) AS MATERIALIZED (
+             SELECT b.dependent,b.prerequisite FROM issue_blockers b
+             JOIN issues d ON d.id=b.dependent JOIN issues p ON p.id=b.prerequisite
+             WHERE d.project_id<>p.project_id
+         ), edges(source,target) AS NOT MATERIALIZED (
+             SELECT dependent,prerequisite FROM issue_blockers UNION ALL
+             SELECT id,duplicate_of FROM issues WHERE duplicate_of IS NOT NULL
+         ), reach(origin,id) AS (
+             SELECT dependent,prerequisite FROM crossing UNION
+             SELECT reach.origin,edges.target FROM reach JOIN edges ON edges.source=reach.id
+         )
+         SELECT NOT EXISTS(SELECT 1 FROM reach WHERE id=origin)
+         AND NOT EXISTS (
+             SELECT 1 FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+             JOIN issues source ON source.id=a.issue_id JOIN issues peer ON peer.id=r.issue_id
+             WHERE r.kind IN ('blocking_relations_added','blocking_relations_removed')
+             AND source.project_id<>peer.project_id
+             AND (a.kind<>r.kind OR a.actor<>'user' OR a.run_id IS NOT NULL
+                  OR a.claim_id IS NOT NULL OR r.run_id IS NOT NULL)
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM crossing link WHERE (
+                 SELECT a.kind FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+                 WHERE r.issue_id=link.prerequisite AND a.issue_id=link.dependent
+                 AND a.actor='user' AND a.run_id IS NULL AND a.claim_id IS NULL
+                 AND a.kind IN ('blocking_relations_added','blocking_relations_removed')
+                 AND r.kind=a.kind AND r.run_id IS NULL
+                 ORDER BY r.sequence DESC LIMIT 1
+             ) IS NOT 'blocking_relations_added'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        consistent,
+        "invalid cross-project blocker or missing owner activity"
+    );
     Ok(())
 }
 
@@ -41,11 +74,21 @@ impl Blocker {
 }
 
 pub(super) fn direct(db: &Connection, issue: &str) -> Result<Vec<Blocker>> {
+    blocker_rows(db, issue, false)
+}
+
+pub(super) fn project_blockers(db: &Connection, issue: &str) -> Result<Vec<Blocker>> {
+    blocker_rows(db, issue, true)
+}
+
+fn blocker_rows(db: &Connection, issue: &str, project_only: bool) -> Result<Vec<Blocker>> {
     let mut stmt = db.prepare(
-        "SELECT prerequisite,canonical,complete,withdrawn FROM direct_blockers WHERE dependent=? ORDER BY prerequisite",
+        "SELECT prerequisite,canonical,complete,withdrawn FROM direct_blockers WHERE dependent=?1
+         AND (NOT ?2 OR (SELECT project_id FROM issues WHERE id=prerequisite)
+             =(SELECT project_id FROM issues WHERE id=?1)) ORDER BY prerequisite",
     )?;
     Ok(stmt
-        .query_map([issue], |r| {
+        .query_map(params![issue, project_only], |r| {
             Ok(Blocker {
                 issue_id: r.get(0)?,
                 canonical_issue_id: r.get(1)?,
@@ -167,32 +210,29 @@ const DEPENDENT_FAMILY: &str = "WITH RECURSIVE family(id) AS (
 )";
 
 fn dependents(tx: &Transaction<'_>, issue: &str) -> Result<Vec<String>> {
-    let mut stmt = tx.prepare(&format!("{DEPENDENT_FAMILY} SELECT id FROM affected"))?;
+    let mut stmt = tx.prepare(&format!(
+        "{DEPENDENT_FAMILY} SELECT affected.id FROM affected JOIN issues i USING(id)
+         JOIN projects p ON p.id=i.project_id WHERE NOT p.archived"
+    ))?;
     Ok(stmt
         .query_map([issue], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(super) fn require_review_project(tx: &Transaction<'_>, issue: &str) -> Result<()> {
-    // Review compares each affected dependent's full blocker list, including
-    // the alias chain of each of its other prerequisites.
-    let crossed: bool = tx.query_row(
-        &format!(
-            "{DEPENDENT_FAMILY}, prerequisites(id) AS (
-            SELECT b.prerequisite FROM affected JOIN issue_blockers b ON b.dependent=affected.id
-            UNION
-            SELECT i.duplicate_of FROM prerequisites JOIN issues i USING(id)
-            WHERE i.duplicate_of IS NOT NULL
-        ), subjects(id) AS (
-            SELECT id FROM family UNION ALL SELECT id FROM affected
-            UNION ALL SELECT id FROM prerequisites
-        ) SELECT EXISTS(SELECT 1 FROM subjects JOIN issues i USING(id) WHERE i.project_id<>?2)"
-        ),
-        params![issue, agent_work::PROJECT],
-        |row| row.get(0),
-    )?;
-    if crossed {
-        return Err(Error::Missing);
+pub(super) fn refresh_unarchived(tx: &Transaction<'_>, project: &str, sequence: i64) -> Result<()> {
+    // Without an archived snapshot, every foreign prerequisite can have changed.
+    // Fence an old observation once per dependent when the project reopens.
+    let issues: Vec<String> = tx
+        .prepare(
+            "SELECT i.id FROM issues i WHERE i.project_id=? AND EXISTS(
+             SELECT 1 FROM issue_blockers b JOIN issues p ON p.id=b.prerequisite
+             WHERE b.dependent=i.id AND p.project_id<>i.project_id
+         ) ORDER BY i.number",
+        )?
+        .query_map([project], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for issue in issues {
+        related(tx, sequence, &issue, "project_unarchived", None)?;
     }
     Ok(())
 }
@@ -256,15 +296,12 @@ struct BlockerAuthor<'a> {
 
 fn edit_blocker(
     tx: &Transaction<'_>,
-    project: &str,
     dependent: &str,
     prerequisite: &str,
     add: bool,
     author: Option<BlockerAuthor<'_>>,
     now: i64,
 ) -> Result<bool> {
-    issues::require_project_issue(tx, project, dependent)?;
-    issues::require_project_issue(tx, project, prerequisite)?;
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM issue_blockers WHERE dependent=? AND prerequisite=?)",
         params![dependent, prerequisite],
@@ -468,9 +505,20 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let tx = self.db.transaction()?;
+        // The direct owner can write both endpoints anywhere in this instance.
+        // Even a set replay must name two existing issues.
+        for id in [dependent, prerequisite] {
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?)",
+                [id.to_string()],
+                |row| row.get(0),
+            )?;
+            if !present {
+                return Err(Error::Missing);
+            }
+        }
         let expired = edit_blocker(
             &tx,
-            agent_work::PROJECT,
             &dependent.to_string(),
             &prerequisite.to_string(),
             add,
@@ -508,9 +556,10 @@ impl Store {
                 .ok_or(Error::Unauthorized)?;
             restore::allow_work(tx)?;
             let (project, _) = agents::agent_scope(tx, run)?;
+            issues::require_project_issue(tx, &project, &dependent)?;
+            issues::require_project_issue(tx, &project, &prerequisite)?;
             edit_blocker(
                 tx,
-                &project,
                 &dependent,
                 &prerequisite,
                 add,
@@ -681,11 +730,11 @@ mod tests {
         let before = snapshot(&store)?;
         let missing =
             |result: Result<()>| assert!(matches!(result, Err(Error::Missing)), "{result:?}");
+        for add in [true, false] {
+            missing(store.set_blocker(USER, local, Uuid::nil(), add));
+            missing(store.set_blocker(USER, Uuid::nil(), local, add));
+        }
         for outside in [claimed, Uuid::nil()] {
-            for add in [true, false] {
-                missing(store.set_blocker(USER, local, outside, add));
-                missing(store.set_blocker(USER, outside, local, add));
-            }
             missing(store.change_duplicate(
                 USER,
                 outside,

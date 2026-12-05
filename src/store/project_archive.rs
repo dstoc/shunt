@@ -121,6 +121,9 @@ impl Store {
             "INSERT INTO activity(kind,actor,project_id,project_archive_revision) VALUES(?,'user',?,?)",
             params![kind,project,next],
         )?;
+        if !value {
+            blockers::refresh_unarchived(&tx, project, tx.last_insert_rowid())?;
+        }
         tx.commit()?;
         control.archived = value;
         control.archive_revision = next;
@@ -180,6 +183,25 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
              LEFT JOIN activity terminal ON terminal.sequence=r.settlement_sequence
              WHERE {INVALID_LIFECYCLE}
            ) THEN 'inconsistent run lifecycle for project with archive history'
+           WHEN EXISTS (
+             SELECT 1 FROM archives a JOIN issues i ON i.project_id=a.project_id
+             JOIN activity_related r ON r.issue_id=i.id
+             WHERE r.kind IN ('blocking_relations_added','blocking_relations_removed',
+                              'blocker_completed','blocker_reopened','blocker_resolution_changed')
+               AND r.sequence>a.sequence AND (a.unarchived IS NULL OR r.sequence<a.unarchived)
+           ) OR EXISTS (
+             SELECT 1 FROM archives a JOIN issues i ON i.project_id=a.project_id
+             JOIN activity edit ON edit.issue_id=i.id
+             WHERE edit.kind IN ('blocking_relations_added','blocking_relations_removed')
+               AND edit.sequence>a.sequence AND (a.unarchived IS NULL OR edit.sequence<a.unarchived)
+           ) THEN 'blocker activity changed an archived issue'
+           WHEN EXISTS (
+             SELECT 1 FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+             JOIN issues i ON i.id=r.issue_id
+             WHERE (r.kind='project_unarchived' OR a.kind='project_unarchived')
+               AND (r.kind IS NOT 'project_unarchived' OR a.kind IS NOT 'project_unarchived'
+                    OR a.project_id IS NOT i.project_id OR r.run_id IS NOT NULL)
+           ) THEN 'inconsistent issue projection on project unarchive'
            WHEN EXISTS (
              SELECT 1 FROM archives a JOIN activity pickup ON pickup.project_id=a.project_id
              WHERE pickup.kind='project_pickup_resumed' AND pickup.project_pickup_revision IS NOT NULL

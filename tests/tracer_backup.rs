@@ -420,6 +420,36 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
         ])?;
         assert!(issue.status.success(), "{issue:?}");
     }
+    for args in [
+        &[
+            "--project",
+            "sibling",
+            "project",
+            "pause",
+            "--base-revision",
+            "1",
+        ][..],
+        &[
+            "--project",
+            "sibling",
+            "project",
+            "archive",
+            "--base-revision",
+            "1",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--base-version",
+            "1",
+            "--task",
+            "open project still writes",
+        ],
+    ] {
+        let result = owner(args)?;
+        assert!(result.status.success(), "{result:?}");
+    }
     server.stop()?;
 
     assert_inconsistent_activity_rejected(
@@ -430,7 +460,19 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
                 "INSERT INTO issue_blockers(dependent,prerequisite)
                  SELECT local.id,sibling.id FROM issues local JOIN issues sibling
                  ON local.project_id='default' AND sibling.project_id='sibling'",
-                "issue relation crosses projects",
+                "invalid cross-project blocker or missing owner activity",
+            ),
+            (
+                "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+                 SELECT a.sequence,i.id,'blocking_relations_added',i.workflow_state,i.version+1
+                 FROM issues i JOIN activity a ON a.kind='issue_edited' WHERE i.project_id='sibling'",
+                "invalid cross-project blocker or missing owner activity",
+            ),
+            (
+                "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+                 SELECT a.sequence,i.id,'blocker_completed',i.workflow_state,i.version+1
+                 FROM issues i JOIN activity a ON a.kind='issue_edited' WHERE i.project_id='sibling'",
+                "blocker activity changed an archived issue",
             ),
             (
                 "UPDATE issues SET duplicate_of=(SELECT id FROM issues WHERE project_id='sibling')

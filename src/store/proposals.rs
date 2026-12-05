@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<HandoffBlocker>> {
-    Ok(blockers::direct(db, issue)?
+    Ok(blockers::project_blockers(db, issue)?
         .into_iter()
         .filter(blockers::Blocker::holds)
         .map(|b| HandoffBlocker {
@@ -128,7 +128,6 @@ impl Store {
             ));
         }
         project_archive::allow_write(&tx, agent_work::PROJECT)?;
-        blockers::require_review_project(&tx, &child)?;
         let before = blockers::affected_rows(&tx, &child)?;
         let (decision, kind) = match body.decision {
             ReviewDecision::Approve => {

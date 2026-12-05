@@ -135,8 +135,9 @@ fn verify_handoff_blockers(db: &Connection) -> Result<()> {
          FROM claim_handoffs h JOIN claims c ON c.id=h.claim_id",
     )?;
     let mut references = db.prepare(
-        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?1)
-            AND EXISTS(SELECT 1 FROM issues WHERE id=?2)",
+        "SELECT EXISTS(SELECT 1 FROM issues direct,issues canonical,issues subject
+             WHERE direct.id=?1 AND canonical.id=?2 AND subject.id=?3
+             AND direct.project_id=subject.project_id AND canonical.project_id=subject.project_id)",
     )?;
     let mut rows = snapshots.query([limit])?;
     const ERROR: &str = "invalid claim handoff blockers";
@@ -159,7 +160,7 @@ fn verify_handoff_blockers(db: &Connection) -> Result<()> {
                     && parse_canonical_uuid(&blocker.issue_id).is_some()
                     && parse_canonical_uuid(&blocker.canonical_issue_id).is_some()
                     && references.query_row(
-                        [&blocker.issue_id, &blocker.canonical_issue_id],
+                        [&blocker.issue_id, &blocker.canonical_issue_id, &issue],
                         |row| row.get::<_, bool>(0)
                     )?,
                 ERROR
