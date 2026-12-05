@@ -2609,7 +2609,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                     db.execute(
                         "INSERT INTO agent_routes
                      SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,
-                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL
+                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL,NULL
                      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                      JOIN routing_policy p ON p.singleton=1 WHERE i.id=?1",
                         params![archived_issue.to_string(), Uuid::new_v4().to_string()],
