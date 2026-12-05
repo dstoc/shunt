@@ -5,6 +5,7 @@ use shunt::workflow_graph::{
 };
 
 pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
+const STATE_OWNERSHIP: &str = "state ID belongs to another workflow";
 const TRANSITION_OWNERSHIP: &str = "transition ID belongs to another workflow";
 
 pub(super) fn starter() -> WorkflowDefinition {
@@ -143,7 +144,24 @@ fn validate_install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> Re
     definitions.push(definition.clone());
     validate_instance_definitions(&definitions)
         .map_err(|_| Error::Invalid("workflow conflicts with another current definition"))?;
-    if !owns_transitions(tx, definition)? {
+    if !owns_graph_ids(
+        tx,
+        definition.id,
+        definition.states.iter().map(|state| state.id),
+        "SELECT d.workflow_id FROM workflow_states s
+         JOIN workflow_definitions d USING(revision)
+         WHERE s.id=? ORDER BY s.revision LIMIT 1",
+    )? {
+        return Err(Error::Invalid(STATE_OWNERSHIP));
+    }
+    if !owns_graph_ids(
+        tx,
+        definition.id,
+        definition.transitions.iter().map(|edge| edge.id),
+        "SELECT d.workflow_id FROM workflow_edges e
+         JOIN workflow_definitions d USING(revision)
+         WHERE e.id=? ORDER BY e.revision LIMIT 1",
+    )? {
         return Err(Error::Invalid(TRANSITION_OWNERSHIP));
     }
     Ok(())
@@ -232,21 +250,19 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
     Ok(())
 }
 
-fn owns_transitions(
+fn owns_graph_ids(
     tx: &Transaction<'_>,
-    definition: &WorkflowDefinition,
+    workflow: Uuid,
+    ids: impl Iterator<Item = Uuid>,
+    query: &str,
 ) -> rusqlite::Result<bool> {
-    let workflow = definition.id.to_string();
-    // Startup verifies that the immutable history has one owner per ID.
-    // Both writers preserve that invariant using the first indexed occurrence.
-    let mut owner = tx.prepare(
-        "SELECT d.workflow_id FROM workflow_edges e
-         JOIN workflow_definitions d USING(revision)
-         WHERE e.id=? ORDER BY e.revision LIMIT 1",
-    )?;
-    for edge in &definition.transitions {
+    let workflow = workflow.to_string();
+    // Verification establishes one historical owner per ID. Writers only
+    // need the first indexed occurrence to preserve that invariant.
+    let mut owner = tx.prepare(query)?;
+    for id in ids {
         let previous: Option<String> = owner
-            .query_row([edge.id.to_string()], |row| row.get(0))
+            .query_row([id.to_string()], |row| row.get(0))
             .optional()?;
         if previous.is_some_and(|id| id != workflow) {
             return Ok(false);
@@ -500,15 +516,19 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             .validate()?;
     }
     validate_instance_definitions(&current_definitions(db)?)?;
-    let consistent: bool = db.query_row(
+    let (states_owned, transitions_owned): (bool, bool) = db.query_row(
         "SELECT NOT EXISTS(
+            SELECT 1 FROM workflow_states s JOIN workflow_definitions d USING(revision)
+            GROUP BY s.id HAVING min(d.workflow_id) <> max(d.workflow_id)
+         ), NOT EXISTS(
             SELECT 1 FROM workflow_edges e JOIN workflow_definitions d USING(revision)
             GROUP BY e.id HAVING min(d.workflow_id) <> max(d.workflow_id)
          )",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    anyhow::ensure!(consistent, TRANSITION_OWNERSHIP);
+    anyhow::ensure!(states_owned, STATE_OWNERSHIP);
+    anyhow::ensure!(transitions_owned, TRANSITION_OWNERSHIP);
     Ok(())
 }
 

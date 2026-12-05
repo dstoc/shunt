@@ -73,7 +73,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 47;
+pub(crate) const SCHEMA_VERSION: u32 = 48;
 
 #[cfg(test)]
 enum RunAccess {
@@ -190,6 +190,13 @@ impl Store {
             bootstrap_schema(&mut tx)?;
         } else {
             require_current_schema(&tx)?;
+            anyhow::ensure!(
+                tx.prepare("PRAGMA foreign_key_check(workflow_states)")?
+                    .query([])?
+                    .next()?
+                    .is_none(),
+                "workflow state revision has no definition"
+            );
         }
         definitions::verify(&tx)?;
         definitions::verify_project_references(&tx)?;

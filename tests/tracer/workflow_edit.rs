@@ -235,22 +235,22 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     assert_eq!(held.text().unwrap(), "dispatch held after restore");
 }
 
-fn rejected_startup(f: &Fixture, path: &Path) -> String {
-    let mut rejected = Process(
-        command()
-            .env("SHUNT_USER_KEY", USER)
-            .env("SHUNT_RUNNER_KEY", RUNNER)
-            .env("SHUNT_SERVER_SEED", SEED)
-            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-            .arg(&f.db)
-            .arg("--repository")
-            .arg(&f.repo)
-            .args(["--revision", "main", "--workflow-definition"])
-            .arg(path)
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+fn rejected_startup(f: &Fixture, database: &Path, definition: Option<&Path>) -> String {
+    let mut serve = command();
+    serve
+        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_RUNNER_KEY", RUNNER)
+        .env("SHUNT_SERVER_SEED", SEED)
+        .args(["serve", "--listen", "127.0.0.1:0", "--database"])
+        .arg(database)
+        .arg("--repository")
+        .arg(&f.repo)
+        .args(["--revision", "main"])
+        .stderr(Stdio::piped());
+    if let Some(definition) = definition {
+        serve.arg("--workflow-definition").arg(definition);
+    }
+    let mut rejected = Process(serve.spawn().unwrap());
     assert!(!rejected.wait_for_exit().success());
     std::io::read_to_string(rejected.0.stderr.take().unwrap()).unwrap()
 }
@@ -337,7 +337,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let mut startup = published;
     startup["revision"] = json!(90);
     fs::write(&path, startup.to_string()).unwrap();
-    let stderr = rejected_startup(&f, &path);
+    let stderr = rejected_startup(&f, &f.db, Some(&path));
     assert!(
         stderr.contains("startup installation cannot edit an existing workflow"),
         "{stderr}"
@@ -366,7 +366,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
 }
 
 #[test]
-fn transition_uuid_stays_owned_after_removal_and_through_backup() {
+fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
     let f = Fixture::new();
     let (server, url) = activation::installed(&f);
     install_routing_policy(&url, ROUTING);
@@ -393,7 +393,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
         .json()
         .unwrap();
     let other = head(&url, IMPORTED);
-    let put_other = |graph: &Value| {
+    let put_other_at = |url: &str, graph: &Value| {
         http()
             .put(format!("{url}/v1/workflows/{IMPORTED}"))
             .bearer_auth(USER)
@@ -403,7 +403,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     };
     let mut reused = other.clone();
     reused["transitions"][0]["id"] = json!(transition);
-    let rejected = put_other(&reused);
+    let rejected = put_other_at(&url, &reused);
     assert_eq!(rejected.status(), 422);
     assert!(
         rejected
@@ -423,7 +423,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     // both heads valid even after the historical collision is injected.
     let mut revised_other = other.clone();
     revised_other["transitions"][0]["id"] = json!(Uuid::new_v4());
-    let revised_other: Value = put_other(&revised_other)
+    let revised_other: Value = put_other_at(&url, &revised_other)
         .error_for_status()
         .unwrap()
         .json()
@@ -446,18 +446,58 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     imported_again["transitions"][0]["destination_state_id"] = json!(terminal);
     let path = f.root.path().join("reuse.json");
     fs::write(&path, imported_again.to_string()).unwrap();
-    let stderr = rejected_startup(&f, &path);
+    let stderr = rejected_startup(&f, &f.db, Some(&path));
     assert!(
         stderr.contains("transition ID belongs to another workflow"),
         "{stderr}"
     );
+    // The editor still disallows state removal. Seed a valid isolated state
+    // in the archived Starter revision only to exercise historical ownership.
+    let retired_state = Uuid::new_v4().to_string();
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO workflow_states VALUES (2, ?, 'active', 'Historical state', 2)",
+                [&retired_state],
+            )
+            .unwrap(),
+        1
+    );
+    let retired =
+        json!({"id":retired_state,"name":"Historical state","category":"active","position":2});
+    imported_again["transitions"] = json!([]);
+    imported_again["states"]
+        .as_array_mut()
+        .unwrap()
+        .push(retired.clone());
+    fs::write(&path, imported_again.to_string()).unwrap();
+    let stderr = rejected_startup(&f, &f.db, Some(&path));
+    assert!(
+        stderr.contains("state ID belongs to another workflow"),
+        "{stderr}"
+    );
+
     let (server, url) = f.server("");
+    let mut reuse_state = revised_other.clone();
+    reuse_state["states"]
+        .as_array_mut()
+        .unwrap()
+        .push(retired.clone());
+    let rejected = put_other_at(&url, &reuse_state);
+    assert_eq!(rejected.status(), 422);
+    assert_eq!(
+        rejected.text().unwrap(),
+        "state ID belongs to another workflow"
+    );
     assert_eq!(head(&url, STARTER), removed);
     assert_eq!(head(&url, IMPORTED), revised_other);
     assert_eq!(observed(&url, &other_issue), revised_route);
+    let mut historical = original.clone();
+    historical["states"].as_array_mut().unwrap().push(retired);
     assert_eq!(
         read(&url, STARTER, Some(2), USER).json::<Value>().unwrap(),
-        original
+        historical
     );
     stop_activity_server(server);
 
@@ -533,11 +573,39 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     let manifest = bundle.join("manifest.json");
     let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     let rejected = f.root.path().join("rejected-restore");
+    let mut assert_rejected = |expected: &str| {
+        let bytes = fs::read(&image).unwrap();
+        metadata["bytes"] = json!(bytes.len());
+        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &bytes
+        )));
+        let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
+        fs::write(&manifest, &manifest_bytes).unwrap();
+        for (op, paths) in [
+            ("verify", vec![bundle.as_path()]),
+            ("restore", vec![bundle.as_path(), &rejected]),
+        ] {
+            let result = backup(op, &paths);
+            assert!(!result.status.success());
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(!rejected.exists());
+        assert_eq!(fs::read(&image).unwrap(), bytes);
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+        assert_eq!(fs::read(&f.db).unwrap(), source);
+    };
     for (sql, parameter, expected) in [
         (
             "UPDATE workflow_edges SET id=? WHERE revision=13 AND action='activate'",
             Some(transition),
             "transition ID belongs to another workflow",
+        ),
+        (
+            "INSERT INTO workflow_states VALUES (13, ?, 'active', 'Historical state', 99)",
+            Some(retired_state.as_str()),
+            "state ID belongs to another workflow",
         ),
         (
             "DELETE FROM activity WHERE kind='workflow_definition_published' AND definition_revision=14",
@@ -583,28 +651,29 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             1
         );
         drop(db);
-        let bytes = fs::read(&image).unwrap();
-        metadata["bytes"] = json!(bytes.len());
-        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
-            &ring::digest::SHA256,
-            &bytes
-        )));
-        let manifest_bytes = serde_json::to_vec(&metadata).unwrap();
-        fs::write(&manifest, &manifest_bytes).unwrap();
-        for (op, paths) in [
-            ("verify", vec![bundle.as_path()]),
-            ("restore", vec![bundle.as_path(), &rejected]),
-        ] {
-            let result = backup(op, &paths);
-            assert!(!result.status.success());
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            assert!(stderr.contains(expected), "{stderr}");
-        }
-        assert!(!rejected.exists());
-        assert_eq!(fs::read(&image).unwrap(), bytes);
-        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
-        assert_eq!(fs::read(&f.db).unwrap(), source);
+        assert_rejected(expected);
     }
+
+    fs::write(&image, &original_image).unwrap();
+    {
+        // Simulate a database written without SQLite enforcing foreign keys.
+        let db = Connection::open(&image).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        assert_eq!(
+            db.execute(
+                "INSERT INTO workflow_states VALUES (15, ?, 'active', 'Orphan state', 0)",
+                [Uuid::new_v4().to_string()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    assert_rejected("unresolved database references");
+    let stderr = rejected_startup(&f, &image, None);
+    assert!(
+        stderr.contains("workflow state revision has no definition"),
+        "{stderr}"
+    );
 }
 
 #[test]
