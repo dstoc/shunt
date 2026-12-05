@@ -109,6 +109,7 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests() {
     const NAME: &str = "Ops / Night Shift";
     const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    const FOREIGN: &str = "5dfad185-68e4-4a37-9ded-f2996f309839";
     const METADATA: &str = "/v1/projects";
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -119,7 +120,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
             let observed = observed.clone();
             async move {
-                observed.send((method, uri.to_string())).unwrap();
+                observed.send((method.clone(), uri.to_string())).unwrap();
                 match uri.path() {
                     METADATA
                         if headers
@@ -128,6 +129,10 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                     {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
+                    METADATA if uri.query() == Some("selector=default") => (
+                        StatusCode::OK,
+                        Json(json!({"items":[{"id":"default","name":"default","default_workflow_id":ISSUE}],"next_after":null})),
+                    ),
                     METADATA => (
                         StatusCode::OK,
                         Json(json!({"items":[{"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
@@ -135,6 +140,11 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                     "/v1/projects/ops-7/issues" if uri.query() == Some("number=42") => (
                         StatusCode::OK,
                         Json(json!({"items":[{"number":42,"issue_id":ISSUE}],"next_cursor":null})),
+                    ),
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}")
+                        && method == Method::PATCH => (StatusCode::NO_CONTENT, Json(json!(null))),
+                    path if path == format!("/v1/projects/ops-7/issues/{FOREIGN}") => (
+                        StatusCode::NOT_FOUND, Json(json!({})),
                     ),
                     _ => (StatusCode::OK, Json(json!({"items":[],"next_cursor":null}))),
                 }
@@ -200,6 +210,63 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
+    ]);
+
+    let mut edit = owner();
+    edit.args([
+        "issue",
+        "edit",
+        &reference,
+        "--task",
+        "edited",
+        "--base-version",
+        "1",
+    ]);
+    assert!(bounded_output(edit).await.status.success());
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::PATCH, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
+    ]);
+
+    for flag in ["--blocked-by", "--blocks", "--duplicate-of"] {
+        let mut create = owner();
+        create.args([
+            "--project",
+            NAME,
+            "issue",
+            "create",
+            "--task",
+            "fixture",
+            flag,
+            "default/42",
+        ]);
+        let result = bounded_output(create).await;
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("different project"));
+        expect(&[
+            (Method::GET, &catalog(NAME)),
+            (Method::GET, &catalog("default")),
+        ]);
+    }
+
+    let mut create = owner();
+    create.args([
+        "--project",
+        NAME,
+        "issue",
+        "create",
+        "--task",
+        "fixture",
+        "--blocked-by",
+        FOREIGN,
+    ]);
+    let result = bounded_output(create).await;
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, &format!("/v1/projects/ops-7/issues/{FOREIGN}")),
     ]);
 
     for selector in ["ops / Night Shift", "Ops/Night Shift", "missing"] {

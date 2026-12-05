@@ -60,30 +60,9 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
     let reference = store::schema_reference()?;
     let (primary, sibling, sibling_revision) = store::project_backup_source(&source)?;
     let original = fs::read(&source)?;
-    let scope = ProjectScope::RegistryFixture;
-    let singleton_error = "expected only the configured default project";
-
-    assert_eq!(
-        backup(&source, &refused, &reference)
-            .unwrap_err()
-            .to_string(),
-        singleton_error
-    );
-    assert!(!refused.exists());
-    let report = backup_with_scope(&source, &bundle, &reference, scope)?;
-    assert_eq!(verify_with_scope(&bundle, &reference, scope)?, report);
-    assert_eq!(
-        verify(&bundle, &reference).unwrap_err().to_string(),
-        singleton_error
-    );
-    assert_eq!(
-        restore(&bundle, &refused, &reference)
-            .unwrap_err()
-            .to_string(),
-        singleton_error
-    );
-    assert!(!refused.exists());
-    let restored = restore_with_scope(&bundle, &destination, &reference, scope)?;
+    let report = backup(&source, &bundle, &reference)?;
+    assert_eq!(verify(&bundle, &reference)?, report);
+    let restored = restore(&bundle, &destination, &reference)?;
     let restore_id = restored.restore.unwrap().restore_id.to_string();
     for _ in 0..2 {
         let db = readonly(&destination.join(DATABASE))?;
@@ -143,7 +122,7 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
     for (change, expected) in [
         (
             "UPDATE projects SET name='ops' WHERE id='default'",
-            singleton_error,
+            "expected only the configured default project",
         ),
         (
             "INSERT INTO projects(id,name,default_workflow_id)
@@ -168,8 +147,8 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
         (metadata.bytes, metadata.sha256) = fingerprint(regular(&image)?)?;
         fs::write(&manifest, serde_json::to_vec(&metadata)?)?;
         for result in [
-            verify_with_scope(&bundle, &reference, scope),
-            restore_with_scope(&bundle, &refused, &reference, scope),
+            verify(&bundle, &reference),
+            restore(&bundle, &refused, &reference),
         ] {
             assert_eq!(result.unwrap_err().to_string(), expected, "{change}");
         }

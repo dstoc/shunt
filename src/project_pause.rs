@@ -1,4 +1,4 @@
-//! Owner interface for the configured project.
+//! Owner project registry and configured-project controls.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

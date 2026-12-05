@@ -51,12 +51,11 @@ impl Store {
     pub(crate) fn owner_projects(
         &self,
         key: &str,
-        configured_only: bool,
         selector: Option<&str>,
         after: Option<&str>,
     ) -> Result<crate::project_pause::ProjectPage> {
         use crate::project_pause::{PROJECT_PAGE_LIMIT, ProjectPage, ProjectRecord};
-        let configured = self.owner_issue_project(key, None)?;
+        self.owner_issue_project(key, None)?;
         if selector.is_some() && after.is_some() {
             return Err(Error::Invalid("choose a project selector or a page cursor"));
         }
@@ -64,17 +63,16 @@ impl Store {
             shunt::context::validate_id(cursor, "invalid project page cursor")
                 .map_err(Error::Invalid)?;
         }
-        let mut stmt = self.db.prepare(
-            "SELECT id,name,default_workflow_id FROM projects
-             WHERE (?1 IS NULL OR id=?1) AND id>?2
-               AND (?3 IS NULL OR id=?3 OR name=?3)
-             ORDER BY id LIMIT ?4",
-        )?;
+        let mut stmt = self.db.prepare(if selector.is_some() {
+            "SELECT id,name,default_workflow_id FROM projects WHERE id=?1 OR name=?1
+             ORDER BY id LIMIT ?2"
+        } else {
+            "SELECT id,name,default_workflow_id FROM projects WHERE id>?1
+             ORDER BY id LIMIT ?2"
+        })?;
         let mut rows = stmt.query(params![
-            configured_only.then_some(configured),
-            after.unwrap_or(""),
-            selector,
-            PROJECT_PAGE_LIMIT + 1,
+            selector.or(after).unwrap_or(""),
+            PROJECT_PAGE_LIMIT + 1
         ])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
@@ -93,7 +91,6 @@ impl Store {
         Ok(ProjectPage { items, next_after })
     }
 
-    #[cfg(test)]
     pub(crate) fn owner_create_project(
         &mut self,
         key: &str,
@@ -119,7 +116,6 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn owner_registry_project<'a>(
         &self,
         key: &str,

@@ -223,6 +223,5 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
         4
     );
     assert!(matches!(store.show(OWNER, sibling), Err(Error::Missing)));
-    assert!(definitions::verify_heads(&store.db).is_err());
     Ok(())
 }

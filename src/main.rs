@@ -89,7 +89,7 @@ enum Command {
         #[command(subcommand)]
         command: usage_export::Command,
     },
-    /// Inspect or control agent pickup in the configured project.
+    /// Manage projects and control pickup in the configured project.
     Project {
         #[command(subcommand)]
         command: project_pause::Command,
@@ -723,16 +723,20 @@ fn main() -> Result<()> {
                         task,
                         workflow_revision,
                         duplicate_of: duplicate_of
-                            .map(|issue| project.resolve_relation("--duplicate-of", &issue))
+                            .map(|issue| {
+                                project.resolve_create_relation("--duplicate-of", &issue, &path)
+                            })
                             .transpose()?,
                         request_id,
                         blocked_by: blocked_by
                             .into_iter()
-                            .map(|issue| project.resolve_relation("--blocked-by", &issue))
+                            .map(|issue| {
+                                project.resolve_create_relation("--blocked-by", &issue, &path)
+                            })
                             .collect::<Result<_>>()?,
                         blocks: blocks
                             .into_iter()
-                            .map(|issue| project.resolve_relation("--blocks", &issue))
+                            .map(|issue| project.resolve_create_relation("--blocks", &issue, &path))
                             .collect::<Result<_>>()?,
                     };
                     client::request(api.post(&path, &key, &body))?

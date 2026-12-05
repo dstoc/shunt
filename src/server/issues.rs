@@ -17,7 +17,7 @@ pub(super) async fn edit_with_scope(
     app: App,
     key: String,
     id: Uuid,
-    scope: Option<(owner_projects::Scope, String)>,
+    scope: Option<String>,
     body: Result<Json<EditIssue>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let edit = body
@@ -25,12 +25,12 @@ pub(super) async fn edit_with_scope(
         .map_err(|_| Error::Invalid("invalid issue edit"));
     let path = scope.as_ref().map_or_else(
         || format!("/v1/issues/{id}"),
-        |(_, project)| format!("/v1/projects/{project}/issues/{id}"),
+        |project| format!("/v1/projects/{project}/issues/{id}"),
     );
     match app
         .change(move |db| match scope {
-            Some((scope, project)) => {
-                let project = scope.select(db, &key, &project)?;
+            Some(project) => {
+                let project = db.owner_registry_project(&key, &project)?;
                 db.edit_issue_in_project(project, id, edit)
             }
             None => db.edit_issue(&key, id, edit),
@@ -94,7 +94,6 @@ pub(super) async fn resume(
 pub(super) async fn list(
     State(app): State<App>,
     project: Option<Path<String>>,
-    scope: Option<Extension<owner_projects::Scope>>,
     headers: HeaderMap,
     query: Result<Query<IssueList>, QueryRejection>,
 ) -> Result<Json<IssuePage>, ApiError> {
@@ -104,12 +103,12 @@ pub(super) async fn list(
         .map_err(|_| Error::Invalid("invalid issue list query"));
     let project = project.map(|Path(project)| project);
     Ok(Json(
-        app.db(move |db| match (scope, project) {
-            (Some(Extension(scope)), Some(project)) => {
-                let project = scope.select(db, &key, &project)?;
+        app.db(move |db| match project {
+            Some(project) => {
+                let project = db.owner_registry_project(&key, &project)?;
                 db.list_project_issues(project, query?)
             }
-            (_, project) => db.list_issues(&key, project.as_deref(), query),
+            None => db.list_issues(&key, None, query),
         })
         .await?,
     ))

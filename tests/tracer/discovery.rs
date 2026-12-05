@@ -298,32 +298,406 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
 }
 
 #[test]
-fn live_owner_catalog_keeps_project_creation_unavailable() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
-    let output = command()
-        .env("SHUNT_USER_KEY", USER)
-        .args(["--server", &url, "project", "list"])
+fn owner_manages_two_projects_through_backup_and_held_restore() {
+    let mut fixture = Fixture::new();
+    let definition = queue_workflow(&fixture);
+    let graph: Value = serde_json::from_slice(&fs::read(&definition).unwrap()).unwrap();
+    let workflow = graph["id"].as_str().unwrap();
+    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    let name = "Ops / Night Shift";
+    let reference = format!("{name}/1");
+    let command_at = |url: &str, args: &[&str]| {
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", url])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let read = |url: &str, args: &[&str]| -> Value {
+        let output = command_at(url, args);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let request = Uuid::new_v4().to_string();
+    let create = |url: &str, project: &str, task: &str| {
+        read(
+            url,
+            &[
+                "--project",
+                project,
+                "issue",
+                "create",
+                "--task",
+                task,
+                "--request-id",
+                &request,
+                "--workflow-revision",
+                "13",
+            ],
+        )
+    };
+    let project_body = json!({"id":"ops-7","name":name,
+        "workflow_id":workflow,"workflow_revision":13});
+    let sibling_route = "/v1/projects/ops-7/issues";
+    let call = |method: reqwest::Method, path: &str, key: &str, body: Option<&Value>| {
+        let req = http()
+            .request(method, format!("{url}{path}"))
+            .bearer_auth(key);
+        match body {
+            Some(body) => req.json(body).send().unwrap(),
+            None => req.send().unwrap(),
+        }
+    };
+    use reqwest::Method;
+
+    assert_eq!(
+        read(&url, &["project", "list"])["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(
+            call(Method::POST, "/v1/projects", key, Some(&project_body)).status(),
+            403
+        );
+    }
+    assert_eq!(
+        read(
+            &url,
+            &[
+                "project",
+                "create",
+                "ops-7",
+                "--name",
+                name,
+                "--workflow-id",
+                workflow,
+                "--workflow-revision",
+                "13"
+            ]
+        )["name"],
+        name
+    );
+    assert_eq!(
+        read(&url, &["project", "list", "--after", "default"])["items"],
+        json!([{"id":"ops-7","name":name,"default_workflow_id":workflow}])
+    );
+
+    let root = create(&url, "default", "default actor");
+    let sibling = create(&url, name, "sibling agent");
+    let root_id = root["issue_id"].as_str().unwrap();
+    let sibling_id = sibling["issue_id"].as_str().unwrap();
+    assert_ne!(root_id, sibling_id);
+    assert_eq!(create(&url, "ops-7", "sibling agent"), sibling);
+    assert_eq!(create(&url, "default", "default actor"), root);
+    assert_eq!(cli(&url, &["show", "1"])["issue_id"], root_id);
+    let default_initial = cli(&url, &["show", "1"]);
+    let before = cli(&url, &["show", &reference]);
+    assert_eq!(before["number"], 1);
+    assert_eq!(before["issue_id"], sibling_id);
+    assert_eq!(before["workflow_state"], QUEUE_INITIAL);
+    assert_eq!(before["hold_reason"], "project_pickup_unsupported");
+    assert!(before["claim"].is_null());
+
+    for selector in ["unknown", "ops / Night Shift"] {
+        let missing = command_at(&url, &["--project", selector, "issue", "list", "--json"]);
+        assert!(!missing.status.success() && missing.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown project"));
+    }
+    assert_eq!(
+        call(Method::GET, &format!("/v1/issues/{sibling_id}"), USER, None).status(),
+        404
+    );
+    assert_eq!(
+        call(
+            Method::GET,
+            &format!("{sibling_route}/{root_id}"),
+            USER,
+            None
+        )
+        .status(),
+        404
+    );
+    let sibling_path = format!("{sibling_route}/{sibling_id}");
+    let patch = json!({"base_version":before["version"],"task":"sibling agent edited"});
+    let wrong_path = format!("/v1/projects/default/issues/{sibling_id}");
+    assert_eq!(call(Method::GET, &wrong_path, USER, None).status(), 404);
+    assert_eq!(
+        call(Method::PATCH, &wrong_path, USER, Some(&patch)).status(),
+        404
+    );
+    assert_eq!(
+        call(Method::GET, "/v1/projects/unknown/issues", USER, None).status(),
+        404
+    );
+    assert_eq!(
+        call(
+            Method::POST,
+            "/v1/issues",
+            USER,
+            Some(&json!({
+                "task":"sibling agent","request_id":request,"workflow_revision":13
+            }))
+        )
+        .status(),
+        409
+    );
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(call(Method::GET, "/v1/projects", key, None).status(), 403);
+        assert_eq!(call(Method::GET, sibling_route, key, None).status(), 403);
+        assert_eq!(call(Method::GET, &sibling_path, key, None).status(), 403);
+        assert_eq!(
+            call(Method::PATCH, &sibling_path, key, Some(&patch)).status(),
+            403
+        );
+        assert_eq!(
+            call(
+                Method::POST,
+                sibling_route,
+                key,
+                Some(&json!({"task":"denied","request_id":Uuid::new_v4()}))
+            )
+            .status(),
+            403
+        );
+    }
+    let version = before["version"].to_string();
+    let edit = [
+        "issue",
+        "edit",
+        &reference,
+        "--task",
+        "sibling agent edited",
+        "--base-version",
+        &version,
+    ];
+    assert!(command_at(&url, &edit).status.success());
+    let stale = call(Method::PATCH, &sibling_path, USER, Some(&patch));
+    assert_eq!(stale.status(), 409);
+    assert!(
+        stale
+            .text()
+            .unwrap()
+            .contains(&format!("GET {sibling_path}"))
+    );
+    assert_eq!(
+        cli(&url, &["show", &reference])["task"],
+        "sibling agent edited"
+    );
+    assert_eq!(cli(&url, &["show", "1"]), default_initial);
+
+    blockers::routing(&url, &["default actor", "sibling actor"]);
+    blockers::assert_no_available_work(&url);
+    let create_sibling = |task: &str, flags: &[&str]| {
+        command_at(
+            &url,
+            &[
+                &["--project", name, "issue", "create", "--task", task][..],
+                flags,
+            ]
+            .concat(),
+        )
+    };
+    let actor_sibling = create_sibling("sibling dependent", &[]);
+    assert!(actor_sibling.status.success(), "{actor_sibling:?}");
+    let other: Value = serde_json::from_slice(&actor_sibling.stdout).unwrap();
+    let other_id = other["issue_id"].as_str().unwrap();
+    let linked = create_sibling("related", &["--blocked-by", "1", "--blocks", "ops-7/2"]);
+    assert!(linked.status.success(), "{linked:?}");
+    let linked: Value = serde_json::from_slice(&linked.stdout).unwrap();
+    assert_eq!(
+        cli(&url, &["show", "ops-7/3"])["blockers"][0]["issue_id"],
+        sibling_id
+    );
+    assert_eq!(
+        cli(&url, &["show", "ops-7/2"])["blockers"][0]["issue_id"],
+        linked["issue_id"]
+    );
+    let duplicate = create_sibling("duplicate", &["--duplicate-of", &reference]);
+    assert!(duplicate.status.success(), "{duplicate:?}");
+    assert_eq!(cli(&url, &["show", "ops-7/4"])["duplicate_of"], sibling_id);
+    let default_before = cli(&url, &["show", "1"]);
+    for (flag, target) in [
+        ("--blocked-by", "default/1"),
+        ("--blocks", "default/1"),
+        ("--duplicate-of", "default/1"),
+        ("--blocked-by", root_id),
+    ] {
+        let result = create_sibling("must not create", &[flag, target]);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+    }
+    assert_eq!(cli(&url, &["show", "1"]), default_before);
+    let list =
+        |url: &str, project: &str| read(url, &["--project", project, "issue", "list", "--json"]);
+    assert_eq!(list(&url, name)["items"].as_array().unwrap().len(), 4);
+    let page = read(
+        &url,
+        &["--project", name, "issue", "list", "--limit", "1", "--json"],
+    );
+    let cursor = page["next_cursor"].as_str().unwrap();
+    assert_eq!(
+        call(
+            Method::GET,
+            &format!("/v1/projects/default/issues?limit=1&cursor={cursor}"),
+            USER,
+            None
+        )
+        .status(),
+        422
+    );
+    assert_eq!(
+        read(
+            &url,
+            &[
+                "--project",
+                "ops-7",
+                "issue",
+                "list",
+                "--limit",
+                "1",
+                "--cursor",
+                cursor,
+                "--json"
+            ]
+        )["items"][0]["issue_id"],
+        other_id
+    );
+
+    let actor = create_sibling("sibling actor", &[]);
+    assert!(actor.status.success(), "{actor:?}");
+    let actor: Value = serde_json::from_slice(&actor.stdout).unwrap();
+    let actor_id = actor["issue_id"].as_str().unwrap();
+    let actor_issue = cli(&url, &["show", "ops-7/5"]);
+    assert_eq!(actor_issue["workflow_state"], QUEUE_INITIAL);
+    assert_eq!(actor_issue["hold_reason"], "project_pickup_unsupported");
+
+    let actor_snapshot = |url: &str| {
+        let mut stream = activity::stream(&format!("{url}/v1/activity?snapshot=true"));
+        let packet = frame(&mut stream);
+        assert_eq!(packet["type"], "snapshot");
+        packet["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["issue_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let check_actor = |url: &str| {
+        wait_until(|| actor_snapshot(url) == [root_id]);
+        assert_eq!(
+            http()
+                .get(format!("{url}/v1/issues/{actor_id}/workflow"))
+                .bearer_auth(EXTERNAL)
+                .send()
+                .unwrap()
+                .status(),
+            404
+        );
+    };
+    check_actor(&url);
+    let own_agent = cli(
+        &url,
+        &[
+            "create",
+            "--task",
+            "default agent",
+            "--workflow-revision",
+            "13",
+        ],
+    );
+    let restore = restore::restore_copy(&fixture, server);
+    let verification = command()
+        .args(["backup", "verify"])
+        .arg(fixture.root.path().join("bundle"))
         .output()
         .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let projects: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(projects["items"].as_array().unwrap().len(), 1);
-    assert_eq!(projects["items"][0]["id"], "default");
-    assert_eq!(projects["items"][0]["name"], "default");
+    assert!(verification.status.success(), "{verification:?}");
+    fixture.db = restore.join("shunt.sqlite");
+    let (restored, address) = fixture.server("");
+    assert_eq!(cli(&address, &["show", "1"])["issue_id"], root_id);
+    assert_eq!(cli(&address, &["show", &reference])["issue_id"], sibling_id);
     assert_eq!(
-        http()
-            .post(format!("{url}/v1/projects"))
-            .bearer_auth(USER)
-            .json(&json!({
-                "id":"sibling","name":"Sibling",
-                "workflow_id":projects["items"][0]["default_workflow_id"],
-                "workflow_revision":WORKFLOW_REVISION
-            }))
-            .send()
-            .unwrap()
-            .status(),
-        405
+        cli(&address, &["show", &reference])["task"],
+        "sibling agent edited"
+    );
+    assert_eq!(create(&address, name, "sibling agent"), sibling);
+
+    blockers::assert_no_available_work(&address);
+    let hold = read(&address, &["restore", "status"]);
+    assert!(hold["restore_id"].is_string());
+    let mut stream = declarations::availability_stream(&address, WAIT);
+    assert!(
+        command_at(
+            &address,
+            &[
+                "restore",
+                "activate",
+                hold["restore_id"].as_str().unwrap(),
+                "--original-fenced"
+            ]
+        )
+        .status
+        .success()
+    );
+    let offer = frame(&mut stream);
+    let run: Value = declarations::register(&address, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run_id = run["run_id"].as_str().unwrap();
+    let key = run["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    quarantine::post(
+        &format!("{address}/v1/runs/{run_id}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let queue: Value = http()
+        .get(format!("{address}/v1/agents/{run_id}/queue"))
+        .bearer_auth(key)
+        .query(&[("execution_id", execution)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(queue.as_array().unwrap().len(), 1);
+    assert_eq!(queue[0]["issue"], own_agent["issue_id"]);
+    check_actor(&address);
+
+    drop(stream);
+    drop(restored);
+    let db = rusqlite::Connection::open_with_flags(
+        &fixture.db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let history: Vec<(String, String, u32)> = db
+        .prepare(
+            "SELECT p.id,p.name,a.definition_revision FROM projects p JOIN activity a
+         ON a.project_id=p.id AND a.kind='project_created' ORDER BY a.sequence",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        history,
+        [
+            ("default".into(), "default".into(), WORKFLOW_REVISION),
+            ("ops-7".into(), name.into(), 13)
+        ]
     );
 }
 

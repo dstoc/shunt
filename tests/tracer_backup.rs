@@ -330,7 +330,7 @@ fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
 }
 
 #[test]
-fn startup_and_offline_restore_still_require_the_configured_singleton() -> Result<()> {
+fn startup_and_offline_restore_require_sibling_creation_history() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("source.sqlite");
     let (server, _) = start_server(&database, root.path())?;
@@ -342,7 +342,7 @@ fn startup_and_offline_restore_still_require_the_configured_singleton() -> Resul
         &[(
             "INSERT INTO projects(id,name,default_workflow_id)
              SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default'",
-            "expected only the configured default project",
+            "inconsistent project default workflow history",
         )],
     )?;
     let sibling_image = root.path().join("bundle/shunt.sqlite");

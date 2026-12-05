@@ -189,7 +189,8 @@ impl Store {
             require_current_schema(&tx)?;
         }
         definitions::verify(&tx)?;
-        definitions::verify_heads(&tx)?;
+        definitions::verify_project_references(&tx)?;
+        project_pause::verify_default_workflow_history(&tx)?;
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;
         }

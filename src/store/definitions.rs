@@ -512,16 +512,6 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
-    let no_sibling: bool = db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM projects WHERE id<>'default')",
-        [],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(no_sibling, "expected only the configured default project");
-    verify_project_references(db)
-}
-
 pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
     let (configured, collision): (bool, bool) = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM configured_project JOIN projects USING(id)

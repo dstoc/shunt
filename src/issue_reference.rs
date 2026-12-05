@@ -1,6 +1,7 @@
 use std::str::FromStr;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -174,6 +175,47 @@ impl ConfiguredProject<'_> {
         }
     }
 
+    pub(crate) fn resolve_create_relation(
+        &self,
+        argument: &str,
+        reference: &IssueReference,
+        collection: &str,
+    ) -> Result<Uuid> {
+        let result = (|| match reference {
+            IssueReference::Id(id) => {
+                let status = self
+                    .api
+                    .get(&format!("{collection}/{id}"), self.owner_key)
+                    .timeout(Duration::from_secs(10))
+                    .send()?
+                    .status();
+                ensure!(
+                    status.is_success(),
+                    "Shunt request rejected (HTTP {})",
+                    status.as_u16()
+                );
+                Ok(*id)
+            }
+            IssueReference::Number { project, number } => {
+                if let Some(selector) = project {
+                    let selected = self.owner_collection_path(Some(selector))?;
+                    let target = if collection == "/v1/issues" {
+                        "/v1/projects/default/issues"
+                    } else {
+                        collection
+                    };
+                    if selected != target {
+                        bail!("relation target belongs to a different project");
+                    }
+                }
+                self.lookup_number(collection, project.as_deref(), *number)
+            }
+        })();
+        let id = result.with_context(|| format!("resolve {argument}"))?;
+        log_relation(argument, reference, id);
+        Ok(id)
+    }
+
     pub(crate) fn resolve_relation(
         &self,
         argument: &str,
@@ -182,24 +224,28 @@ impl ConfiguredProject<'_> {
         let id = self
             .resolve(reference)
             .with_context(|| format!("resolve {argument}"))?;
-        match reference {
-            IssueReference::Number {
-                project: Some(project),
-                number,
-            } => {
-                eprintln!(
-                    "Resolved {argument} issue reference {}/{number} to {id}",
-                    project.escape_debug()
-                );
-            }
-            IssueReference::Number {
-                project: None,
-                number,
-            } => {
-                eprintln!("Resolved {argument} issue number {number} to {id}");
-            }
-            IssueReference::Id(_) => {}
-        }
+        log_relation(argument, reference, id);
         Ok(id)
+    }
+}
+
+fn log_relation(argument: &str, reference: &IssueReference, id: Uuid) {
+    match reference {
+        IssueReference::Number {
+            project: Some(project),
+            number,
+        } => {
+            eprintln!(
+                "Resolved {argument} issue reference {}/{number} to {id}",
+                project.escape_debug()
+            );
+        }
+        IssueReference::Number {
+            project: None,
+            number,
+        } => {
+            eprintln!("Resolved {argument} issue number {number} to {id}");
+        }
+        IssueReference::Id(_) => {}
     }
 }

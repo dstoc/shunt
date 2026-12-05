@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, ensure};
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{
@@ -171,7 +171,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .put(edit_workflow)
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
-        .merge(owner_projects::routes(owner_projects::Scope::Configured))
+        .merge(owner_projects::routes())
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))
@@ -459,19 +459,18 @@ fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
 async fn create(
     State(app): State<App>,
     project: Option<Path<String>>,
-    scope: Option<Extension<owner_projects::Scope>>,
     h: HeaderMap,
     Json(req): Json<CreateIssue>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
     let project = project.map(|Path(project)| project);
     let result = app
-        .change(move |db| match (scope, project) {
-            (Some(Extension(scope)), Some(project)) => {
-                let project = scope.select(db, &key, &project)?;
+        .change(move |db| match project {
+            Some(project) => {
+                let project = db.owner_registry_project(&key, &project)?;
                 db.create_in_project(project, req)
             }
-            (_, project) => db.create(&key, project.as_deref(), req),
+            None => db.create(&key, None, req),
         })
         .await?;
     Ok(Json(result))

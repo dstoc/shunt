@@ -54,14 +54,7 @@ fn objects(db: &Connection) -> Result<Vec<(String, String, String)>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-#[derive(Clone, Copy)]
-enum ProjectScope {
-    ConfiguredOnly,
-    #[cfg(test)]
-    RegistryFixture,
-}
-
-fn validate(db: &Connection, reference: &Connection, scope: ProjectScope) -> Result<Report> {
+fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     let schema: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let expected: u32 = reference.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
@@ -97,11 +90,7 @@ fn validate(db: &Connection, reference: &Connection, scope: ProjectScope) -> Res
         "missing routing policy"
     );
     crate::store::definitions::verify(db)?;
-    match scope {
-        ProjectScope::ConfiguredOnly => crate::store::definitions::verify_heads(db)?,
-        #[cfg(test)]
-        ProjectScope::RegistryFixture => crate::store::definitions::verify_project_references(db)?,
-    }
+    crate::store::definitions::verify_project_references(db)?;
     crate::store::project_pause::verify_pickup_history(db)?;
     crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;
@@ -378,15 +367,6 @@ fn publish(staging: TempDir, target: &Path) -> Result<()> {
 }
 
 pub fn backup(source: &Path, target: &Path, reference: &Connection) -> Result<Report> {
-    backup_with_scope(source, target, reference, ProjectScope::ConfiguredOnly)
-}
-
-fn backup_with_scope(
-    source: &Path,
-    target: &Path,
-    reference: &Connection,
-    scope: ProjectScope,
-) -> Result<Report> {
     let source = path(source)?;
     let target = path(target)?;
     let _source_file = regular(&source)?;
@@ -423,7 +403,7 @@ fn backup_with_scope(
             "SQLite backup did not complete"
         );
     }
-    let report = validate(&readonly(&image)?, reference, scope)?;
+    let report = validate(&readonly(&image)?, reference)?;
     let file = regular(&image)?;
     file.sync_all()?;
     let (bytes, sha256) = fingerprint(file)?;
@@ -441,12 +421,7 @@ fn backup_with_scope(
     Ok(report)
 }
 
-fn checked_copy(
-    bundle: &Path,
-    dest: &Path,
-    reference: &Connection,
-    scope: ProjectScope,
-) -> Result<Report> {
+fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Report> {
     let names: Vec<_> = fs::read_dir(bundle)?
         .take(3)
         .map(|e| e.map(|e| e.file_name()))
@@ -474,37 +449,19 @@ fn checked_copy(
         fingerprint(regular(dest)?)? == (m.bytes, m.sha256),
         "database fingerprint mismatch"
     );
-    let report = validate(&readonly(dest)?, reference, scope)?;
+    let report = validate(&readonly(dest)?, reference)?;
     ensure!(report.schema == m.schema, "manifest schema mismatch");
     output.sync_all()?;
     Ok(report)
 }
 
 pub fn verify(bundle: &Path, reference: &Connection) -> Result<Report> {
-    verify_with_scope(bundle, reference, ProjectScope::ConfiguredOnly)
-}
-
-fn verify_with_scope(bundle: &Path, reference: &Connection, scope: ProjectScope) -> Result<Report> {
     let scratch = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    checked_copy(
-        &path(bundle)?,
-        &scratch.path().join(DATABASE),
-        reference,
-        scope,
-    )
+    checked_copy(&path(bundle)?, &scratch.path().join(DATABASE), reference)
 }
 pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<Report> {
-    restore_with_scope(bundle, target, reference, ProjectScope::ConfiguredOnly)
-}
-
-fn restore_with_scope(
-    bundle: &Path,
-    target: &Path,
-    reference: &Connection,
-    scope: ProjectScope,
-) -> Result<Report> {
     let bundle = path(bundle)?;
     let target = path(target)?;
     ensure!(
@@ -513,7 +470,7 @@ fn restore_with_scope(
     );
     let staging = stage(&target)?;
     let image = staging.path().join(DATABASE);
-    let mut report = checked_copy(&bundle, &image, reference, scope)?;
+    let mut report = checked_copy(&bundle, &image, reference)?;
     let (_, snapshot_sha256) = fingerprint(regular(&image)?)?;
     let restore_id = uuid::Uuid::new_v4();
     {
@@ -531,7 +488,7 @@ fn restore_with_scope(
     }
     let staged = readonly(&image)?;
     ensure!(
-        validate(&staged, reference, scope)? == report
+        validate(&staged, reference)? == report
             && crate::store::restore::identity(&staged)? == Some(restore_id.to_string()),
         "staged restore validation failed"
     );

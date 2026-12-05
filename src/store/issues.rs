@@ -322,13 +322,6 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(
-            definitions::verify_heads(&store.db)
-                .unwrap_err()
-                .to_string(),
-            "expected only the configured default project"
-        );
-
         let create = |store: &mut Store, project, label: &str| {
             let request = Uuid::new_v4();
             let body = || CreateIssue {
