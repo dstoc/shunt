@@ -1,4 +1,4 @@
-mod activity;
+pub(crate) mod activity;
 mod artifacts;
 mod comments;
 pub(crate) use comments::AgentCommentPage;
@@ -682,7 +682,11 @@ async fn show_run(
     h: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.db(move |db| db.show_run(&key, issue, run)).await?))
+    // Retain the existing JSON object ordering on the wire.
+    Ok(Json(
+        app.db(move |db| Ok(serde_json::to_value(db.show_run(&key, issue, run)?)?))
+            .await?,
+    ))
 }
 
 async fn agent_pairs(
@@ -1133,7 +1137,11 @@ async fn agent_history(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&headers)?;
-    Ok(Json(app.db(move |db| db.agent_history(&key, id)).await?))
+    // Retain the existing JSON object ordering on the wire.
+    Ok(Json(
+        app.db(move |db| Ok(serde_json::to_value(db.agent_history(&key, id)?)?))
+            .await?,
+    ))
 }
 
 async fn start(

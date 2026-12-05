@@ -444,7 +444,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
     )?;
     assert!(store.sweep_at(deadline)?);
     assert_eq!(
-        store.agent_history("test-user", unstarted)?["recovery"],
+        json!(store.agent_history("test-user", unstarted)?)["recovery"],
         "launch_timeout"
     );
     verify_persisted_runs(&store.db)?;
@@ -706,8 +706,8 @@ fn claim_action_fences_head_changes_and_replays_the_exact_receipt() {
         .view;
     assert_eq!(after.version, before.version);
     assert_eq!(
-        after.entry.unwrap().entry_version,
-        before.entry.unwrap().entry_version
+        after.entry.into_option().unwrap().entry_version,
+        before.entry.into_option().unwrap().entry_version
     );
     assert_ne!(after.workflow_revision, before.workflow_revision);
     assert!(matches!(
@@ -765,7 +765,7 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
     let observed = store.issue_claim_workflow(run, &key, execution, target)?;
     assert_eq!(observed.view.issue_id, target);
     let old_version = observed.view.version;
-    let entry = observed.view.entry.unwrap();
+    let entry = observed.view.entry.into_option().unwrap();
 
     assert!(matches!(
         store.issue_claim_workflow(run, &key, execution, foreign),
@@ -1157,7 +1157,7 @@ fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
             assert!(reconnect_execution(&mut store) == Directive::Stop);
         }
 
-        let history = store.agent_history(USER, run).unwrap();
+        let history = json!(store.agent_history(USER, run).unwrap());
         assert_eq!(
             history["recovery"],
             json!((!reconnect).then_some("interrupted"))
@@ -1443,7 +1443,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
     assert!(b > journal);
     actor_activity::verify_provenance(&store.db).unwrap();
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["activity_cutoff"],
+        json!(store.agent_history("test-user", run).unwrap())["activity_cutoff"],
         a
     );
 }
@@ -1525,7 +1525,7 @@ fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
         store.agent_history(RUNNER, run),
         Err(Error::Unauthorized)
     ));
-    let history = store.agent_history("test-user", run).unwrap();
+    let history = json!(store.agent_history("test-user", run).unwrap());
     assert_eq!(history["claims"][0]["outcome"], "stalled");
     assert_eq!(history["stop_pending"], true);
     assert_eq!(count(&store, "SELECT strikes FROM issues"), 1);
@@ -1561,7 +1561,7 @@ fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
         )
         .unwrap();
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["stop_pending"],
+        json!(store.agent_history("test-user", run).unwrap())["stop_pending"],
         false
     );
     launch(&mut store);
@@ -1610,7 +1610,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     let path = restored.join("shunt.sqlite");
     let mut store = f.open_path(&path);
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["activity_cutoff"],
+        json!(store.agent_history("test-user", run).unwrap())["activity_cutoff"],
         cutoff
     );
     assert!(matches!(
@@ -1699,7 +1699,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         Some(hold.to_string())
     );
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["stop_pending"],
+        json!(store.agent_history("test-user", run).unwrap())["stop_pending"],
         true
     );
     assert!(matches!(
@@ -2051,7 +2051,7 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
     assert_eq!(view["workflow_state"], target.to_string());
     assert_eq!(view["strikes"], 0);
     assert!(view["claim"].is_null());
-    let history = store.agent_history("test-user", run).unwrap();
+    let history = json!(store.agent_history("test-user", run).unwrap());
     assert_eq!(history["recovery"], "interrupted");
     assert_eq!(history["stop_pending"], true);
     assert_eq!(history["claims"][0]["id"], claim.to_string());
@@ -2201,7 +2201,7 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
     store.append_comment(owner, first, append(Uuid::new_v4()))?;
     store.set_project_pickup(owner, None, pause(false, 4))?;
     let (later, _, _) = launch(&mut store);
-    let history = store.agent_history(owner, later)?;
+    let history = json!(store.agent_history(owner, later)?);
     assert_eq!(history["phase"], "running");
     assert_eq!(history["stop_pending"], true);
     project_archive::verify(&store.db)?;

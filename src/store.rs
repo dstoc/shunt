@@ -106,6 +106,12 @@ pub struct Settlement {
     pub recorded: bool,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct IssueRunHistory {
+    issue_id: Uuid,
+    run: agents::AgentHistory,
+}
+
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct IssueUsage {
     issue_id: Uuid,
@@ -563,9 +569,12 @@ impl Store {
         })
     }
 
-    pub fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<Value> {
+    pub(crate) fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<IssueRunHistory> {
         self.require_issue_agent_run(user, issue, id)?;
-        Ok(json!({"issue_id":issue, "run":self.agent_history(user, id)?}))
+        Ok(IssueRunHistory {
+            issue_id: issue,
+            run: self.agent_history(user, id)?,
+        })
     }
 
     fn require_issue_agent_run(&self, user: &str, issue: Uuid, run: Uuid) -> Result<()> {

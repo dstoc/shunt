@@ -380,13 +380,30 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
         &issue,
         &["--snapshot", "--state", WorkflowStateId::IMPLEMENT.as_str()],
     );
+    let mut sse = stream(&format!(
+        "{url}/v1/issues/{issue}/activity?snapshot=true&state={}",
+        WorkflowStateId::IMPLEMENT.as_str()
+    ));
     let first = next(&frames);
+    assert_eq!(first, frame(&mut sse));
     assert_eq!(first["type"], "snapshot");
-    assert_eq!(first["issue"]["issue_id"], issue);
+    let mut expected_issue = workflow_view(&url, &issue);
+    expected_issue
+        .as_object_mut()
+        .unwrap()
+        .remove("route_decision");
+    assert_eq!(first["issue"], expected_issue);
+    assert_eq!(
+        first["issue"]["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
+    assert_eq!(first["issue"]["state_entry_version"], 1);
     let starting = first["high_water"].as_i64().unwrap();
     take(&url, &other, "complete");
     let before_restart = next(&frames);
     assert_eq!(before_restart, checkpoint("tail", starting + 2));
+    assert_eq!(before_restart, frame(&mut sse));
+    drop(sse);
 
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&server.0),
@@ -419,18 +436,32 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
             &resume,
         ],
     );
+    let mut sse = stream(&format!(
+        "{url}/v1/issues/{issue}/activity?snapshot=true&state={}&kind=run_assigned&after={resume}&since=-2&until=0&history_through={resume}",
+        WorkflowStateId::IMPLEMENT.as_str()
+    ));
+    let snapshot = next(&frames);
     assert_eq!(
-        next(&frames),
+        snapshot,
         json!({"type":"snapshot","high_water":exit_sequence,"issue":null})
     );
+    assert_eq!(snapshot, frame(&mut sse));
     let replay = next(&frames);
+    assert_eq!(replay, frame(&mut sse));
     assert_eq!(replay["type"], "replay");
     assert_eq!(replay["event"]["membership"], "exited");
     assert_eq!(replay["event"]["issue_id"], issue);
     assert_eq!(replay["event"]["sequence"], exit_sequence);
-    assert_eq!(next(&frames), checkpoint("replay", exit_sequence));
+    assert_eq!(replay["event"].get("run_id"), Some(&Value::Null));
+    assert!(replay["event"].get("claim_id").is_none());
+    let through = next(&frames);
+    assert_eq!(through, checkpoint("replay", exit_sequence));
+    assert_eq!(through, frame(&mut sse));
     create(&url, "after resuming");
-    assert_eq!(next(&frames), checkpoint("tail", exit_sequence + 1));
+    let through = next(&frames);
+    assert_eq!(through, checkpoint("tail", exit_sequence + 1));
+    assert_eq!(through, frame(&mut sse));
+    drop(sse);
 
     let (_client, frames) = watch(
         &url,
@@ -639,15 +670,29 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
     wait_until(|| workflow_view(&url, &issue)["route_decision"].is_string());
     let view = workflow_view(&url, &issue);
     let (_client, frames) = actor_queue(&url, &["--snapshot"]);
+    let mut sse = stream(&format!("{url}/v1/activity?snapshot=true"));
     let snapshot = queue_frame(&frames);
-    assert_eq!(snapshot["issues"][0]["issue_id"], issue);
+    assert_eq!(snapshot, frame(&mut sse));
+    assert_eq!(
+        snapshot["issues"],
+        json!([{
+            "issue_id":issue,
+            "workflow_revision":view["workflow_revision"],
+            "workflow_state":view["workflow_state"],
+            "state_entry_version":view["state_entry_version"],
+            "version":view["version"],
+        }])
+    );
     install_policy(&url, "");
     let end = queue_high_water(&url);
     let exit = json!({"sequence":end,"issue_id":issue,"membership":"exited"});
-    assert_eq!(
-        read_queue_page(&frames, "tail", end).as_slice(),
-        std::slice::from_ref(&exit)
-    );
+    let packet = queue_frame(&frames);
+    assert_eq!(packet, json!({"type":"tail","event":exit}));
+    assert_eq!(packet, frame(&mut sse));
+    let through = queue_frame(&frames);
+    assert_eq!(through, checkpoint("tail", end));
+    assert_eq!(through, frame(&mut sse));
+    drop(sse);
     assert_eq!(workflow_view(&url, &issue)["version"], view["version"]);
     assert_eq!(
         write(
@@ -681,8 +726,15 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
     let (_server, url) = f.server("");
     assert_eq!(workflow_view(&url, &issue)["workflow_revision"], 13);
     let (_client, frames) = actor_queue(&url, &["--snapshot", "--after", "0"]);
-    assert_eq!(queue_frame(&frames)["issues"], json!([]));
+    let mut sse = stream(&format!("{url}/v1/activity?snapshot=true&after=0"));
+    let snapshot = queue_frame(&frames);
+    assert_eq!(snapshot["issues"], json!([]));
+    assert_eq!(snapshot, frame(&mut sse));
     let events = read_queue_page(&frames, "replay", end);
+    for event in &events {
+        assert_eq!(frame(&mut sse), json!({"type":"replay","event":event}));
+    }
+    assert_eq!(frame(&mut sse), checkpoint("replay", end));
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["kind"], "route_entered");
     assert_eq!(events[0]["workflow_revision"], 2);

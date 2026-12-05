@@ -387,8 +387,16 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
         EXTERNAL,
         WAIT,
     ));
-    assert_eq!(snapshot["issue"]["status"], "rejected");
-    assert!(snapshot["issue"]["workflow_state"].is_null());
+    assert_eq!(
+        snapshot["issue"],
+        json!({
+            "issue_id": child,
+            "version": cli(&url, &["show", &child])["version"],
+            "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
+            "available_actions": [],
+            "status": "rejected",
+        })
+    );
 }
 
 #[test]

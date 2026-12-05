@@ -14,7 +14,7 @@ pub struct CurrentArtifactVersion<'a> {
     pub state_entry_version: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum GateStatus {
     Satisfied { version_id: Uuid },
@@ -23,7 +23,7 @@ pub enum GateStatus {
     Stale,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 pub struct GateCheck {
     pub requirement: ArtifactRequirement,
     pub current_kind: Option<ArtifactKind>,
