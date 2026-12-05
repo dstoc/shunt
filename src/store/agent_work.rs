@@ -157,16 +157,20 @@ fn availability_prefix_sql() -> String {
 }
 
 fn availability_seek_sql() -> String {
-    // The workflow/state index skips disabled states. Matching rows still need
-    // project and eligibility checks, and issue-number ordering.
-    candidate_sql(
-        "i.workflow_id,i.workflow_state",
-        "json_each(?2) enabled CROSS JOIN issues i INDEXED BY actor_activity_issues
-         ON i.project_id=enabled.value->>'project_id'
-         AND i.workflow_id=enabled.value->>'workflow'
-         AND i.workflow_state=enabled.value->>'state'",
-        "AND i.number>=?3",
+    // Find each tuple's first eligible number within its ordered index range.
+    // The minimum of those winners is also the first eligible project issue.
+    let first = candidate_sql(
+        "i.number",
+        "issues i INDEXED BY issues_availability_tail",
+        "AND i.workflow_id=enabled.value->>'workflow'
+         AND i.workflow_state=enabled.value->>'state' AND i.number>=?3",
         1,
+    );
+    format!(
+        "SELECT workflow_id,workflow_state FROM issues WHERE (project_id,number)=(?1,(
+             SELECT min(({first})) FROM json_each(?2) enabled
+             WHERE enabled.value->>'project_id'=?1
+         ))"
     )
 }
 
@@ -631,6 +635,33 @@ mod tests {
         assert_eq!(metrics(&store, &seek)?, (0, 0));
         eprintln!("dense enabled backlog: {steps} VM steps");
 
+        // Force a prefix miss without changing the dense, eligible tail.
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE number<=32",
+            [STALL_LIMIT.get()],
+        )?;
+        assert_eq!(store.availability(generation)?.unwrap().state, implement);
+        let (prefix_runs, prefix_steps) = metrics(&store, &prefix)?;
+        let (seek_runs, seek_steps) = metrics(&store, &seek)?;
+        assert_eq!((prefix_runs, seek_runs), (1, 1));
+        assert!(
+            prefix_steps + seek_steps < 5_000,
+            "{prefix_steps} + {seek_steps} steps"
+        );
+        assert_eq!(
+            store
+                .db
+                .prepare_cached(&seek)?
+                .reset_status(rusqlite::StatementStatus::Sort),
+            0
+        );
+        eprintln!(
+            "dense tail after a prefix miss: {prefix_steps} prefix + {seek_steps} seek VM steps"
+        );
+        store
+            .db
+            .execute("UPDATE issues SET strikes=0 WHERE number<=32", [])?;
+
         let generation = declare(&mut store, &[])?;
         assert!(store.availability(generation)?.is_none());
         for sql in [&prefix, &seek, &implicit] {
@@ -643,9 +674,46 @@ mod tests {
         store.db.execute_batch(
             "INSERT INTO projects(id,name,default_workflow_id)
              SELECT 'sibling','Sibling',default_workflow_id FROM projects WHERE id='default';
-             UPDATE issues SET project_id='sibling' WHERE number>1;
+             UPDATE issues SET project_id='sibling' WHERE number>33;
              UPDATE agent_routes SET project_id='sibling'
              WHERE issue_id IN (SELECT id FROM issues WHERE project_id='sibling');",
+        )?;
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE project_id='default' AND number<=32",
+            [STALL_LIMIT.get()],
+        )?;
+        let generation = declare(&mut store, &[implement])?;
+        assert_eq!(store.availability(generation)?.unwrap().state, implement);
+        let (prefix_runs, prefix_steps) = metrics(&store, &prefix)?;
+        let (seek_runs, seek_steps) = metrics(&store, &seek)?;
+        assert_eq!((prefix_runs, seek_runs), (1, 1));
+        assert!(
+            prefix_steps + seek_steps < 5_000,
+            "{prefix_steps} + {seek_steps} steps"
+        );
+        eprintln!("shared-state sibling tail: {prefix_steps} prefix + {seek_steps} seek VM steps");
+
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE project_id='default' AND number=33",
+            [STALL_LIMIT.get()],
+        )?;
+        assert!(store.availability(generation)?.is_none());
+        let (prefix_runs, prefix_steps) = metrics(&store, &prefix)?;
+        let (seek_runs, seek_steps) = metrics(&store, &seek)?;
+        assert_eq!((prefix_runs, seek_runs), (1, 1));
+        assert!(
+            prefix_steps + seek_steps < 5_000,
+            "{prefix_steps} + {seek_steps} steps"
+        );
+        eprintln!(
+            "sibling tail without an eligible local issue: {prefix_steps} prefix + {seek_steps} seek VM steps"
+        );
+
+        store.db.execute_batch(
+            "UPDATE issues SET project_id='sibling' WHERE project_id='default' AND number>1;
+             UPDATE agent_routes SET project_id='sibling'
+             WHERE issue_id IN (SELECT id FROM issues WHERE project_id='sibling' AND number<=33);
+             UPDATE issues SET strikes=0 WHERE project_id='default';",
         )?;
         let generation = declare(&mut store, &[implement])?;
         assert_eq!(store.availability(generation)?.unwrap().state, implement);
