@@ -13,9 +13,39 @@ const QUALIFIED_SNAPSHOT_OVERFLOW: &str = "qualified actor snapshot exceeds 1024
 
 #[allow(dead_code)] // Transport is wired in a later slice.
 pub(crate) struct QualifiedActorSnapshot {
-    pub grant_id: Uuid,
-    pub high_water: i64,
+    pub position: QualifiedActorPosition,
     pub issues: Vec<QualifiedActorIssue>,
+}
+
+// Only a complete snapshot or a successful page can supply a position.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct QualifiedActorPosition {
+    project: String,
+    grant_id: Uuid,
+    snapshot: i64,
+    last: Option<QualifiedEventKey>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QualifiedEventKey {
+    sequence: i64,
+    related_issue: Option<Uuid>,
+}
+
+#[allow(dead_code)] // Qualified transport is wired in a later slice.
+pub(crate) struct QualifiedActorPage {
+    pub events: Vec<QualifiedActorEvent>,
+    pub position: QualifiedActorPosition,
+    pub more: bool,
+}
+
+#[allow(dead_code)] // Only the projected issue and its event-time workflow fields.
+pub(crate) struct QualifiedActorEvent {
+    pub issue_id: Uuid,
+    pub membership: Membership,
+    pub workflow_revision: u32,
+    pub workflow_state: Uuid,
+    pub issue_version: i64,
 }
 
 #[allow(dead_code)] // Keep the snapshot projection fixed-size until transport is wired.
@@ -70,6 +100,43 @@ const ACTIVITY_SQL: &str = "
     SELECT page.*,i.project_id FROM page
     LEFT JOIN issues i ON i.id=page.issue_id
     ORDER BY page.sequence,page.related,page.issue_id";
+
+// Read at most one lookahead per branch, then merge before decoding payloads.
+// Cap identifier bytes even on a malformed image. The related payload join
+// uses only the projected row and has no dependency on the primary subject.
+const QUALIFIED_PAGE_SQL: &str = "
+    WITH primary_keys AS (
+        SELECT a.sequence,0 AS related,CASE WHEN octet_length(a.issue_id)=36 THEN a.issue_id END AS issue_id
+        FROM activity a INDEXED BY qualified_primary_actor_activity
+        WHERE a.route_project_id=?1 AND a.route_grant_id=?2 AND a.sequence>?3
+        ORDER BY a.sequence LIMIT ?7
+    ), related_keys AS (
+        SELECT r.sequence,1 AS related,CASE WHEN octet_length(r.issue_id)=36 THEN r.issue_id END AS issue_id
+        FROM route_activity_related r INDEXED BY qualified_related_actor_activity
+        WHERE r.route_project_id=?1 AND r.route_grant_id=?2
+          AND (r.sequence,r.issue_id)>=(?4,?5) AND NOT (?6 AND (r.sequence,r.issue_id)=(?4,?5))
+        ORDER BY r.sequence,r.issue_id LIMIT ?7
+    ), page AS MATERIALIZED (
+        SELECT * FROM primary_keys UNION ALL SELECT * FROM related_keys
+        ORDER BY sequence,related,issue_id LIMIT ?7
+    )
+    SELECT k.sequence,k.related,k.issue_id,
+           CASE a.kind WHEN 'route_entered' THEN 1 WHEN 'route_exited' THEN 2 ELSE 0 END,
+           coalesce(a.definition_revision,r.definition_revision),
+           CASE WHEN octet_length(coalesce(a.workflow_state,r.workflow_state))=36
+                THEN coalesce(a.workflow_state,r.workflow_state) END,
+           coalesce(a.issue_version,r.issue_version)
+    FROM page k
+    LEFT JOIN activity a ON NOT k.related AND a.sequence=k.sequence
+    LEFT JOIN activity_related r ON k.related AND (r.issue_id,r.sequence)=(k.issue_id,k.sequence)
+    ORDER BY k.sequence,k.related,k.issue_id";
+
+fn qualified_uuid(row: &rusqlite::Row<'_>, index: usize) -> Result<Uuid> {
+    row.get::<_, Option<String>>(index)?
+        .as_deref()
+        .and_then(shunt::context::parse_canonical_uuid)
+        .ok_or(Error::InvalidActivity)
+}
 
 pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
     // Reuse the runtime discriminator when inspecting an offline image.
@@ -158,16 +225,10 @@ impl Store {
                 if issues.len() == QUALIFIED_SNAPSHOT_LIMIT {
                     return Err(Error::Conflict(QUALIFIED_SNAPSHOT_OVERFLOW));
                 }
-                let identifier = |index| -> Result<Uuid> {
-                    row.get::<_, Option<String>>(index)?
-                        .as_deref()
-                        .and_then(shunt::context::parse_canonical_uuid)
-                        .ok_or(Error::InvalidActivity)
-                };
                 issues.push(QualifiedActorIssue {
-                    issue_id: identifier(0)?,
+                    issue_id: qualified_uuid(row, 0)?,
                     workflow_revision: row.get(1)?,
-                    workflow_state: identifier(2)?,
+                    workflow_state: qualified_uuid(row, 2)?,
                     state_entry_version: row.get(3)?,
                     version: row.get(4)?,
                 });
@@ -175,10 +236,98 @@ impl Store {
         }
         tx.commit()?;
         Ok(QualifiedActorSnapshot {
-            grant_id,
-            high_water,
+            position: QualifiedActorPosition {
+                project: project.to_owned(),
+                grant_id,
+                snapshot: high_water,
+                last: None,
+            },
             issues,
         })
+    }
+
+    #[allow(dead_code)] // Qualified transport is wired in a later slice.
+    pub(crate) fn qualified_actor_replay(
+        &mut self,
+        key: &str,
+        actor: &str,
+        project: &str,
+        position: &QualifiedActorPosition,
+    ) -> Result<QualifiedActorPage> {
+        let tx = self.db.transaction()?;
+        let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
+            .filter(|scope| {
+                project != agent_work::PROJECT
+                    && project == position.project
+                    && scope.grant.grant_id == position.grant_id
+            })
+            .ok_or(Error::Unauthorized)?;
+        if position.snapshot < scope.replay_floor
+            || position
+                .last
+                .as_ref()
+                .is_some_and(|last| last.sequence <= position.snapshot)
+        {
+            return Err(Error::InvalidActivity);
+        }
+
+        let mut page = QualifiedActorPage {
+            events: Vec::with_capacity(PAGE_LIMIT),
+            position: position.clone(),
+            more: false,
+        };
+        let related_after = position.last.as_ref().and_then(|last| last.related_issue);
+        let primary_sequence = position
+            .last
+            .as_ref()
+            .map_or(position.snapshot, |last| last.sequence);
+        // At snapshot completion skip the entire boundary sequence. A
+        // primary event in a later page can be followed by related rows at
+        // its own sequence. An already emitted related key is excluded.
+        if let Some(related_sequence) = position
+            .last
+            .as_ref()
+            .map(|last| last.sequence)
+            .or_else(|| position.snapshot.checked_add(1))
+        {
+            let mut query = tx.prepare(QUALIFIED_PAGE_SQL)?;
+            let mut rows = query.query(params![
+                project,
+                position.grant_id.to_string(),
+                primary_sequence,
+                related_sequence,
+                related_after
+                    .map(|issue| issue.to_string())
+                    .unwrap_or_default(),
+                related_after.is_some(),
+                PAGE_LIMIT + 1,
+            ])?;
+            while let Some(row) = rows.next()? {
+                if page.events.len() == PAGE_LIMIT {
+                    page.more = true;
+                    break;
+                }
+                let issue_id = qualified_uuid(row, 2)?;
+                let membership = match row.get::<_, u8>(3)? {
+                    1 => Membership::Entered,
+                    2 => Membership::Exited,
+                    _ => Membership::Updated,
+                };
+                page.events.push(QualifiedActorEvent {
+                    issue_id,
+                    membership,
+                    workflow_revision: row.get(4)?,
+                    workflow_state: qualified_uuid(row, 5)?,
+                    issue_version: row.get(6)?,
+                });
+                page.position.last = Some(QualifiedEventKey {
+                    sequence: row.get(0)?,
+                    related_issue: row.get::<_, bool>(1)?.then_some(issue_id),
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(page)
     }
 
     pub(crate) fn open_actor_activity(
@@ -398,8 +547,8 @@ mod tests {
         insert_routes(&store, QUALIFIED_SNAPSHOT_LIMIT)?;
         let high_water = activity::high_water(&store.db)?;
         let snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
-        assert_eq!(snapshot.grant_id, grant.grant_id);
-        assert_eq!(snapshot.high_water, high_water);
+        assert_eq!(snapshot.position.grant_id, grant.grant_id);
+        assert_eq!(snapshot.position.snapshot, high_water);
         assert_eq!(snapshot.issues.len(), QUALIFIED_SNAPSHOT_LIMIT);
         for (index, issue) in snapshot.issues.iter().enumerate() {
             assert_eq!(
@@ -502,6 +651,170 @@ mod tests {
     }
 
     #[test]
+    fn qualified_replay_seeks_exact_scope_and_preserves_same_sequence_fanout() -> anyhow::Result<()>
+    {
+        use external_project_grants::GrantRequest;
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let grant = store
+            .set_external_project_grant("test-user", 0, GrantRequest::All)?
+            .unwrap();
+        for project in ["ops", "peer"] {
+            snapshot_project(&mut store, project)?;
+        }
+        store.db.execute(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<?)
+             INSERT INTO issues(project_id,number,id,task)
+             SELECT 'ops',n,printf('aaaaaaaa-0000-4000-8000-%012d',n),'projected' FROM numbers
+             UNION ALL SELECT 'peer',1,'bbbbbbbb-0000-4000-8000-000000000001','foreign'",
+            [PAGE_LIMIT + 2],
+        )?;
+        store.db.execute(
+            "INSERT INTO agent_routes(
+                 issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                 workflow_revision,policy_revision,decision_id,outcome,target,grant_id
+             )
+             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                    h.revision,p.revision,i.id,'external_actor','tracer',?1
+             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
+            [grant.grant_id.to_string()],
+        )?;
+        let issue =
+            |number| Uuid::parse_str(&format!("aaaaaaaa-0000-4000-8000-{number:012}")).unwrap();
+        let primary = |store: &Store, project, kind| -> rusqlite::Result<i64> {
+            store.db.query_row(
+                "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version)
+                 SELECT ?2,'user',id,workflow_state,version FROM issues WHERE project_id=?1 AND number=1
+                 RETURNING sequence",
+                params![project, kind],
+                |row| row.get(0),
+            )
+        };
+        let related = |store: &Store, sequence, through| {
+            store.db.execute(
+                "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+                 SELECT ?1,id,'blocker_changed',workflow_state,version
+                 FROM issues WHERE project_id='ops' AND number<=?2",
+                params![sequence, through],
+            )
+        };
+        let boundary = primary(&store, "ops", "comment_added")?;
+        related(&store, boundary, 1)?;
+        let snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
+        assert_eq!(snapshot.issues.len(), PAGE_LIMIT + 2);
+        assert_eq!(snapshot.position.snapshot, boundary);
+        let replay = |store: &mut Store, position: &QualifiedActorPosition| {
+            store.qualified_actor_replay("sk-she-test", "tracer", "ops", position)
+        };
+        let empty = replay(&mut store, &snapshot.position)?;
+        assert!(empty.events.is_empty() && !empty.more && empty.position == snapshot.position);
+
+        let steps = |store: &Store| -> anyhow::Result<i32> {
+            let mut query = store.db.prepare(QUALIFIED_PAGE_SQL)?;
+            let mut rows = query.query(params![
+                "ops",
+                grant.grant_id.to_string(),
+                boundary,
+                boundary + 1,
+                "",
+                false,
+                PAGE_LIMIT + 1,
+            ])?;
+            assert!(rows.next()?.is_none());
+            drop(rows);
+            Ok(query.get_status(StatementStatus::VmStep))
+        };
+        let before = steps(&store)?;
+        store.db.execute_batch(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<16384)
+             INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version)
+             SELECT 'comment_added','user',i.id,i.workflow_state,i.version FROM issues i,numbers
+             WHERE i.project_id='peer';
+             INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+             SELECT a.sequence,i.id,'blocker_changed',i.workflow_state,i.version
+             FROM activity a JOIN issues i ON i.id=a.issue_id WHERE i.project_id='peer';",
+        )?;
+        let after = steps(&store)?;
+        assert!(
+            after <= before + 24 && after < 256,
+            "{before} -> {after} SQLite VM steps"
+        );
+        let empty = replay(&mut store, &snapshot.position)?;
+        assert!(empty.events.is_empty() && !empty.more && empty.position == snapshot.position);
+
+        let fanout = primary(&store, "ops", "comment_added")?;
+        related(&store, fanout, PAGE_LIMIT + 2)?;
+        let foreign = primary(&store, "peer", "comment_added")?;
+        related(&store, foreign, 1)?;
+        let first = replay(&mut store, &snapshot.position)?;
+        assert!(first.more);
+        assert_eq!(first.events.len(), PAGE_LIMIT);
+        assert_eq!(first.events[0].issue_id, issue(1));
+        assert_eq!(first.events[1].issue_id, issue(1));
+        assert_eq!(
+            first.position.last.as_ref().unwrap().related_issue,
+            Some(issue(PAGE_LIMIT - 1))
+        );
+        let second = replay(&mut store, &first.position)?;
+        assert!(!second.more);
+        assert_eq!(
+            second
+                .events
+                .iter()
+                .map(|event| event.issue_id)
+                .collect::<Vec<_>>(),
+            [
+                issue(PAGE_LIMIT),
+                issue(PAGE_LIMIT + 1),
+                issue(PAGE_LIMIT + 2),
+                issue(1)
+            ]
+        );
+        assert_eq!(second.position.last.as_ref().unwrap().sequence, foreign);
+        for event in first.events.iter().chain(&second.events) {
+            assert_eq!(event.membership, Membership::Updated);
+            assert_eq!(event.issue_version, 1);
+            assert_eq!(event.workflow_revision, WORKFLOW_REVISION);
+            assert_eq!(
+                event.workflow_state.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str()
+            );
+        }
+        for (key, actor, project) in [
+            ("test-user", "tracer", "ops"),
+            ("sk-she-test", "other", "ops"),
+            ("sk-she-test", "tracer", "peer"),
+            ("sk-she-test", "tracer", "outside"),
+            ("sk-she-test", "tracer", "default"),
+        ] {
+            assert!(matches!(
+                store.qualified_actor_replay(key, actor, project, &snapshot.position),
+                Err(Error::Unauthorized)
+            ));
+        }
+        // All predates project birth. A position at the grant sequence is
+        // already past the earlier boundary but still invalid for this project.
+        let before_birth = QualifiedActorPosition {
+            snapshot: grant.sequence,
+            ..snapshot.position.clone()
+        };
+        assert!(matches!(
+            replay(&mut store, &before_birth),
+            Err(Error::InvalidActivity)
+        ));
+        let malformed = primary(&store, "ops", "comment_added")?;
+        store.db.execute(
+            "UPDATE activity SET workflow_state=? WHERE sequence=?",
+            params!["x".repeat(4096), malformed],
+        )?;
+        assert!(matches!(
+            replay(&mut store, &second.position),
+            Err(Error::InvalidActivity)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn qualified_snapshot_fences_revoked_and_restored_grants() -> anyhow::Result<()> {
         use crate::backup;
         use external_project_grants::GrantRequest;
@@ -534,13 +847,11 @@ destination := {"kind":"external_actor","actor":"tracer"}
             .unwrap();
         let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
         store.publish_destination("ops", route)?;
-        assert_eq!(
-            store
-                .qualified_actor_snapshot("sk-she-test", "tracer", "ops")?
-                .issues
-                .len(),
-            1
-        );
+        let original_snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
+        assert_eq!(original_snapshot.issues.len(), 1);
+        let old = &original_snapshot.position;
+        let replay =
+            |store: &mut Store| store.qualified_actor_replay("sk-she-test", "tracer", "ops", old);
         drop(store);
 
         let scratch = tempfile::tempdir()?;
@@ -554,6 +865,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
         ));
+        assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));
         drop(store);
 
         let report = backup::restore(&bundle, &restored, &reference)?;
@@ -562,6 +874,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
         ));
+        assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));
         store.activate_restored("test-user", report.restore.unwrap().restore_id, true)?;
         assert!(matches!(
             store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
@@ -571,15 +884,21 @@ destination := {"kind":"external_actor","actor":"tracer"}
             .set_external_project_grant("test-user", 2, GrantRequest::All)?
             .unwrap();
         assert_ne!(current.grant_id, prior.grant_id);
+        assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));
         let empty = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
-        assert_eq!(empty.grant_id, current.grant_id);
+        assert_eq!(empty.position.grant_id, current.grant_id);
         assert!(empty.issues.is_empty());
         let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
         store.publish_destination("ops", route)?;
         let snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
-        assert_eq!(snapshot.grant_id, current.grant_id);
+        assert_eq!(snapshot.position.grant_id, current.grant_id);
         assert_eq!(snapshot.issues.len(), 1);
-        assert!(snapshot.high_water > empty.high_water);
+        assert!(snapshot.position.snapshot > empty.position.snapshot);
+        let page = store.qualified_actor_replay("sk-she-test", "tracer", "ops", &empty.position)?;
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].membership, Membership::Entered);
+        assert_eq!(page.events[0].issue_id, snapshot.issues[0].issue_id);
+        assert!(!page.more);
         Ok(())
     }
 
