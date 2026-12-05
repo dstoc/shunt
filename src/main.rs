@@ -736,14 +736,14 @@ fn main() -> Result<()> {
                     ref id,
                     base_version,
                 } => {
-                    let id = project.resolve(id)?;
+                    let path = project.owner_issue_path(id)?;
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve
                     } else {
                         ReviewDecision::Reject
                     };
                     client::request(api.post(
-                        &format!("/v1/issues/{id}/review"),
+                        &format!("{path}/review"),
                         &key,
                         &Review {
                             base_version,

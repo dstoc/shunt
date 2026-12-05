@@ -343,6 +343,218 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
 }
 
 #[test]
+fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
+    use super::declarations::{connect_work, install_agent_policy, register};
+    use shunt::runner_declaration::Declaration;
+
+    let fixture = Fixture::new();
+    let definition = fixture.root.path().join("review.json");
+    let workflow = Uuid::new_v4();
+    let work = Uuid::new_v4();
+    let backlog = Uuid::new_v4();
+    fs::write(
+        &definition,
+        json!({
+            "id":workflow,"revision":13,"name":"Review fixture","initial_state_id":work,
+            "states":[
+                {"id":work,"name":"Work","position":0,"category":"active"},
+                {"id":backlog,"name":"Backlog","position":1,"category":"backlog"}
+            ],"transitions":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Ops Team","workflow_id":workflow,"workflow_revision":13}),
+    )
+    .error_for_status()
+    .unwrap();
+    http()
+        .put(format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4()))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"repo",
+            "payload":{"kind":"repository","source":fixture.repo,"reference":"HEAD","checkout_dir":"ops"}
+        }}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    allow_fixed_pair(&url, "ops", &work.to_string());
+    install_agent_policy(&url);
+    let created: Value = post(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({"request_id":Uuid::new_v4(),"task":"parent"}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let parent = created["issue_id"].as_str().unwrap();
+    let declaration =
+        serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{work}").parse().unwrap(),
+        ])))
+        .unwrap();
+    let mut stream = BufReader::new(
+        connect_work(&url, RUNNER, &declaration, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let offer = frame(&mut stream);
+    assert_eq!(offer["project_id"], "ops");
+    let agent: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run = agent["run_id"].as_str().unwrap();
+    let key = agent["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let claim = claim_issue(&url, &agent, execution, parent);
+    let propose = |blocks_parent| {
+        let child: Value = post(
+            &format!("{claim}/proposals"),
+            key,
+            json!({"execution_id":execution,"request_id":Uuid::new_v4(),
+                "task":"proposed child","requested_state":backlog,"blocks_parent":blocks_parent}),
+        )
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+        child["issue_id"].as_str().unwrap().to_owned()
+    };
+    let approve = propose(false);
+    let reject = propose(true);
+    let pending = propose(false);
+    let show = |number| cli(&url, &["show", &format!("Ops Team/{number}")]);
+    let target = |id: &str| format!("{url}/v1/projects/ops/issues/{id}/review");
+    let body = json!({"decision":"approve","base_version":1});
+    let original = show(2);
+    assert_eq!(original["issue_id"], approve);
+    assert_eq!(original["status"], "quarantined");
+    for denied in [RUNNER, EXTERNAL, key] {
+        assert_eq!(post(&target(&approve), denied, body.clone()).status(), 403);
+    }
+    let wrong = post(
+        &format!("{url}/v1/projects/default/issues/{approve}/review"),
+        USER,
+        body.clone(),
+    );
+    let missing = post(&target(&Uuid::nil().to_string()), USER, body.clone());
+    assert_eq!(wrong.status(), 404);
+    assert_eq!(missing.status(), wrong.status());
+    assert_eq!(missing.bytes().unwrap(), wrong.bytes().unwrap());
+    assert_eq!(
+        post(
+            &format!("{url}/v1/issues/{approve}/review"),
+            USER,
+            body.clone()
+        )
+        .status(),
+        404
+    );
+    assert_eq!(
+        post(
+            &target(&approve),
+            USER,
+            json!({"decision":"approve","base_version":2})
+        )
+        .status(),
+        409
+    );
+    assert_eq!(show(2), original);
+
+    let review = |decision, reference| {
+        ok(invoke(
+            &url,
+            "SHUNT_USER_KEY",
+            USER,
+            &["issue", decision, reference, "--base-version", "1"],
+        ));
+    };
+    review("approve", "Ops Team/2");
+    let approved = show(2);
+    assert_eq!(approved["workflow_state"], backlog.to_string());
+    assert_eq!(approved["state_entry_version"], 2);
+    assert_eq!(approved["status"], "backlog");
+    assert_eq!(approved["proposal"]["reviewer"], "user");
+    assert_eq!(post(&target(&approve), USER, body.clone()).status(), 409);
+
+    let before = show(1);
+    handoff_cli(
+        &url,
+        key,
+        run,
+        &execution.to_string(),
+        parent,
+        &before["version"].to_string(),
+    );
+    let blocked = show(1);
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(show(3)["issue_id"], reject);
+    review("reject", "ops/3");
+    assert_eq!(show(3)["status"], "rejected");
+    let unblocked = show(1);
+    assert_eq!(unblocked["blockers"][0]["withdrawn"], true);
+    assert_eq!(
+        unblocked["version"],
+        blocked["version"].as_i64().unwrap() + 1
+    );
+    wait_until(|| {
+        queue(&url, &agent, execution)
+            .iter()
+            .any(|row| row["issue"] == parent)
+    });
+    assert!(
+        queue(&url, &agent, execution)
+            .iter()
+            .all(|row| row["issue"] != approve)
+    );
+
+    post(
+        &format!("{url}/v1/runs/{run}/finish"),
+        key,
+        json!({"execution_id":execution,
+            "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+    )
+    .error_for_status()
+    .unwrap();
+    stop(&url, run, &execution.to_string());
+    drop(stream);
+    for action in ["pause", "archive"] {
+        ok(invoke(
+            &url,
+            "SHUNT_USER_KEY",
+            USER,
+            &[
+                "--project",
+                "ops",
+                "project",
+                action,
+                "--base-revision",
+                "1",
+            ],
+        ));
+    }
+    assert_eq!(post(&target(&pending), USER, body).status(), 409);
+    assert_eq!(show(4)["status"], "quarantined");
+    assert_eq!(show(4)["version"], 1);
+}
+
+#[test]
 fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
