@@ -2,6 +2,9 @@
 use super::*;
 use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership};
 
+#[allow(dead_code)] // Qualified transport is wired in a later slice.
+mod resume;
+
 const SNAPSHOT_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 64;
 
@@ -770,7 +773,11 @@ mod tests {
             first.position.last.as_ref().unwrap().related_issue,
             Some(issue(PAGE_LIMIT - 1))
         );
-        let second = replay(&mut store, &first.position)?;
+        let token =
+            store.seal_qualified_actor_resume("sk-she-test", "tracer", "ops", &first.position)?;
+        let resumed = store.open_qualified_actor_resume("sk-she-test", "tracer", "ops", &token)?;
+        assert!(resumed == first.position);
+        let second = replay(&mut store, &resumed)?;
         assert!(!second.more);
         assert_eq!(
             second
@@ -902,6 +909,10 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let original_snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
         assert_eq!(original_snapshot.issues.len(), 1);
         let old = &original_snapshot.position;
+        let token = store.seal_qualified_actor_resume("sk-she-test", "tracer", "ops", old)?;
+        let open_resume = |store: &mut Store| {
+            store.open_qualified_actor_resume("sk-she-test", "tracer", "ops", &token)
+        };
         let replay =
             |store: &mut Store| store.qualified_actor_replay("sk-she-test", "tracer", "ops", old);
         drop(store);
@@ -912,12 +923,14 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let reference = schema_reference()?;
         backup::backup(&fixture.path(), &bundle, &reference)?;
         let mut store = fixture.open();
+        assert!(open_resume(&mut store)? == *old);
         store.set_external_project_grant("test-user", 1, GrantRequest::Selected(&[]))?;
         assert!(matches!(
             store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
         ));
         assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(open_resume(&mut store), Err(Error::Unauthorized)));
         drop(store);
 
         let report = backup::restore(&bundle, &restored, &reference)?;
@@ -927,6 +940,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             Err(Error::Unauthorized)
         ));
         assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(open_resume(&mut store), Err(Error::Unauthorized)));
         store.activate_restored("test-user", report.restore.unwrap().restore_id, true)?;
         assert!(matches!(
             store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
@@ -937,6 +951,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             .unwrap();
         assert_ne!(current.grant_id, prior.grant_id);
         assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(open_resume(&mut store), Err(Error::Invalid(_))));
         let empty = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
         assert_eq!(empty.position.grant_id, current.grant_id);
         assert!(empty.issues.is_empty());

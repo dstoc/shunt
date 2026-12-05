@@ -82,6 +82,16 @@ impl Keys {
         self.external_audit_id
     }
 
+    pub(crate) fn qualified_resume_key(&self, salt: &[u8]) -> ring::aead::LessSafeKey {
+        let mut derivation = hmac::Context::with_key(&self.seed);
+        derivation.update(b"shunt/qualified-actor-resume/aead/v1\0");
+        derivation.update(salt);
+        let tag = derivation.sign();
+        let key = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, tag.as_ref())
+            .expect("HMAC-SHA256 produces a 32-byte AEAD key");
+        ring::aead::LessSafeKey::new(key)
+    }
+
     fn input(id: Uuid) -> Vec<u8> {
         [b"shunt/run-key/v1\0".as_slice(), id.as_bytes()].concat()
     }
