@@ -68,7 +68,8 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
         let restore = |args: &[&str]| {
             let result = command()
                 .env("SHUNT_API_KEY", USER)
-                .args(["--server", &url, "restore"])
+                .env("SHUNT_SERVER", &url)
+                .args(["restore"])
                 .args(args)
                 .output()
                 .unwrap();
@@ -256,14 +257,9 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         )
         .status()
     };
-    let activate_cli = |key: &str, identity: &str, server_flag: bool| {
-        let mut cli = command();
-        if server_flag {
-            cli.args(["--server", &url]);
-        } else {
-            cli.env("SHUNT_SERVER", &url);
-        }
-        let output = cli
+    let activate_cli = |key: &str, identity: &str| {
+        let output = command()
+            .env("SHUNT_SERVER", &url)
             .env("SHUNT_API_KEY", key)
             .args(["restore", "activate", identity, "--original-fenced"])
             .output()
@@ -280,11 +276,11 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     assert_eq!(agent_history(&url, run)["stop_pending"], true);
     assert_eq!(activate(), 409);
     let restore_id = hold["restore_id"].as_str().unwrap();
-    let stale = activate_cli(USER, &Uuid::new_v4().to_string(), true);
+    let stale = activate_cli(USER, &Uuid::new_v4().to_string());
     assert!(stale.contains("HTTP 409") && stale.contains("restore status"));
-    let waiting = activate_cli(USER, restore_id, false);
+    let waiting = activate_cli(USER, restore_id);
     assert!(waiting.contains("HTTP 409") && waiting.contains("verified stop"));
-    let denied = activate_cli(RUNNER, restore_id, true);
+    let denied = activate_cli(RUNNER, restore_id);
     assert_eq!(denied.trim(), "Error: Shunt request rejected (HTTP 403)");
 
     stop(&url, run, &owner);

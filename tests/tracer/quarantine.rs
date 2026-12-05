@@ -5,7 +5,7 @@ use shunt::workflow::WorkflowStateId;
 fn invoke(url: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
         .env("SHUNT_API_KEY", key)
-        .args(["--server", url])
+        .env("SHUNT_SERVER", url)
         .args(args)
         .output()
         .unwrap()
@@ -34,9 +34,8 @@ pub(super) fn proposal_command(
     cli.env("SHUNT_API_KEY", key)
         .env("SHUNT_AGENT_RUN", run)
         .env("SHUNT_AGENT_EXECUTION", execution)
+        .env("SHUNT_SERVER", url)
         .args([
-            "--server",
-            url,
             "issue",
             "create",
             "--parent",
@@ -63,15 +62,8 @@ pub(super) fn handoff_cli(
         .env("SHUNT_API_KEY", key)
         .env("SHUNT_AGENT_RUN", run)
         .env("SHUNT_AGENT_EXECUTION", execution)
-        .args([
-            "--server",
-            url,
-            "issue",
-            "handoff",
-            issue,
-            "--base-version",
-            version,
-        ])
+        .env("SHUNT_SERVER", url)
+        .args(["issue", "handoff", issue, "--base-version", version])
         .output()
         .unwrap())
 }

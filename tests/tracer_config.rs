@@ -25,34 +25,38 @@ fn parse_report(output: Output) -> Value {
 }
 
 #[test]
-fn config_reports_clap_server_precedence_and_canonical_origin() {
+fn config_reports_default_and_canonical_environment_origins() {
     let default = report(cli().args(["config", "--json"]));
     assert_eq!(
         default["server"],
         json!({"origin":"http://127.0.0.1:3000","source":"default"})
     );
-    let from_environment = report(
-        cli()
-            .env("SHUNT_SERVER", "http://127.0.0.2:8180/")
-            .args(["config", "--json"]),
-    );
-    assert_eq!(
-        from_environment["server"],
-        json!({"origin":"http://127.0.0.2:8180","source":"SHUNT_SERVER"})
-    );
-    for args in [
-        ["--server", "HTTP://[::1]:8181/", "config", "--json"],
-        ["config", "--json", "--server", "HTTP://[::1]:8181/"],
+    for (setting, expected) in [
+        ("http://127.0.0.2:8180/", "http://127.0.0.2:8180"),
+        ("HTTP://[::1]:8181/", "http://[::1]:8181"),
     ] {
-        let chosen = report(
+        let from_environment = report(
             cli()
-                .env("SHUNT_SERVER", "invalid overridden setting")
-                .args(args),
+                .env("SHUNT_SERVER", setting)
+                .args(["config", "--json"]),
         );
         assert_eq!(
-            chosen["server"],
-            json!({"origin":"http://[::1]:8181","source":"--server"})
+            from_environment["server"],
+            json!({"origin":expected,"source":"SHUNT_SERVER"})
         );
+    }
+}
+
+#[test]
+fn removed_server_flag_is_rejected_before_or_after_the_command() {
+    for args in [
+        ["--server", "http://127.0.0.1:8181", "config", "--json"],
+        ["config", "--json", "--server", "http://127.0.0.1:8181"],
+    ] {
+        let output = cli().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--server'"));
     }
 }
 
@@ -88,14 +92,17 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
         &format!("HTTP://{address}/ "),
     ] {
         let mut config = cli();
-        config.args(["--server", endpoint, "config", "--json"]);
+        config
+            .env("SHUNT_SERVER", endpoint)
+            .args(["config", "--json"]);
         let config = parse_report(bounded_output(config).await);
         assert_eq!(config["server"]["origin"], origin);
 
         let mut status = cli();
         status
             .env("SHUNT_API_KEY", "sk-shu-fixture-only")
-            .args(["--server", endpoint, "restore", "status"]);
+            .env("SHUNT_SERVER", endpoint)
+            .args(["restore", "status"]);
         assert_eq!(
             parse_report(bounded_output(status).await),
             json!({"method": "GET", "target": "/v1/restore"}),
@@ -156,7 +163,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         let mut command = cli();
         command
             .env("SHUNT_API_KEY", "sk-shu-fixture-only")
-            .args(["--server", &origin]);
+            .env("SHUNT_SERVER", &origin);
         command
     };
     let mut expect = |expected: &[(Method, &str)]| {
@@ -364,13 +371,14 @@ async fn config_reports_key_presence_without_contacting_the_api() {
         }
         command
             .env("SHUNT_SERVER_SEED", "synthetic-seed-marker")
-            .args(["config", "--json", "--server", &endpoint]);
+            .env("SHUNT_SERVER", &endpoint)
+            .args(["config", "--json"]);
         let output = bounded_output(command).await;
         assert_no_marker(&output);
         assert_eq!(
             parse_report(output),
             json!({
-                "server":{"origin":endpoint,"source":"--server"},
+                "server":{"origin":endpoint,"source":"SHUNT_SERVER"},
                 "key":{"name":"SHUNT_API_KEY","present":value.is_some(),
                        "source":value.is_some().then_some("environment"),"kind":kind}
             })
@@ -379,13 +387,14 @@ async fn config_reports_key_presence_without_contacting_the_api() {
     let mut command = cli();
     command
         .env("SHUNT_API_KEY", "sk-shn-synthetic-runner-marker")
-        .args(["config", "--server", &endpoint]);
+        .env("SHUNT_SERVER", &endpoint)
+        .arg("config");
     let output = bounded_output(command).await;
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("API origin {endpoint} (--server)\nSHUNT_API_KEY set (environment)\n")
+        format!("API origin {endpoint} (SHUNT_SERVER)\nSHUNT_API_KEY set (environment)\n")
     );
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -401,45 +410,40 @@ fn assert_no_marker(output: &Output) {
 }
 
 #[test]
-fn invalid_origins_fail_without_echoing_inputs_in_either_format() {
+fn invalid_origins_fail_without_echoing_inputs() {
     for origin in [
+        "",
         "synthetic-invalid-origin",
         "http://synthetic-user:synthetic-password@127.0.0.1:8180",
         "http://127.0.0.1:8180/?key=synthetic-query",
         "http://127.0.0.1:8180/synthetic-path",
         "http://127.0.0.1:8180/#synthetic-fragment",
         "https://synthetic-host.invalid",
-    ] {
-        let environment = cli()
-            .env("SHUNT_SERVER", origin)
-            .args(["config", "--json"])
-            .output()
-            .unwrap();
-        let flag = cli().args(["config", "--server", origin]).output().unwrap();
-        for (output, source) in [(environment, "SHUNT_SERVER"), (flag, "--server")] {
+    ]
+    .map(OsString::from)
+    .into_iter()
+    .chain([OsString::from_vec(b"synthetic-invalid-utf8-\xff".to_vec())])
+    {
+        for args in [
+            &["config"][..],
+            &["config", "--json"],
+            &["restore", "status"],
+        ] {
+            let output = cli()
+                .env("SHUNT_SERVER", &origin)
+                .args(args)
+                .output()
+                .unwrap();
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains(&format!("invalid API origin from {source}"))
-            );
+            if args[0] == "config" {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("invalid API origin from SHUNT_SERVER")
+                );
+            }
             assert_no_marker(&output);
         }
-    }
-    let invalid_utf8 = OsString::from_vec(b"synthetic-invalid-utf8-\xff".to_vec());
-    let environment = cli()
-        .env("SHUNT_SERVER", &invalid_utf8)
-        .arg("config")
-        .output()
-        .unwrap();
-    let flag = cli()
-        .args(["config", "--server"])
-        .arg(invalid_utf8)
-        .output()
-        .unwrap();
-    for output in [environment, flag] {
-        assert!(!output.status.success());
-        assert_no_marker(&output);
     }
 }
 
@@ -458,8 +462,18 @@ fn help_names_the_server_setting_without_displaying_its_value() {
         assert!(output.status.success());
         let help = String::from_utf8_lossy(&output.stdout);
         assert!(help.contains("SHUNT_SERVER"));
-        assert!(help.contains("--server"));
+        assert!(!help.contains("--server"));
         assert!(help.contains(expected));
+        if args == ["--help"] {
+            for label in [
+                "client commands",
+                "runner and execute",
+                "serve --listen",
+                "Backups work offline",
+            ] {
+                assert!(help.contains(label), "{help}");
+            }
+        }
         assert_no_marker(&output);
     }
 }
@@ -598,7 +612,8 @@ fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
     assert!(render(key, "queue", "--help").contains("type IssueQueue = Array<Candidate>;"));
     let short = render(key, "queue", "-h");
     assert!(!short.contains("JSON Output"));
-    assert!(short.find("--server").unwrap() < short.find("--help").unwrap());
+    assert!(short.contains("--help"));
+    assert!(!short.contains("--server"));
     let long = render(key, "claim", "--help");
     assert!(long.contains("JSON Input (--candidate)"), "{long}");
     assert!(long.contains("Pass one item from issue queue unchanged."));
@@ -722,7 +737,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         if let Some(key) = key {
             command.env("SHUNT_API_KEY", key);
         }
-        command.args(["--server", &origin]).args(args);
+        command.env("SHUNT_SERVER", &origin).args(args);
         command
     };
     let help = |output: Output| {
@@ -1099,21 +1114,24 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         assert!(visible.iter().copied().all(entry), "{page}");
         assert!(!hidden.iter().copied().any(entry), "{page}");
     }
-    let no_subcommand = |key| {
-        let mut command = cli();
-        if let Some(key) = key {
-            command.env("SHUNT_API_KEY", key);
-        }
-        command.args(["--server", &origin]);
-        command
-    };
-    let plain = bounded_output(no_subcommand(None)).await;
-    let typed = bounded_output(no_subcommand(Some("sk-shr-synthetic-run"))).await;
-    assert_eq!(plain.status.code(), Some(2));
-    assert_eq!(typed.status, plain.status);
-    assert_eq!(typed.stdout, plain.stdout);
-    assert_eq!(typed.stderr, plain.stderr);
-    assert_no_marker(&typed);
+    for key in [None, Some("sk-shr-synthetic-run")] {
+        let no_subcommand = || {
+            let mut command = cli();
+            if let Some(key) = key {
+                command.env("SHUNT_API_KEY", key);
+            }
+            command
+        };
+        let mut configured = no_subcommand();
+        configured.env("SHUNT_SERVER", &origin);
+        let plain = bounded_output(no_subcommand()).await;
+        let overridden = bounded_output(configured).await;
+        assert_eq!(plain.status.code(), Some(2));
+        assert_eq!(overridden.status, plain.status);
+        assert_eq!(overridden.stdout, plain.stdout);
+        assert_eq!(overridden.stderr, plain.stderr);
+        assert_no_marker(&overridden);
+    }
 
     assert_eq!(
         listener.accept().unwrap_err().kind(),
@@ -1165,7 +1183,7 @@ async fn typed_placeholders_are_forwarded_verbatim() {
         let mut command = cli();
         command
             .env("SHUNT_API_KEY", key)
-            .args(["--server", &origin])
+            .env("SHUNT_SERVER", &origin)
             .args(args);
         if key.starts_with("sk-shr-") {
             command

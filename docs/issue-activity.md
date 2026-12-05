@@ -6,10 +6,10 @@ Use the issue UUID from `shunt issue list --json` or `shunt issue create`. With 
 
 ```bash
 state_id=$(
-    SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue actions "$id" |
+    SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue actions "$id" |
         jq -er .workflow_state
 )
-SHUNT_API_KEY="$external_key" "$bin" --server "$url" workflow watch "$id" \
+SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" workflow watch "$id" \
     --snapshot --state "$state_id"
 ```
 

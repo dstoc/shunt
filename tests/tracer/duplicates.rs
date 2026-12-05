@@ -19,7 +19,8 @@ fn edit(url: &str, alias: &str, body: Value, key: &str) -> u16 {
 pub(super) fn duplicate_cli(url: &str, args: &[&str]) {
     let out = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "issue", "duplicate"])
+        .env("SHUNT_SERVER", url)
+        .args(["issue", "duplicate"])
         .args(args)
         .output()
         .unwrap();
@@ -594,7 +595,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     let owner = |args: &[&str]| {
         let output = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url])
+            .env("SHUNT_SERVER", &url)
             .args(args)
             .output()
             .unwrap();
@@ -624,7 +625,8 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
             .env("SHUNT_API_KEY", agent.key())
             .env("SHUNT_AGENT_RUN", agent.id())
             .env("SHUNT_AGENT_EXECUTION", agent.execution.to_string())
-            .args(["--server", &url, "issue", "duplicate"])
+            .env("SHUNT_SERVER", &url)
+            .args(["issue", "duplicate"])
             .args(args)
             .output()
             .unwrap();
@@ -705,7 +707,8 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     let revoke = |issue: &str, claim: &str| {
         let output = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "issue", "revoke", issue, "--claim", claim])
+            .env("SHUNT_SERVER", &url)
+            .args(["issue", "revoke", issue, "--claim", claim])
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");

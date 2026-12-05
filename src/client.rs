@@ -20,6 +20,9 @@ use crate::executor::{CommandConfig, USAGE_PARENT};
 use crate::restore::ActivationConflict;
 use crate::store::agent_work::{Availability, Register};
 
+pub(crate) const SERVER_ENV: &str = "SHUNT_SERVER";
+pub(crate) const DEFAULT_ORIGIN: &str = "http://127.0.0.1:3000";
+
 #[derive(Clone)]
 pub struct Api {
     client: Client,
@@ -405,7 +408,8 @@ fn spawn_executor(
         .env_clear()
         .env("PATH", crate::path())
         .env(USAGE_PARENT, capture.path())
-        .args(["--server", &api.endpoint, "execute"]);
+        .env(SERVER_ENV, &api.endpoint)
+        .arg("execute");
     let child = command
         .arg("--")
         .args(&config.command)

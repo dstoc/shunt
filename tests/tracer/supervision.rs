@@ -407,7 +407,8 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     let mut daemon = Process(
         command()
             .env("SHUNT_API_KEY", RUNNER)
-            .args(["--server", &url, "runner", "--", "/bin/true"])
+            .env("SHUNT_SERVER", &url)
+            .args(["runner", "--", "/bin/true"])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),

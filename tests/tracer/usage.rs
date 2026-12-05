@@ -164,7 +164,8 @@ echo success-marker
         prepare();
         let mut executor = Process(
             command()
-                .args(["--server", &url, "execute", "--"])
+                .env("SHUNT_SERVER", &url)
+                .args(["execute", "--"])
                 .arg(&harness)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

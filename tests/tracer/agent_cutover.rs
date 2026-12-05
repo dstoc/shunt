@@ -141,7 +141,8 @@ print(instruction["message"])
     let history = |url: &str| -> Value {
         let out = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", url, "agent", "history", &run])
+            .env("SHUNT_SERVER", url)
+            .args(["agent", "history", &run])
             .output()
             .unwrap();
         assert!(
@@ -177,7 +178,8 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
     let task = json!({"action":"complete","message":task_result}).to_string();
     let edited = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", &url, "issue", "edit", &second, "--task", &task])
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "edit", &second, "--task", &task])
         .args(["--base-version", &claimed["version"].to_string()])
         .output()
         .unwrap();
@@ -335,9 +337,8 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     let transition = |key: &str, observed: &Value| {
         command()
             .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "issue",
                 "transition",
                 &issue,
@@ -750,9 +751,8 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id ==
     );
     let resumed = command()
         .env("SHUNT_API_KEY", USER)
+        .env("SHUNT_SERVER", &url)
         .args([
-            "--server",
-            &url,
             "issue",
             "resume",
             &first,

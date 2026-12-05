@@ -9,7 +9,7 @@ use uuid::Uuid;
 const USER: &str = "sk-shu-synthetic-test-user";
 fn owner_cli(url: &str) -> Command {
     let mut cmd = cli();
-    cmd.env("SHUNT_API_KEY", USER).args(["--server", url]);
+    cmd.env("SHUNT_API_KEY", USER).env("SHUNT_SERVER", url);
     cmd
 }
 

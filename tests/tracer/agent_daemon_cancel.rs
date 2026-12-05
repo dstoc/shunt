@@ -61,7 +61,8 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
     response.error_for_status().unwrap();
     let output = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", &url, "agent", "cancel", run])
+        .env("SHUNT_SERVER", &url)
+        .args(["agent", "cancel", run])
         .output()
         .unwrap();
     assert!(

@@ -16,7 +16,7 @@ const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
 fn call(url: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
         .env("SHUNT_API_KEY", key)
-        .args(["--server", url])
+        .env("SHUNT_SERVER", url)
         .args(args)
         .output()
         .unwrap()
@@ -208,7 +208,8 @@ fn installed_command_acceptance() {
                 .env("SHUNT_API_KEY", key)
                 .env("SHUNT_AGENT_RUN", run)
                 .env("SHUNT_AGENT_EXECUTION", &execution)
-                .args(["--server", &url, "issue"])
+                .env("SHUNT_SERVER", &url)
+                .args(["issue"])
                 .args(args)
                 .output()
                 .unwrap(),

@@ -475,9 +475,8 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("SHUNT_API_KEY", RUNNER)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "runner",
                 "--enable-agent",
                 &scope,

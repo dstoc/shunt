@@ -81,11 +81,11 @@ jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination :
     '{base_revision: $base, source: $source}' |
     policy --request PUT --header 'Content-Type: application/json' --data-binary @- > /dev/null
 
-issue() { SHUNT_API_KEY="$user_key" "$bin" --server "$url" issue "$@"; }
-history_for() { SHUNT_API_KEY="$user_key" "$bin" --server "$url" agent history "$1"; }
+issue() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue "$@"; }
+history_for() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent history "$1"; }
 id=$(issue create --task 'Verify the fixture checkout' | jq -er .issue_id)
 
-SHUNT_API_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
+SHUNT_API_KEY="$runner_key" SHUNT_SERVER="$url" "$bin" runner -- /bin/sh -ec '
     cat >/dev/null
     test "$(cat fixture.txt)" = shunt-fixture
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
@@ -149,7 +149,7 @@ Use the printed reference with `issue show` or `issue edit` for a selected proje
 issue list --number 1
 state=$(issue show "$id" | jq -er .workflow_state)
 issue list --search 'review checklist' --state "$state" --workflow-revision 2 --limit 10
-SHUNT_API_KEY="$user_key" "$bin" --server "$url" --project default issue list --number 1 --json
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue list --number 1 --json
 ```
 
 Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Use the top-level `--project` flag with `issue list` or `issue create` to select a project by exact ID or name. With no selector, the CLI uses the configured project. The explicit HTTP form is `GET /v1/projects/default/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
@@ -159,7 +159,7 @@ Pages return up to 32 items in ascending issue-number order. For smaller pages, 
 ## Create an issue
 
 ```sh
-SHUNT_API_KEY="$user_key" "$bin" --server "$url" --project default issue create --task 'Review the checklist'
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue create --task 'Review the checklist'
 ```
 
 With no selector, `issue create` uses the configured project. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A request ID replays the same create within its project. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
@@ -171,7 +171,7 @@ For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to th
 Read the current issue version with `issue show`. Use the direct user key to replace the task at that version.
 
 ```sh
-"$bin" --server "$url" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
+SHUNT_SERVER="$url" "$bin" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
 ```
 
 The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current task and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
@@ -181,8 +181,8 @@ The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base
 For owner access, use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list --json`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
 
 ```sh
-"$bin" --server "$url" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the updated checklist.'
-"$bin" --server "$url" issue comments "$id"
+SHUNT_SERVER="$url" "$bin" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the updated checklist.'
+SHUNT_SERVER="$url" "$bin" issue comments "$id"
 ```
 
 Use `--body -` to read a comment from a file redirection, pipe, or heredoc. For example, replace the text argument above with `--body - < note.txt`. Standard input must be noninteractive UTF-8 and at most 4096 bytes. It must contain nonblank text and no NUL bytes. The command preserves whitespace, including a final newline. Use `--body=-text` for an argument beginning with a dash. An argument such as `--body '@note.txt'` posts the literal text.
@@ -245,8 +245,8 @@ External workflow inspection and actions use issue UUIDs in the configured proje
 For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `issue actions "$id"` and pass the observed issue version and workflow revision to `issue transition`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
 ```bash
-observation=$(SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue actions "$id")
-SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue transition "$id" "$action" \
+observation=$(SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue actions "$id")
+SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue transition "$id" "$action" \
     --base-version "$(jq -er .version <<< "$observation")" \
     --workflow-revision "$(jq -er .workflow_revision <<< "$observation")"
 ```
@@ -285,7 +285,7 @@ On conflict, inspect the issue and destination definition again before retrying.
 Use the direct user key. Prepare a JSON definition with a new workflow UUID, a unique name, and stable state and transition UUIDs. Leave out `revision`. Shunt assigns it on creation.
 
 ```bash
-"$bin" --server "$url" workflow definition create workflow.json
+SHUNT_SERVER="$url" "$bin" workflow definition create workflow.json
 ```
 
 The HTTP equivalent is `POST /v1/workflows` with the definition as its JSON body. The CLI and API use the same size limits as workflow edits. Retry with the same UUID and graph to recover the original definition and revision. A UUID already used for a different graph returns a conflict. A restore hold prevents fresh creation until activation.
@@ -297,9 +297,9 @@ The server records one publication per workflow revision, including bootstrap an
 Use the direct user key. Read the current definition, edit the JSON, and submit the file with its original `id` and `revision`.
 
 ```bash
-"$bin" --server "$url" workflow definition show "$workflow_id" > workflow.json
-"$bin" --server "$url" workflow definition edit "$workflow_id" workflow.json
-"$bin" --server "$url" workflow definition show "$workflow_id" --revision "$old_revision"
+SHUNT_SERVER="$url" "$bin" workflow definition show "$workflow_id" > workflow.json
+SHUNT_SERVER="$url" "$bin" workflow definition edit "$workflow_id" workflow.json
+SHUNT_SERVER="$url" "$bin" workflow definition show "$workflow_id" --revision "$old_revision"
 ```
 
 The edit publishes a new revision. Preserve the initial state and the IDs of retained states. A state UUID keeps its category, including when the original workflow re-adds it. Use a fresh UUID for a different category. An edit can remove one noninitial state after clearing its live references and removing its incident transitions. A conflict identifies a remaining reference. Earlier revisions stay readable. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
@@ -337,7 +337,7 @@ Initialize schema 54 at a fresh database path. Keep the binary that created any 
 Use the direct user key. Get the run ID from an issue's `recent_claims` or from a run ID reported by the runner. Use `agent history` to check the run before canceling it.
 
 ```sh
-SHUNT_API_KEY="$user_key" "$bin" --server "$url" agent cancel "$run"
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent cancel "$run"
 ```
 
 Cancellation ends the run's authority and revokes its outstanding claims without strikes. Each released issue keeps its current workflow entry and returns to ordinary eligibility checks. An admitted run retains the runner slot until the matching executor and its managed descendants have stopped and the supervising daemon has reported exact stop proof. A replacement daemon cannot verify stop for the prior daemon's process tree.
@@ -357,8 +357,8 @@ An issue parks after three consecutive stalls and stays out of both the agent an
 Use the direct owner key and the version you observed in `issue show`. The example assumes `id` identifies a parked issue in the configured project.
 
 ```bash
-version=$(SHUNT_API_KEY="$user_key" "$bin" --server "$url" issue show "$id" | jq -er .version)
-SHUNT_API_KEY="$user_key" "$bin" --server "$url" issue resume "$id" --base-version "$version"
+version=$(SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue show "$id" | jq -er .version)
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue resume "$id" --base-version "$version"
 ```
 
 Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. A stale version or a restore hold returns HTTP 409. After a lost response, read the current issue and its activity before attempting another resume.
@@ -422,9 +422,9 @@ At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for ex
 The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. An admitted execution can add or remove a blocker when both endpoints are in its run's project and one is covered by its live claim in the current state entry. Set `SHUNT_API_KEY` to a run key for `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
 
 ```bash
-"$bin" --server "$url" issue block "$p" "$d" \
+SHUNT_SERVER="$url" "$bin" issue block "$p" "$d" \
     --run-id "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
-"$bin" --server "$url" issue unblock "$p" "$d" \
+SHUNT_SERVER="$url" "$bin" issue unblock "$p" "$d" \
     --run-id "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
 ```
 
@@ -462,8 +462,8 @@ Changing a duplicate can remove an issue or a dependent from an agent queue. An 
 The trusted executor-side client uses the run key in `SHUNT_API_KEY` and the injected `SHUNT_AGENT_RUN` and `SHUNT_AGENT_EXECUTION`. Keep the credential within the trusted command and its Shunt client. Read the parent version while its claim is live. Set `issue_uuid` to the parent UUID and `request_id` to a fresh UUID.
 
 ```bash
-parent_version=$("$bin" --server "$url" issue actions "$issue_uuid" | jq -er .version)
-"$bin" --server "$url" issue create --parent "$issue_uuid" --base-version "$parent_version" \
+parent_version=$(SHUNT_SERVER="$url" "$bin" issue actions "$issue_uuid" | jq -er .version)
+SHUNT_SERVER="$url" "$bin" issue create --parent "$issue_uuid" --base-version "$parent_version" \
     --request-id "$request_id" --task 'Review this proposed prerequisite' --blocks-parent
 ```
 
@@ -482,7 +482,7 @@ Approval enters the requested state. Rejection retains the issue and withdraws i
 To hand work off, inspect the current parent version through `issue actions "$issue_uuid"`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish.
 
 ```bash
-"$bin" --server "$url" issue handoff "$issue_uuid" --base-version "$parent_version"
+SHUNT_SERVER="$url" "$bin" issue handoff "$issue_uuid" --base-version "$parent_version"
 ```
 
 Use the issue UUID and version you observed. The command reads `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and a run key in `SHUNT_API_KEY` from the agent environment. The HTTP equivalent is `POST /v1/agents/{run}/issues/{issue}/handoff` with `execution_id` and `base_version`.
@@ -500,8 +500,8 @@ Loss of the daemon or host before cleanup, failure to verify local stop, or a fi
 Use the direct user key with `usage export` to extract usage and settlements. The command uses the configured project by default. To select another project, put `--project` with its exact name or ID before `usage`.
 
 ```sh
-"$bin" --server "$url" usage export --since 1767225600 --until 1767312000
-"$bin" --server "$url" --project 'Ops / West' usage export --since 1767225600 --until 1767312000
+SHUNT_SERVER="$url" "$bin" usage export --since 1767225600 --until 1767312000
+SHUNT_SERVER="$url" "$bin" --project 'Ops / West' usage export --since 1767225600 --until 1767312000
 ```
 
 The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes a run ID, settlement timestamp, outcome or recovery reason, and recorded usage with `usage_scope: "agent_run"`. There is one row per settled run. Runs without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
@@ -513,10 +513,10 @@ The API is `GET /v1/runs/usage` for the configured project or `GET /v1/projects/
 A direct user can publish a named file of up to 64 KiB. Use the issue version from `issue show` and a fresh request UUID. Keep that UUID if you retry after a lost response. An exact retry returns the original receipt even after a later upload. A changed upload with the same request ID or a new upload against a stale issue version returns HTTP 409.
 
 ```bash
-"$bin" --server "$url" artifact upload "$id" test-output ./result.txt \
+SHUNT_SERVER="$url" "$bin" artifact upload "$id" test-output ./result.txt \
     --base-version "$issue_version" --request-id "$request_id"
-"$bin" --server "$url" artifact current "$id" test-output
-"$bin" --server "$url" artifact download "$id" "$version_id" ./saved-result.txt
+SHUNT_SERVER="$url" "$bin" artifact current "$id" test-output
+SHUNT_SERVER="$url" "$bin" artifact download "$id" "$version_id" ./saved-result.txt
 ```
 
 Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue reference, the exact version UUID, and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
@@ -530,8 +530,8 @@ Offline backup includes the bytes in the database image. Create, verify and rest
 ### Find file artifacts and versions
 
 ```bash
-"$bin" --server "$url" artifact list "$id"
-"$bin" --server "$url" artifact show "$id" test-output --json
+SHUNT_SERVER="$url" "$bin" artifact list "$id"
+SHUNT_SERVER="$url" "$bin" artifact show "$id" test-output --json
 ```
 
 Both commands accept the issue UUID or its number in the configured project. Use `--json` for machine-readable metadata. Pass an exact, case-sensitive name to `artifact show`. Use a returned version UUID with `artifact download`.
@@ -543,8 +543,8 @@ The owner-only HTTP endpoints are `GET /v1/issues/{id}/artifacts/names` with opt
 ### Download a file by name
 
 ```bash
-"$bin" --server "$url" artifact get "$id" test-output --out ./saved-result.txt
-"$bin" --server "$url" artifact get "$id" test-output --version "$version_id" --out ./earlier-result.txt
+SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --out ./saved-result.txt
+SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --version "$version_id" --out ./earlier-result.txt
 ```
 
 `artifact get` accepts an issue UUID or its number in the configured project. It resolves the current version of the exact name before downloading. With `--version`, the version UUID must belong to that issue and name. Use a fresh destination path. The command creates the file after receiving all the bytes and leaves an existing destination intact.
@@ -556,7 +556,7 @@ The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current vers
 Use the direct-user key and the observed issue version from `issue show`. The upload returns the immutable `version_id` and the issue version at publication.
 
 ```bash
-"$bin" --server "$url" artifact folder upload "$id" proof ./results \
+SHUNT_SERVER="$url" "$bin" artifact folder upload "$id" proof ./results \
     --base-version "$issue_version" --request-id "$request_id"
 ```
 
@@ -573,9 +573,9 @@ A failed upload leaves the prior folder version current. Replaying a matching re
 Use the direct user key to inspect or download a folder. These commands accept an issue UUID or its number in the configured project.
 
 ```bash
-"$bin" --server "$url" artifact folder current "$id" proof
-"$bin" --server "$url" artifact folder show "$id" "$version_id" --json
-"$bin" --server "$url" artifact folder download "$id" "$version_id" --out ./saved-proof
+SHUNT_SERVER="$url" "$bin" artifact folder current "$id" proof
+SHUNT_SERVER="$url" "$bin" artifact folder show "$id" "$version_id" --json
+SHUNT_SERVER="$url" "$bin" artifact folder download "$id" "$version_id" --out ./saved-proof
 ```
 
 `current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.
