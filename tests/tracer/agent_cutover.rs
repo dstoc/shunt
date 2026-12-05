@@ -307,6 +307,32 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
             .status()
             .as_u16()
     };
+    let transition = |key: &str, observed: &Value| {
+        command()
+            .env("SHUNT_API_KEY", key)
+            .args([
+                "--server",
+                &url,
+                "issue",
+                "transition",
+                &issue,
+                "complete",
+                "--base-version",
+                &observed["version"].to_string(),
+                "--workflow-revision",
+                &observed["workflow_revision"].to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let denied = |output: std::process::Output, message: &str| {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+    };
     policy(1, "tracer");
     wait_until(|| inspect()["route_decision"].is_string());
     let before = inspect();
@@ -325,6 +351,7 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     assert_eq!(inspect()["version"], before["version"]);
     assert!(inspect()["route_decision"].is_null());
     assert_eq!(take(EXTERNAL, &before, &before["workflow_revision"]), 409);
+    denied(transition(EXTERNAL, &before), "HTTP 409");
     policy(3, "tracer");
     let entered = event(&mut queue);
     assert_eq!(entered["membership"], "entered");
@@ -335,30 +362,24 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     assert_eq!(take(EXTERNAL, &before, &before["workflow_revision"]), 409);
     assert_eq!(take(EXTERNAL, &current, &json!(3)), 409);
     assert_eq!(take(USER, &current, &current["workflow_revision"]), 403);
-    let output = command()
-        .env("SHUNT_API_KEY", EXTERNAL)
-        .args([
-            "--server",
-            &url,
-            "workflow",
-            "take",
-            &issue,
-            "complete",
-            "--base-version",
-            &current["version"].to_string(),
-            "--workflow-revision",
-            &current["workflow_revision"].to_string(),
-            "--route-decision",
-            current["route_decision"].as_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    denied(transition("sk-she-unconfigured", &current), "HTTP 403");
+    let mut stale_workflow = current.clone();
+    stale_workflow["workflow_revision"] = json!(3);
+    denied(transition(EXTERNAL, &stale_workflow), "HTTP 409");
+    let output = transition(EXTERNAL, &before);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(inspect()["workflow_state"], WorkflowStateId::DONE.as_str());
+    let accepted = inspect();
+    assert_eq!(accepted["workflow_state"], WorkflowStateId::DONE.as_str());
+    assert_eq!(
+        accepted["version"],
+        current["version"].as_i64().unwrap() + 1
+    );
+    denied(transition(EXTERNAL, &before), "HTTP 409");
+    assert_eq!(inspect(), accepted);
     assert_eq!(event(&mut queue)["membership"], "exited");
 }
 

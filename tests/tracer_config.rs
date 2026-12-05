@@ -476,6 +476,7 @@ fn run_help_describes_propose_and_retires_the_old_claim_verbs() {
     );
     for (group, verbs) in [
         ("run", &["inspect", "take"][..]),
+        ("workflow", &["take"][..]),
         ("agent", &["queue", "claim", "inspect", "take"][..]),
     ] {
         for verb in verbs {
@@ -547,7 +548,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (None, "workflow", ""),
         (Some("sk-shu-synthetic-owner"), "project", "runner"),
-        (Some("sk-she-synthetic-integration"), "workflow", "issue"),
+        (Some("sk-she-synthetic-integration"), "workflow", "agent"),
         (Some("sk-shn-synthetic-runner"), "runner", "agent"),
         (Some("sk-shr-synthetic-run"), "issue", "workflow"),
         (Some("synthetic-unknown"), "runner", ""),
@@ -570,6 +571,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     }
 
     let run = Some("sk-shr-synthetic-run");
+    let integration = Some("sk-she-synthetic-integration");
     let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
     assert!(issue_help.contains("handoff"));
     assert!(
@@ -588,11 +590,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             &["definition", "inspect"][..],
             &["take", "watch"][..],
         ),
-        (
-            Some("sk-she-synthetic-integration"),
-            &["inspect", "take", "watch"],
-            &["definition"],
-        ),
+        (integration, &["inspect", "watch"], &["definition", "take"]),
     ] {
         let workflow = help(bounded_output(render(key, &["help", "workflow"])).await);
         let entry = |name| {
@@ -608,7 +606,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         run,
         owner,
         None,
-        Some("sk-she-synthetic-integration"),
+        integration,
         Some("sk-shn-synthetic-runner"),
     ] {
         let page = help(bounded_output(render(key, &["issue", "--help"])).await);
@@ -616,7 +614,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             assert_eq!(
                 page.lines()
                     .any(|line| line.split_whitespace().next() == Some(verb)),
-                key == run,
+                key == run || (key == integration && verb == "transition"),
                 "{page}"
             );
         }
@@ -642,6 +640,24 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("requires a run key"));
+    let mut mixed = render(
+        integration,
+        &[
+            "issue",
+            "transition",
+            id,
+            "complete",
+            "--base-version",
+            "1",
+            "--workflow-revision",
+            "2",
+        ],
+    );
+    mixed.env("SHUNT_AGENT_RUN", id);
+    let output = bounded_output(mixed).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("without agent execution context"));
     let mut partial = render(owner, &["issue", "show", id]);
     partial.env("SHUNT_AGENT_RUN", id);
     let output = bounded_output(partial).await;

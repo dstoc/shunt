@@ -27,8 +27,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
-    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, ExternalAction, LifecycleAction,
-    ProposeChild, Review, ReviewDecision, TakeClaimAction,
+    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeChild,
+    Review, ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
 
@@ -128,7 +128,7 @@ enum Command {
     },
     /// Create, inspect, and manage issues.
     ///
-    /// Set SHUNT_API_KEY to the owner or run key. Agent show, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
+    /// Set SHUNT_API_KEY for the role you are using. Integration keys use issue transition. Agent show, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -162,23 +162,6 @@ enum Workflow {
     Watch(workflow_watch::Watch),
     /// Show an issue’s workflow and route.
     Inspect { id: Uuid },
-    /// Take a routed workflow action.
-    ///
-    /// Set SHUNT_API_KEY to the integration key.
-    Take {
-        id: Uuid,
-        action: String,
-        /// Current artifact version for one gate. Repeat in definition order.
-        #[arg(long = "evidence-version")]
-        evidence_versions: Vec<Uuid>,
-        #[arg(long)]
-        base_version: i64,
-        #[arg(long)]
-        workflow_revision: u32,
-        /// Route decision UUID from workflow inspect.
-        #[arg(long)]
-        route_decision: Uuid,
-    },
 }
 
 #[derive(Subcommand)]
@@ -308,12 +291,14 @@ enum Issue {
         /// Issue UUID.
         issue: Uuid,
     },
-    /// Take a workflow action on this execution's live claim.
+    /// Take a workflow action as an admitted agent or an integration.
+    ///
+    /// Read the current versions with issue actions (run key) or workflow inspect (integration key).
     #[command(hide = true)]
     Transition {
         /// Issue UUID.
         issue: Uuid,
-        /// Exact action ID from issue actions.
+        /// Exact action ID from the workflow observation.
         action: String,
         #[arg(long)]
         base_version: i64,
@@ -613,30 +598,6 @@ fn main() -> Result<()> {
                 Workflow::Inspect { id } => {
                     client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
                 }
-                Workflow::Take {
-                    id,
-                    action,
-                    base_version,
-                    workflow_revision,
-                    route_decision,
-                    evidence_versions,
-                } => {
-                    anyhow::ensure!(
-                        shunt::workflow::valid_id(&action),
-                        "invalid workflow action ID"
-                    );
-                    client::request_action(api.post(
-                        &format!("/v1/issues/{id}/workflow/{action}"),
-                        &key,
-                        &ExternalAction {
-                            base_version,
-                            workflow_revision,
-                            route_decision,
-                            evidence_versions,
-                        },
-                    ))
-                    .context("transition failed; inspect the workflow again")?
-                }
             };
             print_json(&bytes)
         }
@@ -723,6 +684,29 @@ fn main() -> Result<()> {
                     workflow_revision,
                     evidence_versions,
                 } => {
+                    let body = TakeClaimAction {
+                        base_version,
+                        workflow_revision,
+                        evidence_versions,
+                    };
+                    if api_key::Kind::from_env() == Some(api_key::Kind::Integration) {
+                        anyhow::ensure!(
+                            !agent_issue_selected(),
+                            "integration transition requires an environment without agent execution context"
+                        );
+                        anyhow::ensure!(
+                            shunt::workflow::valid_id(&action),
+                            "invalid workflow action ID"
+                        );
+                        let key = api_key::read()?;
+                        let result = client::request_action(api.post(
+                            &format!("/v1/integration/issues/{issue}/transition/{action}"),
+                            &key,
+                            &body,
+                        ))
+                        .context("transition failed; inspect the workflow again")?;
+                        return print_json(&result);
+                    }
                     let (run, execution_id, key) = require_agent_work_credentials()?;
                     return print_json(&client::request_action(api.post(
                         &format!("/v1/agents/{run}/issues/{issue}/action"),
@@ -730,11 +714,7 @@ fn main() -> Result<()> {
                         &store::agent_work::Act {
                             execution_id,
                             action,
-                            body: TakeClaimAction {
-                                base_version,
-                                workflow_revision,
-                                evidence_versions,
-                            },
+                            body,
                         },
                     ))?);
                 }

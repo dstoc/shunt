@@ -88,16 +88,14 @@ pub(super) fn take(url: &str, issue: &str, action: &str) {
         .args([
             "--server",
             url,
-            "workflow",
-            "take",
+            "issue",
+            "transition",
             issue,
             action,
             "--base-version",
             &view["version"].to_string(),
             "--workflow-revision",
             &view["workflow_revision"].to_string(),
-            "--route-decision",
-            view["route_decision"].as_str().unwrap(),
         ])
         .output()
         .unwrap();

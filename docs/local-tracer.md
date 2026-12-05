@@ -234,18 +234,17 @@ A gated action requires the latest version of the exact artifact name on the iss
 
 External workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
 
-For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
+For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `workflow inspect "$id"` and pass the observed issue version and workflow revision to `issue transition`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
 ```bash
 actor() { SHUNT_API_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
 observation=$(actor inspect "$id")
-actor take "$id" "$action" \
+SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue transition "$id" "$action" \
     --base-version "$(jq -er .version <<< "$observation")" \
-    --workflow-revision "$(jq -er .workflow_revision <<< "$observation")" \
-    --route-decision "$(jq -er .route_decision <<< "$observation")"
+    --workflow-revision "$(jq -er .workflow_revision <<< "$observation")"
 ```
 
-The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
+The HTTP form uses the same observations with `POST /v1/integration/issues/{id}/transition/{action}`. The server checks that the current route targets the configured integration when it applies the action. On HTTP 409, inspect again before deciding whether to retry.
 
 Backlog and terminal issues stay outside normal route queues. Use the direct user key and a configured owner action to activate a backlog entry. Use a project-qualified issue reference for a sibling project.
 

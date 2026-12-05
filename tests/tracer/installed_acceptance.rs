@@ -285,7 +285,7 @@ fn installed_command_acceptance() {
     let observed = read_json(call(&url, EXTERNAL, &["workflow", "inspect", id]));
     assert_eq!(observed["version"], uploaded_version);
     let revision = observed["workflow_revision"].to_string();
-    let route = observed["route_decision"].as_str().unwrap();
+    assert!(observed["route_decision"].is_string());
 
     let (accept_watch, accept_events) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
     let snapshot = queue_frame(&accept_events);
@@ -299,16 +299,14 @@ fn installed_command_acceptance() {
         &url,
         EXTERNAL,
         &[
-            "workflow",
-            "take",
+            "issue",
+            "transition",
             id,
             "accept",
             "--base-version",
             &uploaded_version.to_string(),
             "--workflow-revision",
             &revision,
-            "--route-decision",
-            route,
             "--evidence-version",
             proof,
         ],

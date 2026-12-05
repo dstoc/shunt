@@ -75,18 +75,17 @@ fn actor_take(
     observation: &Value,
     extra: &[&str],
 ) -> std::process::Output {
-    let mut args = vec!["take", issue, action, "--base-version"];
+    let mut args = vec!["transition", issue, action, "--base-version"];
     let base = version.to_string();
     let revision = observation["workflow_revision"].to_string();
-    args.extend([
-        &base,
-        "--workflow-revision",
-        &revision,
-        "--route-decision",
-        observation["route_decision"].as_str().unwrap(),
-    ]);
+    args.extend([&base, "--workflow-revision", &revision]);
     args.extend_from_slice(extra);
-    workflow(url, &args)
+    command()
+        .env("SHUNT_API_KEY", EXTERNAL)
+        .args(["--server", url, "issue"])
+        .args(&args)
+        .output()
+        .unwrap()
 }
 
 fn finish_agent(
@@ -805,38 +804,9 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     "#
         ),
     );
-    let observe = |url: &str, issue: &str| -> (String, String) {
-        let mut observed = Value::Null;
-        wait_until(|| {
-            let response = workflow(url, &["inspect", issue]);
-            assert!(response.status.success());
-            observed = serde_json::from_slice(&response.stdout).unwrap();
-            observed["route_decision"].is_string()
-        });
-        (
-            observed["workflow_revision"].to_string(),
-            observed["route_decision"].as_str().unwrap().to_owned(),
-        )
-    };
-    let take = |url: &str, id: &str, action: &str, base: &str, revision: &str, route: &str| {
-        workflow(
-            url,
-            &[
-                "take",
-                id,
-                action,
-                "--base-version",
-                base,
-                "--workflow-revision",
-                revision,
-                "--route-decision",
-                route,
-            ],
-        )
-    };
     let id = imported(&url, "retained entry");
-    let (revision, route) = observe(&url, &id);
-    let activated = take(&url, &id, "activate", "1", &revision, &route);
+    let observation = actor_observation(&url, &id);
+    let activated = actor_take(&url, &id, "activate", 1, &observation, &[]);
     assert!(
         activated.status.success(),
         "{}",
@@ -871,13 +841,13 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let frozen = launch(&url);
     let history = agent_history(&url, run);
     for action in ["activate", "complete"] {
-        let rejected = take(
+        let rejected = actor_take(
             &url,
             &id,
             action,
-            &view["version"].to_string(),
-            &revision,
-            &route,
+            view["version"].as_i64().unwrap(),
+            &observation,
+            &[],
         );
         assert!(!rejected.status.success());
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 409"));
@@ -987,8 +957,8 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         ],
     );
     let fresh = fresh["issue_id"].as_str().unwrap();
-    let (revision, route) = observe(&url, fresh);
-    let changed = take(&url, fresh, "activate", "1", &revision, &route);
+    let observation = actor_observation(&url, fresh);
+    let changed = actor_take(&url, fresh, "activate", 1, &observation, &[]);
     assert!(changed.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&changed.stdout).unwrap()["workflow_state"],

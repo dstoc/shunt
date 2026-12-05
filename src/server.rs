@@ -268,6 +268,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route("/v1/issues/{id}/workflow/{action}", post(external_action))
         .route(
+            "/v1/integration/issues/{id}/transition/{action}",
+            post(integration_transition),
+        )
+        .route(
             "/v1/agents/{id}/claims/{claim}/workflow",
             get(claim_workflow),
         )
@@ -1249,6 +1253,19 @@ async fn external_action(
         })
         .await?;
     Ok(Json(view))
+}
+
+async fn integration_transition(
+    State(app): State<App>,
+    Path((id, action)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+    Json(body): Json<shunt::protocol::TakeClaimAction>,
+) -> Result<Json<WorkflowView>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.actor_action(id, &key, &action, body))
+            .await?,
+    ))
 }
 
 async fn claim_workflow(
