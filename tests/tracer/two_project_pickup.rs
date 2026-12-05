@@ -836,7 +836,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     assert_eq!(before["artifact_gates"]["complete"][0]["status"], "missing");
 
     let file = fixture.root.path().join("evidence");
-    let bytes = b"immutable sibling evidence";
+    let bytes = b"\x00immutable sibling evidence\xff";
     fs::write(&file, bytes).unwrap();
     let upload = |url: &str, base: &str, request: &str| {
         command()
@@ -1001,12 +1001,93 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
     let (restored, url) = fixture.server("");
     assert_eq!(success(upload(&url, "1", &request)), receipt);
+    let replacement = b"replacement evidence";
+    fs::write(&file, replacement).unwrap();
     let held = success(upload(&url, "3", &Uuid::new_v4().to_string()));
     assert_eq!(held["issue_version"], 4);
+    assert_ne!(held["version_id"], receipt["version_id"]);
     assert_eq!(
         cli(&url, &["show", "ops/1"])["transition_evidence"],
         completed["transition_evidence"]
     );
+
+    let pinned = completed["transition_evidence"]["artifacts"][0]["version_id"]
+        .as_str()
+        .unwrap();
+    let download = |key, reference, version, out: &Path| {
+        command()
+            .env("SHUNT_USER_KEY", key)
+            .args(["--server", &url, "artifact", "download", reference, version])
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    let saved = fixture.root.path().join("saved-evidence");
+    let output = download(USER, "Ops Team/1", pinned, &saved);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(fs::read(&saved).unwrap(), bytes);
+    let latest = held["version_id"].as_str().unwrap();
+    let saved_latest = fixture.root.path().join("saved-replacement");
+    let output = download(USER, "Ops Team/1", latest, &saved_latest);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(fs::read(&saved_latest).unwrap(), replacement);
+    assert!(
+        !download(USER, "Ops Team/1", latest, &saved)
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&saved).unwrap(), bytes);
+
+    let unknown = Uuid::new_v4().to_string();
+    let default_id = default["issue_id"].as_str().unwrap();
+    for (project, requested_issue, version, key, status) in [
+        ("default", issue, pinned, USER, 404),
+        ("default", default_id, pinned, USER, 404),
+        ("ops", issue, unknown.as_str(), USER, 404),
+        ("ops", issue, pinned, EXTERNAL, 403),
+        ("ops", issue, pinned, RUNNER, 403),
+        ("ops", issue, pinned, key, 403),
+    ] {
+        let response = http()
+            .get(format!(
+                "{url}/v1/projects/{project}/issues/{requested_issue}/artifacts/{version}"
+            ))
+            .bearer_auth(key)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key("content-disposition"));
+    }
+    let absent = fixture.root.path().join("absent-evidence");
+    for (key, reference, version) in [
+        (USER, "default/1", pinned),
+        (USER, "Ops Team/1", unknown.as_str()),
+        (EXTERNAL, "Ops Team/1", pinned),
+    ] {
+        assert!(!download(key, reference, version, &absent).status.success());
+        assert!(!absent.exists());
+    }
+    let configured = owner(
+        &url,
+        &[
+            "artifact",
+            "upload",
+            "1",
+            "local-proof",
+            file.to_str().unwrap(),
+            "--base-version",
+            "1",
+        ],
+    );
+    let output = download(
+        USER,
+        "1",
+        configured["version_id"].as_str().unwrap(),
+        &absent,
+    );
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(fs::read(&absent).unwrap(), replacement);
+
     stop_activity_server(restored);
     let db = Connection::open(&fixture.db).unwrap();
     let versions: Vec<i64> = db.prepare(

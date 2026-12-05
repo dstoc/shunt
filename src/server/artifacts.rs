@@ -90,14 +90,25 @@ pub(super) async fn versions(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct ArtifactPath {
+    project: Option<String>,
+    id: Uuid,
+    version: Uuid,
+}
+
 pub(super) async fn download(
     State(app): State<App>,
-    Path((issue, version)): Path<(Uuid, Uuid)>,
+    Path(ArtifactPath {
+        project,
+        id,
+        version,
+    }): Path<ArtifactPath>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     let bytes = app
-        .db(move |db| db.artifact_content(&key, issue, version))
+        .db(move |db| db.artifact_content(&key, project.as_deref(), id, version))
         .await?;
     Ok(attachment(bytes))
 }

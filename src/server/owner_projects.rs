@@ -36,6 +36,10 @@ pub(super) fn routes() -> Router<App> {
             "/v1/projects/{project}/issues/{id}/artifacts",
             post(artifacts::upload_selected).layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
         )
+        .route(
+            "/v1/projects/{project}/issues/{id}/artifacts/{version}",
+            get(artifacts::download),
+        )
 }
 
 #[derive(serde::Deserialize)]

@@ -174,6 +174,7 @@ pub enum Command {
     },
     /// Download the exact version into a new local file.
     Download {
+        /// Issue UUID, project/number, or number in the configured project.
         issue: IssueReference,
         version: Uuid,
         file: PathBuf,
@@ -318,15 +319,15 @@ impl Command {
                     version.is_none_or(|requested| requested == resolved),
                     "server did not return the requested artifact version"
                 );
-                download(&project, issue, resolved, out)
+                download(&project, &format!("/v1/issues/{issue}"), resolved, out)
             }
             Self::Download {
                 issue,
                 version,
                 file,
             } => {
-                let issue = project.resolve(&issue)?;
-                download(&project, issue, version, file)
+                let path = project.owner_issue_path(&issue)?;
+                download(&project, &path, version, file)
             }
         }
     }
@@ -347,12 +348,12 @@ fn read_version(
 
 fn download(
     project: &ConfiguredProject<'_>,
-    issue: Uuid,
+    issue_path: &str,
     version: Uuid,
     file: PathBuf,
 ) -> Result<()> {
     let bytes = client::request(project.api.get(
-        &format!("/v1/issues/{issue}/artifacts/{version}"),
+        &format!("{issue_path}/artifacts/{version}"),
         project.owner_key,
     ))?;
     let parent = file
