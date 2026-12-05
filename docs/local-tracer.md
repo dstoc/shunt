@@ -454,6 +454,8 @@ Each child starts in quarantine. Its requested state is visible in `issue show`,
 issue "$decision" "$child" --base-version "$child_version"
 ```
 
+For a selected project, use `PROJECT/NUMBER` as the child reference. The HTTP forms are `POST /v1/issues/{id}/review` for the configured project and `POST /v1/projects/{project}/issues/{id}/review` for an explicit project ID. Both take `decision` and `base_version` in the body and require the direct owner key.
+
 Approval enters the requested state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field continues to describe the canonical workflow. Review records the local direct owner as `user`. The tracer operates in one never-shared instance. Review does not change execution consent.
 
 To hand work off, inspect the current parent version through `run inspect`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish.

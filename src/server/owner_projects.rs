@@ -31,6 +31,7 @@ pub(super) fn routes() -> Router<App> {
             "/v1/projects/{project}/issues/{id}",
             get(detail).patch(edit),
         )
+        .route("/v1/projects/{project}/issues/{id}/review", post(review))
 }
 
 #[derive(serde::Deserialize)]
@@ -89,4 +90,16 @@ async fn edit(
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     issues::edit_with_scope(app, key, id, Some(project), body).await
+}
+
+async fn review(
+    State(app): State<App>,
+    Path((project, id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Review>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    app.change(move |db| db.review_in_scope(&key, Some(&project), id, body))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
