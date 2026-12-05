@@ -1,13 +1,13 @@
-//! Persist settings for the configured project.
+//! Persist project controls. The public pickup adapter selects the configured project.
 use super::*;
 use crate::project_pause::{ProjectView, SetDefaultWorkflow, SetPickup};
 use rusqlite::TransactionBehavior;
 
-fn read(db: &Connection) -> Result<ProjectView> {
+fn read(db: &Connection, project: &str) -> Result<ProjectView> {
     Ok(db.query_row(
         "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision,name
-         FROM configured_project JOIN projects USING(id) WHERE id=?",
-        [agent_work::PROJECT],
+         FROM projects WHERE id=?",
+        [project],
         |row| {
             Ok(ProjectView {
                 name: row.get(5)?,
@@ -23,7 +23,7 @@ fn read(db: &Connection) -> Result<ProjectView> {
 
 pub(super) fn paused(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT pickup_paused FROM configured_project WHERE id=?",
+        "SELECT pickup_paused FROM configured_project JOIN projects USING(id) WHERE id=?",
         [agent_work::PROJECT],
         |row| row.get(0),
     )?)
@@ -41,7 +41,7 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        read(&self.db)
+        read(&self.db, agent_work::PROJECT)
     }
 
     pub(crate) fn set_project_default_workflow(
@@ -60,7 +60,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut control = read(&tx)?;
+        let mut control = read(&tx, agent_work::PROJECT)?;
         let workflow = body.workflow_id.to_string();
         let current = control.default_workflow_revision;
         let next = body.base_revision.checked_add(1);
@@ -100,63 +100,73 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        if body.base_revision < 1 {
-            return Err(Error::Invalid("expected a positive pickup revision"));
-        }
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut control = read(&tx)?;
-        let next = body.base_revision.checked_add(1);
-        // The revision only advances when the flag flips. Its immediate
-        // successor with the requested value is the exact achieved change.
-        if control.paused == body.paused
-            && (control.revision == body.base_revision || Some(control.revision) == next)
-        {
-            return Ok((control, false));
-        }
-        if control.revision != body.base_revision {
-            return Err(Error::Conflict(
-                "stale pickup revision; inspect the project again",
-            ));
-        }
-        let next = next.ok_or(Error::Conflict("pickup revision exhausted"))?;
-        tx.execute(
-            "UPDATE configured_project SET pickup_paused=?,pickup_revision=? WHERE id=?",
-            params![body.paused, next, control.project_id],
-        )?;
-        let kind = if body.paused {
-            "project_pickup_paused"
-        } else {
-            "project_pickup_resumed"
-        };
-        tx.execute(
-            "INSERT INTO activity(kind,actor,project_id,project_pickup_revision) VALUES(?,'user',?,?)",
-            params![kind, control.project_id, next],
-        )?;
-        tx.commit()?;
-        control.revision = next;
-        control.paused = body.paused;
-        Ok((control, true))
+        set_pickup(&mut self.db, agent_work::PROJECT, body)
     }
+}
+
+pub(super) fn set_pickup(
+    db: &mut Connection,
+    project: &str,
+    body: SetPickup,
+) -> Result<(ProjectView, bool)> {
+    if body.base_revision < 1 {
+        return Err(Error::Invalid("expected a positive pickup revision"));
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut control = read(&tx, project)?;
+    let next = body.base_revision.checked_add(1);
+    // The revision only advances when the flag flips. Its immediate
+    // successor with the requested value is the exact achieved change.
+    if control.paused == body.paused
+        && (control.revision == body.base_revision || Some(control.revision) == next)
+    {
+        return Ok((control, false));
+    }
+    if control.revision != body.base_revision {
+        return Err(Error::Conflict(
+            "stale pickup revision; inspect the project again",
+        ));
+    }
+    let next = next.ok_or(Error::Conflict("pickup revision exhausted"))?;
+    tx.execute(
+        "UPDATE projects SET pickup_paused=?,pickup_revision=? WHERE id=?",
+        params![body.paused, next, control.project_id],
+    )?;
+    let kind = if body.paused {
+        "project_pickup_paused"
+    } else {
+        "project_pickup_resumed"
+    };
+    tx.execute(
+        "INSERT INTO activity(kind,actor,project_id,project_pickup_revision) VALUES(?,'user',?,?)",
+        params![kind, control.project_id, next],
+    )?;
+    tx.commit()?;
+    control.revision = next;
+    control.paused = body.paused;
+    Ok((control, true))
 }
 
 pub(crate) fn verify_pickup_history(db: &Connection) -> anyhow::Result<()> {
     let consistent: bool = db.query_row(
-        "SELECT p.pickup_revision-1=count(a.sequence)
-            AND p.pickup_revision=coalesce(max(a.project_pickup_revision),1)
-            AND p.pickup_paused=(p.pickup_revision%2=0)
-            AND count(*) FILTER (
-                WHERE a.kind IS NOT CASE a.project_pickup_revision%2
-                      WHEN 0 THEN 'project_pickup_paused' ELSE 'project_pickup_resumed' END
-                AND a.sequence IS NOT NULL)=0
-            AND count(*) FILTER (WHERE predecessor.sequence>=a.sequence)=0
-         FROM configured_project p LEFT JOIN activity a ON a.project_id=p.id
-            AND a.project_pickup_revision IS NOT NULL
-         LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
-            AND predecessor.project_pickup_revision=a.project_pickup_revision-1
-         WHERE p.id=? GROUP BY p.id",
-        [agent_work::PROJECT],
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM projects p LEFT JOIN activity a ON a.project_id=p.id
+                AND a.project_pickup_revision IS NOT NULL
+            LEFT JOIN activity creation ON creation.project_id=p.id
+                AND creation.project_default_workflow_revision=1 AND creation.kind='project_created'
+            LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
+                AND predecessor.project_pickup_revision=a.project_pickup_revision-1
+            GROUP BY p.id
+            HAVING p.pickup_revision-1<>count(a.sequence)
+                OR p.pickup_revision IS NOT coalesce(max(a.project_pickup_revision),1)
+                OR p.pickup_paused IS NOT (p.pickup_revision%2=0)
+                OR count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
+                    a.kind IS NOT CASE a.project_pickup_revision%2
+                        WHEN 0 THEN 'project_pickup_paused' ELSE 'project_pickup_resumed' END
+                    OR creation.sequence IS NULL OR creation.sequence>=a.sequence
+                    OR predecessor.sequence>=a.sequence))<>0
+        )",
+        [],
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "inconsistent project pickup history");
@@ -310,8 +320,8 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_history_can_reference_a_sibling_but_pickup_and_work_events_cannot()
-    -> anyhow::Result<()> {
+    fn lifecycle_history_can_reference_a_sibling_without_configuring_pickup() -> anyhow::Result<()>
+    {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let workflow_id = Uuid::new_v4();
@@ -375,7 +385,7 @@ mod tests {
         for (kind, revision) in [("project_pickup_paused", 2), ("project_pickup_resumed", 3)] {
             let result = db.execute(
                 "INSERT INTO activity(kind,actor,project_id,project_pickup_revision)
-                 VALUES(?,'user','sibling',?)",
+                 VALUES(?,'user','missing-project',?)",
                 params![kind, revision],
             );
             assert!(

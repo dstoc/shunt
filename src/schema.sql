@@ -57,13 +57,13 @@ CREATE TABLE projects (
     id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9_-]*'),
     name TEXT NOT NULL UNIQUE CHECK(name <> ''),
     default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
-    default_workflow_revision INTEGER NOT NULL DEFAULT 1 CHECK(default_workflow_revision>=1)
+    default_workflow_revision INTEGER NOT NULL DEFAULT 1 CHECK(default_workflow_revision>=1),
+    pickup_paused INTEGER NOT NULL DEFAULT 0 CHECK(pickup_paused IN (0,1)),
+    pickup_revision INTEGER NOT NULL DEFAULT 1 CHECK(pickup_revision>=1)
 ) STRICT;
 
 CREATE TABLE configured_project (
-    id TEXT PRIMARY KEY CHECK(id='default') REFERENCES projects(id),
-    pickup_paused INTEGER NOT NULL DEFAULT 0 CHECK(pickup_paused IN (0,1)),
-    pickup_revision INTEGER NOT NULL DEFAULT 1 CHECK(pickup_revision>=1)
+    id TEXT PRIMARY KEY CHECK(id='default') REFERENCES projects(id)
 ) STRICT;
 
 CREATE TABLE issues (
@@ -254,10 +254,6 @@ CREATE TABLE activity (
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
     project_id TEXT REFERENCES projects(id),
     project_pickup_revision INTEGER,
-    -- Pickup events still belong to the configured adapter.
-    pickup_project_id TEXT GENERATED ALWAYS AS (
-        CASE WHEN project_pickup_revision IS NOT NULL THEN project_id END
-    ) VIRTUAL REFERENCES configured_project(id),
     project_default_workflow_revision INTEGER,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE

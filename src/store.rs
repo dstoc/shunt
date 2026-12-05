@@ -71,7 +71,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 44;
+pub(crate) const SCHEMA_VERSION: u32 = 45;
 
 #[cfg(test)]
 enum RunAccess {
@@ -192,6 +192,7 @@ impl Store {
         definitions::verify_project_references(&tx)?;
         agents::verify_startup_project_scope(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
+        project_pause::verify_pickup_history(&tx)?;
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;
         }

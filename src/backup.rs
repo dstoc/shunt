@@ -91,7 +91,6 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     );
     crate::store::definitions::verify(db)?;
     crate::store::definitions::verify_project_references(db)?;
-    crate::store::project_pause::verify_pickup_history(db)?;
     crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;
     crate::store::folders::verify_manifests(db)?;
@@ -106,6 +105,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::actor_activity::verify_provenance(db)?;
     verify_workflow_publications(db)?;
     crate::store::project_pause::verify_default_workflow_history(db)?;
+    crate::store::project_pause::verify_pickup_history(db)?;
     Ok(Report {
         restore: None,
         schema,
