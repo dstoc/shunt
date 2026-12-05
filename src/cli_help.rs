@@ -43,12 +43,12 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
         })
         .mut_subcommand("workflow", |sub| {
             sub.mut_subcommands(|verb| {
-                let owner = verb.get_name() == "definition";
-                verb.hide(if owner {
-                    kind != Owner
-                } else {
-                    kind != Integration
-                })
+                let visible = match verb.get_name() {
+                    "definition" => kind == Owner,
+                    "inspect" => matches!(kind, Owner | Integration),
+                    _ => kind == Integration,
+                };
+                verb.hide(!visible)
             })
         })
         .mut_subcommand("issue", |sub| {

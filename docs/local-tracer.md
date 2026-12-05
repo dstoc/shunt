@@ -42,7 +42,7 @@ git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
 
 Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The optional external actor key permits workflow inspection and the action advertised to that actor in this tracer instance. Keep the same values across the restart.
 
-Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. Server provisioning uses the separate variables shown below.
+Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. Server provisioning uses the separate variables shown below. Each configured key must have the prefix for its role.
 
 Settle active runs and verify their stops with the old build before switching. The new build issues prefixed run keys. Configure clients and the server with matching new-format owner, runner, and integration keys. Keep the server seed separate. A bearer with a different prefix is a different integration credential.
 

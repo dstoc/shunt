@@ -14,22 +14,25 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Owner => "sk-shu-",
+            Self::Integration => EXTERNAL_PREFIX,
+            Self::Runner => "sk-shn-",
+            Self::Run => RUN_PREFIX,
+        }
+    }
+
     pub(crate) fn of(key: &str) -> Option<Self> {
         if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
             return None;
         }
-        [
-            ("sk-shu-", Self::Owner),
-            (EXTERNAL_PREFIX, Self::Integration),
-            ("sk-shn-", Self::Runner),
-            (RUN_PREFIX, Self::Run),
-        ]
-        .into_iter()
-        .find_map(|(prefix, kind)| {
-            key.strip_prefix(prefix)
-                .filter(|payload| !payload.is_empty())
-                .map(|_| kind)
-        })
+        [Self::Owner, Self::Integration, Self::Runner, Self::Run]
+            .into_iter()
+            .find(|kind| {
+                key.strip_prefix(kind.prefix())
+                    .is_some_and(|payload| !payload.is_empty())
+            })
     }
 
     pub(crate) fn from_env() -> Option<Self> {

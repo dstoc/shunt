@@ -114,7 +114,7 @@ enum Command {
     Execute(executor::CommandConfig),
     /// Inspect and manage workflow state and definitions.
     ///
-    /// Use an integration key for inspect, take, and watch. Use an owner key for definition commands.
+    /// Inspect accepts an owner or integration key. Use an integration key for take and watch, and an owner key for definition commands.
     Workflow {
         #[command(subcommand)]
         command: Workflow,

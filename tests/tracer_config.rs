@@ -588,6 +588,27 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(!show.contains("--run"));
     }
     let owner = Some("sk-shu-synthetic-owner");
+    for (key, visible, hidden) in [
+        (
+            owner,
+            &["definition", "inspect"][..],
+            &["take", "watch"][..],
+        ),
+        (
+            Some("sk-she-synthetic-integration"),
+            &["inspect", "take", "watch"],
+            &["definition"],
+        ),
+    ] {
+        let workflow = help(bounded_output(render(key, &["help", "workflow"])).await);
+        let entry = |name| {
+            workflow
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(visible.iter().copied().all(entry));
+        assert!(!hidden.iter().copied().any(entry));
+    }
     let show = help(bounded_output(render(owner, &["help", "issue", "show"])).await);
     assert!(show.contains("--run"));
     let block = help(bounded_output(render(run, &["issue", "block", "--help"])).await);
