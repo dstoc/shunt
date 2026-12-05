@@ -142,7 +142,7 @@ impl Store {
     }
 }
 
-pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
+pub(crate) fn verify_pickup_history(db: &Connection) -> anyhow::Result<()> {
     let consistent: bool = db.query_row(
         "SELECT p.pickup_revision-1=count(a.sequence)
             AND p.pickup_revision=coalesce(max(a.project_pickup_revision),1)
@@ -161,25 +161,33 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "inconsistent project pickup history");
+    Ok(())
+}
+
+pub(crate) fn verify_default_workflow_history(db: &Connection) -> anyhow::Result<()> {
     let consistent: bool = db.query_row(
-        "SELECT p.default_workflow_revision=count(a.sequence)
-            AND p.default_workflow_revision IS max(a.project_default_workflow_revision)
-            AND count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
-                   (a.project_default_workflow_revision=1 AND
-                        (a.kind<>'project_created' OR target.workflow_id<>?2
-                         OR a.definition_revision IS NOT ?3))
-                OR (a.project_default_workflow_revision>1 AND
-                        (a.kind<>'project_default_workflow_changed'
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM projects p
+            LEFT JOIN activity a ON a.project_id=p.id
+                AND a.project_default_workflow_revision IS NOT NULL
+            LEFT JOIN workflow_definitions target ON target.revision=a.definition_revision
+            LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
+                AND predecessor.project_default_workflow_revision=a.project_default_workflow_revision-1
+            LEFT JOIN workflow_definitions previous ON previous.revision=predecessor.definition_revision
+            GROUP BY p.id
+            HAVING p.default_workflow_revision<>count(a.sequence)
+                OR p.default_workflow_revision IS NOT max(a.project_default_workflow_revision)
+                OR count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
+                    target.workflow_id IS NULL
+                    OR (a.project_default_workflow_revision=1 AND
+                        (a.kind<>'project_created' OR (p.id=?1 AND
+                            (target.workflow_id IS NOT ?2 OR a.definition_revision IS NOT ?3))))
+                    OR (a.project_default_workflow_revision>1 AND
+                        (a.kind<>'project_default_workflow_changed' OR predecessor.sequence IS NULL
                          OR predecessor.sequence>=a.sequence OR target.workflow_id=previous.workflow_id))
-                OR (a.project_default_workflow_revision=p.default_workflow_revision
-                    AND target.workflow_id<>p.default_workflow_id)))=0
-         FROM projects p LEFT JOIN activity a ON a.project_id=p.id
-            AND a.project_default_workflow_revision IS NOT NULL
-         LEFT JOIN workflow_definitions target ON target.revision=a.definition_revision
-         LEFT JOIN activity predecessor ON predecessor.project_id=a.project_id
-            AND predecessor.project_default_workflow_revision=a.project_default_workflow_revision-1
-         LEFT JOIN workflow_definitions previous ON previous.revision=predecessor.definition_revision
-         WHERE p.id=?1 GROUP BY p.id",
+                    OR (a.project_default_workflow_revision=p.default_workflow_revision
+                        AND target.workflow_id IS NOT p.default_workflow_id)))<>0
+        )",
         params![
             agent_work::PROJECT,
             definitions::STARTER_WORKFLOW.to_string(),
@@ -188,12 +196,104 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "inconsistent project default workflow history");
+
+    // Compare initial and later default assignments with the head at each event.
+    let defaults_match: bool = db.query_row(
+        "WITH timeline AS (
+            SELECT d.workflow_id,a.sequence,a.definition_revision,0 AS default_change
+            FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
+            WHERE a.kind='workflow_definition_published'
+            UNION ALL
+            SELECT d.workflow_id,a.sequence,a.definition_revision,1
+            FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
+            WHERE a.project_default_workflow_revision IS NOT NULL
+         ), history AS (
+            SELECT workflow_id,definition_revision,default_change,
+                   max(sequence) FILTER (WHERE NOT default_change)
+                       OVER (PARTITION BY workflow_id ORDER BY sequence) AS head_sequence
+            FROM timeline
+         )
+         SELECT NOT EXISTS (
+             SELECT 1 FROM history h
+             LEFT JOIN activity published ON published.sequence=h.head_sequence
+             WHERE h.default_change AND h.definition_revision IS NOT published.definition_revision
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        defaults_match,
+        "project default workflow event does not match the historical head"
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_workflow_history_keeps_each_projects_own_assignments() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow_id = Uuid::new_v4();
+        let state_id = Uuid::new_v4();
+        let workflow = store.create_workflow(
+            "test-user",
+            &serde_json::to_vec(&json!({
+                "id": workflow_id, "name": "Sibling initial workflow", "initial_state_id": state_id,
+                "states": [{"id": state_id, "name": "Work", "category": "active", "position": 0}],
+                "transitions": []
+            }))?,
+        )?;
+        let db = &store.db;
+        let starter = definitions::STARTER_WORKFLOW.to_string();
+        db.execute(
+            "INSERT INTO projects(id,default_workflow_id,default_workflow_revision)
+             VALUES('sibling',?,2)",
+            [&starter],
+        )?;
+        db.execute(
+            "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
+             VALUES('project_created','server','sibling',1,?),
+                   ('project_default_workflow_changed','user','sibling',2,?)",
+            [workflow.revision, WORKFLOW_REVISION],
+        )?;
+        verify_default_workflow_history(db)?;
+
+        let inconsistent = "inconsistent project default workflow history";
+        for (change, expected) in [
+            (
+                "DELETE FROM activity WHERE project_id='sibling' AND kind='project_created'",
+                inconsistent,
+            ),
+            (
+                "UPDATE projects SET default_workflow_id=(SELECT d.workflow_id
+                     FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
+                     WHERE a.project_id='sibling' AND a.kind='project_created')
+                 WHERE id='sibling'",
+                inconsistent,
+            ),
+            (
+                "UPDATE activity SET project_id='default'
+                 WHERE project_id='sibling' AND kind='project_default_workflow_changed'",
+                inconsistent,
+            ),
+            (
+                "UPDATE activity SET sequence=0
+                 WHERE project_id='sibling' AND kind='project_created'",
+                "project default workflow event does not match the historical head",
+            ),
+        ] {
+            let tx = db.unchecked_transaction()?;
+            assert_eq!(tx.execute(change, [])?, 1);
+            let error = verify_default_workflow_history(&tx).unwrap_err();
+            assert_eq!(error.to_string(), expected, "{change}");
+            tx.rollback()?;
+        }
+        verify_default_workflow_history(db)?;
+        Ok(())
+    }
 
     #[test]
     fn lifecycle_history_can_reference_a_sibling_but_pickup_and_work_events_cannot()

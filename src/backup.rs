@@ -91,7 +91,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     );
     crate::store::definitions::verify(db)?;
     crate::store::definitions::verify_heads(db)?;
-    crate::store::project_pause::verify(db)?;
+    crate::store::project_pause::verify_pickup_history(db)?;
     crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;
     crate::store::folders::verify_manifests(db)?;
@@ -105,6 +105,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     record_activity::verify_context_and_journals(db)?;
     crate::store::actor_activity::verify_provenance(db)?;
     verify_workflow_publications(db)?;
+    crate::store::project_pause::verify_default_workflow_history(db)?;
     Ok(Report {
         restore: None,
         schema,
@@ -145,35 +146,6 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(complete, "inconsistent workflow publication history");
-
-    // Compare initial and later default assignments with the head at each event.
-    let defaults_match: bool = db.query_row(
-        "WITH timeline AS (
-            SELECT d.workflow_id,a.sequence,a.definition_revision,0 AS default_change
-            FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
-            WHERE a.kind='workflow_definition_published'
-            UNION ALL
-            SELECT d.workflow_id,a.sequence,a.definition_revision,1
-            FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
-            WHERE a.project_default_workflow_revision IS NOT NULL
-         ), history AS (
-            SELECT workflow_id,definition_revision,default_change,
-                   max(sequence) FILTER (WHERE NOT default_change)
-                       OVER (PARTITION BY workflow_id ORDER BY sequence) AS head_sequence
-            FROM timeline
-         )
-         SELECT NOT EXISTS (
-             SELECT 1 FROM history h
-             LEFT JOIN activity published ON published.sequence=h.head_sequence
-             WHERE h.default_change AND h.definition_revision IS NOT published.definition_revision
-         )",
-        [],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        defaults_match,
-        "project default workflow event does not match the historical head"
-    );
     Ok(())
 }
 
