@@ -45,39 +45,62 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        let after = query?.after.unwrap_or(0);
-        if after < 0 {
-            return Err(Error::Invalid(
-                "comment cursor must be a nonnegative issue version",
-            ));
-        }
+        let after = comment_after(query?)?;
         let issue = id.to_string();
         issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
-        let mut stmt = self.db.prepare(
-            "SELECT c.issue_version,c.sequence,a.timestamp,c.body
-             FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
-             WHERE c.issue_id=? AND c.issue_version>? ORDER BY c.issue_version LIMIT ?",
-        )?;
-        let mut rows = stmt.query(params![issue, after, PAGE_ROWS + 1])?;
-        let mut items = Vec::with_capacity(PAGE_ROWS);
-        while items.len() < PAGE_ROWS {
-            let Some(row) = rows.next()? else { break };
-            items.push(Comment {
-                receipt: CommentReceipt {
-                    issue_version: row.get(0)?,
-                    sequence: row.get(1)?,
-                },
-                timestamp: row.get(2)?,
-                body: row.get(3)?,
-            });
-        }
-        let next_after = if rows.next()?.is_some() {
-            items.last().map(|comment| comment.receipt.issue_version)
-        } else {
-            None
-        };
-        Ok(CommentPage { items, next_after })
+        comment_page(&self.db, &issue, after)
     }
+
+    pub(crate) fn list_comments_for_agent(
+        &mut self,
+        key: &str,
+        (run, execution): (Uuid, Uuid),
+        id: Uuid,
+        query: Result<ListComments>,
+    ) -> Result<CommentPage> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let issue = id.to_string();
+            issues::require_agent_issue(tx, run, &issue)?;
+            comment_page(tx, &issue, comment_after(query?)?)
+        })
+    }
+}
+
+fn comment_after(query: ListComments) -> Result<i64> {
+    let after = query.after.unwrap_or(0);
+    if after < 0 {
+        return Err(Error::Invalid(
+            "comment cursor must be a nonnegative issue version",
+        ));
+    }
+    Ok(after)
+}
+
+fn comment_page(db: &Connection, issue: &str, after: i64) -> Result<CommentPage> {
+    let mut stmt = db.prepare(
+        "SELECT c.issue_version,c.sequence,a.timestamp,c.body
+         FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
+         WHERE c.issue_id=? AND c.issue_version>? ORDER BY c.issue_version LIMIT ?",
+    )?;
+    let mut rows = stmt.query(params![issue, after, PAGE_ROWS + 1])?;
+    let mut items = Vec::with_capacity(PAGE_ROWS);
+    while items.len() < PAGE_ROWS {
+        let Some(row) = rows.next()? else { break };
+        items.push(Comment {
+            receipt: CommentReceipt {
+                issue_version: row.get(0)?,
+                sequence: row.get(1)?,
+            },
+            timestamp: row.get(2)?,
+            body: row.get(3)?,
+        });
+    }
+    let next_after = if rows.next()?.is_some() {
+        items.last().map(|comment| comment.receipt.issue_version)
+    } else {
+        None
+    };
+    Ok(CommentPage { items, next_after })
 }
 
 fn append_in(

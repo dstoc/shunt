@@ -89,6 +89,195 @@ fn add_sibling_project(store: &Store) {
 }
 
 #[test]
+fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Result<()> {
+    use crate::issue_comments::{AppendComment, ListComments};
+    use crate::issue_list::IssueList;
+
+    const OWNER: &str = "test-user";
+    const SIBLING: &str = "sibling";
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    add_sibling_project(&store);
+    let create = |store: &mut Store, project: &str, task: &str| {
+        store
+            .create_in_project(
+                project,
+                CreateIssue {
+                    workflow_revision: None,
+                    request_id: Uuid::new_v4(),
+                    task: task.into(),
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )
+            .unwrap()
+            .issue_id
+    };
+    let foreign = create(&mut store, agent_work::PROJECT, "owner project issue one");
+    create(&mut store, agent_work::PROJECT, "owner project issue two");
+    let target = create(&mut store, SIBLING, "agent project issue one");
+    let peer = create(&mut store, SIBLING, "agent project issue two");
+    for _ in 2..128 {
+        create(&mut store, SIBLING, "unmatched task");
+    }
+    let tail = create(&mut store, SIBLING, "sparse needle");
+    let query = |value| -> Result<IssueList> { Ok(serde_json::from_value(value).unwrap()) };
+    let owner_page = store.list_issues(OWNER, None, query(json!({"limit": 1})))?;
+    assert_eq!(owner_page.items[0].number, 1);
+    assert_eq!(owner_page.items[0].issue_id, foreign.to_string());
+    let foreign_cursor = owner_page.next_cursor.unwrap();
+    let comment = |body: String| {
+        Ok(AppendComment {
+            body,
+            base_version: None,
+            blind: true,
+            request_id: Uuid::new_v4(),
+        })
+    };
+    store.append_comment(OWNER, foreign, comment("foreign comment".into()))?;
+
+    let workflow = definitions::STARTER_WORKFLOW.to_string();
+    let run = recovery_tests::register_fixture_sibling(&fixture, &mut store, SIBLING, &workflow)?;
+    let key = store.keys.issue(run);
+    let execution = Uuid::new_v4();
+    let scope = (run, execution);
+    assert!(matches!(
+        store.list_issues_for_agent(&key, scope, query(json!({}))),
+        Err(Error::Unauthorized)
+    ));
+    store.admit_agent(run, &key, execution, |_| Ok(()))?;
+    for index in 0..33 {
+        store.append_agent_comment(&key, scope, target, comment(format!("comment {index}")))?;
+    }
+    store.append_agent_comment(&key, scope, peer, comment("unclaimed comment".into()))?;
+    let version = store.show_for_agent(&key, scope, target)?["version"]
+        .as_i64()
+        .unwrap();
+    store.claim_issue(
+        run,
+        &key,
+        execution,
+        agents::ClaimRequest {
+            version,
+            ..request(target)
+        },
+        |_, _| Ok(()),
+    )?;
+
+    assert_eq!(store.show_for_agent(&key, scope, target)?["claimed"], true);
+    assert_eq!(store.show_for_agent(&key, scope, peer)?["claimed"], false);
+    let first = store.list_issues_for_agent(&key, scope, query(json!({"limit": 1})))?;
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&first.items[0])?,
+        json!({
+            "issue_id": target, "number": 1, "task": "agent project issue one",
+            "version": version, "workflow_revision": WORKFLOW_REVISION,
+            "workflow_state": WorkflowStateId::IMPLEMENT.as_str(),
+        })
+    );
+    let first_cursor = first.next_cursor.unwrap();
+    let following = query(json!({"limit": 1, "cursor": first_cursor}));
+    let second = store.list_issues_for_agent(&key, scope, following)?;
+    assert_eq!(second.items[0].issue_id, peer.to_string());
+    assert!(matches!(
+        store.list_issues_for_agent(&key, scope, query(json!({"cursor": foreign_cursor}))),
+        Err(Error::Invalid("issue list cursor outside this project"))
+    ));
+
+    let sparse = store.list_issues_for_agent(
+        &key,
+        scope,
+        query(json!({
+            "search": "NEEDLE", "state": WorkflowStateId::IMPLEMENT.as_str(),
+            "workflow_revision": WORKFLOW_REVISION,
+        })),
+    )?;
+    assert!(sparse.items.is_empty());
+    let sparse_next = store.list_issues_for_agent(
+        &key,
+        scope,
+        query(json!({
+            "search": "NEEDLE", "state": WorkflowStateId::IMPLEMENT.as_str(),
+            "workflow_revision": WORKFLOW_REVISION, "cursor": sparse.next_cursor.unwrap(),
+        })),
+    )?;
+    assert_eq!(sparse_next.items.len(), 1);
+    assert_eq!(sparse_next.items[0].issue_id, tail.to_string());
+    assert!(sparse_next.next_cursor.is_none());
+
+    let history = |after| Ok(ListComments { after });
+    let comments = store.list_comments_for_agent(&key, scope, target, history(None))?;
+    assert_eq!(comments.items.len(), 32);
+    let row = &comments.items[0];
+    assert_eq!(
+        serde_json::to_value(row)?,
+        json!({
+            "issue_version": 2, "sequence": row.receipt.sequence,
+            "timestamp": row.timestamp, "body": "comment 0",
+        })
+    );
+    assert!(
+        comments
+            .items
+            .iter()
+            .map(|row| row.receipt.issue_version)
+            .eq(2..34)
+    );
+    assert_eq!(comments.next_after, Some(33));
+    let final_page =
+        store.list_comments_for_agent(&key, scope, target, history(comments.next_after))?;
+    assert_eq!(final_page.items.len(), 1);
+    assert_eq!(final_page.items[0].body, "comment 32");
+    assert_eq!(final_page.items[0].receipt.issue_version, 34);
+    assert!(final_page.next_after.is_none());
+    let unclaimed = store.list_comments_for_agent(&key, scope, peer, history(None))?;
+    assert_eq!(unclaimed.items[0].body, "unclaimed comment");
+    assert!(
+        store
+            .list_comments_for_agent(&key, scope, peer, history(Some(33)))?
+            .items
+            .is_empty()
+    );
+    for issue in [foreign, Uuid::new_v4()] {
+        assert!(matches!(
+            store.list_comments_for_agent(&key, scope, issue, history(Some(33))),
+            Err(Error::Missing)
+        ));
+    }
+    assert_eq!(
+        store.list_comments(OWNER, foreign, history(None))?.items[0].body,
+        "foreign comment"
+    );
+
+    for (bearer, actor) in [
+        (OWNER, scope),
+        (key.as_str(), (run, Uuid::new_v4())),
+        (key.as_str(), (Uuid::new_v4(), execution)),
+    ] {
+        assert!(matches!(
+            store.list_issues_for_agent(bearer, actor, query(json!({"cursor": first_cursor}))),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            store.list_comments_for_agent(bearer, actor, target, history(Some(33))),
+            Err(Error::Unauthorized)
+        ));
+    }
+    fixture.at(recovery::GRACE + 1);
+    assert!(matches!(
+        store.list_issues_for_agent(&key, scope, query(json!({"cursor": first_cursor}))),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store.list_comments_for_agent(&key, scope, target, history(Some(33))),
+        Err(Error::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[test]
 fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> {
     use crate::backup::{backup, verify_persisted_runs};
     const LIFECYCLE: &str = "inconsistent sibling run lifecycle";

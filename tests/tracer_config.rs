@@ -767,6 +767,31 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not accept owner"));
+    for args in [&["issue", "list", "--json"][..], &["issue", "comments", id]] {
+        for (key, execution, expected) in [
+            (owner, None, "configure SHUNT_AGENT_EXECUTION"),
+            (owner, Some(id), "requires a run key"),
+            (run, None, "configure SHUNT_AGENT_EXECUTION"),
+        ] {
+            let mut request = render(key, args);
+            request.env("SHUNT_AGENT_RUN", id);
+            if let Some(execution) = execution {
+                request.env("SHUNT_AGENT_EXECUTION", execution);
+            }
+            let output = bounded_output(request).await;
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        }
+    }
+    let mut selected = render(run, &["--project", "default", "issue", "list"]);
+    selected
+        .env("SHUNT_AGENT_RUN", id)
+        .env("SHUNT_AGENT_EXECUTION", id);
+    let output = bounded_output(selected).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --project"));
     let mut partial = render(owner, &["issue", "show", id]);
     partial.env("SHUNT_AGENT_RUN", id);
     let output = bounded_output(partial).await;
@@ -806,8 +831,16 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         (
             "sk-shr-synthetic-run",
             &["issue"],
-            &["queue", "claim", "actions", "transition", "create"],
-            &["list", "activate"],
+            &[
+                "queue",
+                "claim",
+                "actions",
+                "transition",
+                "list",
+                "comments",
+                "create",
+            ],
+            &["activate"],
         ),
         (
             "sk-shn-synthetic-runner",

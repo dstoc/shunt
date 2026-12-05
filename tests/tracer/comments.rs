@@ -544,10 +544,21 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             request.clone(),
         )
     };
+    let get = |url: &str, path: &str, key: &str, scope: &str| {
+        http()
+            .get(format!("{url}{path}{scope}"))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+    };
+    let history = format!("/v1/issues/{issue}/comments");
     let request_id = Uuid::new_v4();
     let request = checked(request_id, 1, "agent observation");
     assert_eq!(read(&url, &issue, key, &scope).status(), 403);
     assert_eq!(append(&url, &issue, key, &scope, &request).status(), 403);
+    for path in ["/v1/issues", history.as_str()] {
+        assert_eq!(get(&url, path, key, &scope).status(), 403);
+    }
     post(
         &format!("{url}/v1/runs/{run}/start"),
         key,
@@ -566,6 +577,9 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         (RUNNER, scope.as_str()),
         (EXTERNAL, scope.as_str()),
     ] {
+        for path in ["/v1/issues", history.as_str()] {
+            assert_eq!(get(&url, path, key, scope).status(), 403);
+        }
         assert_eq!(read(&url, &issue, key, scope).status(), 403);
         assert_eq!(append(&url, &issue, key, scope, &request).status(), 403);
     }
@@ -574,6 +588,9 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         format!("?execution_id={execution}"),
         format!("?run_id=invalid&execution_id={execution}"),
     ] {
+        for path in ["/v1/issues", history.as_str()] {
+            assert_eq!(get(&url, path, USER, &malformed).status(), 422);
+        }
         assert_eq!(read(&url, &issue, USER, &malformed).status(), 422);
         assert_eq!(
             append(&url, &issue, USER, &malformed, &request).status(),
@@ -606,6 +623,29 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         );
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
+    let first = agent_cli(&["list", "--limit", "1", "--json"]);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["items"][0]["issue_id"], issue);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert_eq!(
+        agent_cli(&["list", "--cursor", cursor, "--json"])["items"][0]["issue_id"],
+        peer
+    );
+    let text = issue_command(&["list", "--number", "1"], &agent_env)
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("ISSUE UUID") && text.contains(&issue),
+        "{text}"
+    );
+    assert!(
+        agent_cli(&["comments", &peer])["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let observed = agent_cli(&["show", &issue]);
     assert_eq!(observed["issue_id"], issue);
     assert_eq!(observed["task"], "agent observation target");
@@ -634,6 +674,8 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     ] {
         for args in [
             &["show", &issue][..],
+            &["list", "--json"],
+            &["comments", &issue],
             &["comment", &issue, "--blind", "--body", "denied"],
         ] {
             let output = denied_cli(args, env);
@@ -643,6 +685,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     }
     for args in [
         &["show", &number][..],
+        &["comments", &number],
         &["comment", &number, "--blind", "--body", "denied"],
         &["show", &issue, "--run", run],
     ] {
@@ -759,6 +802,59 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     let listed = cli(&url, &["comments", &issue]);
     assert_eq!(listed["items"].as_array().unwrap().len(), 1);
     assert_eq!(listed["items"][0]["body"], "agent observation");
+    let run_listed = agent_cli(&["comments", &issue]);
+    assert_eq!(
+        run_listed,
+        json!({"items":[{
+        "issue_version": listed["items"][0]["issue_version"],
+        "timestamp": listed["items"][0]["timestamp"],
+        "body": "agent observation"
+    }], "next_after": null})
+    );
+    assert_eq!(listed["items"][0]["sequence"], receipt["sequence"]);
+    let response = get(&url, &history, key, &scope);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.json::<Value>().unwrap(), run_listed);
+    for page in [
+        "wrong=1".to_string(),
+        format!("run_id={run}"),
+        format!("execution_id={execution}"),
+    ] {
+        let duplicate_or_unknown = format!("{scope}&{page}");
+        for path in ["/v1/issues", history.as_str()] {
+            assert_eq!(get(&url, path, key, &duplicate_or_unknown).status(), 422);
+        }
+    }
+    assert_eq!(
+        get(&url, "/v1/projects/default/issues", key, &scope).status(),
+        403
+    );
+    for version in 2..34 {
+        append(
+            &url,
+            &peer,
+            USER,
+            "",
+            &checked(Uuid::new_v4(), version, "another comment"),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    let page = agent_cli(&["comments", &peer]);
+    let entries = page["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 32);
+    assert!(
+        entries
+            .iter()
+            .map(|row| row["issue_version"].as_i64().unwrap())
+            .eq(2..34)
+    );
+    assert!(entries.iter().all(|row| row.get("sequence").is_none()));
+    assert_eq!(page["next_after"], 33);
+    let tail = agent_cli(&["comments", &peer, "--after", "33"]);
+    assert_eq!(tail["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tail["items"][0]["issue_version"], 34);
+    assert!(tail["next_after"].is_null());
     drop(stream);
 
     let restored = restore_copy(&f, server);
@@ -800,6 +896,9 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     post(&format!("{url}/v1/agents/{run}/cancel"), USER, Value::Null)
         .error_for_status()
         .unwrap();
+    for path in ["/v1/issues", history.as_str()] {
+        assert_eq!(get(&url, path, key, &scope).status(), 403);
+    }
     assert_eq!(read(&url, &issue, key, &scope).status(), 403);
     assert_eq!(append(&url, &issue, key, &scope, &request).status(), 403);
 }

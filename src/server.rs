@@ -195,7 +195,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .merge(owner_projects::routes())
         .merge(owner_activation::routes())
-        .route("/v1/issues", get(issues::list).post(create))
+        .route("/v1/issues", get(issues::list_configured).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))
         .route("/v1/issues/{id}/resume", post(issues::resume))

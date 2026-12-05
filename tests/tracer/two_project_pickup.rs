@@ -1142,6 +1142,9 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         (item, issue)
     });
 
+    let issue_ids = fixtures
+        .each_ref()
+        .map(|(_, issue)| issue["issue_id"].as_str().unwrap().to_owned());
     let workflow_path = format!("{url}/v1/workflows/{workflow}");
     let mut graph: Value = http()
         .get(&workflow_path)
@@ -1215,6 +1218,36 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         );
         assert_eq!(admitted["repository_context"]["checkout_dir"], checkout_dir);
 
+        let local = before["issue_id"].as_str().unwrap();
+        let foreign = issue_ids
+            .iter()
+            .find(|issue| issue.as_str() != local)
+            .unwrap();
+        let agent_read = |path: &str| {
+            http()
+                .get(format!("{url}{path}"))
+                .bearer_auth(key)
+                .query(&[("run_id", id), ("execution_id", &execution.to_string())])
+                .send()
+                .unwrap()
+        };
+        for issue in [foreign.clone(), Uuid::new_v4().to_string()] {
+            assert_eq!(
+                agent_read(&format!("/v1/issues/{issue}/comments")).status(),
+                404
+            );
+        }
+        let list = agent_read("/v1/issues?number=1")
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["issue_id"], local);
+        assert_eq!(
+            agent_read(&format!("/v1/issues/{local}/comments")).status(),
+            200
+        );
         let claim = declarations::claim_fixture(&url, id, key, execution);
         let path = format!("{url}/v1/agents/{id}/claims/{claim}");
         let view: Value = http()

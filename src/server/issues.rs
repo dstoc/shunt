@@ -91,9 +91,60 @@ pub(super) async fn resume(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentListQuery {
+    #[serde(rename = "run_id")]
+    _run_id: Option<Uuid>,
+    #[serde(rename = "execution_id")]
+    _execution_id: Option<Uuid>,
+    number: Option<i64>,
+    search: Option<String>,
+    state: Option<String>,
+    workflow_revision: Option<u32>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+impl From<AgentListQuery> for IssueList {
+    fn from(query: AgentListQuery) -> Self {
+        Self {
+            number: query.number,
+            search: query.search,
+            state: query.state,
+            workflow_revision: query.workflow_revision,
+            limit: query.limit,
+            cursor: query.cursor,
+        }
+    }
+}
+
+pub(super) async fn list_configured(
+    State(app): State<App>,
+    headers: HeaderMap,
+    actor: Result<Query<IssueActor>, QueryRejection>,
+    owner: Result<Query<IssueList>, QueryRejection>,
+    agent: Result<Query<AgentListQuery>, QueryRejection>,
+) -> Result<Json<IssuePage>, ApiError> {
+    let key = bearer(&headers)?;
+    let actor = issue_actor(actor)?;
+    let invalid = |_| Error::Invalid("invalid issue list query");
+    Ok(Json(
+        app.db(move |db| match actor {
+            Some(scope) => db.list_issues_for_agent(
+                &key,
+                scope,
+                agent.map(|Query(query)| query.into()).map_err(invalid),
+            ),
+            None => db.list_issues(&key, None, owner.map(|Query(query)| query).map_err(invalid)),
+        })
+        .await?,
+    ))
+}
+
 pub(super) async fn list(
     State(app): State<App>,
-    project: Option<Path<String>>,
+    Path(project): Path<String>,
     headers: HeaderMap,
     query: Result<Query<IssueList>, QueryRejection>,
 ) -> Result<Json<IssuePage>, ApiError> {
@@ -101,14 +152,10 @@ pub(super) async fn list(
     let query = query
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid issue list query"));
-    let project = project.map(|Path(project)| project);
     Ok(Json(
-        app.db(move |db| match project {
-            Some(project) => {
-                let project = db.owner_registry_project(&key, &project)?;
-                db.list_project_issues(project, query?)
-            }
-            None => db.list_issues(&key, None, query),
+        app.db(move |db| {
+            let project = db.owner_registry_project(&key, &project)?;
+            db.list_project_issues(project, query?)
         })
         .await?,
     ))

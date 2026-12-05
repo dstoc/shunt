@@ -121,7 +121,7 @@ enum Command {
     },
     /// Create, inspect, and manage issues.
     ///
-    /// Set SHUNT_API_KEY for the role you are using. Integration keys use issue transition. Agent create, show, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
+    /// Set SHUNT_API_KEY for the role you are using. Integration keys use issue transition. Agent create, list, show, comments, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -669,6 +669,28 @@ fn main() -> Result<()> {
                             body,
                         },
                     ))?);
+                }
+                Issue::List(options) if agent_issue_selected() => {
+                    anyhow::ensure!(
+                        cli.project.is_none(),
+                        "agent issue list does not support --project"
+                    );
+                    let (run, execution, key) = require_agent_work_credentials()?;
+                    return options.run_for_agent(
+                        api.get("/v1/issues", &key)
+                            .query(&[("run_id", run), ("execution_id", execution)]),
+                    );
+                }
+                Issue::Comments { id, page } if agent_issue_selected() => {
+                    let IssueReference::Id(id) = id else {
+                        anyhow::bail!("agent issue comments require an issue UUID");
+                    };
+                    let (run, execution, key) = require_agent_work_credentials()?;
+                    return print_json(&client::request(
+                        api.get(&format!("/v1/issues/{id}/comments"), &key)
+                            .query(&[("run_id", run), ("execution_id", execution)])
+                            .query(&page),
+                    )?);
                 }
                 Issue::Show { id, run } if agent_issue_selected() => {
                     anyhow::ensure!(run.is_none(), "agent issue show does not support --run");
