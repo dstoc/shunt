@@ -47,6 +47,152 @@ fn events(fixture: &Fixture) -> Vec<(String, String, i64)> {
 }
 
 #[test]
+fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
+    let mut fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let default = project(&url, &["show"]);
+    assert_eq!(default["agent_pickup_supported"], true);
+    let name = "Ops / Night Shift";
+    project(
+        &url,
+        &[
+            "create",
+            "ops-7",
+            "--name",
+            name,
+            "--workflow-id",
+            default["default_workflow_id"].as_str().unwrap(),
+            "--workflow-revision",
+            &shunt::workflow::WORKFLOW_REVISION.to_string(),
+        ],
+    );
+    let owner = |url: &str, selector: &str, command_args: &[&str]| {
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", url, "--project", selector])
+            .args(command_args)
+            .output()
+            .unwrap()
+    };
+    let scoped = |url: &str, selector: &str, command_args: &[&str]| -> Value {
+        let output = owner(url, selector, command_args);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let initial = scoped(&url, name, &["project", "show"]);
+    assert_eq!(initial["project_id"], "ops-7");
+    assert_eq!(initial["name"], name);
+    assert_eq!(initial["agent_pickup_supported"], false);
+    assert_eq!(initial["paused"], false);
+    assert_eq!(initial["revision"], 1);
+    assert_eq!(scoped(&url, "default", &["project", "show"]), default);
+
+    let pickup = |method: reqwest::Method, id: &str, key, body: Option<Value>| {
+        let req = http()
+            .request(method, format!("{url}/v1/projects/{id}/pickup"))
+            .bearer_auth(key);
+        match body {
+            Some(body) => req.json(&body).send().unwrap(),
+            None => req.send().unwrap(),
+        }
+    };
+    use reqwest::Method;
+    let pause = json!({"paused":true,"base_revision":1});
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(pickup(Method::GET, "ops-7", key, None).status(), 403);
+        assert_eq!(
+            pickup(Method::PUT, "ops-7", key, Some(pause.clone())).status(),
+            403
+        );
+    }
+    assert_eq!(pickup(Method::GET, "unknown", USER, None).status(), 404);
+    assert_eq!(
+        pickup(Method::PUT, "unknown", USER, Some(pause.clone())).status(),
+        404
+    );
+    let missing = owner(&url, "ops / Night Shift", &["project", "show"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown project"));
+    let unsupported = owner(
+        &url,
+        name,
+        &[
+            "project",
+            "set-default-workflow",
+            default["default_workflow_id"].as_str().unwrap(),
+            "--base-revision",
+            "1",
+        ],
+    );
+    assert!(!unsupported.status.success());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("--project is supported only"));
+
+    let paused = scoped(&url, name, &["project", "pause", "--base-revision", "1"]);
+    assert_eq!(paused["agent_pickup_supported"], false);
+    assert_eq!(paused["paused"], true);
+    assert_eq!(paused["revision"], 2);
+    assert_eq!(
+        pickup(Method::PUT, "ops-7", USER, Some(pause.clone()))
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        paused
+    );
+    assert_eq!(project(&url, &["show"]), default);
+
+    let created = scoped(&url, name, &["issue", "create", "--task", "sibling work"]);
+    let sibling = cli(&url, &["show", "ops-7/1"]);
+    assert_eq!(sibling["issue_id"], created["issue_id"]);
+    assert_eq!(sibling["hold_reason"], "project_pickup_unsupported");
+    install_agent_policy(&url);
+    assert_no_available_work(&url);
+
+    let resumed = scoped(
+        &url,
+        "ops-7",
+        &["project", "resume", "--base-revision", "2"],
+    );
+    assert_eq!(resumed["agent_pickup_supported"], false);
+    assert_eq!(resumed["paused"], false);
+    assert_eq!(resumed["revision"], 3);
+    assert_eq!(
+        scoped(&url, name, &["project", "resume", "--base-revision", "2"]),
+        resumed
+    );
+    assert_eq!(
+        pickup(Method::PUT, "ops-7", USER, Some(pause)).status(),
+        409
+    );
+    assert_eq!(
+        pickup(Method::GET, "ops-7", USER, None)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        resumed
+    );
+    assert_eq!(project(&url, &["show"]), default);
+    assert_no_available_work(&url);
+    assert_eq!(
+        cli(&url, &["show", "ops-7/1"])["hold_reason"],
+        "project_pickup_unsupported"
+    );
+
+    let restored = restore::restore_copy(&fixture, server);
+    let expected = [
+        ("project_pickup_paused".into(), "ops-7".into(), 2),
+        ("project_pickup_resumed".into(), "ops-7".into(), 3),
+    ];
+    assert_eq!(events(&fixture), expected);
+    fixture.db = restored.join("shunt.sqlite");
+    assert_eq!(events(&fixture), expected);
+    let (_server, url) = fixture.server("");
+    assert_eq!(scoped(&url, name, &["project", "show"]), resumed);
+    assert_eq!(project(&url, &["show"]), default);
+}
+
+#[test]
 fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");

@@ -15,6 +15,10 @@ pub(super) fn routes() -> Router<App> {
                 .layer(DefaultBodyLimit::max(PROJECT_BODY_LIMIT)),
         )
         .route(
+            "/v1/projects/{project}/pickup",
+            get(project_pickup).put(set_project_pickup),
+        )
+        .route(
             "/v1/projects/{project}/issues",
             get(issues::list).post(create),
         )

@@ -44,7 +44,7 @@ struct Cli {
         global = true
     )]
     server: String,
-    /// Select a project by exact name or ID for issue list or create.
+    /// Select a project by exact name or ID for issue list, create, or project pickup controls.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -444,9 +444,13 @@ fn main() -> Result<()> {
                 &cli.command,
                 Command::Issue {
                     command: Issue::List(_) | Issue::Create { .. }
+                } | Command::Project {
+                    command: project_pause::Command::Show
+                        | project_pause::Command::Pause { .. }
+                        | project_pause::Command::Resume { .. }
                 }
             ),
-        "--project is supported only by shunt issue list and issue create"
+        "--project is supported only by issue list/create and project show/pause/resume"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),
@@ -475,7 +479,7 @@ fn main() -> Result<()> {
         }
         Command::Agent { command } => command.run(&cli.server),
         Command::Usage { command } => command.run(&cli.server),
-        Command::Project { command } => command.run(&cli.server),
+        Command::Project { command } => command.run(&cli.server, cli.project.as_deref()),
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Execute(config) => executor::execute(&cli.server, config),
         Command::Workflow {
