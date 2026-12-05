@@ -244,7 +244,7 @@ pub(super) fn run_executor(
     paths: &[&Path],
 ) -> Process {
     let mut executor = command();
-    executor.args(["--server", url, "execute"]);
+    executor.env("SHUNT_SERVER", url).args(["execute"]);
     let mut child = Process(
         executor
             .args(["--", "/bin/sh", "-ec", script, "fixture"])
@@ -522,14 +522,8 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     let queued = new_issue(&url, "eligible after stop");
     let output = command()
         .env("SHUNT_API_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "issue",
-            "block",
-            &prerequisite,
-            &dependent,
-        ])
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "block", &prerequisite, &dependent])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -679,7 +673,8 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     for op in ["unblock", "block", "unblock"] {
         let out = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "issue", op, &q, &d])
+            .env("SHUNT_SERVER", &url)
+            .args(["issue", op, &q, &d])
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -1026,7 +1021,8 @@ fn blocker_cli_scopes_each_edit_to_its_live_claim_and_replays_safely() {
                 "SHUNT_API_KEY",
                 if flags.is_empty() { USER } else { agent.key() },
             )
-            .args(["--server", &url, "issue", verb, prerequisite, dependent])
+            .env("SHUNT_SERVER", &url)
+            .args(["issue", verb, prerequisite, dependent])
             .args(flags.iter().flat_map(|&(flag, value)| [flag, value]))
             .output()
             .unwrap()

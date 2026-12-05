@@ -238,7 +238,8 @@ impl Fixture {
 fn cli(url: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "issue"])
+        .env("SHUNT_SERVER", url)
+        .args(["issue"])
         .args(args)
         .output()
         .unwrap();
@@ -291,7 +292,8 @@ fn runner_command(url: &str) -> Command {
     cmd.env("SHUNT_EXTERNAL_KEY", EXTERNAL)
         .env("SHUNT_USER_KEY", USER)
         .env("SHUNT_API_KEY", RUNNER)
-        .args(["--server", url, "runner"]);
+        .env("SHUNT_SERVER", url)
+        .args(["runner"]);
     cmd
 }
 
@@ -1322,7 +1324,8 @@ fn server_checks_typed_bearers_against_the_requested_role() {
     let actions = |key: &str| {
         let mut cmd = command();
         cmd.env("SHUNT_API_KEY", key)
-            .args(["--server", &url, "issue", "actions", &issue]);
+            .env("SHUNT_SERVER", &url)
+            .args(["issue", "actions", &issue]);
         cmd
     };
     let verify_actions = |output: std::process::Output, path: &str, key: &str| {

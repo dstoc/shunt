@@ -64,7 +64,7 @@ class InjectedFailure(AssertionError):
 
 
 def cli(url, *args):
-    return json.loads(subprocess.run([BIN, "--server", url, "issue", *args], env={**ENV, "SHUNT_API_KEY": USER},
+    return json.loads(subprocess.run([BIN, "issue", *args], env={**ENV, "SHUNT_SERVER": url, "SHUNT_API_KEY": USER},
                                      capture_output=True, check=True, timeout=15).stdout)
 
 
@@ -83,10 +83,10 @@ def attempt(case, code, root, revision, url, policy_revision):
     issue = cli(url, "create", "--task", "No-op protocol rehearsal.")["issue_id"]
     source = f'package shunt.routing\ndestination := {{"kind":"agent"}} if {{ input.issue.id == "{issue}" }}'
     policy(url, policy_revision, source)
-    args = ["--server", url, "runner", "--", DRIVER, "--fixture-command", case, ready, issue]
+    args = ["runner", "--", DRIVER, "--fixture-command", case, ready, issue]
     registered = ready.with_suffix(".agent")
     run_id = None
-    with child(args, {"SHUNT_API_KEY": RUNNER}) as runner:
+    with child(args, {"SHUNT_SERVER": url, "SHUNT_API_KEY": RUNNER}) as runner:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             assert os.waitid(os.P_PID, runner.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
@@ -98,7 +98,7 @@ def attempt(case, code, root, revision, url, policy_revision):
                 ready.with_suffix(".go").touch()
             if run_id is not None:
                 attempt = json.loads(subprocess.run(
-                    [BIN, "--server", url, "agent", "history", run_id], env={**ENV, "SHUNT_API_KEY": USER},
+                    [BIN, "agent", "history", run_id], env={**ENV, "SHUNT_SERVER": url, "SHUNT_API_KEY": USER},
                     capture_output=True, check=True, timeout=15,
                 ).stdout)
                 if attempt["settlement"] is not None and not attempt["stop_pending"]:

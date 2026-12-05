@@ -395,7 +395,8 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             .env("SHUNT_API_KEY", &run.key)
             .env("SHUNT_AGENT_RUN", &run.id)
             .env("SHUNT_AGENT_EXECUTION", run.execution.to_string())
-            .args(["--server", url, "artifact", "upload", &issue, "proof"])
+            .env("SHUNT_SERVER", url)
+            .args(["artifact", "upload", &issue, "proof"])
             .arg(&proof_file)
             .args([
                 "--base-version",
@@ -728,21 +729,16 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(agent_history(&url, &run.id)["stop_pending"], false);
     let hold = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", &url, "restore", "status"])
+        .env("SHUNT_SERVER", &url)
+        .args(["restore", "status"])
         .output()
         .unwrap();
     let status: Value = serde_json::from_slice(&hold.stdout).unwrap();
     let hold_id = status["restore_id"].as_str().unwrap();
     let release = command()
         .env("SHUNT_API_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "restore",
-            "activate",
-            hold_id,
-            "--original-fenced",
-        ])
+        .env("SHUNT_SERVER", &url)
+        .args(["restore", "activate", hold_id, "--original-fenced"])
         .output()
         .unwrap();
     assert!(
@@ -1292,7 +1288,8 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
     assert!(
         command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "artifact", "download", &issue, &proof])
+            .env("SHUNT_SERVER", &url)
+            .args(["artifact", "download", &issue, &proof])
             .arg(&download)
             .status()
             .unwrap()
@@ -1366,13 +1363,8 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
 
     let output = command()
         .env("SHUNT_API_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "issue",
-            "move",
-            &before["number"].to_string(),
-        ])
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "move", &before["number"].to_string()])
         .args([
             "--state",
             CHECK,
@@ -1606,9 +1598,8 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
 
     let file_result = command()
         .env("SHUNT_API_KEY", USER)
+        .env("SHUNT_SERVER", &url)
         .args([
-            "--server",
-            &url,
             "artifact",
             "reaffirm",
             &issue,
@@ -1897,7 +1888,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let owner = |url: &str, args: &[&str]| {
         command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", url])
+            .env("SHUNT_SERVER", url)
             .args(args)
             .output()
             .unwrap()

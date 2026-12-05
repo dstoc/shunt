@@ -35,17 +35,12 @@ use uuid::Uuid;
 mod usage_export;
 
 #[derive(Parser)]
-#[command(version, about = "Self-hosted work orchestration")]
+#[command(
+    version,
+    about = "Self-hosted work orchestration",
+    after_help = "SHUNT_SERVER sets the API origin for client commands, including runner and execute.\nDefault: http://127.0.0.1:3000. Use config to inspect it offline.\nUse serve --listen to set the bind address. Backups work offline."
+)]
 struct Cli {
-    /// Shunt API origin for client commands.
-    #[arg(
-        long,
-        env = "SHUNT_SERVER",
-        hide_env_values = true,
-        default_value = "http://127.0.0.1:3000",
-        global = true
-    )]
-    server: String,
     /// Select a project by exact name or ID for context, usage export, and supported issue and project commands.
     #[arg(long)]
     project: Option<String>,
@@ -511,7 +506,6 @@ fn path() -> OsString {
 
 fn main() -> Result<()> {
     let mut matches = cli_help::matches(Cli::command());
-    let server_source = matches.value_source("server");
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
     anyhow::ensure!(
         cli.project.is_none()
@@ -535,11 +529,26 @@ fn main() -> Result<()> {
             ),
         "--project is supported only by context, usage export, issue list/create, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
+    let configured_server = std::env::var_os(client::SERVER_ENV);
+    let server = || {
+        configured_server
+            .as_deref()
+            .map_or(Ok(client::DEFAULT_ORIGIN), |value| {
+                value.to_str().context(
+                    "invalid API origin from SHUNT_SERVER. Expected a loopback HTTP origin.",
+                )
+            })
+    };
+    let server_source = if configured_server.is_some() {
+        client::SERVER_ENV
+    } else {
+        "default"
+    };
     match cli.command {
-        Command::Config(options) => options.run(&cli.server, server_source),
-        Command::Context { command } => command.run(&cli.server, cli.project.as_deref()),
-        Command::Journal { command } => command.run(&cli.server),
-        Command::Artifact { command } => command.run(&cli.server),
+        Command::Config(options) => options.run(server()?, server_source),
+        Command::Context { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Journal { command } => command.run(server()?),
+        Command::Artifact { command } => command.run(server()?),
         Command::Backup { command } => command.run(),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -547,7 +556,7 @@ fn main() -> Result<()> {
             .build()?
             .block_on(server::serve(options)),
         Command::Restore { command } => {
-            let api = client::Api::new(&cli.server)?;
+            let api = client::Api::new(server()?)?;
             let key = crate::api_key::read()?;
             let path = "/v1/restore";
             let bytes = match command {
@@ -560,18 +569,18 @@ fn main() -> Result<()> {
             };
             print_json(&bytes)
         }
-        Command::Agent { command } => command.run(&cli.server),
-        Command::Usage { command } => command.run(&cli.server, cli.project.as_deref()),
-        Command::Project { command } => command.run(&cli.server, cli.project.as_deref()),
-        Command::Runner(config) => client::runner(&cli.server, config),
-        Command::Execute(config) => executor::execute(&cli.server, config),
+        Command::Agent { command } => command.run(server()?),
+        Command::Usage { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Project { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Runner(config) => client::runner(server()?, config),
+        Command::Execute(config) => executor::execute(server()?, config),
         Command::Workflow {
             command: Workflow::Definition { command },
-        } => command.run(&cli.server),
+        } => command.run(server()?),
         Command::Workflow {
             command: Workflow::Watch(watch),
         } => {
-            let api = client::Api::new(&cli.server)?;
+            let api = client::Api::new(server()?)?;
             let key = crate::api_key::read()?;
             watch.run(&api, &key)
         }
@@ -582,7 +591,7 @@ fn main() -> Result<()> {
                     base_version,
                 },
         } => {
-            let api = client::Api::new(&cli.server)?;
+            let api = client::Api::new(server()?)?;
             let (run, execution_id, key) = agent_issue_credentials()?;
             print_json(&client::request_action(api.post(
                 &format!("/v1/agents/{run}/issues/{issue}/handoff"),
@@ -594,7 +603,7 @@ fn main() -> Result<()> {
             ))?)
         }
         Command::Issue { command } => {
-            let api = client::Api::new(&cli.server)?;
+            let api = client::Api::new(server()?)?;
             let command = match command {
                 Issue::Queue => {
                     let (run, execution_id, key) = require_agent_work_credentials()?;
