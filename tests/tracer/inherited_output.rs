@@ -146,7 +146,7 @@ server = os.environ["SHUNT_SERVER"]
 run = os.environ["SHUNT_AGENT_RUN"]
 execution = os.environ["SHUNT_AGENT_EXECUTION"]
 request = urllib.request.Request(server + "/v1/runs/" + run + "/launch?execution_id=" + execution,
-    headers={{"Authorization": "Bearer " + os.environ["SHUNT_RUN_KEY"]}})
+    headers={{"Authorization": "Bearer " + os.environ["SHUNT_API_KEY"]}})
 with urllib.request.urlopen(request, timeout=5) as response:
     pathlib.Path(sys.argv[1] + ".launch").write_bytes(response.read())
 ' "$1"

@@ -292,7 +292,7 @@ mod tests {
         add_related(&store, own_sequence, &sibling)?;
         let replay_end = add_primary(&store, &local, "another_actor")?;
 
-        let opened = store.open_actor_activity("ext_test", false, None, None)?;
+        let opened = store.open_actor_activity("sk-she-test", false, None, None)?;
         assert_eq!(opened.high_water, replay_end);
         let window = store.activity_page_end(after, Some(opened.high_water))?;
         assert_eq!(window, boundary);
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(continued.events[0]["membership"], "updated");
 
         // Reopen from a committed checkpoint, then follow a new live event.
-        let resumed = store.open_actor_activity("ext_test", false, None, None)?;
+        let resumed = store.open_actor_activity("sk-she-test", false, None, None)?;
         let replay = store.actor_activity_page(
             &resumed,
             continued.through,

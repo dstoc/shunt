@@ -189,7 +189,7 @@ pub enum Command {
 impl Command {
     pub fn run(self, endpoint: &str) -> Result<()> {
         let api = client::Api::new(endpoint)?;
-        let key = crate::secret("SHUNT_USER_KEY")?;
+        let key = crate::api_key::read()?;
         let project = ConfiguredProject {
             api: &api,
             owner_key: &key,

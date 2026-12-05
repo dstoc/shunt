@@ -415,7 +415,7 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
     let prerequisite = new_issue(&url, "prerequisite");
     let queued = new_issue(&url, "eligible after stop");
     let output = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args([
             "--server",
             &url,
@@ -572,7 +572,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     assert_eq!(cli(&url, &["show", &untouched])["version"], 1);
     for op in ["unblock", "block", "unblock"] {
         let out = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", &url, "issue", op, &q, &d])
             .output()
             .unwrap();
@@ -917,8 +917,10 @@ fn blocker_cli_scopes_each_edit_to_its_live_claim_and_replays_safely() {
     };
     let invoke = |verb: &str, prerequisite: &str, dependent: &str, flags: &[(&str, &str)]| {
         command()
-            .env("SHUNT_USER_KEY", USER)
-            .env("SHUNT_RUN_KEY", agent.key())
+            .env(
+                "SHUNT_API_KEY",
+                if flags.is_empty() { USER } else { agent.key() },
+            )
             .args(["--server", &url, "issue", verb, prerequisite, dependent])
             .args(flags.iter().flat_map(|&(flag, value)| [flag, value]))
             .output()

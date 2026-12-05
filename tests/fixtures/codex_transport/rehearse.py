@@ -16,8 +16,8 @@ import urllib.request
 BIN = Path(sys.argv[1]).resolve()
 DRIVER = Path(sys.argv[2]).resolve()
 ENV = {"PATH": "/usr/bin:/bin"}
-USER = {"SHUNT_USER_KEY": "synthetic-protocol-test-user"}
-RUNNER = {"SHUNT_RUNNER_KEY": "synthetic-protocol-test-runner"}
+USER = "sk-shu-synthetic-protocol-test-user"
+RUNNER = "sk-shn-synthetic-protocol-test-runner"
 
 
 def run(args, **kwargs):
@@ -64,7 +64,7 @@ class InjectedFailure(AssertionError):
 
 
 def cli(url, *args):
-    return json.loads(subprocess.run([BIN, "--server", url, "issue", *args], env={**ENV, **USER},
+    return json.loads(subprocess.run([BIN, "--server", url, "issue", *args], env={**ENV, "SHUNT_API_KEY": USER},
                                      capture_output=True, check=True, timeout=15).stdout)
 
 
@@ -72,7 +72,7 @@ def policy(url, revision, source):
     request = urllib.request.Request(
         url + "/v1/policy", method="PUT",
         data=json.dumps({"base_revision": revision, "source": source}).encode(),
-        headers={"Authorization": "Bearer " + USER["SHUNT_USER_KEY"], "Content-Type": "application/json"},
+        headers={"Authorization": "Bearer " + USER, "Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=5) as response:
         assert 200 <= response.status < 300
@@ -86,7 +86,7 @@ def attempt(case, code, root, revision, url, policy_revision):
     args = ["--server", url, "runner", "--", DRIVER, "--fixture-command", case, ready, issue]
     registered = ready.with_suffix(".agent")
     run_id = None
-    with child(args, RUNNER) as runner:
+    with child(args, {"SHUNT_API_KEY": RUNNER}) as runner:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             assert os.waitid(os.P_PID, runner.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
@@ -98,7 +98,7 @@ def attempt(case, code, root, revision, url, policy_revision):
                 ready.with_suffix(".go").touch()
             if run_id is not None:
                 attempt = json.loads(subprocess.run(
-                    [BIN, "--server", url, "agent", "history", run_id], env={**ENV, **USER},
+                    [BIN, "--server", url, "agent", "history", run_id], env={**ENV, "SHUNT_API_KEY": USER},
                     capture_output=True, check=True, timeout=15,
                 ).stdout)
                 if attempt["settlement"] is not None and not attempt["stop_pending"]:
@@ -152,7 +152,7 @@ def main(root, early_failure=False):
     sentinel.write_text("uncommitted source\n")
     args = ["serve", "--database", root / "db", "--listen", "127.0.0.1:0",
             "--repository", repo, "--revision", "main", "--guidance", "Synthetic guidance"]
-    with child(args, {**USER, **RUNNER, "SHUNT_SERVER_SEED": "ab" * 32}, stdout=subprocess.PIPE) as server:
+    with child(args, {"SHUNT_USER_KEY": USER, "SHUNT_RUNNER_KEY": RUNNER, "SHUNT_SERVER_SEED": "ab" * 32}, stdout=subprocess.PIPE) as server:
         with selectors.DefaultSelector() as ready:
             ready.register(server.stdout, selectors.EVENT_READ)
             deadline = time.monotonic() + 15

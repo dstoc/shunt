@@ -116,7 +116,7 @@ print(instruction["message"])
     let (run, cutoff): (String, i64) = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let history = |url: &str| -> Value {
         let out = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", url, "agent", "history", &run])
             .output()
             .unwrap();
@@ -143,7 +143,7 @@ print(instruction["message"])
     let task_result = format!("result-{}", Uuid::new_v4());
     let task = json!({"action":"complete","message":task_result}).to_string();
     let edited = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", &url, "issue", "edit", &second, "--task", &task])
         .args(["--base-version", &claimed["version"].to_string()])
         .output()
@@ -329,7 +329,7 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     assert_eq!(take(EXTERNAL, &current, &json!(3)), 409);
     assert_eq!(take(USER, &current, &current["workflow_revision"]), 403);
     let output = command()
-        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+        .env("SHUNT_API_KEY", EXTERNAL)
         .args([
             "--server",
             &url,
@@ -670,7 +670,7 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id ==
         409
     );
     let resumed = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args([
             "--server",
             &url,

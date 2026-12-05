@@ -31,7 +31,7 @@ const DEFINITION: &str = r#"{
 
 fn workflow(url: &str, args: &[&str]) -> std::process::Output {
     command()
-        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+        .env("SHUNT_API_KEY", EXTERNAL)
         .args(["--server", url, "workflow"])
         .args(args)
         .output()
@@ -612,7 +612,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let confirmed = super::quarantine::handoff_cli(&url, key, run, &owner, &parent, &base);
     let ver = cli(&url, &["show", child])["version"].to_string();
     let reject = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args([
             "--server",
             &url,
@@ -715,7 +715,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let restore_id = manifest["restore"]["restore_id"].as_str().unwrap();
     assert!(
         command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args([
                 "--server",
                 &url,
@@ -1236,7 +1236,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         let restored = cli(&url, &["show", &issue]);
         assert_eq!(restored["transition_evidence"], expected);
         let hold = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", &url, "restore", "status"])
             .output()
             .unwrap();
@@ -1326,7 +1326,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         409
     );
     let submit = command()
-        .env("SHUNT_RUN_KEY", key)
+        .env("SHUNT_API_KEY", key)
         .args([
             "--server",
             &url,

@@ -8,7 +8,7 @@ use shunt::runner_declaration::{Declaration, EnabledAgent};
 
 fn owner(url: &str, args: &[&str]) -> Value {
     let output = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", url])
         .args(args)
         .output()
@@ -840,7 +840,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     fs::write(&file, bytes).unwrap();
     let upload = |url: &str, base: &str, request: &str| {
         command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args([
                 "--server",
                 url,
@@ -1016,7 +1016,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         .unwrap();
     let download = |key, reference, version, out: &Path| {
         command()
-            .env("SHUNT_USER_KEY", key)
+            .env("SHUNT_API_KEY", key)
             .args(["--server", &url, "artifact", "download", reference, version])
             .arg(out)
             .output()

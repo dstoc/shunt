@@ -265,7 +265,7 @@ pub(crate) fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
     let config = config.command;
     config.validate()?;
     crate::supervisor::enable()?;
-    let key = crate::secret("SHUNT_RUNNER_KEY")?;
+    let key = crate::api_key::read()?;
     let api = Api::new(endpoint)?;
     crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
     let holds = until_acknowledged(api.get("/v1/runner/holds", &key))?;

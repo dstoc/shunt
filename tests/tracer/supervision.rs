@@ -142,7 +142,7 @@ fn verified_stop_releases_capacity_after_interruption() {
             printf '%s' '{"input_tokens":81}' > "$SHUNT_USAGE_FILE"
             printf '%s
 ' "$SHUNT_USAGE_FILE" > "$2"
-            printf '%s\n' "$SHUNT_AGENT_EXECUTION" "$SHUNT_RUN_KEY" > "$4"
+            printf '%s\n' "$SHUNT_AGENT_EXECUTION" "$SHUNT_API_KEY" > "$4"
             sleep 60 &
             printf '%s %s %s\n' "$PPID" "$$" "$!" > "$1"
             wait
@@ -405,7 +405,7 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     let queued_id = queued["issue_id"].as_str().unwrap();
     let mut daemon = Process(
         command()
-            .env("SHUNT_RUNNER_KEY", RUNNER)
+            .env("SHUNT_API_KEY", RUNNER)
             .args(["--server", &url, "runner", "--", "/bin/true"])
             .stderr(Stdio::piped())
             .spawn()

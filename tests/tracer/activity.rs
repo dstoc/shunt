@@ -84,7 +84,7 @@ pub(super) fn take(url: &str, issue: &str, action: &str) {
     wait_until(|| workflow_view(url, issue)["route_decision"].is_string());
     let view = workflow_view(url, issue);
     let result = command()
-        .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+        .env("SHUNT_API_KEY", EXTERNAL)
         .args([
             "--server",
             url,
@@ -255,7 +255,7 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     assert_eq!(frame(&mut sub), checkpoint("replay", historical_sequence));
     assert!(
         command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args([
                 "--server",
                 &url,
@@ -302,7 +302,7 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
 fn watch_command(url: &str, id: &str, key: &str) -> Command {
     let mut command = command();
     command
-        .env("SHUNT_EXTERNAL_KEY", key)
+        .env("SHUNT_API_KEY", key)
         .args(["--server", url, "workflow", "watch", id])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -571,7 +571,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
 
     let edit_task = |task: &str, base: i64| {
         let output = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args([
                 "--server",
                 &url,

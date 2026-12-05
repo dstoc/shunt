@@ -40,6 +40,7 @@ use uuid::Uuid;
 use crate::store::agent_work::{Act, Claim, Register};
 use crate::store::agents::{ActionReceipt, Admission, REPOSITORY_DECLARATION_REQUIRED};
 use crate::{
+    api_key::Kind,
     auth::Keys,
     store::{Error, Store},
 };
@@ -82,10 +83,23 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         Err(std::env::VarError::NotPresent) => None,
         Err(_) => anyhow::bail!("SHUNT_EXTERNAL_KEY must be valid UTF-8"),
     };
+    let user = crate::secret("SHUNT_USER_KEY")?;
+    let runner = crate::secret("SHUNT_RUNNER_KEY")?;
+    for (name, key, kind) in [
+        ("SHUNT_USER_KEY", Some(user.as_str()), Kind::Owner),
+        ("SHUNT_RUNNER_KEY", Some(runner.as_str()), Kind::Runner),
+        ("SHUNT_EXTERNAL_KEY", external.as_deref(), Kind::Integration),
+    ] {
+        ensure!(
+            key.is_none_or(|key| Kind::of(key) == Some(kind)),
+            "{name} must be a typed bearer with prefix {}",
+            kind.prefix()
+        );
+    }
     let keys = Keys::new(
         &crate::secret("SHUNT_SERVER_SEED")?,
-        &crate::secret("SHUNT_USER_KEY")?,
-        &crate::secret("SHUNT_RUNNER_KEY")?,
+        &user,
+        &runner,
         external.as_deref(),
     )?;
     // An unavailable configured ref holds new work. Existing assignments and

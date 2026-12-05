@@ -18,7 +18,7 @@ fn edit(url: &str, alias: &str, body: Value, key: &str) -> u16 {
 
 pub(super) fn duplicate_cli(url: &str, args: &[&str]) {
     let out = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", url, "issue", "duplicate"])
         .args(args)
         .output()

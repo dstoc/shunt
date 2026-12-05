@@ -34,7 +34,7 @@ impl Fixture {
         let clock = self.now.clone();
         let store = Store::open_at(
             path,
-            Keys::new(&"ab".repeat(32), USER, RUNNER, Some("ext_test")).unwrap(),
+            Keys::new(&"ab".repeat(32), USER, RUNNER, Some("sk-she-test")).unwrap(),
             Ok(Repository {
                 path: "/fixture".into(),
                 revision: "main".into(),
@@ -717,7 +717,7 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
     // A legitimate workflow write changes this same issue between policy evaluation and commit.
     s.external_action(
         other,
-        "ext_test",
+        "sk-she-test",
         "complete",
         TakeAction {
             evidence_versions: vec![],
@@ -807,7 +807,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     store
         .external_action(
             root,
-            "ext_test",
+            "sk-she-test",
             "complete",
             TakeAction {
                 evidence_versions: vec![],
@@ -1049,7 +1049,7 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     assert!(s.propose(run, &key, Uuid::new_v4(), body(wrong)).is_err());
     let (owner, claim) = admit_and_claim(&mut s, parent, run, &key);
     assert!(s.propose(run, &key, claim, body(wrong)).is_err());
-    for other_key in [USER, RUNNER, "ext_test"] {
+    for other_key in [USER, RUNNER, "sk-she-test"] {
         assert!(s.propose(run, other_key, claim, body(owner)).is_err());
     }
     let child = s.propose(run, &key, claim, body(owner)).unwrap().issue_id;
@@ -1162,7 +1162,7 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
     store
         .external_action(
             parent,
-            "ext_test",
+            "sk-she-test",
             "complete",
             TakeAction {
                 base_version: version,
@@ -1467,7 +1467,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     assert!(matches!(
         store.external_action(
             id,
-            "ext_test",
+            "sk-she-test",
             "activate",
             TakeAction {
                 evidence_versions: vec![],
@@ -1833,7 +1833,7 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
     drop(store);
     let startup = Store::open(
         &fixture.path(),
-        Keys::new(&"ab".repeat(32), USER, RUNNER, Some("ext_test")).unwrap(),
+        Keys::new(&"ab".repeat(32), USER, RUNNER, Some("sk-she-test")).unwrap(),
         Err("fixture has no checkout".into()),
         String::new(),
         None,
