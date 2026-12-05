@@ -43,6 +43,62 @@ impl AgentLaunch {
     }
 }
 
+pub(crate) enum Admission {
+    Replay(i64),
+    Pending(Box<AdmissionPlan>),
+}
+
+pub(crate) struct AdmissionPlan {
+    pub(super) run: Uuid,
+    execution: Uuid,
+    // The pending run row already pins the launch and its reservation.
+    repository: Option<ResolvedRepository>,
+}
+
+impl AdmissionPlan {
+    pub(crate) fn needs_lookup(&self) -> bool {
+        self.repository.is_some()
+    }
+
+    pub(crate) fn resolve_repository(&self) -> Result<Option<Repository>> {
+        let Some(entry) = &self.repository else {
+            return Ok(None);
+        };
+        let reference = entry
+            .repository
+            .reference
+            .as_ref()
+            .ok_or(Error::InvalidActivity)?;
+        Repository::local_context((&entry.repository.source).into(), reference.clone())
+            .map(Some)
+            .map_err(|_| Error::Conflict("declared local repository or reference is unavailable"))
+    }
+}
+
+fn pending_admission(
+    db: &Connection,
+    id: &str,
+    seed: &str,
+    execution: Uuid,
+) -> Result<(Option<i64>, String)> {
+    let (old, cutoff, stored): (Option<String>, Option<i64>, String) = db
+        .query_row(
+            "SELECT execution_id,agent_activity_cutoff,launch FROM runs
+         WHERE id=? AND issue_id IS NULL AND seed_id=? AND recovery IS NULL AND finish IS NULL",
+            params![id, seed],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(Error::Unauthorized)?;
+    if let Some(old) = old {
+        if old != execution.to_string() {
+            return Err(Error::Unauthorized);
+        }
+        return Ok((Some(cutoff.ok_or(Error::InvalidActivity)?), stored));
+    }
+    Ok((None, stored))
+}
+
 fn local_repository(context: &ResolvedLaunchContext) -> Result<Option<&ResolvedRepository>> {
     match context.repositories.as_slice() {
         [] => Ok(None),
@@ -284,68 +340,56 @@ impl Store {
         Ok(id)
     }
 
-    pub(super) fn admit_agent(
+    pub(crate) fn plan_agent_admission(
         &mut self,
-        id: Uuid,
+        run: Uuid,
         key: &str,
         execution: Uuid,
+    ) -> Result<Admission> {
+        if !self.keys.valid_run(run, key) {
+            return Err(Error::Unauthorized);
+        }
+        self.sweep_at((self.clock)())?;
+        let id = run.to_string();
+        let (cutoff, stored) =
+            pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
+        if let Some(cutoff) = cutoff {
+            return Ok(Admission::Replay(cutoff));
+        }
+        restore::allow_work(&self.db)?;
+        let launch = serde_json::from_str(&stored)?;
+        let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
+        Ok(Admission::Pending(Box::new(AdmissionPlan {
+            run,
+            execution,
+            repository: local_repository(&context)?.cloned(),
+        })))
+    }
+
+    pub(super) fn finish_agent_admission(
+        &mut self,
+        plan: AdmissionPlan,
+        key: &str,
+        repository: Result<Option<Repository>>,
         check: impl FnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<i64> {
-        if !self.keys.valid_run(id, key) {
+        if !self.keys.valid_run(plan.run, key) {
             return Err(Error::Unauthorized);
         }
         let now = (self.clock)();
         self.sweep_at(now)?;
-        let id = id.to_string();
-        let (old, cutoff, stored): (Option<String>, Option<i64>, String) = self.db
-            .query_row(
-                "SELECT execution_id,agent_activity_cutoff,launch FROM runs WHERE id=? AND issue_id IS NULL AND seed_id=?
-             AND recovery IS NULL AND finish IS NULL",
-                params![id, self.keys.fingerprint()],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            )
-            .optional()?
-            .ok_or(Error::Unauthorized)?;
-        let execution = execution.to_string();
-        if let Some(old) = old {
-            return if old == execution {
-                cutoff.ok_or(Error::InvalidActivity)
-            } else {
-                Err(Error::Unauthorized)
-            };
-        }
-        restore::allow_work(&self.db)?;
-        let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
-        let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
-        let declared = local_repository(&context)?;
-        // The Store serializes access to the connection. Git lookup runs before
-        // admission opens the write transaction and never runs on exact replay.
-        let repository = if let Some(entry) = declared {
-            let reference = entry
-                .repository
-                .reference
-                .as_ref()
-                .ok_or(Error::InvalidActivity)?;
-            let repository =
-                Repository::local_context((&entry.repository.source).into(), reference.clone())
-                    .map_err(|_| {
-                        Error::Conflict("declared local repository or reference is unavailable")
-                    })?;
-            Some(repository)
-        } else {
-            None
-        };
-        let now = if repository.is_some() {
-            let after_lookup = (self.clock)();
-            self.sweep_at(after_lookup)?;
-            after_lookup
-        } else {
-            now
-        };
+        let id = plan.run.to_string();
+        let seed = self.keys.fingerprint();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Return a concurrent exact admission before interpreting its rival lookup.
+        let (cutoff, stored) = pending_admission(&tx, &id, seed, plan.execution)?;
+        if let Some(cutoff) = cutoff {
+            return Ok(cutoff);
+        }
         restore::allow_work(&tx)?;
+        let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
         let current_scope: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM runs r JOIN projects p ON p.id=r.agent_project
@@ -362,23 +406,23 @@ impl Store {
         check(&tx)?;
         let cutoff = activity::high_water(&tx)?;
         let resolved = resolve_inputs(&tx, &id, &launch, cutoff)?;
-        if local_repository(&resolved)? != declared {
+        if local_repository(&resolved)? != plan.repository.as_ref() {
             return Err(Error::Conflict(
                 "repository context changed during admission",
             ));
         }
-        if let (Some(entry), Some(repository)) = (declared, repository) {
+        if let (Some(entry), Some(repository)) = (plan.repository, repository?) {
             launch.repository = repository;
             launch.repository_context = Some(RepositoryContext {
-                source: entry.source.clone(),
-                checkout_dir: entry.repository.checkout_dir.clone(),
+                source: entry.source,
+                checkout_dir: entry.repository.checkout_dir,
             });
         }
         let admitted_at: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         launch.admitted_at = Some(admitted_at);
         tx.execute(
             "UPDATE runs SET execution_id=?,owner_deadline=?,stop_pending=1,agent_activity_cutoff=?,launch=? WHERE id=?",
-            params![execution, now + recovery::GRACE, cutoff, serde_json::to_string(&launch)?, id],
+            params![plan.execution.to_string(), now + recovery::GRACE, cutoff, serde_json::to_string(&launch)?, id],
         )?;
         tx.execute(
             "INSERT INTO activity(kind,actor,run_id,timestamp) VALUES('agent_started',?1,?1,?2)",
@@ -386,6 +430,23 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(cutoff)
+    }
+
+    #[cfg(test)]
+    pub(super) fn admit_agent(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        check: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<i64> {
+        match self.plan_agent_admission(run, key, execution)? {
+            Admission::Replay(cutoff) => Ok(cutoff),
+            Admission::Pending(plan) => {
+                let repository = plan.resolve_repository();
+                self.finish_agent_admission(*plan, key, repository, check)
+            }
+        }
     }
 
     pub(super) fn claim_issue(

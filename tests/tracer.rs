@@ -192,7 +192,16 @@ impl Fixture {
         listen: &str,
         definition: Option<&Path>,
     ) -> (Process, String) {
-        let mut cmd = command();
+        self.server_with_command(command(), guidance, listen, definition)
+    }
+
+    fn server_with_command(
+        &self,
+        mut cmd: Command,
+        guidance: &str,
+        listen: &str,
+        definition: Option<&Path>,
+    ) -> (Process, String) {
         cmd.arg("serve");
         if let Some(path) = definition {
             cmd.arg("--workflow-definition").arg(path);
