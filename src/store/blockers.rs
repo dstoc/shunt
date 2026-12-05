@@ -627,19 +627,8 @@ mod tests {
         let sibling_peer = sibling_issue()?;
         store.change_duplicate(USER, local, ChangeDuplicate::Add { target: local_peer })?;
 
-        let run = store.register_agent(
-            "test-runner",
-            Uuid::new_v4(),
-            &workflow,
-            WorkflowStateId::IMPLEMENT.as_str(),
-            "local",
-            |_| Ok(()),
-        )?;
-        // The public runner adapter selects default. Seed the sibling scope before admission.
-        store.db.execute(
-            "UPDATE runs SET agent_project=? WHERE id=?",
-            params![SIBLING, run.to_string()],
-        )?;
+        let run =
+            recovery_tests::register_fixture_sibling(&fixture, &mut store, SIBLING, &workflow)?;
         let key = store.keys.issue(run);
         let execution = Uuid::new_v4();
         store.admit_agent(run, &key, execution, |_| Ok(()))?;

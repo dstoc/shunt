@@ -414,8 +414,7 @@ impl Store {
         let run = self.register_agent(
             key,
             body.request,
-            &workflow,
-            &state,
+            (PROJECT, &workflow, &state),
             &group,
             |(tx, project)| {
                 project_pause::allow_pickup(tx)?;
@@ -455,9 +454,10 @@ impl Store {
                 [&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            if !connection
-                .declaration()
-                .is_some_and(|d| d.permits_agent(&project, &workflow, &state))
+            if project != PROJECT
+                || !connection
+                    .declaration()
+                    .is_some_and(|d| d.permits_agent(&project, &workflow, &state))
                 || candidates(tx, &project, Some(&workflow), Some(&state))?.is_empty()
             {
                 return Err(Error::CapabilityUnavailable);
@@ -718,9 +718,17 @@ mod tests {
         assert_eq!(replay.run_id, assignment.run_id);
         assert!(replay.run_key == assignment.run_key);
 
-        store
-            .db
-            .execute("UPDATE runs SET agent_project='sibling' WHERE id=?", [&run])?;
+        let path = recovery_tests::local_git_fixture(&fixture);
+        store.owner_context_put(
+            "test-user",
+            Some("sibling"),
+            recovery_tests::repository_fixture_item("sibling", &path, Some("main")),
+        )?;
+        // Keep the original request identity, with the sibling pending launch shape.
+        store.db.execute(
+            "UPDATE runs SET agent_project='sibling',launch=json_remove(launch,'$.repository') WHERE id=?",
+            [&run],
+        )?;
         let before = |store: &Store| -> rusqlite::Result<(i64, i64, String, Option<String>)> {
             store.db.query_row(
                 "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM activity),
@@ -740,7 +748,17 @@ mod tests {
         assert_eq!(before(&store)?, registered);
 
         let execution = Uuid::new_v4();
-        store.admit_registered(assignment.run_id, &assignment.run_key, execution)?;
+        assert!(matches!(
+            store.admit_registered(assignment.run_id, &assignment.run_key, execution),
+            Err(Error::CapabilityUnavailable)
+        ));
+        assert_eq!(before(&store)?, registered);
+        store.admit_agent(
+            assignment.run_id,
+            &assignment.run_key,
+            execution,
+            |_| Ok(()),
+        )?;
         let candidates =
             store.agent_candidates(&assignment.run_key, assignment.run_id, execution)?;
         assert_eq!(candidates.len(), 1);
