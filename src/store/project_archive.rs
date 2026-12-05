@@ -129,6 +129,8 @@ impl Store {
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
+    use agents::{INVALID_LIFECYCLE, LIFECYCLE_EVIDENCE};
+
     let valid: bool = db.query_row(&format!(
         "SELECT NOT EXISTS(
            SELECT 1 FROM projects p WHERE
@@ -152,52 +154,51 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     )?;
     anyhow::ensure!(valid, "inconsistent project archive history or quiescence");
     let history_error: Option<String> = db.query_row(
-        "WITH archives AS MATERIALIZED (
+        &format!("WITH archives AS MATERIALIZED (
             SELECT a.project_id,a.sequence,ending.sequence AS unarchived
             FROM activity a LEFT JOIN activity ending
               ON ending.project_id=a.project_id AND ending.kind='project_unarchived'
               AND ending.project_archive_revision=a.project_archive_revision+1
             WHERE a.project_archive_revision IS NOT NULL AND a.kind='project_archived'
-         ), archived_runs AS MATERIALIZED (
-            SELECT r.id,r.agent_project,r.settlement_sequence,r.execution_id,r.runner
+         ), lifecycle_runs AS MATERIALIZED (
+            SELECT r.id,r.agent_project,r.runner,r.execution_id,r.agent_activity_cutoff,
+                   r.settlement_sequence,r.settlement_timestamp,r.stop_pending,
+                   r.finish IS NOT NULL AS finished,r.recovery
             FROM runs r WHERE r.issue_id IS NULL AND r.agent_project IN (SELECT project_id FROM archives)
-         ), ownership AS MATERIALIZED (
-            SELECT r.id,r.agent_project,r.settlement_sequence,r.execution_id,
-                count(*) FILTER (WHERE a.kind='agent_registered') AS registrations,
-                min(a.sequence) FILTER (WHERE a.kind='agent_registered' AND a.actor=r.runner
-                  AND a.issue_id IS NULL AND a.claim_id IS NULL) AS registered,
-                min(a.sequence) FILTER (WHERE a.kind='local_stop_verified' AND a.actor=r.runner
-                  AND a.issue_id IS NULL AND a.claim_id IS NULL
-                  AND a.sequence>r.settlement_sequence) AS stopped
-            FROM archived_runs r LEFT JOIN activity a ON a.run_id=r.id
-               AND a.kind IN ('agent_registered','local_stop_verified')
-            GROUP BY r.id
-         )
+         ), evidence AS MATERIALIZED ({LIFECYCLE_EVIDENCE})
          SELECT CASE
            WHEN EXISTS (
              SELECT 1 FROM agent_routes r JOIN issues i ON i.id=r.issue_id
              JOIN projects p ON p.id=i.project_id WHERE p.archived
            ) THEN 'archived project retains a route decision'
            WHEN EXISTS (
-             SELECT 1 FROM ownership WHERE registrations<>1 OR registered IS NULL
+             SELECT 1 FROM lifecycle_runs r LEFT JOIN evidence e ON e.run_id=r.id
+             WHERE e.registrations IS NOT 1 OR e.registered IS NULL
            ) THEN 'inconsistent run registration for project with archive history'
+           WHEN EXISTS (
+             SELECT 1 FROM lifecycle_runs r JOIN evidence e ON e.run_id=r.id
+             LEFT JOIN activity terminal ON terminal.sequence=r.settlement_sequence
+             WHERE {INVALID_LIFECYCLE}
+           ) THEN 'inconsistent run lifecycle for project with archive history'
            WHEN EXISTS (
              SELECT 1 FROM archives a JOIN activity pickup ON pickup.project_id=a.project_id
              WHERE pickup.kind='project_pickup_resumed' AND pickup.project_pickup_revision IS NOT NULL
                AND pickup.sequence>a.sequence AND (a.unarchived IS NULL OR pickup.sequence<a.unarchived)
            ) THEN 'project pickup resumed while archived'
            WHEN EXISTS (
-             SELECT 1 FROM archives a JOIN ownership r ON r.agent_project=a.project_id
-             WHERE r.registered>a.sequence
-               AND (a.unarchived IS NULL OR r.registered<a.unarchived)
+             SELECT 1 FROM archives a JOIN lifecycle_runs r ON r.agent_project=a.project_id
+             JOIN evidence e ON e.run_id=r.id
+             WHERE e.registered>a.sequence
+               AND (a.unarchived IS NULL OR e.registered<a.unarchived)
            ) THEN 'project had a run registered while archived'
            WHEN EXISTS (
-             SELECT 1 FROM archives a JOIN ownership r ON r.agent_project=a.project_id
-             WHERE r.registered<a.sequence
+             SELECT 1 FROM archives a JOIN lifecycle_runs r ON r.agent_project=a.project_id
+             JOIN evidence e ON e.run_id=r.id
+             WHERE e.registered<a.sequence
                AND (r.settlement_sequence IS NULL OR r.settlement_sequence>=a.sequence
-                 OR (r.execution_id IS NOT NULL AND (r.stopped IS NULL OR r.stopped>=a.sequence)))
+                 OR (r.execution_id IS NOT NULL AND (e.stopped IS NULL OR e.stopped>=a.sequence)))
            ) THEN 'project was archived before its runs were quiescent'
-         END",
+         END"),
         [],
         |r| r.get(0),
     )?;

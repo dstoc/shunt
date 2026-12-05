@@ -238,28 +238,18 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
 fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
     // Match the registration, start, settlement, and stop written for the
     // same run. Only verified stop after settlement clears an admitted hold.
+    use crate::store::agents::{INVALID_LIFECYCLE, LIFECYCLE_EVIDENCE};
+
     let consistent: bool = db.query_row(
-        "WITH sibling AS MATERIALIZED (
-            SELECT r.id,r.runner,r.execution_id,r.agent_state,r.settlement_sequence,r.stop_pending,
+        &format!("WITH lifecycle_runs AS MATERIALIZED (
+            SELECT r.id,r.runner,r.execution_id,r.agent_state,r.settlement_sequence,
+                   r.settlement_timestamp,r.agent_activity_cutoff,r.stop_pending,
                    r.finish IS NOT NULL AS finished,r.recovery,p.id IS NOT NULL AS known_project
             FROM runs r LEFT JOIN projects p ON p.id=r.agent_project
             WHERE r.issue_id IS NULL AND NOT EXISTS (
                 SELECT 1 FROM configured_project configured WHERE configured.id=r.agent_project
             )
-        ), evidence AS (
-            SELECT a.run_id,
-                   count(*) FILTER (WHERE a.kind='agent_registered') AS registrations,
-                   min(a.sequence) FILTER (WHERE a.kind='agent_registered'
-                       AND a.actor=r.runner AND a.issue_id IS NULL AND a.claim_id IS NULL) AS registered,
-                   min(a.sequence) FILTER (WHERE a.kind='agent_started') AS started,
-                   count(*) FILTER (WHERE a.kind='agent_started') AS starts,
-                   count(*) FILTER (WHERE a.kind='local_stop_verified') AS stops,
-                   count(*) FILTER (WHERE a.kind='local_stop_verified' AND a.actor=r.runner
-                       AND a.issue_id IS NULL AND a.claim_id IS NULL
-                       AND a.sequence>r.settlement_sequence) AS verified_stops
-            FROM activity a JOIN sibling r ON r.id=a.run_id
-            WHERE a.kind IN ('agent_registered','agent_started','local_stop_verified')
-            GROUP BY a.run_id
+        ), evidence AS ({LIFECYCLE_EVIDENCE}
         ), claimed AS (
             SELECT c.id,count(*) AS events,
                    count(*) FILTER (WHERE a.actor=r.id AND a.run_id=r.id
@@ -268,32 +258,19 @@ fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
                        AND a.sequence>e.started
                        AND (r.settlement_sequence IS NULL OR a.sequence<r.settlement_sequence)) AS exact
             FROM activity a JOIN claims c ON c.id=a.claim_id
-            JOIN sibling r ON r.id=c.run_id JOIN evidence e ON e.run_id=r.id
+            JOIN lifecycle_runs r ON r.id=c.run_id JOIN evidence e ON e.run_id=r.id
             WHERE a.kind='issue_claimed'
             GROUP BY c.id
         )
         SELECT NOT EXISTS (
-            SELECT 1 FROM sibling r LEFT JOIN evidence e ON e.run_id=r.id
+            SELECT 1 FROM lifecycle_runs r LEFT JOIN evidence e ON e.run_id=r.id
             LEFT JOIN activity terminal ON terminal.sequence=r.settlement_sequence
-            WHERE NOT r.known_project
-               OR e.registrations IS NOT 1 OR e.registered IS NULL
-               OR e.registered>=e.started OR e.registered>=r.settlement_sequence
-               OR (r.execution_id IS NULL AND e.starts<>0)
-               OR r.settlement_sequence<=e.started
-               OR (r.settlement_sequence IS NOT NULL AND (
-                    terminal.claim_id IS NOT NULL OR terminal.actor IS NOT CASE
-                        WHEN r.finished THEN r.id
-                        WHEN r.recovery='cancelled' THEN 'user'
-                        ELSE 'server' END
-               ))
-               OR (CASE WHEN r.execution_id IS NOT NULL AND NOT r.stop_pending
-                        THEN e.stops=1 AND e.verified_stops=1
-                        ELSE coalesce(e.stops,0)=0 END) IS NOT TRUE
+            WHERE NOT r.known_project OR ({INVALID_LIFECYCLE})
         ) AND NOT EXISTS (
-            SELECT 1 FROM sibling r JOIN claims c ON c.run_id=r.id
+            SELECT 1 FROM lifecycle_runs r JOIN claims c ON c.run_id=r.id
             LEFT JOIN claimed a ON a.id=c.id
             WHERE a.events IS NOT 1 OR a.exact IS NOT 1
-        )",
+        )"),
         [],
         |row| row.get(0),
     )?;

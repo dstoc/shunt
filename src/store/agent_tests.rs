@@ -1822,6 +1822,11 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
     let pickup = store.project_pickup(owner, None)?;
     assert_eq!((pickup.paused, pickup.revision), (true, 4));
     store.append_comment(owner, first, append(Uuid::new_v4()))?;
+    store.set_project_pickup(owner, None, pause(false, 4))?;
+    let (later, _, _) = launch(&mut store);
+    let history = store.agent_history(owner, later)?;
+    assert_eq!(history["phase"], "running");
+    assert_eq!(history["stop_pending"], true);
     project_archive::verify(&store.db)?;
     Ok(())
 }
@@ -2144,6 +2149,14 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         ("resume", "project pickup resumed while archived"),
         ("run", "project had a run registered while archived"),
         (
+            "displaced-registration",
+            "inconsistent run lifecycle for project with archive history",
+        ),
+        (
+            "wrong-stop-actor",
+            "inconsistent run lifecycle for project with archive history",
+        ),
+        (
             "missing-registration",
             "inconsistent run registration for project with archive history",
         ),
@@ -2174,7 +2187,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         };
         match defect {
             "resume" => move_event("ops", "project_unarchived")?,
-            "run" => {
+            "run" | "displaced-registration" => {
                 for kind in [
                     "project_unarchived",
                     "project_pickup_resumed",
@@ -2182,6 +2195,22 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                 ] {
                     move_event("default", kind)?;
                 }
+                if defect == "displaced-registration" {
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+                         WHERE kind='agent_registered' AND run_id=?",
+                            [run.to_string()],
+                        )?,
+                        1
+                    );
+                }
+            }
+            "wrong-stop-actor" => {
+                assert_eq!(db.execute(
+                    "UPDATE activity SET actor='user' WHERE kind='local_stop_verified' AND run_id=?",
+                    [run.to_string()],
+                )?, 1);
             }
             "missing-registration" => {
                 assert_eq!(
