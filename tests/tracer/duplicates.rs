@@ -349,8 +349,7 @@ fn duplicate_and_retarget_fence_observed_candidates_until_canonical_blockers_cle
     duplicate_cli(&url, &["move", &a, &open, &done]);
     complete(&url, &open);
     let fresh = agent.candidate(&url, &dependent);
-    assert_eq!(fresh["entry"], offered["entry"]);
-    assert_ne!(fresh["decision"], offered["decision"]);
+    assert_ne!(fresh["version"], offered["version"]);
     assert_eq!(agent.pickup(&url, request).status(), 409);
     duplicate_cli(&url, &["remove", &a, &done]);
     assert_eq!(agent.pickup(&url, agent.request(fresh)).status(), 409);
@@ -432,8 +431,7 @@ fn retarget_and_unblock_orders_preserve_live_claims_and_fence_stale_pickup() {
             complete(&url, &open);
             assert_eq!(agent.pickup(&url, request).status(), 409);
             let fresh = agent.candidate(&url, &d);
-            assert_eq!(fresh["entry"], offered["entry"]);
-            assert_ne!(fresh["decision"], offered["decision"]);
+            assert_ne!(fresh["version"], offered["version"]);
             agent.claim(&url, &d)
         } else {
             let claim: String = agent

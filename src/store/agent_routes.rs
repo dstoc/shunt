@@ -333,20 +333,3 @@ pub(crate) fn inspect(
         Outcome::Held(reason) => Ok(RouteView::Held(reason)),
     }
 }
-
-/// Call in the pickup or action transaction, then check destination and authority.
-pub(crate) fn check(
-    tx: &Transaction<'_>,
-    issue: Uuid,
-    project: &str,
-    status: IssueStatus,
-    observed: Uuid,
-) -> Result<Option<Destination>> {
-    match inspect(tx, issue, project, status)? {
-        RouteView::Routed {
-            decision,
-            destination,
-        } if decision == observed => Ok(Some(destination)),
-        _ => Ok(None),
-    }
-}

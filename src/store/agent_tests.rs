@@ -59,8 +59,6 @@ fn request(issue: Uuid) -> agents::ClaimRequest {
     agents::ClaimRequest {
         issue,
         request: Uuid::new_v4(),
-        route: None,
-        entry: 1,
         version: 1,
     }
 }
@@ -162,7 +160,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
             version,
             ..request(target)
         },
-        |_, _| Ok(()),
+        |_, _| Ok(None),
     )?;
 
     assert_eq!(store.show_for_agent(&key, scope, target)?["claimed"], true);
@@ -342,7 +340,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
         "INSERT INTO issues(number,id,task,project_id) VALUES(1,?,'private issue','sibling')",
         [issue.to_string()],
     )?;
-    store.claim_issue(run, &key, execution, request(issue), |_, _| Ok(()))?;
+    store.claim_issue(run, &key, execution, request(issue), |_, _| Ok(None))?;
     verify_persisted_runs(&store.db)?;
     for (sql, expected) in [
         (
@@ -515,7 +513,7 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
     let peer = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let claim = store
-        .claim_issue(run, &key, execution, request(parent), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(parent), |_, _| Ok(None))
         .unwrap();
     let propose = |store: &mut Store, blocks_parent| {
         let version = store.show("test-user", parent).unwrap()["version"]
@@ -619,10 +617,10 @@ fn standalone_revoke_checks_the_issue_and_run_project_before_replay() {
     let prior = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let live_claim = store
-        .claim_issue(run, &key, execution, request(live), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(live), |_, _| Ok(None))
         .unwrap();
     let prior_claim = store
-        .claim_issue(run, &key, execution, request(prior), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(prior), |_, _| Ok(None))
         .unwrap();
     store.revoke_claim("test-user", prior, prior_claim).unwrap();
     add_sibling_project(&store);
@@ -687,10 +685,10 @@ fn claim_action_fences_head_changes_and_replays_the_exact_receipt() {
     let second = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let first = store
-        .claim_issue(run, &key, execution, request(first), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(first), |_, _| Ok(None))
         .unwrap();
     let second = store
-        .claim_issue(run, &key, execution, request(second), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(second), |_, _| Ok(None))
         .unwrap();
     let receipt = store
         .claim_action(run, &key, execution, first, "complete", action())
@@ -760,8 +758,8 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
         [foreign.to_string()],
     )?;
     let (run, key, execution) = launch(&mut store);
-    let old_claim = store.claim_issue(run, &key, execution, request(target), |_, _| Ok(()))?;
-    let peer_claim = store.claim_issue(run, &key, execution, request(peer), |_, _| Ok(()))?;
+    let old_claim = store.claim_issue(run, &key, execution, request(target), |_, _| Ok(None))?;
+    let peer_claim = store.claim_issue(run, &key, execution, request(peer), |_, _| Ok(None))?;
     let observed = store.issue_claim_workflow(run, &key, execution, target)?;
     assert_eq!(observed.view.issue_id, target);
     let old_version = observed.view.version;
@@ -805,7 +803,7 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
             version: new_version,
             ..request(target)
         },
-        |_, _| Ok(()),
+        |_, _| Ok(None),
     )?;
     assert_ne!(replacement, old_claim);
     let fresh = store.issue_claim_workflow(run, &key, execution, target)?;
@@ -944,7 +942,7 @@ fn one_agent_slot_and_one_claim_winner_under_concurrent_attempts() {
                 store
                     .lock()
                     .unwrap()
-                    .claim_issue(run, &key, execution, request, |_, _| Ok(()));
+                    .claim_issue(run, &key, execution, request, |_, _| Ok(None));
             (request, result)
         };
         let a = scope.spawn(claim);
@@ -972,7 +970,7 @@ fn one_agent_slot_and_one_claim_winner_under_concurrent_attempts() {
         id
     );
     store
-        .claim_issue(run, &key, execution, request(second), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(second), |_, _| Ok(None))
         .unwrap();
     assert_eq!(count(&store, "SELECT count(*) FROM claims"), 2);
     assert_eq!(count(&store, "SELECT count(*) FROM runs"), 1);
@@ -1002,7 +1000,7 @@ fn rollback_and_exact_transition_replay_survive_restart() {
     store.db.execute_batch("CREATE TEMP TRIGGER fail_claim BEFORE INSERT ON activity WHEN NEW.kind='issue_claimed' BEGIN SELECT RAISE(ABORT,'test'); END").unwrap();
     assert!(
         store
-            .claim_issue(run, &key, execution, req, |_, _| Ok(()))
+            .claim_issue(run, &key, execution, req, |_, _| Ok(None))
             .is_err()
     );
     assert_eq!(count(&store, "SELECT count(*) FROM claims"), 0);
@@ -1011,7 +1009,7 @@ fn rollback_and_exact_transition_replay_survive_restart() {
         .execute_batch("DROP TRIGGER fail_claim; UPDATE issues SET strikes=1")
         .unwrap();
     let claim = store
-        .claim_issue(run, &key, execution, req, |_, _| Ok(()))
+        .claim_issue(run, &key, execution, req, |_, _| Ok(None))
         .unwrap();
     store.db.execute_batch("CREATE TEMP TRIGGER fail_outcome BEFORE UPDATE OF action_receipt ON claims BEGIN SELECT RAISE(ABORT,'test'); END").unwrap();
     assert!(
@@ -1075,7 +1073,7 @@ fn expiry_and_stop_are_independent_and_wrong_execution_cannot_release_capacity()
     let id = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     store
-        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(None))
         .unwrap();
     fixture.at(recovery::GRACE);
     let observe = |store: &mut Store, reporter, observation| {
@@ -1117,7 +1115,7 @@ fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
         let (run, key, execution) = launch(&mut store);
         let claims = issues.map(|issue| {
             store
-                .claim_issue(run, &key, execution, request(issue), |_, _| Ok(()))
+                .claim_issue(run, &key, execution, request(issue), |_, _| Ok(None))
                 .unwrap()
         });
         assert_eq!(
@@ -1195,10 +1193,10 @@ fn reentry_and_duplicate_exit_do_not_apply_a_stale_or_double_strike() {
     let current = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let stale_claim = store
-        .claim_issue(run, &key, execution, request(stale), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(stale), |_, _| Ok(None))
         .unwrap();
     store
-        .claim_issue(run, &key, execution, request(current), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(current), |_, _| Ok(None))
         .unwrap();
     // Emulate a replaced entry defensively, bypassing the normal transition revocation.
     store
@@ -1412,7 +1410,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
                 )
             );
             assert_eq!(activity::high_water(tx)?, journal);
-            Ok(())
+            Ok(None)
         })
         .unwrap();
     let page = store
@@ -1465,7 +1463,7 @@ fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
     let id = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     store
-        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(None))
         .unwrap();
     assert!(matches!(
         store.finish(run, &key, Uuid::new_v4(), finish_report()),
@@ -1576,10 +1574,10 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     let sibling = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let claim = store
-        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(None))
         .unwrap();
     let sibling_claim = store
-        .claim_issue(run, &key, execution, request(sibling), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(sibling), |_, _| Ok(None))
         .unwrap();
     let requests = [false, true].map(|blocks_parent| ProposeChild {
         execution_id: execution,
@@ -1618,7 +1616,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
-        store.claim_issue(run, &key, execution, request(another), |_, _| Ok(())),
+        store.claim_issue(run, &key, execution, request(another), |_, _| Ok(None)),
         Err(Error::Conflict(_))
     ));
     assert!(matches!(
@@ -1868,7 +1866,7 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
     let key = store.keys.issue(run);
     let execution = Uuid::new_v4();
     store.admit_agent(run, &key, execution, |_| Ok(()))?;
-    let claim = store.claim_issue(run, &key, execution, request(moved), |_, _| Ok(()))?;
+    let claim = store.claim_issue(run, &key, execution, request(moved), |_, _| Ok(None))?;
 
     let snapshot = |store: &Store| -> rusqlite::Result<String> {
         store.db.query_row(
@@ -1931,7 +1929,7 @@ fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
     let parked = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let claim = store
-        .claim_issue(run, &key, execution, request(moved), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(moved), |_, _| Ok(None))
         .unwrap();
     let target = Uuid::from_u128(0x1234);
     store
@@ -2016,7 +2014,7 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
     let id = issue(&mut store);
     let (run, key, execution) = launch(&mut store);
     let claim = store
-        .claim_issue(run, &key, execution, request(id), |_, _| Ok(()))
+        .claim_issue(run, &key, execution, request(id), |_, _| Ok(None))
         .unwrap();
     let target = Uuid::from_u128(0x1234);
     store
@@ -2111,7 +2109,7 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
     store.cancel_agent(owner, reserved)?;
     store.set_project_pickup(owner, None, pause(false, 2))?;
     let (run, key, execution) = launch(&mut store);
-    let claim = store.claim_issue(run, &key, execution, request(first), |_, _| Ok(()))?;
+    let claim = store.claim_issue(run, &key, execution, request(first), |_, _| Ok(None))?;
     store.set_project_pickup(owner, None, pause(true, 3))?;
     checkpoint(&mut store, "project has a live claim")?;
     store.revoke_claim(owner, first, claim)?;

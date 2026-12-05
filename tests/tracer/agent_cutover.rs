@@ -73,20 +73,28 @@ def denied_inspection(issue, **env):
 signal("agent-run", json.dumps([os.environ["SHUNT_AGENT_RUN"], launch["activity_cutoff"]]))
 wait("select")
 queue = agent("queue")
-assert len(queue) == 2 and all("task" not in candidate for candidate in queue)
-stale = queue[1]
-signal("old-route", stale["decision"])
-wait("refresh")
-rejected = subprocess.run([os.environ["SHUNT_AGENT_CLI"], "issue", "claim", "--candidate", json.dumps(stale)], capture_output=True, timeout=5)
-assert rejected.returncode and b"HTTP 409" in rejected.stderr
-c = agent("queue")[1]
-assert c["decision"] != stale["decision"]
-args = ("claim", "--candidate", json.dumps(c), "--request-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+assert len(queue) == 2 and all(set(c) == {"issue", "number", "version"} for c in queue)
+c = queue[1]
+signal("candidate-read", c["issue"])
+wait("rerouted")
+request = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+args = ("claim", "--candidate", json.dumps(c), "--request-id", request)
+def denied_claim(*args):
+    rejected = subprocess.run([os.environ["SHUNT_AGENT_CLI"], "issue", *args], capture_output=True, timeout=5)
+    assert rejected.returncode and b"HTTP 409" in rejected.stderr and not rejected.stdout
+denied_claim(*args)
+assert all(row["issue"] != c["issue"] for row in agent("queue"))
+signal("reroute-refused", "")
+wait("route-restored")
+assert c == agent("queue")[1]
+stale = dict(c, version=c["version"] + 1)
+denied_claim("claim", "--candidate", json.dumps(stale), "--request-id", request)
 claim = agent(*args)
 assert claim == agent(*args)
+denied_claim("claim", "--candidate", json.dumps(queue[0]), "--request-id", request)
 before = agent("actions", c["issue"])
 assert before["issue_id"] == c["issue"] and before["version"] == c["version"]
-assert before["state_entry_version"] == c["entry"]
+assert before["state_entry_version"] == 1
 denied_inspection(queue[0]["issue"])
 denied_inspection(c["issue"], SHUNT_AGENT_EXECUTION=str(uuid.uuid4()))
 env = dict(os.environ)
@@ -138,10 +146,19 @@ print(instruction["message"])
     assert_eq!(history(&url)["activity_cutoff"], cutoff);
     assert_eq!(history(&url)["stop_pending"], true);
     fs::write(fixture.root.path().join("select"), "").unwrap();
-    wait_until(|| fixture.root.path().join("old-route").exists());
-    install(2, source);
+    wait_until(|| fixture.root.path().join("candidate-read").exists());
+    install(
+        2,
+        r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "second candidate"
+destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
+    );
     both_routes_published();
-    fs::write(fixture.root.path().join("refresh"), "").unwrap();
+    fs::write(fixture.root.path().join("rerouted"), "").unwrap();
+    wait_until(|| fixture.root.path().join("reroute-refused").exists());
+    install(3, source);
+    both_routes_published();
+    fs::write(fixture.root.path().join("route-restored"), "").unwrap();
     let path = fixture.root.path().join("agent-claim");
     wait_until(|| path.exists());
     let claim = fs::read_to_string(&path).unwrap();
@@ -160,7 +177,7 @@ print(instruction["message"])
         "{}",
         String::from_utf8_lossy(&edited.stderr)
     );
-    install(3, "");
+    install(4, "");
     fs::write(fixture.root.path().join("transition"), "").unwrap();
     wait_until(|| {
         let view = history(&url);
@@ -204,7 +221,7 @@ print(instruction["message"])
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(events, 2, "{kind}");
+            assert_eq!(events, 3, "{kind}");
         }
     }
     drop(db);
@@ -214,7 +231,7 @@ print(instruction["message"])
     http()
         .put(format!("{url}/v1/policy"))
         .bearer_auth(USER)
-        .json(&json!({"base_revision":4,"source":source}))
+        .json(&json!({"base_revision":5,"source":source}))
         .send()
         .unwrap()
         .error_for_status()

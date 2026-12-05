@@ -788,11 +788,9 @@ mod tests {
             agents::ClaimRequest {
                 issue: claimed,
                 request: Uuid::new_v4(),
-                route: None,
-                entry: 1,
                 version: 1,
             },
-            |_, _| Ok(()),
+            |_, _| Ok(None),
         )?;
         let authority = (run, execution, claim);
         let snapshot = |store: &Store| -> Result<String> {

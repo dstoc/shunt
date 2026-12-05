@@ -484,11 +484,9 @@ mod tests {
                 agents::ClaimRequest {
                     issue: sibling_first,
                     request: Uuid::new_v4(),
-                    route: None,
-                    entry: 1,
                     version: 1,
                 },
-                |_, _| Ok(()),
+                |_, _| Ok(None),
             )
             .unwrap();
         let request_id = Uuid::new_v4();

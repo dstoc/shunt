@@ -4,9 +4,25 @@ mod agent_routes;
 use agent_routes::*;
 use rusqlite::{Connection, Transaction};
 use serde_json::json;
-use shunt::claim_lifecycle::IssueStatus::{Blocked, Ready};
+use shunt::claim_lifecycle::IssueStatus::{self, Blocked, Ready};
 use shunt_policy::Destination;
 use uuid::Uuid;
+
+fn check(
+    tx: &Transaction<'_>,
+    issue: Uuid,
+    project: &str,
+    status: IssueStatus,
+    observed: Uuid,
+) -> rusqlite::Result<Option<Destination>> {
+    match inspect(tx, issue, project, status)? {
+        RouteView::Routed {
+            decision,
+            destination,
+        } if decision == observed => Ok(Some(destination)),
+        _ => Ok(None),
+    }
+}
 
 const PROJECT: &str = "default";
 const WORKFLOW: &str = "30000000-0000-4000-8000-000000000001";
