@@ -8,6 +8,8 @@ CREATE TABLE workflow_states (
     PRIMARY KEY(revision,id)
 ) STRICT;
 
+CREATE INDEX workflow_state_history ON workflow_states(id,revision);
+
 CREATE TABLE workflow_heads (
     id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL UNIQUE,

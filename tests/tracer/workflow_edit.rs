@@ -366,7 +366,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
 }
 
 #[test]
-fn transition_uuid_stays_owned_after_removal_and_through_backup() {
+fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
     let f = Fixture::new();
     let (server, url) = activation::installed(&f);
     install_routing_policy(&url, ROUTING);
@@ -393,7 +393,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
         .json()
         .unwrap();
     let other = head(&url, IMPORTED);
-    let put_other = |graph: &Value| {
+    let put_other_at = |url: &str, graph: &Value| {
         http()
             .put(format!("{url}/v1/workflows/{IMPORTED}"))
             .bearer_auth(USER)
@@ -403,7 +403,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     };
     let mut reused = other.clone();
     reused["transitions"][0]["id"] = json!(transition);
-    let rejected = put_other(&reused);
+    let rejected = put_other_at(&url, &reused);
     assert_eq!(rejected.status(), 422);
     assert!(
         rejected
@@ -423,7 +423,7 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
     // both heads valid even after the historical collision is injected.
     let mut revised_other = other.clone();
     revised_other["transitions"][0]["id"] = json!(Uuid::new_v4());
-    let revised_other: Value = put_other(&revised_other)
+    let revised_other: Value = put_other_at(&url, &revised_other)
         .error_for_status()
         .unwrap()
         .json()
@@ -451,13 +451,53 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
         stderr.contains("transition ID belongs to another workflow"),
         "{stderr}"
     );
+    // The editor still disallows state removal. Seed a valid isolated state
+    // in the archived Starter revision only to exercise historical ownership.
+    let retired_state = Uuid::new_v4().to_string();
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .execute(
+                "INSERT INTO workflow_states VALUES (2, ?, 'active', 'Historical state', 2)",
+                [&retired_state],
+            )
+            .unwrap(),
+        1
+    );
+    let retired =
+        json!({"id":retired_state,"name":"Historical state","category":"active","position":2});
+    imported_again["transitions"] = json!([]);
+    imported_again["states"]
+        .as_array_mut()
+        .unwrap()
+        .push(retired.clone());
+    fs::write(&path, imported_again.to_string()).unwrap();
+    let stderr = rejected_startup(&f, &path);
+    assert!(
+        stderr.contains("state ID belongs to another workflow"),
+        "{stderr}"
+    );
+
     let (server, url) = f.server("");
+    let mut reuse_state = revised_other.clone();
+    reuse_state["states"]
+        .as_array_mut()
+        .unwrap()
+        .push(retired.clone());
+    let rejected = put_other_at(&url, &reuse_state);
+    assert_eq!(rejected.status(), 422);
+    assert_eq!(
+        rejected.text().unwrap(),
+        "state ID belongs to another workflow"
+    );
     assert_eq!(head(&url, STARTER), removed);
     assert_eq!(head(&url, IMPORTED), revised_other);
     assert_eq!(observed(&url, &other_issue), revised_route);
+    let mut historical = original.clone();
+    historical["states"].as_array_mut().unwrap().push(retired);
     assert_eq!(
         read(&url, STARTER, Some(2), USER).json::<Value>().unwrap(),
-        original
+        historical
     );
     stop_activity_server(server);
 
@@ -538,6 +578,11 @@ fn transition_uuid_stays_owned_after_removal_and_through_backup() {
             "UPDATE workflow_edges SET id=? WHERE revision=13 AND action='activate'",
             Some(transition),
             "transition ID belongs to another workflow",
+        ),
+        (
+            "INSERT INTO workflow_states VALUES (13, ?, 'active', 'Historical state', 99)",
+            Some(retired_state.as_str()),
+            "state ID belongs to another workflow",
         ),
         (
             "DELETE FROM activity WHERE kind='workflow_definition_published' AND definition_revision=14",
