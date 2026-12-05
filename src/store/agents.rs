@@ -635,41 +635,29 @@ impl Store {
         body: TakeClaimAction,
     ) -> Result<ActionReceipt> {
         self.agent_transaction(run, key, execution, |tx, run| {
-            let claim = claim.to_string();
-            if body.evidence_versions.len() > shunt::workflow_graph::MAX_REQUIREMENTS {
-                return Err(Error::Invalid("too many observed artifact versions"));
-            }
-            let intent = serde_json::to_string(&(action, &body))?;
-            let (issue, outcome, prior, receipt, current, revision): (String, Option<String>, Option<String>, Option<String>, bool, u32) = tx.query_row(
-                "SELECT c.issue_id,c.outcome,c.action_intent,c.action_receipt,c.state_entry IS i.state_entry_version,h.revision
-                 FROM claims c JOIN issues i ON i.id=c.issue_id
-                 JOIN workflow_heads h ON h.id=i.workflow_id WHERE c.id=? AND c.run_id=?",
-                params![claim, run], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
-            ).optional()?.ok_or(Error::Unauthorized)?;
-            if let (Some(prior), Some(receipt)) = (prior, receipt) {
-                return if prior == intent { Ok(serde_json::from_str(&receipt)?) } else {
-                    Err(Error::Conflict("claim action changed"))
-                };
-            }
-            restore::allow_work(tx)?;
-            if !current || outcome.is_some() {
-                return Err(Error::Conflict("claim is no longer current"));
-            }
-            if revision != body.workflow_revision {
-                return Err(Error::Conflict("stale workflow_revision. GET the claim workflow again"));
-            }
-            let view = transitions::change_state(
-                tx, &issue, transitions::ActionAuthor::Agent(run), Some(&claim), action,
-                TakeAction { base_version: body.base_version, evidence_versions: body.evidence_versions },
-            )?;
-            let entry = view.entry.ok_or(Error::InvalidActivity)?;
-            let receipt = ActionReceipt { state: entry.state.as_str().into(), version: view.version };
-            tx.execute("UPDATE issues SET strikes=0 WHERE id=?", [issue])?;
-            tx.execute(
-                "UPDATE claims SET outcome='transitioned',action_intent=?,action_receipt=? WHERE id=?",
-                params![intent, serde_json::to_string(&receipt)?, claim],
-            )?;
-            Ok(receipt)
+            take_claim_action(tx, run, &claim.to_string(), action, body)
+        })
+    }
+
+    // The issue-addressed transport is wired separately.
+    #[allow(dead_code)]
+    pub(crate) fn issue_claim_action(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        issue: Uuid,
+        action: &str,
+        body: TakeClaimAction,
+    ) -> Result<ActionReceipt> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let issue = issue.to_string();
+            issues::require_agent_issue(tx, run, &issue)?;
+            let claim = match transition_claim_at_version(tx, run, &issue, body.base_version)? {
+                Some(claim) => claim,
+                None => live_claim_for_issue(tx, run, &issue)?,
+            };
+            take_claim_action(tx, run, &claim, action, body)
         })
     }
 
@@ -684,19 +672,24 @@ impl Store {
             let (issue, _) = current_claim(tx, run, &claim.to_string())?;
             let (project, _) = agent_scope(tx, run)?;
             issues::require_project_issue(tx, &project, &issue)?;
-            let task = tx.query_row("SELECT task FROM issues WHERE id=?", [&issue], |row| {
-                row.get(0)
-            })?;
-            let mut view = transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)?;
-            gates::preflight(tx, &issue, &mut view)?;
-            let blockers = proposals::effective_blockers(tx, &issue)?;
-            let has_effective_blocker = !blockers.is_empty();
-            view.effective_blockers = proposals::visible_blockers(tx, &project, blockers)?;
-            Ok(ClaimWorkflow {
-                view,
-                task,
-                has_effective_blocker,
-            })
+            inspect_claim_issue(tx, &project, &issue)
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn issue_claim_workflow(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        issue: Uuid,
+    ) -> Result<ClaimWorkflow> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let issue = issue.to_string();
+            let (project, _) = agent_scope(tx, run)?;
+            issues::require_project_issue(tx, &project, &issue)?;
+            live_claim_for_issue(tx, run, &issue)?;
+            inspect_claim_issue(tx, &project, &issue)
         })
     }
 
@@ -728,6 +721,118 @@ impl Store {
         tx.commit()?;
         Ok(result)
     }
+}
+
+// The visit history index seeks the event at the resulting issue version.
+// Match the original claim before checking the full action intent.
+fn transition_claim_at_version(
+    tx: &Transaction<'_>,
+    run: &str,
+    issue: &str,
+    base_version: i64,
+) -> Result<Option<String>> {
+    let version = base_version
+        .checked_add(1)
+        .ok_or(Error::Conflict("issue version exhausted"))?;
+    let mut statement = tx.prepare(
+        "SELECT c.id FROM activity a INDEXED BY artifact_visit_history
+         JOIN claims c ON c.id=a.claim_id AND c.run_id=a.run_id AND c.issue_id=a.issue_id
+         WHERE a.issue_id=?1 AND a.issue_version=?2 AND a.run_id=?3 AND a.actor=?3
+           AND a.kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+           AND a.kind='issue_transitioned' AND c.outcome='transitioned'
+         LIMIT 2",
+    )?;
+    let mut rows = statement.query(params![issue, version, run])?;
+    let first = rows.next()?.map(|row| row.get(0)).transpose()?;
+    if rows.next()?.is_some() {
+        return Err(Error::Conflict("ambiguous claim action receipt"));
+    }
+    Ok(first)
+}
+
+fn live_claim_for_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<String> {
+    tx.query_row(
+        "SELECT c.id FROM claims c JOIN issues i ON i.id=c.issue_id
+         WHERE c.issue_id=? AND c.run_id=? AND c.outcome IS NULL
+           AND c.state_entry=i.state_entry_version",
+        params![issue, run],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(Error::Unauthorized)
+}
+
+fn take_claim_action(
+    tx: &Transaction<'_>,
+    run: &str,
+    claim: &str,
+    action: &str,
+    body: TakeClaimAction,
+) -> Result<ActionReceipt> {
+    if body.evidence_versions.len() > shunt::workflow_graph::MAX_REQUIREMENTS {
+        return Err(Error::Invalid("too many observed artifact versions"));
+    }
+    let intent = serde_json::to_string(&(action, &body))?;
+    let (issue, outcome, prior, receipt, current, revision): (String, Option<String>, Option<String>, Option<String>, bool, u32) = tx.query_row(
+        "SELECT c.issue_id,c.outcome,c.action_intent,c.action_receipt,c.state_entry IS i.state_entry_version,h.revision
+         FROM claims c JOIN issues i ON i.id=c.issue_id
+         JOIN workflow_heads h ON h.id=i.workflow_id WHERE c.id=? AND c.run_id=?",
+        params![claim, run], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
+    ).optional()?.ok_or(Error::Unauthorized)?;
+    if let (Some(prior), Some(receipt)) = (prior, receipt) {
+        return if prior == intent {
+            Ok(serde_json::from_str(&receipt)?)
+        } else {
+            Err(Error::Conflict("claim action changed"))
+        };
+    }
+    restore::allow_work(tx)?;
+    if !current || outcome.is_some() {
+        return Err(Error::Conflict("claim is no longer current"));
+    }
+    if revision != body.workflow_revision {
+        return Err(Error::Conflict(
+            "stale workflow_revision. GET the claim workflow again",
+        ));
+    }
+    let view = transitions::change_state(
+        tx,
+        &issue,
+        transitions::ActionAuthor::Agent(run),
+        Some(claim),
+        action,
+        TakeAction {
+            base_version: body.base_version,
+            evidence_versions: body.evidence_versions,
+        },
+    )?;
+    let entry = view.entry.ok_or(Error::InvalidActivity)?;
+    let receipt = ActionReceipt {
+        state: entry.state.as_str().into(),
+        version: view.version,
+    };
+    tx.execute("UPDATE issues SET strikes=0 WHERE id=?", [issue])?;
+    tx.execute(
+        "UPDATE claims SET outcome='transitioned',action_intent=?,action_receipt=? WHERE id=?",
+        params![intent, serde_json::to_string(&receipt)?, claim],
+    )?;
+    Ok(receipt)
+}
+
+fn inspect_claim_issue(tx: &Transaction<'_>, project: &str, issue: &str) -> Result<ClaimWorkflow> {
+    let task = tx.query_row("SELECT task FROM issues WHERE id=?", [issue], |row| {
+        row.get(0)
+    })?;
+    let mut view = transitions::workflow(tx, issue, shunt::workflow::Actor::Run)?;
+    gates::preflight(tx, issue, &mut view)?;
+    let blockers = proposals::effective_blockers(tx, issue)?;
+    let has_effective_blocker = !blockers.is_empty();
+    view.effective_blockers = proposals::visible_blockers(tx, project, blockers)?;
+    Ok(ClaimWorkflow {
+        view,
+        task,
+        has_effective_blocker,
+    })
 }
 
 /// Resolve the issue and version authorized by a live claim in the write transaction.

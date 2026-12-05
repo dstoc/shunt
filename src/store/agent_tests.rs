@@ -554,6 +554,186 @@ fn claim_action_fences_head_changes_and_replays_the_exact_receipt() {
 }
 
 #[test]
+fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Result<()> {
+    const OWNER: &str = "test-user";
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let target = issue(&mut store);
+    let peer = issue(&mut store);
+    let foreign = issue(&mut store);
+    add_sibling_project(&store);
+    store.db.execute(
+        "UPDATE issues SET project_id='sibling' WHERE id=?",
+        [foreign.to_string()],
+    )?;
+    let (run, key, execution) = launch(&mut store);
+    let old_claim = store.claim_issue(run, &key, execution, request(target), |_, _| Ok(()))?;
+    let peer_claim = store.claim_issue(run, &key, execution, request(peer), |_, _| Ok(()))?;
+    let observed = store.issue_claim_workflow(run, &key, execution, target)?;
+    assert_eq!(observed.view.issue_id, target);
+    let old_version = observed.view.version;
+    let entry = observed.view.entry.unwrap();
+
+    assert!(matches!(
+        store.issue_claim_workflow(run, &key, execution, foreign),
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        store.issue_claim_action(run, &key, execution, foreign, "complete", action()),
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        store.issue_claim_action(
+            Uuid::new_v4(),
+            &key,
+            execution,
+            target,
+            "complete",
+            action()
+        ),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store.issue_claim_workflow(run, &key, Uuid::new_v4(), target),
+        Err(Error::Unauthorized)
+    ));
+
+    store.revoke_claim(OWNER, target, old_claim)?;
+    assert!(matches!(
+        store.issue_claim_workflow(run, &key, execution, target),
+        Err(Error::Unauthorized)
+    ));
+    let new_version = old_version + 1;
+    let replacement = store.claim_issue(
+        run,
+        &key,
+        execution,
+        agents::ClaimRequest {
+            version: new_version,
+            ..request(target)
+        },
+        |_, _| Ok(()),
+    )?;
+    assert_ne!(replacement, old_claim);
+    let fresh = store.issue_claim_workflow(run, &key, execution, target)?;
+    assert_eq!(fresh.view.version, new_version);
+    assert_eq!(fresh.view.entry.as_ref(), Some(&entry));
+    let high_water = activity::high_water(&store.db)?;
+    assert!(matches!(
+        store.issue_claim_action(
+            run,
+            &key,
+            execution,
+            target,
+            "complete",
+            TakeClaimAction {
+                base_version: old_version,
+                ..action()
+            }
+        ),
+        Err(Error::Conflict(
+            "stale base_version; GET the workflow again"
+        ))
+    ));
+    assert_eq!(activity::high_water(&store.db)?, high_water);
+
+    let take = || TakeClaimAction {
+        base_version: new_version,
+        ..action()
+    };
+    let receipt = store.issue_claim_action(run, &key, execution, target, "complete", take())?;
+    let high_water = activity::high_water(&store.db)?;
+    assert!(matches!(
+        store.issue_claim_workflow(run, &key, execution, target),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        store.issue_claim_action(run, &key, execution, target, "complete", take())?,
+        receipt
+    );
+    assert_eq!(
+        store.claim_action(run, &key, execution, replacement, "complete", take())?,
+        receipt
+    );
+    for (verb, changed) in [
+        ("other", take()),
+        (
+            "complete",
+            TakeClaimAction {
+                workflow_revision: WORKFLOW_REVISION + 1,
+                ..take()
+            },
+        ),
+        (
+            "complete",
+            TakeClaimAction {
+                evidence_versions: vec![Uuid::new_v4()],
+                ..take()
+            },
+        ),
+    ] {
+        assert!(matches!(
+            store.issue_claim_action(run, &key, execution, target, verb, changed),
+            Err(Error::Conflict("claim action changed"))
+        ));
+    }
+    assert_eq!(activity::high_water(&store.db)?, high_water);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='issue_transitioned'"
+        ),
+        1
+    );
+    assert_eq!(
+        store.show(OWNER, peer)?["claim"]["id"],
+        peer_claim.to_string()
+    );
+
+    // A second event for the same exact observation is inconsistent history.
+    store.db.execute(
+        "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version,
+                              action,from_state,from_entry_version,workflow_revision)
+         SELECT kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version,
+                action,from_state,from_entry_version,workflow_revision
+         FROM activity WHERE kind='issue_transitioned' AND claim_id=?",
+        [replacement.to_string()],
+    )?;
+    let ambiguous = activity::high_water(&store.db)?;
+    assert!(matches!(
+        store.issue_claim_action(run, &key, execution, target, "complete", take()),
+        Err(Error::Conflict("ambiguous claim action receipt"))
+    ));
+    assert_eq!(activity::high_water(&store.db)?, ambiguous);
+    store
+        .db
+        .execute("DELETE FROM activity WHERE sequence=?", [ambiguous])?;
+
+    store.finish(run, &key, execution, finish_report())?;
+    store.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: execution,
+            observation: Ownership::Stopped,
+        },
+    )?;
+    let (other_run, other_key, other_execution) = launch(&mut store);
+    assert!(matches!(
+        store.issue_claim_action(
+            other_run,
+            &other_key,
+            other_execution,
+            target,
+            "complete",
+            take()
+        ),
+        Err(Error::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[test]
 fn one_agent_slot_and_one_claim_winner_under_concurrent_attempts() {
     use std::sync::{Barrier, Mutex};
     let fixture = Fixture::new();
