@@ -21,20 +21,15 @@ impl Repository {
         let commit = if is_object_id(&requested) {
             requested.to_ascii_lowercase()
         } else {
+            ensure!(path.is_dir(), "configured local repository is unavailable");
             let reference = if requested == "HEAD" {
                 "HEAD".to_owned()
             } else {
                 let branch = format!("refs/heads/{requested}");
-                ensure!(
-                    git()
-                        .args(["check-ref-format", &branch])
-                        .status()?
-                        .success(),
-                    "invalid Git branch name"
-                );
+                git_text(&path, ["check-ref-format", &branch])
+                    .context("invalid Git branch name")?;
                 branch
             };
-            ensure!(path.is_dir(), "configured local repository is unavailable");
             git_text(
                 &path,
                 [
@@ -79,13 +74,15 @@ impl Repository {
             Path::new(&reported) == root,
             "expected a local Git repository root"
         );
-        let repository = Self::local(path, requested)?;
+        let mut repository = Self::local(root.clone(), requested)?;
         if is_object_id(&repository.revision) {
             ensure!(
                 git_text(&root, ["cat-file", "-t", &repository.commit])? == "commit",
                 "local repository object is not a commit"
             );
         }
+        // Keep the declared source for offline provenance and executor checkout.
+        repository.path = path;
         Ok(repository)
     }
 

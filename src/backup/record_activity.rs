@@ -38,6 +38,20 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent run settlement activity");
+    let mut scoped = db.prepare(
+        "SELECT launch,finish,receipt FROM runs
+         WHERE issue_id IS NULL AND finish IS NOT NULL
+           AND json_type(launch,'$.repository_context')='object'",
+    )?;
+    let mut rows = scoped.query([])?;
+    while let Some(row) = rows.next()? {
+        let launch: crate::store::agents::AgentLaunch =
+            serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let finish: shunt::protocol::Finish = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let receipt: shunt::protocol::Receipt = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        launch.check_reported_checkout(&finish.process)?;
+        launch.check_reported_checkout(&receipt.process)?;
+    }
     Ok(())
 }
 
@@ -153,8 +167,18 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
     use shunt::context::parse_canonical_uuid;
 
     let mut runs = db.prepare(
-        "SELECT agent_workflow,agent_state,launch,execution_id IS NOT NULL,id,agent_activity_cutoff
-         FROM runs WHERE issue_id IS NULL",
+        "WITH starts AS (
+            SELECT run_id,min(sequence) AS sequence,min(timestamp) AS timestamp
+            FROM activity WHERE kind='agent_started' AND run_id IS NOT NULL
+            GROUP BY run_id HAVING count(*)=1
+              AND count(*) FILTER (WHERE actor=run_id AND issue_id IS NULL AND claim_id IS NULL)=1
+         )
+         SELECT r.agent_workflow,r.agent_state,r.launch,r.execution_id IS NOT NULL,r.id,
+                r.agent_activity_cutoff,s.timestamp,
+                CASE WHEN s.sequence IS NOT NULL THEN coalesce(
+                   (SELECT max(sequence) FROM activity WHERE sequence<s.sequence),0
+                ) END
+         FROM runs r LEFT JOIN starts s ON s.run_id=r.id WHERE r.issue_id IS NULL",
     )?;
     // The workflow head can advance after registration or admission. Resolve
     // the scope against the archived definition identified by the launch.
@@ -185,7 +209,21 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
             "inconsistent frozen agent launch scope"
         );
         let id: String = row.get(4)?;
-        crate::store::agents::verify_repository_context(db, &id, &launch, row.get(5)?)?;
+        // Admission inserts its typed start directly after sampling the activity
+        // high-water mark, in the same write transaction.
+        let started_at: Option<i64> = row.get(6)?;
+        let pre_start_high_water = if admitted && started_at == launch.admitted_at {
+            row.get(7)?
+        } else {
+            None
+        };
+        crate::store::agents::verify_repository_context(
+            db,
+            &id,
+            &launch,
+            row.get(5)?,
+            pre_start_high_water,
+        )?;
     }
     Ok(())
 }

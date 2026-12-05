@@ -24,6 +24,25 @@ pub(crate) struct RepositoryContext {
     pub checkout_dir: String,
 }
 
+impl AgentLaunch {
+    pub(crate) fn check_reported_checkout(&self, process: &ProcessResult) -> Result<()> {
+        let revision = match process {
+            ProcessResult::Exited { revision, .. } | ProcessResult::Interrupted { revision } => {
+                Some(revision.as_str())
+            }
+            ProcessResult::LaunchFailed { revision, .. } => revision.as_deref(),
+        };
+        if self.repository_context.is_some()
+            && revision.is_some_and(|revision| revision != self.repository.commit)
+        {
+            return Err(Error::Invalid(
+                "reported checkout revision differs from frozen commit",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn local_repository(context: &ResolvedLaunchContext) -> Result<Option<&ResolvedRepository>> {
     match context.repositories.as_slice() {
         [] => Ok(None),
@@ -45,8 +64,10 @@ pub(crate) fn verify_repository_context(
     run: &str,
     launch: &AgentLaunch,
     cutoff: Option<i64>,
+    pre_start_high_water: Option<i64>,
 ) -> anyhow::Result<()> {
-    let context = cutoff
+    let context = pre_start_high_water
+        .or(cutoff)
         .map(|cutoff| resolve_inputs(db, run, launch, cutoff))
         .transpose()?;
     let declared = context
@@ -54,6 +75,12 @@ pub(crate) fn verify_repository_context(
         .map(local_repository)
         .transpose()?
         .flatten();
+    if declared.is_some() || launch.repository_context.is_some() {
+        anyhow::ensure!(
+            pre_start_high_water.is_some() && pre_start_high_water == cutoff,
+            "inconsistent frozen repository activity cutoff"
+        );
+    }
     let valid = match (declared, &launch.repository_context) {
         (None, None) => true,
         (Some(entry), Some(frozen)) => {
@@ -827,6 +854,7 @@ impl Store {
             return Err(Error::Invalid("usage report exceeds the limit"));
         }
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
+        launch.check_reported_checkout(&report.process)?;
         let end = match report.process {
             ProcessResult::Interrupted { .. } => ClaimEnd::AgentCrashed,
             _ => ClaimEnd::AgentExited,
