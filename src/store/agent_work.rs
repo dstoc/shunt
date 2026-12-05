@@ -673,6 +673,29 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
             "external_actor".into(),
         );
         assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+        let hold_configured_route = "UPDATE agent_routes
+            SET outcome='actor_pickup_unsupported',target=NULL WHERE issue_id=?";
+        let error = store
+            .db
+            .execute(hold_configured_route, [local_issue.to_string()])
+            .expect_err("the configured project supports actor pickup");
+        assert!(matches!(
+            error,
+            rusqlite::Error::SqliteFailure(error, _)
+                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        ));
+        assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+
+        // Backup verification runs the full SQLite integrity check.
+        {
+            let tx = store.db.unchecked_transaction()?;
+            tx.pragma_update(None, "ignore_check_constraints", true)?;
+            let written = tx.execute(hold_configured_route, [local_issue.to_string()]);
+            tx.pragma_update(None, "ignore_check_constraints", false)?;
+            assert_eq!(written?, 1);
+            let integrity: String = tx.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+            assert_eq!(integrity, "CHECK constraint failed in agent_routes");
+        }
 
         let foreign = evaluate(&mut store, SIBLING, sibling_issue)?;
         store.publish_destination(PROJECT, foreign)?;

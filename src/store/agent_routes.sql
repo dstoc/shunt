@@ -14,5 +14,7 @@ CREATE TABLE agent_routes (
         'undefined', 'conflicting', 'invalid', 'evaluation_failed', 'actor_pickup_unsupported'
     )),
     target TEXT,
-    CHECK ((target IS NOT NULL) = (outcome IN ('external_actor', 'user')))
+    CHECK ((target IS NOT NULL) = (outcome IN ('external_actor', 'user'))),
+    -- configured_project fixes the configured project ID to 'default'.
+    CHECK (outcome <> 'actor_pickup_unsupported' OR project_id <> 'default')
 ) STRICT;
