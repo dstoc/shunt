@@ -38,10 +38,10 @@ mod usage_export;
 #[command(
     version,
     about = "Self-hosted work orchestration",
-    after_help = "SHUNT_SERVER sets the API origin for client commands, including runner and execute.\nDefault: http://127.0.0.1:3000. Use config to inspect it offline.\nUse serve --listen to set the bind address. Backups work offline."
+    after_help = "SHUNT_SERVER sets the API origin for client commands, including runner and execute.\nDefault: http://127.0.0.1:3000. Use config to inspect it offline.\nSHUNT_PROJECT sets the default for owner project commands and supported issue numbers.\nUse serve --listen to set the bind address. Backups work offline."
 )]
 struct Cli {
-    /// Select a project by exact name or ID for context, usage export, and supported issue and project commands.
+    /// Select a project by exact name or ID for context, usage export, and supported issue and project commands. Overrides SHUNT_PROJECT.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -291,14 +291,14 @@ enum Issue {
         after_help = "Use the direct owner key. Copy the action ID, issue version, and workflow revision into issue activate. Pass --evidence-version once per required gate in definition order."
     )]
     Workflow {
-        /// Issue UUID, project/number, or number in the configured project.
+        /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
     },
     /// Activate a backlog issue.
     ///
     /// Use the direct owner key and the observations from issue workflow.
     Activate {
-        /// Issue UUID, project/number, or number in the configured project.
+        /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
         /// Exact action slug from issue workflow (lowercase ASCII letters, digits, _ or -).
         action: String,
@@ -404,7 +404,7 @@ enum Issue {
     },
     #[command(about = "Show an issue.")]
     Show {
-        /// Issue UUID, project/number, or number in the configured project.
+        /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
         /// Inspect the agent run, including its ordered log chunks.
         #[arg(long)]

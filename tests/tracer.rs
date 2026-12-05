@@ -236,7 +236,19 @@ impl Fixture {
 }
 
 fn cli(url: &str, args: &[&str]) -> Value {
-    let output = command()
+    issue_cli(url, None, args)
+}
+
+fn default_issue_cli(url: &str, args: &[&str]) -> Value {
+    issue_cli(url, Some("default"), args)
+}
+
+fn issue_cli(url: &str, project: Option<&str>, args: &[&str]) -> Value {
+    let mut cmd = command();
+    if let Some(project) = project {
+        cmd.env("SHUNT_PROJECT", project);
+    }
+    let output = cmd
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", url)
         .args(["issue"])

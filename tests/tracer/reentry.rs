@@ -1889,6 +1889,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         command()
             .env("SHUNT_API_KEY", USER)
             .env("SHUNT_SERVER", url)
+            .env("SHUNT_PROJECT", "default")
             .args(args)
             .output()
             .unwrap()
@@ -1926,8 +1927,17 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         .error_for_status()
         .unwrap();
     allow_fixed_pair(&url, "ops", BUILD);
-    let prerequisite = create(&url, &["--workflow-revision", "13"]);
-    let control = create(&url, &["--blocked-by", &prerequisite]);
+    let create_default = |extra: &[&str]| {
+        read_result(owner(
+            &url,
+            &[&["issue", "create", "--task", "re-entry fixture"], extra].concat(),
+        ))["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let prerequisite = create_default(&["--workflow-revision", "13"]);
+    let control = create_default(&["--blocked-by", &prerequisite]);
     let dependent = read_result(owner(
         &url,
         &[

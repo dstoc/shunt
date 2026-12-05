@@ -440,7 +440,10 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
     assert!(another.status.success(), "{another:?}");
     let wrong_duplicate = owner(&["issue", "duplicate", "add", "default/1", "sibling/1"])?;
     assert!(!wrong_duplicate.status.success(), "{wrong_duplicate:?}");
-    assert!(String::from_utf8_lossy(&wrong_duplicate.stderr).contains("unknown project"));
+    assert!(
+        String::from_utf8_lossy(&wrong_duplicate.stderr)
+            .contains("only supports the configured project")
+    );
     // Keep one current edge and a second pair whose latest event is a remove.
     for (operation, dependent) in [
         ("block", "sibling/1"),
@@ -476,7 +479,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
         &[
             "issue",
             "edit",
-            "1",
+            "default/1",
             "--base-version",
             &version,
             "--task",

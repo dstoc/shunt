@@ -68,17 +68,12 @@ impl Command {
     pub fn run(self, server: &str, project: Option<&str>) -> Result<()> {
         let api = client::Api::new(server)?;
         let key = crate::api_key::read()?;
-        let items = match project {
-            Some(selector) => {
-                let id = ConfiguredProject {
-                    api: &api,
-                    owner_key: &key,
-                }
-                .resolve_owner_project(selector)?;
-                format!("/v1/projects/{id}/context/items")
-            }
-            None => ITEMS.into(),
-        };
+        let id = ConfiguredProject {
+            api: &api,
+            owner_key: &key,
+        }
+        .resolve_owner_project(project)?;
+        let items = format!("/v1/projects/{id}/context/items");
         let request = match self {
             Self::List { cursor } => {
                 let request = api.get(&items, &key);

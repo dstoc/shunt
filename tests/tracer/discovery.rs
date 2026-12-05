@@ -50,7 +50,7 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
     assert!(!missing.status.success() && missing.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&missing.stderr)
-            .contains("issue number 2 was not found in the configured project")
+            .contains("issue number 2 was not found in project \"default\"")
     );
 
     // This valid simple UUID also parses as decimal 1. Keep its UUID meaning.
@@ -83,7 +83,7 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
     assert!(help.status.success());
     assert!(
         String::from_utf8_lossy(&help.stdout)
-            .contains("Issue UUID, project/number, or number in the configured project")
+            .contains("Issue UUID, project/number, or number in the selected project")
     );
 }
 
@@ -311,6 +311,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         command()
             .env("SHUNT_API_KEY", USER)
             .env("SHUNT_SERVER", url)
+            .env("SHUNT_PROJECT", "default")
             .args(args)
             .output()
             .unwrap()
@@ -394,8 +395,8 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_ne!(root_id, sibling_id);
     assert_eq!(create(&url, "ops-7", "sibling agent"), sibling);
     assert_eq!(create(&url, "default", "default actor"), root);
-    assert_eq!(cli(&url, &["show", "1"])["issue_id"], root_id);
-    let default_initial = cli(&url, &["show", "1"]);
+    assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], root_id);
+    let default_initial = cli(&url, &["show", "default/1"]);
     let before = cli(&url, &["show", &reference]);
     assert_eq!(before["number"], 1);
     assert_eq!(before["issue_id"], sibling_id);
@@ -419,7 +420,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         assert_eq!(printed, reference);
         assert_eq!(cli(&url, &["show", "--", printed])["issue_id"], sibling_id);
     }
-    assert_eq!(cli(&url, &["show", "1"])["issue_id"], root_id);
+    assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], root_id);
     assert_eq!(
         read(&url, &["--project", name, "issue", "list", "--json"]),
         call(Method::GET, sibling_route, USER, None)
@@ -430,10 +431,11 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     );
     let configured = command_at(&url, &["--project", "default", "issue", "list"]);
     assert!(configured.status.success());
-    assert_eq!(
-        String::from_utf8(configured.stdout).unwrap(),
-        issue_text(&url, &["list"])
-    );
+    assert_eq!(String::from_utf8(configured.stdout).unwrap(), {
+        let by_environment = command_at(&url, &["issue", "list"]);
+        assert!(by_environment.status.success());
+        String::from_utf8(by_environment.stdout).unwrap()
+    });
 
     for selector in ["unknown", "ops / Night Shift"] {
         let missing = command_at(&url, &["--project", selector, "issue", "list", "--json"]);
@@ -520,7 +522,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         cli(&url, &["show", &reference])["task"],
         "sibling agent edited"
     );
-    assert_eq!(cli(&url, &["show", "1"]), default_initial);
+    assert_eq!(cli(&url, &["show", "default/1"]), default_initial);
 
     blockers::routing(&url, &["default actor", "sibling actor"]);
     blockers::assert_no_available_work(&url);
@@ -552,7 +554,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let duplicate = create_sibling("duplicate", &["--duplicate-of", &reference]);
     assert!(duplicate.status.success(), "{duplicate:?}");
     assert_eq!(cli(&url, &["show", "ops-7/4"])["duplicate_of"], sibling_id);
-    let default_before = cli(&url, &["show", "1"]);
+    let default_before = cli(&url, &["show", "default/1"]);
     for (flag, target) in [
         ("--blocked-by", "default/1"),
         ("--blocks", "default/1"),
@@ -565,7 +567,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             "{result:?}"
         );
     }
-    assert_eq!(cli(&url, &["show", "1"]), default_before);
+    assert_eq!(cli(&url, &["show", "default/1"]), default_before);
     let list =
         |url: &str, project: &str| read(url, &["--project", project, "issue", "list", "--json"]);
     assert_eq!(list(&url, name)["items"].as_array().unwrap().len(), 4);
@@ -635,7 +637,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     };
     check_actor(&url);
     allow_fixed_pair(&url, "default", QUEUE_INITIAL);
-    let own_agent = cli(
+    let own_agent = default_issue_cli(
         &url,
         &[
             "create",
@@ -654,7 +656,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert!(verification.status.success(), "{verification:?}");
     fixture.db = restore.join("shunt.sqlite");
     let (restored, address) = fixture.server("");
-    assert_eq!(cli(&address, &["show", "1"])["issue_id"], root_id);
+    assert_eq!(cli(&address, &["show", "default/1"])["issue_id"], root_id);
     assert_eq!(cli(&address, &["show", &reference])["issue_id"], sibling_id);
     assert_eq!(
         cli(&address, &["show", &reference])["task"],

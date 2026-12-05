@@ -10,6 +10,7 @@ fn owner(url: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", url)
+        .env("SHUNT_PROJECT", "default")
         .args(args)
         .output()
         .unwrap();
@@ -776,7 +777,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         .unwrap()
         .json()
         .unwrap();
-    let default = cli(&url, &["create", "--task", "default issue 1"]);
+    let default = default_issue_cli(&url, &["create", "--task", "default issue 1"]);
     let sibling = owner(
         &url,
         &[
@@ -920,8 +921,11 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         attempt(&target, USER, "proof", "1", &Uuid::new_v4().to_string()).status(),
         409
     );
-    assert_eq!(cli(&url, &["show", "1"])["issue_id"], default["issue_id"]);
-    assert_eq!(cli(&url, &["show", "1"])["version"], 1);
+    assert_eq!(
+        cli(&url, &["show", "default/1"])["issue_id"],
+        default["issue_id"]
+    );
+    assert_eq!(cli(&url, &["show", "default/1"])["version"], 1);
 
     let observed = inspect();
     assert_eq!(observed["version"], receipt["issue_version"]);
@@ -1017,6 +1021,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         command()
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_SERVER", &url)
+            .env("SHUNT_PROJECT", "default")
             .args(["artifact", "download", reference, version])
             .arg(out)
             .output()

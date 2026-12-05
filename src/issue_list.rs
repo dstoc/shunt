@@ -59,7 +59,7 @@ impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
         let (path, selected) = project.owner_collection(selector)?;
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
-        self.display(&bytes, selected.as_ref().and_then(display_project), false)
+        self.display(&bytes, display_project(&selected), false)
     }
 
     pub(crate) fn run_for_agent(self, request: reqwest::blocking::RequestBuilder) -> Result<()> {
