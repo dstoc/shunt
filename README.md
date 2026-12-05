@@ -19,10 +19,10 @@ Live Codex execution and provider behavior remain unverified. The [Codex transpo
 - [Review quarantined work and inspect a handoff](docs/local-tracer.md#propose-work-review-it-and-confirm-a-handoff). After reassignment, use the direct user key with `shunt issue show ISSUE_ID --run RUN_ID` to read the earlier attempt’s logs and result.
 - [Stop the server cleanly](docs/local-tracer.md#reopen-the-result) and wait for it to exit before you [create, verify or restore an offline backup](docs/offline-backup.md).
 
-[Build from main](docs/installed-server.md#build-from-source) to see the unreleased generated JSON types in long help. The current release, [v0.2.2](https://github.com/dstoc/shunt/releases/tag/v0.2.2), predates these sections. The following command shows the `ConfigReport` type used by `shunt config --json`.
+[Build from main](docs/installed-server.md#build-from-source) to see the unreleased generated JSON types in long help. The current release, [v0.2.2](https://github.com/dstoc/shunt/releases/tag/v0.2.2), predates these sections. After following the build recipe, run this command in the same shell to see the `ConfigReport` type used by `shunt config --json`.
 
 ```sh
-shunt config --help
+"$prefix/bin/shunt" config --help
 ```
 
 ## Development
