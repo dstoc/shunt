@@ -204,7 +204,8 @@ pub(crate) struct RunnerConfig {
 }
 
 pub(crate) fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
-    let declaration = Declaration::local_command().with_enabled_agents(config.enabled_agents);
+    let enabled_agents = (!config.enabled_agents.is_empty()).then_some(config.enabled_agents);
+    let declaration = Declaration::local_command().with_enabled_agents(enabled_agents);
     ensure!(
         serde_json::to_vec(&declaration)?.len() <= 4096,
         "runner declaration exceeds 4 KiB"
