@@ -155,7 +155,27 @@ impl Store {
         Ok(configured)
     }
 
+    #[allow(
+        dead_code,
+        reason = "run-key list transport is added in the next slice"
+    )]
+    pub(crate) fn list_issues_for_agent(
+        &mut self,
+        key: &str,
+        (run, execution): (Uuid, Uuid),
+        query: Result<IssueList>,
+    ) -> Result<IssuePage> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let (project, _) = agents::agent_scope(tx, run)?;
+            Self::list_issues_in(tx, &project, query?)
+        })
+    }
+
     pub(crate) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
+        Self::list_issues_in(&self.db, project, query)
+    }
+
+    fn list_issues_in(db: &Connection, project: &str, query: IssueList) -> Result<IssuePage> {
         let limit = query.limit.unwrap_or(PAGE_LIMIT);
         if !(1..=PAGE_LIMIT).contains(&limit) {
             return Err(Error::Invalid("issue list limit must be 1 to 32"));
@@ -184,12 +204,12 @@ impl Store {
             ));
         }
 
-        let (after, through) = self.issue_list_window(project, query.cursor.as_deref())?;
+        let (after, through) = Self::issue_list_window(db, project, query.cursor.as_deref())?;
         // Intersect the cursor and number filter before SQLite chooses its seek bounds.
         let start = after + 1;
         let lower = query.number.unwrap_or(start).max(start);
         let upper = query.number.unwrap_or(through).min(through);
-        let mut statement = self.db.prepare(ISSUE_LIST_SQL)?;
+        let mut statement = db.prepare(ISSUE_LIST_SQL)?;
         // Apply matches inside the bounded number window. A page that scans the
         // entire window may need to return a cursor even if nothing matched.
         let mut rows = statement.query(params![
@@ -229,9 +249,13 @@ impl Store {
         Ok(page)
     }
 
-    fn issue_list_window(&self, project: &str, cursor: Option<&str>) -> Result<(i64, i64)> {
+    fn issue_list_window(
+        db: &Connection,
+        project: &str,
+        cursor: Option<&str>,
+    ) -> Result<(i64, i64)> {
         let Some(cursor) = cursor else {
-            let through = issue_number_high_water(&self.db, project)?;
+            let through = issue_number_high_water(db, project)?;
             return Ok((0, through));
         };
         let bounds = cursor
@@ -250,7 +274,7 @@ impl Store {
             })
             .filter(|&(after, through)| after > 0 && after < through)
             .ok_or(Error::Invalid("invalid issue list cursor"))?;
-        let valid: bool = self.db.query_row(
+        let valid: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?1)
                  AND EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?2)",
             params![after, through, project],
