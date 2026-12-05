@@ -1746,6 +1746,8 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
     };
     store.confirm_handoff(run, &key, parent, confirm()).unwrap();
 
+    crate::backup::verify_persisted_runs(&store.db).unwrap();
+
     let duplicate = Uuid::new_v4().to_string();
     store
         .db
@@ -1763,11 +1765,31 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
             params![duplicate, claim.to_string()],
         )
         .unwrap();
+    // Each receipt has a matching causal event. The selector itself is ambiguous.
+    let tx = store.db.transaction().unwrap();
+    agents::claim_event(&tx, "claim_handoff_confirmed", &duplicate).unwrap();
+    tx.commit().unwrap();
     let before = store.show(USER, parent).unwrap();
     assert!(matches!(
         store.confirm_handoff(run, &key, parent, confirm()),
         Err(Error::Conflict("ambiguous handoff receipt"))
     ));
     assert_eq!(store.show(USER, parent).unwrap(), before);
-    assert_eq!(events(&store, "claim_handoff_confirmed"), 1);
+    assert_eq!(events(&store, "claim_handoff_confirmed"), 2);
+    let message = "ambiguous handoff receipt history";
+    assert_eq!(
+        crate::backup::verify_persisted_runs(&store.db)
+            .unwrap_err()
+            .to_string(),
+        message
+    );
+    drop(store);
+    let startup = Store::open(
+        &fixture.path(),
+        Keys::new(&"ab".repeat(32), USER, RUNNER, Some("ext_test")).unwrap(),
+        Err("fixture has no checkout".into()),
+        String::new(),
+        None,
+    );
+    assert_eq!(startup.err().unwrap().to_string(), message);
 }

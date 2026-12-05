@@ -208,9 +208,25 @@ fn has_sibling_runs(db: &Connection) -> anyhow::Result<bool> {
     )?)
 }
 
+pub(crate) fn verify_handoff_selectors(db: &Connection) -> anyhow::Result<()> {
+    // Exact issue handoff replay must select at most one durable receipt.
+    let unique: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM claim_handoffs h JOIN claims c ON c.id=h.claim_id
+             GROUP BY c.run_id,c.issue_id,h.base_version HAVING count(*)>1
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(unique, "ambiguous handoff receipt history");
+    Ok(())
+}
+
 pub(super) fn verify_startup_project_scope(db: &Connection) -> anyhow::Result<()> {
     if has_sibling_runs(db)? {
         crate::backup::verify_persisted_runs(db)?;
+    } else {
+        verify_handoff_selectors(db)?;
     }
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (

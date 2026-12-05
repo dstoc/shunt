@@ -117,6 +117,7 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent claim activity");
+    crate::store::agents::verify_handoff_selectors(db)?;
     verify_handoff_blockers(db)
 }
 

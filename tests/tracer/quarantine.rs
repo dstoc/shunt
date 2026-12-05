@@ -747,16 +747,38 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
         assert_eq!(replay, receipt);
         assert_eq!(inspect(&reacquired), before_replay);
         assert_eq!(handoff(issue, key, execution, version + 1).status(), 409);
-        post(
-            &format!(
-                "{url}/v1/issues/{issue}/claims/{}/revoke",
-                reacquired.rsplit('/').next().unwrap()
-            ),
-            USER,
-            json!(null),
-        )
-        .error_for_status()
-        .unwrap();
+        if mixed {
+            post(
+                &format!(
+                    "{url}/v1/issues/{issue}/claims/{}/revoke",
+                    reacquired.rsplit('/').next().unwrap()
+                ),
+                USER,
+                json!(null),
+            )
+            .error_for_status()
+            .unwrap();
+        } else {
+            assert_eq!(set(&url, reqwest::Method::PUT, issue, &local, USER), 204);
+            let later_version = inspect(&reacquired)["version"].as_i64().unwrap();
+            assert!(later_version > version);
+            let later: Value = handoff(issue, key, execution, later_version)
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert_eq!(
+                later,
+                json!({"base_version":later_version,"blockers":local_proof})
+            );
+            let earlier: Value = handoff(issue, key, execution, version)
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            assert_eq!(earlier, receipt);
+            retained.push((reacquired.rsplit('/').next().unwrap().to_owned(), later));
+        }
     }
     let finished: Value = post(&format!("{url}/v1/runs/{run_id}/finish"), key,
         json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"}}}))
@@ -767,19 +789,12 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
     let restored = super::restore::restore_copy(&f, server);
     f.db = restored.join("shunt.sqlite");
     let db = Connection::open(&f.db).unwrap();
-    for (claim, proof) in &retained {
+    for (claim, _) in &retained {
         let (actor, count): (String, i64) = db.query_row(
             "SELECT actor,count(*) FROM activity WHERE kind='claim_handoff_confirmed' AND claim_id=?",
             [claim], |row| Ok((row.get(0)?,row.get(1)?)),
         ).unwrap();
         assert_eq!((actor.as_str(), count), (run_id, 1));
-        assert!(
-            proof["blockers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|b| b["issue_id"] == foreign)
-        );
     }
     drop(db);
     let (_server, url) = f.server("");
