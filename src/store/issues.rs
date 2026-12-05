@@ -51,6 +51,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let issue = id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        project_archive::allow_write(&tx, agent_work::PROJECT)?;
         restore::allow_work(&tx)?;
         let version: i64 = tx
             .query_row("SELECT version FROM issues WHERE id=?", [&issue], |r| {
@@ -113,6 +114,7 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
+        project_archive::allow_write(&tx, project)?;
         if version != edit.base_version {
             return Err(Error::Conflict("stale issue version"));
         }

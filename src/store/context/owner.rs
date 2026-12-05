@@ -182,6 +182,16 @@ impl Store {
             return Err(Error::Missing);
         }
         live_scope(&tx, project, &edit.scope)?;
+        if let Some(destination) = edit.scope.as_ids().0 {
+            project_archive::allow_write(&tx, destination)?;
+        }
+        let previous: Option<String> = tx.query_row(
+            "SELECT project_id FROM context_item_versions WHERE item_id=? ORDER BY revision DESC LIMIT 1",
+            [canonical_uuid(edit.item_id)], |r| r.get::<_,Option<String>>(0)
+        ).optional()?.flatten();
+        if let Some(previous) = previous {
+            project_archive::allow_write(&tx, &previous)?;
+        }
         let receipt = upsert_in(&tx, "user", edit)?;
         tx.commit()?;
         Ok(receipt)
@@ -201,7 +211,13 @@ impl Store {
         if !visible_head_exists(&tx, delete.item_id, project)? {
             return Err(Error::Missing);
         }
-        let receipt = delete_in(&tx, "user", delete, |scope| live_scope(&tx, project, scope))?;
+        let receipt = delete_in(&tx, "user", delete, |scope| {
+            live_scope(&tx, project, scope)?;
+            if let Some(local) = scope.as_ids().0 {
+                project_archive::allow_write(&tx, local)?;
+            }
+            Ok(())
+        })?;
         tx.commit()?;
         Ok(receipt)
     }

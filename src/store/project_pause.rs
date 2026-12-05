@@ -73,6 +73,7 @@ impl Store {
                 "stale default workflow revision; inspect the project again",
             ));
         }
+        project_archive::allow_write(&tx, project)?;
         restore::allow_work(&tx)?;
         let revision = definitions::workflow_head(&tx, body.workflow_id)?;
         let next = next.ok_or(Error::Conflict("default workflow revision exhausted"))?;
@@ -127,6 +128,7 @@ pub(super) fn set_pickup(
             "stale pickup revision; inspect the project again",
         ));
     }
+    project_archive::allow_write(&tx, project)?;
     let next = next.ok_or(Error::Conflict("pickup revision exhausted"))?;
     tx.execute(
         "UPDATE projects SET pickup_paused=?,pickup_revision=? WHERE id=?",

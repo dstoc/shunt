@@ -265,6 +265,16 @@ fn edit_blocker(
 ) -> Result<bool> {
     issues::require_project_issue(tx, project, dependent)?;
     issues::require_project_issue(tx, project, prerequisite)?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM issue_blockers WHERE dependent=? AND prerequisite=?)",
+        params![dependent, prerequisite],
+        |row| row.get(0),
+    )?;
+    if exists == add {
+        return Ok(false);
+    }
+    project_archive::allow_issue_write(tx, dependent)?;
+    project_archive::allow_issue_write(tx, prerequisite)?;
     let changed = if add {
         insert(tx, dependent, prerequisite)?
     } else {
@@ -368,6 +378,7 @@ impl Store {
                 issue_id: parse_id(&id)?,
             });
         }
+        project_archive::allow_write(&tx, project)?;
         if unknown_selector {
             return Err(Error::Invalid("unknown workflow revision"));
         }
@@ -548,6 +559,12 @@ impl Store {
             return Err(Error::Conflict(
                 "duplicate target changed; inspect the issue",
             ));
+        }
+        for endpoint in std::iter::once(&alias)
+            .chain(expected.iter())
+            .chain(target.iter())
+        {
+            project_archive::allow_issue_write(&tx, endpoint)?;
         }
         if target.as_ref() == Some(&alias) {
             return Err(Error::Invalid("an issue cannot duplicate itself"));

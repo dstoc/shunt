@@ -39,7 +39,10 @@ impl Store {
         let tx = self.db.transaction()?;
         let issue_id = query.issue_id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
-        let view = transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::External)?;
+        let mut view = transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::External)?;
+        if project_archive::archived(&tx, agent_work::PROJECT)? {
+            view.available_actions.clear();
+        }
         let high_water = high_water(&tx)?;
         let issue = query
             .matches_snapshot(view.issue_id, view.entry.as_ref().map(|e| &e.state))

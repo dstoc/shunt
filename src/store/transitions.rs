@@ -20,7 +20,11 @@ impl Store {
             let issue = id.to_string();
             issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
             let mut view = workflow(&tx, &issue, Actor::User)?;
-            gates::preflight(&tx, &issue, &mut view)?;
+            if project_archive::archived(&tx, agent_work::PROJECT)? {
+                view.available_actions.clear();
+            } else {
+                gates::preflight(&tx, &issue, &mut view)?;
+            }
             tx.commit()?;
             return Ok(ExternalWorkflow {
                 view,
@@ -95,6 +99,7 @@ impl Store {
         let issue = id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         restore::allow_work(&tx)?;
+        project_archive::allow_write(&tx, agent_work::PROJECT)?;
         let current = workflow(&tx, &issue, Actor::User)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
         let entry = current
@@ -169,6 +174,7 @@ impl Store {
         let issue = id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         restore::allow_work(&tx)?;
+        project_archive::allow_write(&tx, agent_work::PROJECT)?;
         let current = workflow(&tx, &issue, Actor::User)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
         let view = change_state(

@@ -127,6 +127,7 @@ impl Store {
                 "review requires the current version of a pending proposal",
             ));
         }
+        project_archive::allow_write(&tx, agent_work::PROJECT)?;
         blockers::require_review_project(&tx, &child)?;
         let before = blockers::affected_rows(&tx, &child)?;
         let (decision, kind) = match body.decision {

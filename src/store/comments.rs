@@ -121,6 +121,7 @@ fn append_in(
         }
         return Ok(receipt);
     }
+    project_archive::allow_issue_write(tx, issue)?;
     if run.is_some() {
         restore::allow_work(tx)?;
         let claimed: bool = tx.query_row(

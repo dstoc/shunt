@@ -42,6 +42,17 @@ BEGIN
     DELETE FROM agent_routes WHERE workflow_id=NEW.id;
 END;
 
+CREATE TRIGGER withdraw_archived_project_routes AFTER UPDATE OF archived ON projects
+WHEN OLD.archived=0 AND NEW.archived=1
+BEGIN
+    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+    SELECT 'route_exited','server',issue_id,state_id,issue_version,
+           CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN 'tracer' END
+    FROM agent_routes WHERE project_id=NEW.id
+      AND outcome IN ('agent','external_actor','user','any_user','any_actor');
+    DELETE FROM agent_routes WHERE project_id=NEW.id;
+END;
+
 -- Capture the actor at emission time so historical replay never joins a newer route.
 CREATE TRIGGER capture_activity_route_actor AFTER INSERT ON activity
 WHEN NEW.route_actor IS NULL AND NEW.issue_id IS NOT NULL
@@ -59,6 +70,7 @@ SELECT i.id AS issue_id,i.number,h.revision,i.workflow_state,i.state_entry_versi
        CASE r.outcome WHEN 'external_actor' THEN r.target WHEN 'any_actor' THEN 'tracer' END AS route_actor
 FROM agent_routes r JOIN issues i ON i.id=r.issue_id
 JOIN configured_project project ON project.id=i.project_id AND project.id=r.project_id
+JOIN projects metadata ON metadata.id=project.id AND metadata.archived=0
 JOIN workflow_heads h ON h.id=i.workflow_id
 JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
 JOIN routing_policy p ON p.singleton=1

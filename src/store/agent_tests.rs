@@ -1695,3 +1695,342 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
         .unwrap();
     assert_eq!(events, ["claim_expired", "issue_directly_moved"]);
 }
+
+#[test]
+fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<()> {
+    use crate::issue_comments::AppendComment;
+    use crate::project_pause::SetPickup;
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let first = issue(&mut store);
+    let owner = "test-user";
+    let checkpoint = |s: &mut Store, reason| -> anyhow::Result<()> {
+        let before = s.current_activity_sequence()?;
+        assert!(matches!(s.set_project_archived(owner, "default", 1, true),
+            Err(Error::Conflict(message)) if message == reason));
+        assert_eq!(s.current_activity_sequence()?, before);
+        assert!(!project_archive::archived(&s.db, "default")?);
+        Ok(())
+    };
+    let pause = |paused, base_revision| SetPickup {
+        base_revision,
+        paused,
+    };
+    checkpoint(&mut store, "pause project pickup before archiving")?;
+    let reserved = store.register_agent(
+        RUNNER,
+        Uuid::new_v4(),
+        (
+            "default",
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::IMPLEMENT.as_str(),
+        ),
+        "local",
+        |_| Ok(()),
+    )?;
+    store.set_project_pickup(owner, None, pause(true, 1))?;
+    checkpoint(&mut store, "project has a pending reservation")?;
+    store.cancel_agent(owner, reserved)?;
+    store.set_project_pickup(owner, None, pause(false, 2))?;
+    let (run, key, execution) = launch(&mut store);
+    let claim = store.claim_issue(run, &key, execution, request(first), |_, _| Ok(()))?;
+    store.set_project_pickup(owner, None, pause(true, 3))?;
+    checkpoint(&mut store, "project has a live claim")?;
+    store.revoke_claim(owner, first, claim)?;
+    checkpoint(&mut store, "project has a running agent")?;
+    assert!(
+        store
+            .finish(run, &key, execution, finish_report())?
+            .recorded
+    );
+    checkpoint(&mut store, "project is awaiting verified stop")?;
+    let stopped = |execution_id| OwnershipReport {
+        execution_id,
+        observation: Ownership::Stopped,
+    };
+    store.ownership(run, RUNNER, stopped(Uuid::new_v4()))?;
+    checkpoint(&mut store, "project is awaiting verified stop")?;
+    store.ownership(run, RUNNER, stopped(execution))?;
+    let comment = Uuid::new_v4();
+    let append = |request_id| {
+        Ok(AppendComment {
+            request_id,
+            base_version: None,
+            blind: true,
+            body: "fixture comment".into(),
+        })
+    };
+    let receipt = store.append_comment(owner, first, append(comment))?;
+    store.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_archive BEFORE INSERT ON activity WHEN NEW.kind='project_archived'
+         BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+    )?;
+    assert!(
+        store
+            .set_project_archived(owner, "default", 1, true)
+            .is_err()
+    );
+    assert!(!project_archive::archived(&store.db, "default")?);
+    store.db.execute_batch("DROP TRIGGER fail_archive")?;
+    store.set_project_archived(owner, "default", 1, true)?;
+    store.set_project_archived(owner, "default", 1, true)?;
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='project_archived'"
+        ),
+        1
+    );
+    assert_eq!(
+        store
+            .append_comment(owner, first, append(comment))?
+            .sequence,
+        receipt.sequence
+    );
+    assert!(matches!(
+        store.append_comment(owner, first, append(Uuid::new_v4())),
+        Err(Error::Conflict("project is archived"))
+    ));
+    assert!(matches!(
+        store.set_project_pickup(owner, None, pause(false, 4)),
+        Err(Error::Conflict("project is archived"))
+    ));
+    assert_eq!(store.show(owner, first)?["task"], "verify recovery");
+    assert!(
+        !store
+            .finish(run, &key, execution, finish_report())?
+            .recorded
+    );
+    let altered = store.db.unchecked_transaction()?;
+    altered.execute(
+        "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+         WHERE kind='local_stop_verified' AND run_id=?",
+        [run.to_string()],
+    )?;
+    assert!(
+        project_archive::verify(&altered)
+            .unwrap_err()
+            .to_string()
+            .contains("before its runs were quiescent")
+    );
+    altered.rollback()?;
+    drop(store);
+
+    let mut store = fixture.open();
+    assert!(project_archive::archived(&store.db, "default")?);
+    store.set_project_archived(owner, "default", 2, false)?;
+    // A delayed archive replay must leave the later unarchive in effect.
+    store.set_project_archived(owner, "default", 1, true)?;
+    assert!(!project_archive::archived(&store.db, "default")?);
+    let pickup = store.project_pickup(owner, None)?;
+    assert_eq!((pickup.paused, pickup.revision), (true, 4));
+    store.append_comment(owner, first, append(Uuid::new_v4()))?;
+    project_archive::verify(&store.db)?;
+    Ok(())
+}
+
+#[test]
+fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> anyhow::Result<()> {
+    use crate::backup::{backup, restore, verify};
+    use crate::project_pause::SetPickup;
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let owner = "test-user";
+    let first = issue(&mut store);
+    let mut tx = store.db.transaction()?;
+    project_registry::create(
+        &mut tx,
+        "ops",
+        "Operations",
+        definitions::STARTER_WORKFLOW,
+        WORKFLOW_REVISION,
+    )?;
+    tx.commit()?;
+    let create = || CreateIssue {
+        workflow_revision: None,
+        request_id: Uuid::new_v4(),
+        task: "sibling task".into(),
+        blocked_by: Default::default(),
+        blocks: Default::default(),
+        duplicate_of: None,
+    };
+    store.install_destination(
+        owner,
+        ReplacePolicy {
+            base_revision: 1,
+            source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "default"
+destination := {"kind":"agent"} if input.project.id == "ops"
+"#
+            .into(),
+        },
+    )?;
+    let route = store
+        .next_destination("default")?
+        .unwrap()
+        .evaluate()
+        .unwrap();
+    store.publish_destination("default", route)?;
+    let before = store.actor_workflow(first, "ext_test")?;
+    let issue_query = || shunt::activity::IssueQuery {
+        issue_id: first,
+        state: None,
+        kind: None,
+    };
+    assert!(
+        !store
+            .open_activity("ext_test", issue_query())?
+            .issue
+            .unwrap()
+            .available_actions
+            .is_empty()
+    );
+    assert!(before.route_decision.is_some());
+    store.set_project_pickup(
+        owner,
+        None,
+        SetPickup {
+            base_revision: 1,
+            paused: true,
+        },
+    )?;
+    assert_eq!(
+        store.actor_workflow(first, "ext_test")?.route_decision,
+        before.route_decision
+    );
+    store.set_project_archived(owner, "default", 1, true)?;
+    let after = store.actor_workflow(first, "ext_test")?;
+    assert!(after.route_decision.is_none() && after.view.available_actions.is_empty());
+    let activity = store
+        .open_activity("ext_test", issue_query())?
+        .issue
+        .unwrap();
+    assert_eq!(activity.issue_id, first);
+    assert!(activity.available_actions.is_empty());
+    let stale = store.actor_action(
+        first,
+        "ext_test",
+        "complete",
+        ExternalAction {
+            base_version: before.view.version,
+            workflow_revision: before.view.workflow_revision,
+            route_decision: before.route_decision.unwrap(),
+            evidence_versions: vec![],
+        },
+    );
+    assert!(matches!(
+        stale,
+        Err(Error::Conflict(
+            "stale or unauthorized route. GET the workflow again"
+        ))
+    ));
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM current_actor_routes"),
+        0
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM activity WHERE kind='route_exited' AND route_actor='tracer'"
+        ),
+        1
+    );
+    assert!(store.next_destination("default")?.is_none());
+    assert!(matches!(
+        store.create_in_project("default", create()),
+        Err(Error::Conflict("project is archived"))
+    ));
+    assert!(store.create_in_project("ops", create()).is_ok());
+    assert!(store.next_destination("ops")?.is_some());
+    let archived_issue = store.show(owner, first)?;
+    let policy = store.install_destination(
+        owner,
+        ReplacePolicy {
+            base_revision: 2,
+            source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+            .into(),
+        },
+    )?;
+    assert_eq!(policy.revision, 3);
+    let workflow = definitions::STARTER_WORKFLOW;
+    let original = store.owner_workflow(owner, workflow, None)?;
+    let mut renamed = original.clone();
+    renamed.name = "Updated shared workflow".into();
+    let updated = store.edit_workflow(owner, workflow, &serde_json::to_vec(&renamed)?)?;
+    assert!(updated.revision > original.revision);
+    assert_eq!(
+        store
+            .owner_workflow(owner, workflow, Some(original.revision))?
+            .name,
+        original.name,
+    );
+    let unchanged = store.show(owner, first)?;
+    for field in ["task", "version", "workflow_state", "state_entry_version"] {
+        assert_eq!(unchanged[field], archived_issue[field]);
+    }
+    assert!(store.next_destination("default")?.is_none());
+    let inspection = store.actor_workflow(first, "ext_test")?;
+    assert_eq!(inspection.view.workflow_revision, updated.revision);
+    assert!(inspection.route_decision.is_none() && inspection.view.available_actions.is_empty());
+    drop(store);
+
+    let root = tempfile::tempdir()?;
+    let bundle = root.path().join("bundle");
+    let restored = root.path().join("restored");
+    let reference = schema_reference()?;
+    let report = backup(&fixture.path(), &bundle, &reference)?;
+    assert_eq!((report.live_claims, report.stop_holds), (0, 0));
+    verify(&bundle, &reference)?;
+    restore(&bundle, &restored, &reference)?;
+    let restored = fixture.open_path(&restored.join("shunt.sqlite"));
+    assert!(restore::identity(&restored.db)?.is_some());
+    assert!(project_archive::archived(&restored.db, "default")?);
+    assert!(restored.project_pickup(owner, None)?.paused);
+    assert!(!project_archive::archived(&restored.db, "ops")?);
+    assert_eq!(restored.show(owner, first)?["task"], "verify recovery");
+    drop(restored);
+
+    let image = bundle.join("shunt.sqlite");
+    Connection::open(&image)?.execute(
+        "UPDATE projects SET archive_revision=3 WHERE id='default'",
+        [],
+    )?;
+    let changed = std::fs::read(&image)?;
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    manifest["bytes"] = json!(changed.len());
+    manifest["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &changed
+    )));
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    let refused = root.path().join("refused");
+    assert!(
+        verify(&bundle, &reference)
+            .unwrap_err()
+            .to_string()
+            .contains("inconsistent project archive")
+    );
+    assert!(
+        restore(&bundle, &refused, &reference)
+            .unwrap_err()
+            .to_string()
+            .contains("inconsistent project archive")
+    );
+    assert!(!refused.exists());
+    let open = Store::open(
+        &image,
+        Keys::new(&"ab".repeat(32), owner, RUNNER, None)?,
+        Err("fixture repository unavailable".into()),
+        String::new(),
+        None,
+    );
+    assert!(
+        matches!(open, Err(error) if error.to_string().contains("inconsistent project archive"))
+    );
+    assert_eq!(std::fs::read(&image)?, changed);
+    Ok(())
+}
