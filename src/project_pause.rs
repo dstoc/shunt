@@ -99,17 +99,19 @@ impl Command {
     pub(crate) fn run(self, endpoint: &str, selector: Option<&str>) -> anyhow::Result<()> {
         let api = client::Api::new(endpoint)?;
         let key = secret("SHUNT_USER_KEY")?;
-        let pickup_path = selector
-            .map(|selector| {
-                let project = ConfiguredProject {
-                    api: &api,
-                    owner_key: &key,
-                }
-                .resolve_owner_project(selector)?;
-                Ok::<_, anyhow::Error>(format!("/v1/projects/{project}/pickup"))
-            })
+        let project = ConfiguredProject {
+            api: &api,
+            owner_key: &key,
+        };
+        let project_id = selector
+            .map(|selector| project.resolve_owner_project(selector))
             .transpose()?;
-        let pickup_path = pickup_path.as_deref().unwrap_or(PATH);
+        let project_path = |operation: &str, shorthand: &str| {
+            project_id.as_ref().map_or_else(
+                || shorthand.to_owned(),
+                |id| format!("/v1/projects/{id}/{operation}"),
+            )
+        };
         let request = match self {
             Self::List { after } => {
                 let request = api.get(PROJECTS, &key);
@@ -140,18 +142,20 @@ impl Command {
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(bytes)
             }
-            Self::Show => api.get(pickup_path, &key),
+            Self::Show => api.get(&project_path("pickup", PATH), &key),
             Self::SetDefaultWorkflow {
                 workflow_id,
                 base_revision,
-            } => api
-                .request(reqwest::Method::PUT, DEFAULT_WORKFLOW_PATH, &key)
-                .json(&SetDefaultWorkflow {
-                    base_revision,
-                    workflow_id,
-                }),
+            } => {
+                let path = project_path("default-workflow", DEFAULT_WORKFLOW_PATH);
+                api.request(reqwest::Method::PUT, &path, &key)
+                    .json(&SetDefaultWorkflow {
+                        base_revision,
+                        workflow_id,
+                    })
+            }
             Self::Pause { base_revision } | Self::Resume { base_revision } => api
-                .request(reqwest::Method::PUT, pickup_path, &key)
+                .request(reqwest::Method::PUT, &project_path("pickup", PATH), &key)
                 .json(&SetPickup {
                     base_revision,
                     paused: matches!(self, Self::Pause { .. }),
