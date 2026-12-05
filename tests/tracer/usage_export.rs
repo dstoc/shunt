@@ -120,6 +120,23 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     let (server, url) = f.server("");
     let empty = json!({"items":[], "next_cursor":null});
     assert_eq!(export(&url, "100", "110", None), empty);
+    let configured: Value = http()
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Ops Team","workflow_id":configured["default_workflow_id"],
+            "workflow_revision":shunt::workflow::WORKFLOW_REVISION}),
+    )
+    .error_for_status()
+    .unwrap();
     let seed = new_issue(&url, "settled seed issue");
     drop(server);
     let db = Connection::open(&f.db).unwrap();
@@ -191,17 +208,19 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
 
     let (server, url) = f.server("");
     let endpoint = format!("{url}/v1/runs/usage");
-    for key in [None, Some(RUNNER), Some(EXTERNAL), Some(&first_key)] {
-        let request = http()
-            .get(&endpoint)
-            .query(&[("since", "100"), ("until", "110")]);
-        let response = match key {
-            Some(key) => request.bearer_auth(key),
-            None => request,
+    let sibling = format!("{url}/v1/projects/ops/runs/usage");
+    let window = [("since", "100"), ("until", "110")];
+    for path in [&endpoint, &sibling] {
+        for key in [None, Some(RUNNER), Some(EXTERNAL), Some(&first_key)] {
+            let request = http().get(path).query(&window);
+            let response = match key {
+                Some(key) => request.bearer_auth(key),
+                None => request,
+            }
+            .send()
+            .unwrap();
+            assert_eq!(response.status(), 403);
         }
-        .send()
-        .unwrap();
-        assert_eq!(response.status(), 403);
     }
     let first_page = export(&url, "100", "110", None);
     let items = first_page["items"].as_array().unwrap();
@@ -218,6 +237,17 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
         assert!(row["usage"].is_null());
     }
     let cursor = first_page["next_cursor"].as_str().unwrap();
+    assert_eq!(
+        http()
+            .get(&sibling)
+            .bearer_auth(USER)
+            .query(&window)
+            .query(&[("cursor", cursor)])
+            .send()
+            .unwrap()
+            .status(),
+        422
+    );
     let page: Value = http()
         .get(&endpoint)
         .bearer_auth(USER)
