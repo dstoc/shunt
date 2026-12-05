@@ -34,7 +34,7 @@ pub(crate) struct DeleteContextItem {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 pub(crate) struct ContextRevisionReceipt {
     pub item_id: Uuid,
     pub kind: ContextKind,
@@ -47,7 +47,7 @@ pub(crate) struct ContextRevisionReceipt {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 pub(crate) struct ContextItemRecord {
     pub item_id: Uuid,
     pub kind: ContextKind,

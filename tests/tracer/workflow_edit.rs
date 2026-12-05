@@ -994,6 +994,8 @@ fn near_limit_workflow_round_trips_cli_and_api() {
         "id":id,"name":"Workflow at the file limit","description":"","revision":9,"initial_state_id":state_id(0),
         "states":states,"transitions":transitions
     });
+    graph["transitions"][0]["actors"] = json!([{"kind":"external","name":"tracer"}]);
+    graph["transitions"][0]["requirements"] = json!([{"name":"proof","kind":"file"}]);
     let mut left = MAX_DEFINITION_BYTES - serde_json::to_vec(&graph).unwrap().len();
     for edge in graph["transitions"].as_array_mut().unwrap() {
         let action = edge["action"].as_str().unwrap();
@@ -1026,7 +1028,34 @@ fn near_limit_workflow_round_trips_cli_and_api() {
     assert!(original.len() > MAX_DEFINITION_BYTES);
     assert!(original.len() <= MAX_WORKFLOW_EDIT_BYTES);
     let old: Value = serde_json::from_slice(&original).unwrap();
-    assert!(old["transitions"][0].get("requirements").is_none());
+    assert!(old["transitions"][1].get("requirements").is_none());
+    assert_eq!(
+        old["transitions"][0]["actors"],
+        graph["transitions"][0]["actors"]
+    );
+    assert_eq!(
+        old["transitions"][0]["requirements"],
+        graph["transitions"][0]["requirements"]
+    );
+    let help = String::from_utf8(call(&["edit", "--help"])).unwrap();
+    assert!(help.contains("JSON Input (FILE)"));
+    assert!(help.contains("Unknown fields are rejected."));
+    assert!(help.contains("JSON Output"));
+    assert_eq!(help.matches("type WorkflowDefinition =").count(), 1);
+    assert!(help.contains("revision: number"));
+    assert!(help.contains("description?: string"));
+    assert!(help.contains("requirements?: Array<ArtifactRequirement>"));
+    let category = old["states"][0]["category"].to_string();
+    assert!(help.lines().any(|line| line.contains(&category)));
+    assert!(help.contains(r#""kind": "external", name: string"#));
+    assert!(help.contains(r#"| "file" |"#));
+    let serve = command().args(["serve", "--help"]).output().unwrap();
+    assert!(serve.status.success(), "{serve:?}");
+    let serve = String::from_utf8(serve.stdout).unwrap();
+    assert!(serve.contains("JSON Input (--workflow-definition)"));
+    assert!(serve.contains("Unknown fields are rejected."));
+    assert!(serve.contains("type WorkflowDefinition ="));
+    assert!(!serve.contains("JSON Output"));
     let mut changed = old.clone();
     changed["name"] = json!("Workflow after owner edit");
     let pretty = serde_json::to_vec_pretty(&changed).unwrap();

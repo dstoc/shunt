@@ -98,13 +98,13 @@ pub(crate) struct ShowVersions {
     pub before: Option<i64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct NamePage {
     pub items: Vec<FileName>,
     pub next_after: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct FileName {
     pub name: String,
     #[serde(flatten)]

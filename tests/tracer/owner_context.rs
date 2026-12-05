@@ -509,8 +509,29 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     );
     assert_eq!(receipt["revision"], 1);
     assert_eq!(receipt["scope"], scope);
+    let help = command()
+        .env("SHUNT_API_KEY", USER)
+        .args(["context", "put", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("JSON Input (--file)"));
+    assert!(help.contains("Unknown fields are rejected."));
+    assert!(help.contains("type Item ="));
+    assert!(help.contains("type ContextRevisionReceipt ="));
+    assert_eq!(help.matches("type ContextScope =").count(), 1);
+    assert!(help.contains(r#""scope": "project_state""#));
+    assert!(help.contains(r#""kind": "prompt""#));
+    assert!(help.contains(r#"| { "kind": "skill" } & SkillSpec"#));
+    assert!(
+        help.lines()
+            .filter(|line| line.starts_with("  | "))
+            .all(|line| line.len() <= 96)
+    );
     let first = context_cli(&url, &["show", &item]);
     assert_eq!(first["payload"]["body"], first_body);
+    assert_eq!(first["payload"]["required"], true);
     let page = context_cli(&url, &["list"]);
     assert_eq!(page["items"], json!([receipt]));
     assert!(!page.to_string().contains(first_body));

@@ -77,6 +77,17 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
             "next_after": null
         })
     );
+    let help = owner_cli(&url)
+        .args(["artifact", "list", "--help"])
+        .output()?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    assert!(help.contains("items: Array<FileName>"));
+    assert!(help.contains("next_after: string | null"));
+    assert!(help.contains("name: string"));
+    assert!(help.contains("version_id: string"));
+    assert!(help.contains("issue_version: number"));
+    assert!(!help.contains("current:"));
     assert_eq!(
         run(&url, &["artifact", "list", other, "--json"])?,
         serde_json::json!({"items": [], "next_after": null})
