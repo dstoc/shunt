@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::client;
+use crate::{client, project_pause::ProjectRecord};
 
 #[derive(Clone)]
 pub(crate) enum IssueReference {
@@ -44,6 +44,13 @@ impl FromStr for IssueReference {
 }
 
 impl IssueReference {
+    pub(crate) fn format_number(project: Option<&str>, number: i64) -> String {
+        match project {
+            Some(project) => format!("{project}/{number}"),
+            None => number.to_string(),
+        }
+    }
+
     pub(crate) fn run_scoped_id(&self) -> Result<Uuid> {
         match self {
             Self::Id(id) => Ok(*id),
@@ -107,14 +114,28 @@ impl ConfiguredProject<'_> {
     }
 
     pub(crate) fn owner_collection_path(&self, selector: Option<&str>) -> Result<String> {
-        let Some(selector) = selector else {
-            return Ok("/v1/issues".into());
+        Ok(self.owner_collection(selector)?.0)
+    }
+
+    pub(crate) fn owner_collection(
+        &self,
+        selector: Option<&str>,
+    ) -> Result<(String, Option<ProjectRecord>)> {
+        let project = selector
+            .map(|selector| self.owner_project(selector))
+            .transpose()?;
+        let path = match &project {
+            Some(project) => format!("/v1/projects/{}/issues", project.id),
+            None => "/v1/issues".into(),
         };
-        let id = self.resolve_owner_project(selector)?;
-        Ok(format!("/v1/projects/{id}/issues"))
+        Ok((path, project))
     }
 
     pub(crate) fn resolve_owner_project(&self, selector: &str) -> Result<String> {
+        Ok(self.owner_project(selector)?.id)
+    }
+
+    fn owner_project(&self, selector: &str) -> Result<ProjectRecord> {
         let response = client::request_bounded(
             self.api
                 .get(crate::project_pause::PROJECTS, self.owner_key)
@@ -130,10 +151,14 @@ impl ConfiguredProject<'_> {
             .map(|item| (item.id.as_str(), item.name.as_str()))
             .collect();
         let id = select_project_id(selector, &projects)
-            .with_context(|| format!("unknown project {selector:?}"))?;
-        shunt::context::validate_id(id, "invalid project ID in metadata")
+            .with_context(|| format!("unknown project {selector:?}"))?
+            .to_owned();
+        shunt::context::validate_id(&id, "invalid project ID in metadata")
             .map_err(anyhow::Error::msg)?;
-        Ok(id.to_owned())
+        page.items
+            .into_iter()
+            .find(|item| item.id == id)
+            .context("invalid project selection response")
     }
 
     pub(crate) fn owner_issue_path(&self, reference: &IssueReference) -> Result<String> {
@@ -241,8 +266,8 @@ fn log_relation(argument: &str, reference: &IssueReference, id: Uuid) {
             number,
         } => {
             eprintln!(
-                "Resolved {argument} issue reference {}/{number} to {id}",
-                project.escape_debug()
+                "Resolved {argument} issue reference {} to {id}",
+                IssueReference::format_number(Some(project), *number).escape_debug()
             );
         }
         IssueReference::Number {

@@ -402,6 +402,38 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(before["hold_reason"], "runner_unavailable");
     assert!(before["claim"].is_null());
 
+    for selector in ["ops-7", name] {
+        let output = command_at(&url, &["--project", selector, "issue", "list"]);
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["REFERENCE", "STATE", "TASK"]
+        );
+        let printed = lines.next().unwrap().split_once("  ").unwrap().0;
+        assert_eq!(printed, reference);
+        assert_eq!(cli(&url, &["show", "--", printed])["issue_id"], sibling_id);
+    }
+    assert_eq!(cli(&url, &["show", "1"])["issue_id"], root_id);
+    assert_eq!(
+        read(&url, &["--project", name, "issue", "list", "--json"]),
+        call(Method::GET, sibling_route, USER, None)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    );
+    let configured = command_at(&url, &["--project", "default", "issue", "list"]);
+    assert!(configured.status.success());
+    assert_eq!(
+        String::from_utf8(configured.stdout).unwrap(),
+        issue_text(&url, &["list"])
+    );
+
     for selector in ["unknown", "ops / Night Shift"] {
         let missing = command_at(&url, &["--project", selector, "issue", "list", "--json"]);
         assert!(!missing.status.success() && missing.stdout.is_empty());
