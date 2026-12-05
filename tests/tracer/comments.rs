@@ -870,6 +870,29 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     }], "next_after": null})
     );
     assert_eq!(listed["items"][0]["sequence"], receipt["sequence"]);
+    for (page, env) in [(&listed, &[][..]), (&run_listed, &agent_env[..])] {
+        let output = issue_command(&["comments", "--help"], env)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for object in [page, &page["items"][0]] {
+            for field in object.as_object().unwrap().keys() {
+                assert!(help.contains(&format!("{field}:")), "{field}: {help}");
+            }
+        }
+        assert_eq!(help.contains("sequence: number"), env.is_empty());
+    }
+    let output = issue_command(&["show", "--help"], &agent_env)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    for field in observed.as_object().unwrap().keys() {
+        assert!(help.contains(&format!("{field}:")), "{field}: {help}");
+    }
+    assert!(help.contains("workflow_state: string | null"));
+    assert!(help.contains("state_entry_version: number | null"));
     let response = get(&url, &history, key, &scope);
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.json::<Value>().unwrap(), run_listed);

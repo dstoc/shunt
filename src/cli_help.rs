@@ -2,6 +2,7 @@ use std::{any::TypeId, collections::HashSet};
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
+use shunt::protocol::{AgentHandoff, Created};
 use shunt::workflow_graph::WorkflowDefinition;
 use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
@@ -10,13 +11,18 @@ use crate::{
     api_key::Kind,
     artifacts::{NamePage, Receipt, VersionPage, folder::Entry},
     backup::Report,
+    issue_comments::{CommentPage, CommentReceipt},
     issue_list::IssuePage,
     owner_context::Item,
     project_pause::{ProjectPage, ProjectRecord, ProjectView},
+    server::AgentCommentPage,
     store::{
+        IssueUsage,
         agent_settings::Setting,
         agent_work::Candidate,
+        agents::ActionReceipt,
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
+        issues::AgentIssueView,
         journals::{JournalVersionRecord, JournalWriteReceipt, LiveJournal, owner::JournalPage},
     },
 };
@@ -239,8 +245,11 @@ impl<'a> Definitions<'a> {
 impl TypeVisitor for Definitions<'_> {
     fn visit<T: TS + 'static + ?Sized>(&mut self) {
         if T::output_path().is_some() && self.seen.insert(TypeId::of::<T>()) {
-            self.declarations
-                .push(wrap_unions(format_record(T::decl(self.config))));
+            let declaration = wrap_unions(format_record(T::decl(self.config)));
+            // Recursive JsonValue can be visited through two Rust types.
+            if !self.declarations.contains(&declaration) {
+                self.declarations.push(declaration);
+            }
             T::visit_dependencies(self);
         }
     }
@@ -335,6 +344,61 @@ fn claim_json_help() -> String {
     )
 }
 
+fn issue_output_help(command: Command, kind: Kind) -> Command {
+    use Kind::{Integration, Owner, Run};
+
+    match (command.get_name(), kind) {
+        ("create", Owner | Run) => typed_help::<Created>(command, "JSON Output", None),
+        ("comment", Owner | Run) => typed_help::<CommentReceipt>(command, "JSON Output", None),
+        ("comments", Owner) => typed_help::<CommentPage>(
+            command,
+            "JSON Output\nPass next_after to --after when it is not null.",
+            None,
+        ),
+        ("comments", Run) => typed_help::<AgentCommentPage>(
+            command,
+            "JSON Output\nPass next_after to --after when it is not null.",
+            None,
+        ),
+        ("actions", Owner) => with_json_help(
+            command,
+            "JSON Output\nroute_decision is null with an owner key.".into(),
+        ),
+        ("actions", Integration) => with_json_help(
+            command,
+            "JSON Output\nroute_decision is the current actor route UUID, or null when unavailable.".into(),
+        ),
+        ("actions", Run) => with_json_help(
+            command,
+            "JSON Output\nRun-key responses omit route_decision.".into(),
+        ),
+        // Transition already has Clap long help and its short-help hint.
+        ("transition", Run) => command.after_long_help(format!(
+            "JSON Output\n\n{}",
+            json_types::<ActionReceipt>(None),
+        )),
+        ("transition", Integration) => command.after_long_help(
+            "JSON Output\nThe transition response omits route_decision. Read it with issue actions.",
+        ),
+        ("handoff", Run) => typed_help::<AgentHandoff>(
+            command,
+            "JSON Output\nhas_hidden_blocker appears when a blocker or its canonical issue\nis outside the run's project.",
+            None,
+        ),
+        ("show", Run) => typed_help::<AgentIssueView>(
+            command,
+            "JSON Output\nThe state entry fields are null if the issue has no entry.",
+            None,
+        ),
+        ("usage", Owner) => typed_help::<IssueUsage>(
+            command,
+            "JSON Output\nusage is null when no report was recorded. A recorded report includes\nmetrics and the raw reporter payload.",
+            None,
+        ),
+        _ => command,
+    }
+}
+
 fn for_kind(mut command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run, Runner};
 
@@ -394,6 +458,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
             .mut_subcommand("show", |sub| {
                 sub.mut_arg("run", |arg| arg.hide(kind == Run))
             })
+            .mut_subcommands(|sub| issue_output_help(sub, kind))
         });
 
     if kind == Owner {

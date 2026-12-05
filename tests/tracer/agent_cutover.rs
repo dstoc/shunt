@@ -99,6 +99,7 @@ help_text = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "cl
 assert all(f"{field}:" in help_text for field in c)
 assert isinstance(claim, str) and "type ClaimId = string;" in help_text
 before = agent("actions", c["issue"])
+assert "route_decision" not in before
 assert before["issue_id"] == c["issue"] and before["version"] == c["version"]
 assert before["state_entry_version"] == 1
 denied_inspection(queue[0]["issue"])
@@ -122,6 +123,8 @@ args = ("transition", c["issue"], instruction["action"], "--base-version", str(o
         "--workflow-revision", str(observation["workflow_revision"]))
 receipt = agent(*args)
 assert receipt == agent(*args)
+transition_help = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "transition", "--help"], text=True, timeout=5)
+assert all(f"\n  {field}:" in transition_help for field in receipt)
 denied_inspection(c["issue"])
 print(instruction["message"])
 "#;
@@ -371,7 +374,7 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     assert_eq!(exited["membership"], "exited");
     assert_eq!(exited["issue_id"], issue);
     assert_eq!(inspect()["version"], before["version"]);
-    assert!(inspect()["route_decision"].is_null());
+    assert_eq!(inspect().get("route_decision"), Some(&Value::Null));
     assert_eq!(take(EXTERNAL, &before, &before["workflow_revision"]), 409);
     denied(transition(EXTERNAL, &before), "HTTP 409");
     policy(3, "tracer");
@@ -418,6 +421,8 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let transitioned: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(transitioned.get("route_decision").is_none());
     let accepted = inspect();
     assert_eq!(accepted["workflow_state"], WorkflowStateId::DONE.as_str());
     assert_eq!(

@@ -49,7 +49,7 @@ pub enum ChangeDuplicate {
     Remove { target: Uuid },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Created {
     pub issue_id: Uuid,
 }
@@ -87,23 +87,24 @@ pub struct ConfirmHandoff {
     pub base_version: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct HandoffBlocker {
     pub issue_id: String,
     pub canonical_issue_id: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct Handoff {
     pub base_version: i64,
     pub blockers: Vec<HandoffBlocker>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct AgentHandoff {
     #[serde(flatten)]
     pub proof: Handoff,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable, type = "true")]
     pub has_hidden_blocker: bool,
 }
 

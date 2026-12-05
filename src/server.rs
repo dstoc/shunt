@@ -1,6 +1,7 @@
 mod activity;
 mod artifacts;
 mod comments;
+pub(crate) use comments::AgentCommentPage;
 mod context;
 mod folders;
 mod guidance;

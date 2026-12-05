@@ -70,13 +70,13 @@ pub(crate) struct ListComments {
     pub after: Option<i64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub(crate) struct CommentReceipt {
     pub issue_version: i64,
     pub sequence: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub(crate) struct Comment {
     #[serde(flatten)]
     pub receipt: CommentReceipt,
@@ -84,7 +84,7 @@ pub(crate) struct Comment {
     pub body: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub(crate) struct CommentPage {
     pub items: Vec<Comment>,
     pub next_after: Option<i64>,

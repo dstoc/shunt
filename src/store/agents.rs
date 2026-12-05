@@ -302,7 +302,7 @@ pub(crate) struct ClaimRequest {
     pub version: i64,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
 pub(crate) struct ActionReceipt {
     state: String,
     version: i64,
