@@ -1,5 +1,90 @@
 # Changelog
 
+## [0.2.1](https://github.com/dstoc/shunt/compare/v0.2.0...v0.2.1) (2026-12-05)
+
+
+### Features
+
+* **agents:** configure project state agent pairs ([#163](https://github.com/dstoc/shunt/issues/163)) ([008cc4b](https://github.com/dstoc/shunt/commit/008cc4b4aff25a517adc7d5424f277cde54cce91))
+* **agents:** enable explicit pickup across local projects ([#156](https://github.com/dstoc/shunt/issues/156)) ([f9ad96d](https://github.com/dstoc/shunt/commit/f9ad96df463dddb85e7f503dd912031257011de4))
+* **agents:** expose the project ID in owner run history ([844f7ae](https://github.com/dstoc/shunt/commit/844f7ae59695f38a4ede12a15779eb8be1127cc0))
+* **agents:** use pinned local repository context for launches ([f11719d](https://github.com/dstoc/shunt/commit/f11719d6d9bb02a08350c2ce74e302247768ffc8))
+* **artifacts:** allow owners to reaffirm current evidence ([#96](https://github.com/dstoc/shunt/issues/96)) ([3ad2e74](https://github.com/dstoc/shunt/commit/3ad2e74778914f125fb931c317555eeb51f3363a))
+* **artifacts:** download exact file evidence by project ([#181](https://github.com/dstoc/shunt/issues/181)) ([d339efa](https://github.com/dstoc/shunt/commit/d339eface6a7ab2d0dfa3b7eb272e58787c99440))
+* **artifacts:** evaluate workflow artifact gates ([#88](https://github.com/dstoc/shunt/issues/88)) ([8c8eed3](https://github.com/dstoc/shunt/commit/8c8eed3e7af2ff22031b4accb13d0e10e024bb2d))
+* **artifacts:** scope owner file upload by project ([#179](https://github.com/dstoc/shunt/issues/179)) ([39311c1](https://github.com/dstoc/shunt/commit/39311c1c83eddaadb7de467c44ff5a6f8f9fd059))
+* **cli:** download immutable folder snapshots ([#169](https://github.com/dstoc/shunt/issues/169)) ([f521920](https://github.com/dstoc/shunt/commit/f52192083de80ba32bf6115aa9207a76422d1f04))
+* **cli:** manage project state agent pairs ([#165](https://github.com/dstoc/shunt/issues/165)) ([cc9d326](https://github.com/dstoc/shunt/commit/cc9d326b87a04ee681b79ba83a16f58ee1c75322))
+* **cli:** resolve exact owner project names ([d92cd28](https://github.com/dstoc/shunt/commit/d92cd28439fb5099efaf3b0ab511f8195a05061c))
+* **cli:** resolve project-qualified issue references ([a86066e](https://github.com/dstoc/shunt/commit/a86066ef148431a78f4d463ff3e93b4ab3c3a5a4))
+* **cli:** support admitted agent issue reads and comments ([#108](https://github.com/dstoc/shunt/issues/108)) ([2fffbb2](https://github.com/dstoc/shunt/commit/2fffbb2119d408d94a778c996ff578ce6cdcdcda))
+* **cli:** upload immutable folder snapshots ([#170](https://github.com/dstoc/shunt/issues/170)) ([5713f10](https://github.com/dstoc/shunt/commit/5713f1022055dd7232096bd7efb1443204e449d6))
+* **context:** add scoped launch context and live journals ([#89](https://github.com/dstoc/shunt/issues/89)) ([99525c8](https://github.com/dstoc/shunt/commit/99525c8252defdaa7d6d53933781605b931eed2d))
+* **context:** scope owner controls to the selected project ([5822736](https://github.com/dstoc/shunt/commit/5822736a15a84f1b9bbeff2b396c470743ca5c51))
+* cut over to state agents and issue claims ([#90](https://github.com/dstoc/shunt/issues/90)) ([00ace3f](https://github.com/dstoc/shunt/commit/00ace3f77bbe8053b6cbb10e323a382e18f9186d))
+* define issue status and claim settlement rules ([#84](https://github.com/dstoc/shunt/issues/84)) ([2329f28](https://github.com/dstoc/shunt/commit/2329f282a6f45300e1e504573ba1d8c8f9be2c23))
+* enforce multiple artifact gates atomically ([#95](https://github.com/dstoc/shunt/issues/95)) ([690caab](https://github.com/dstoc/shunt/commit/690caab0d26765475d1860035a1896d04b771502))
+* fence claim actions and add restricted workflow editing ([#92](https://github.com/dstoc/shunt/issues/92)) ([b4aa1b4](https://github.com/dstoc/shunt/commit/b4aa1b4abcd1f061a2b2514ebb06a67362f9ab3e))
+* **issue:** allow direct owner moves between active states ([#93](https://github.com/dstoc/shunt/issues/93)) ([7aadb0e](https://github.com/dstoc/shunt/commit/7aadb0efac4892b4e79416c456237e7607039965))
+* **issues:** add owner backlog activation by project ([#178](https://github.com/dstoc/shunt/issues/178)) ([af8bf5a](https://github.com/dstoc/shunt/commit/af8bf5afe1a4dc61470dd9622fc35f4e61b95366))
+* **issues:** create issues through a project-scoped collection ([d78fdf9](https://github.com/dstoc/shunt/commit/d78fdf9aa103ac5754bd65c2eff1777ae35c47fd))
+* **issues:** grant admitted agents scoped reads and comments ([#105](https://github.com/dstoc/shunt/issues/105)) ([4fe5ee2](https://github.com/dstoc/shunt/commit/4fe5ee20990f37a22f6d599ca70c6eeca0b5a9e6))
+* **issues:** scope issue numbering and cursors to a project ([ffe9803](https://github.com/dstoc/shunt/commit/ffe98032049b3941f4a439befb2fac49bf4edbfe))
+* **issues:** scope owner proposal decisions by project ([#177](https://github.com/dstoc/shunt/issues/177)) ([9b86caf](https://github.com/dstoc/shunt/commit/9b86caf715531c4888093f617e6aa05e45ec6e26))
+* **issues:** select a project for issue lists ([3009f69](https://github.com/dstoc/shunt/commit/3009f69d5d5adb90f9ff0252af3d0ac5a9bb6be7))
+* **issues:** support cross-project blockers and agent handoff ([#172](https://github.com/dstoc/shunt/issues/172)) ([883ea33](https://github.com/dstoc/shunt/commit/883ea3310dcc30cf5edfed61c884b3d4945eba9d))
+* let the owner maintain context and journals ([#91](https://github.com/dstoc/shunt/issues/91)) ([64bd525](https://github.com/dstoc/shunt/commit/64bd5258ab48c1024f0a3eb51f0f360ba001cb70))
+* **policy:** evaluate typed routing destinations ([#87](https://github.com/dstoc/shunt/issues/87)) ([fa5c2a0](https://github.com/dstoc/shunt/commit/fa5c2a0319aab6ff7f45cba051a8da7af0d0a378))
+* **project:** archive paused projects after verified stop ([#164](https://github.com/dstoc/shunt/issues/164)) ([4369394](https://github.com/dstoc/shunt/commit/4369394088af0091681a9743bc6296ffc7d4150c))
+* **projects:** configure the default workflow for new issues ([2e22e29](https://github.com/dstoc/shunt/commit/2e22e29817619edd74705de6461e333ffda311fd))
+* **projects:** enable owner-managed projects with held restore ([8bf2e68](https://github.com/dstoc/shunt/commit/8bf2e689a5d0e2813e8e06099aaab661ec5a8157))
+* **projects:** scope default workflow changes to the selected project ([11649a2](https://github.com/dstoc/shunt/commit/11649a26a402ac168656ed15e4e14222b0302939))
+* **projects:** scope owner pickup controls to the selected project ([2fb4cb3](https://github.com/dstoc/shunt/commit/2fb4cb33702ca9f8de899761ecc1303e540e7d5d))
+* **runner:** declare locally enabled agents ([9076c7f](https://github.com/dstoc/shunt/commit/9076c7f09adbcc896d335db4c3ea055b08a37d2d))
+* **runners:** carry project identity in availability offers ([fcdde64](https://github.com/dstoc/shunt/commit/fcdde6486c1832e24bbe79697d1369cfc958e7fa))
+* **storage:** create project records with their initial workflow history ([aee153c](https://github.com/dstoc/shunt/commit/aee153c1c9654b1294a6335cd1d714679de0810a))
+* **usage:** export settled runs by project ([#173](https://github.com/dstoc/shunt/issues/173)) ([ff9d2bb](https://github.com/dstoc/shunt/commit/ff9d2bb73c08eb227158da57baeb55ab7d8320be))
+* **workflow:** define the shared workflow graph contract ([#85](https://github.com/dstoc/shunt/issues/85)) ([c44ae24](https://github.com/dstoc/shunt/commit/c44ae24a9863570c77ef6e98f2992db26e1df8d9))
+* **workflows:** create shared workflow definitions on a running server ([6ee31d1](https://github.com/dstoc/shunt/commit/6ee31d176144d01facad349734a02bab322c4cc0))
+* **workflows:** remove unreferenced noninitial states ([#161](https://github.com/dstoc/shunt/issues/161)) ([e984a62](https://github.com/dstoc/shunt/commit/e984a62cf451740dffde372e3e9a4b945f1db9aa))
+* **workflows:** retire unused workflow definitions ([#167](https://github.com/dstoc/shunt/issues/167)) ([c8cea7d](https://github.com/dstoc/shunt/commit/c8cea7d64e88acbbf113e1395b6e70ee72833608))
+
+
+### Bug Fixes
+
+* **activity:** scope actor queue projections to the configured project ([889e3ad](https://github.com/dstoc/shunt/commit/889e3adcfffdb7ee03e845ce8c108426065450d9))
+* **activity:** scope issue subscriptions to the configured project ([97ed5d9](https://github.com/dstoc/shunt/commit/97ed5d960248937b2173ace40dd2ea2a1b948bc5))
+* **agents:** freeze sibling repositories at admission ([eb27b0f](https://github.com/dstoc/shunt/commit/eb27b0f92f2840b1417cd7fff4f7e970db53bd8c))
+* **agents:** resolve repository admission outside the store lock ([5c6e854](https://github.com/dstoc/shunt/commit/5c6e8549d9fbd829f3b75aa402fbb806d5805373))
+* **agents:** scope pickup pause checks to the work project ([7a61836](https://github.com/dstoc/shunt/commit/7a61836b7f576524d4079f571929e450db9a824a))
+* **artifacts:** scope owner evidence reads to the configured project ([d540f79](https://github.com/dstoc/shunt/commit/d540f793730e9c5233be0280ee27fa741f4bd058))
+* **artifacts:** scope owner evidence writes to their project ([2f16420](https://github.com/dstoc/shunt/commit/2f16420ebf3998ba2300b26d40d1d454d838cacf))
+* **backup:** verify claim and proposal ownership ([75bb084](https://github.com/dstoc/shunt/commit/75bb084a2682af6b49a91f444792d70e221b82cb))
+* **cli:** qualify sibling project issue list references ([#159](https://github.com/dstoc/shunt/issues/159)) ([d2adb2e](https://github.com/dstoc/shunt/commit/d2adb2ed247b97843ed805c57854cd4e6bdadd05))
+* **context:** scope owner records to the configured project ([eb92878](https://github.com/dstoc/shunt/commit/eb92878b66c8df846f08d75f8595d54916dd6e8e))
+* **issues:** scope blocker and duplicate writes to their project ([4c783ee](https://github.com/dstoc/shunt/commit/4c783ee1298b4103c45b8cb7c8f011f244ee24b1))
+* **issues:** scope direct move and parked resume to their project ([61cc5bb](https://github.com/dstoc/shunt/commit/61cc5bbff7537b5d84f0e3d7250a26366e59f5c2))
+* **issues:** scope owner comments to their project ([1e23685](https://github.com/dstoc/shunt/commit/1e23685c838db47aa11c1578ca065311f9da39de))
+* **issues:** scope owner issue detail to its project ([4efcfa3](https://github.com/dstoc/shunt/commit/4efcfa34fb3aa95d4f5a166467d156bf4593bfdc))
+* **issues:** scope owner proposal review and claim revoke ([075d94b](https://github.com/dstoc/shunt/commit/075d94be105659334a1201aad77383c509ff65ed))
+* **issues:** scope owner task edits to their project ([6d0ddf4](https://github.com/dstoc/shunt/commit/6d0ddf4acc6f55f4890b3d6a09f0f1396196cf5f))
+* **journals:** bind history cursors to their project and state ([4552e96](https://github.com/dstoc/shunt/commit/4552e96787af295e12087e1d7a3a7ca1a40853b4))
+* record and verify project creation history ([a962e29](https://github.com/dstoc/shunt/commit/a962e29626e414e1ad7ddc7102ab7561ba8bca53))
+* **routing:** advance sibling scans past held actor routes ([edd09af](https://github.com/dstoc/shunt/commit/edd09afefd77ee7ec8ae192e3f422adb0b88818f))
+* **runner:** bind registration replay and claims to the run project ([a9c5da7](https://github.com/dstoc/shunt/commit/a9c5da7f0265a4542a05fbe69065a41009be0395))
+* **storage:** scope lifecycle history to project records ([7508e2a](https://github.com/dstoc/shunt/commit/7508e2afc2eebfa3b9e4b48e50b8398c59374703))
+* **storage:** scope pickup pause history to each project ([5834c17](https://github.com/dstoc/shunt/commit/5834c171df1442d61219c9d7830ef231b7f33a7f))
+* **storage:** verify default-workflow history per project ([d3c6e8a](https://github.com/dstoc/shunt/commit/d3c6e8a1aedcdffcec8ed8e3bbd902b30d58ab09))
+* **usage:** scope settled run export to its project ([0d16e7e](https://github.com/dstoc/shunt/commit/0d16e7ea5a6f1d485d5f62b746fcc4c41f08ce35))
+* **workflow:** scope issue inspection and actions to their project ([661c7db](https://github.com/dstoc/shunt/commit/661c7db0a7808f96d810bedade37642bd85963a5))
+* **workflows:** preserve historical state UUID ownership ([#160](https://github.com/dstoc/shunt/issues/160)) ([08850f9](https://github.com/dstoc/shunt/commit/08850f9378deeffde8dc120ad3a723e160db73bf))
+
+
+### Performance Improvements
+
+* **runner:** bound the fast path for availability offers ([6a83330](https://github.com/dstoc/shunt/commit/6a83330315a0dd61f48c0663dbb755a1ad9d22fc))
+* **runner:** seek the first eligible offer per tuple ([565f09c](https://github.com/dstoc/shunt/commit/565f09c23f37bdb97213db08df06b4d9c6372144))
+
 ## [0.2.0](https://github.com/dstoc/shunt/compare/v0.1.1...v0.2.0) (2026-12-03)
 
 
