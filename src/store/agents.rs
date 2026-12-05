@@ -666,6 +666,8 @@ impl Store {
     ) -> Result<ClaimWorkflow> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let (issue, _) = current_claim(tx, run, &claim.to_string())?;
+            let (project, _) = agent_scope(tx, run)?;
+            issues::require_project_issue(tx, &project, &issue)?;
             let task = tx.query_row("SELECT task FROM issues WHERE id=?", [&issue], |row| {
                 row.get(0)
             })?;

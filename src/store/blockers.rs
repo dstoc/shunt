@@ -84,8 +84,11 @@ pub(super) fn project_blockers(db: &Connection, issue: &str) -> Result<Vec<Block
 fn blocker_rows(db: &Connection, issue: &str, project_only: bool) -> Result<Vec<Blocker>> {
     let mut stmt = db.prepare(
         "SELECT prerequisite,canonical,complete,withdrawn FROM direct_blockers WHERE dependent=?1
-         AND (NOT ?2 OR (SELECT project_id FROM issues WHERE id=prerequisite)
-             =(SELECT project_id FROM issues WHERE id=?1)) ORDER BY prerequisite",
+         AND (NOT ?2 OR EXISTS (
+             SELECT 1 FROM issues subject, issues declared, issues resolved
+             WHERE subject.id=?1 AND declared.id=prerequisite AND resolved.id=canonical
+             AND subject.project_id=declared.project_id AND subject.project_id=resolved.project_id
+         )) ORDER BY prerequisite",
     )?;
     Ok(stmt
         .query_map(params![issue, project_only], |r| {

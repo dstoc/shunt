@@ -522,3 +522,118 @@ fn failed_parent_activity_rolls_back_proposal_and_link() {
     assert_eq!(linked["sequence"], child_events[0]["sequence"]);
     assert_eq!(linked["run_id"], run);
 }
+
+#[test]
+fn claim_inspection_keeps_foreign_blocker_identities_private() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let local = new_issue(&url, "local claimed work");
+    let (_stream, run, execution) = admit_agent(&url);
+    let claim = claim_issue(&url, &run, execution, &local);
+    let key = run["run_key"].as_str().unwrap();
+    let project: Value = http()
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({
+            "id":"ops","name":"Ops","workflow_id":project["default_workflow_id"],
+            "workflow_revision":shunt::workflow::WORKFLOW_REVISION
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+    let create = |body| -> Value {
+        post(&format!("{url}/v1/projects/ops/issues"), USER, body)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let canonical = create(json!({
+        "request_id":Uuid::new_v4(), "task":"foreign canonical task"
+    }));
+    let alias = create(json!({
+        "request_id":Uuid::new_v4(), "task":"foreign alias task",
+        "duplicate_of":canonical["issue_id"]
+    }));
+    let foreign = alias["issue_id"].as_str().unwrap();
+    let inspect = || -> Value {
+        http()
+            .get(format!("{claim}/workflow"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let prior = inspect();
+    assert_eq!(set(&url, reqwest::Method::PUT, &local, foreign, USER), 204);
+    let current = inspect();
+    assert_eq!(current["version"], prior["version"].as_i64().unwrap() + 1);
+    assert_eq!(current["available_actions"], prior["available_actions"]);
+    assert!(!current["available_actions"].as_array().unwrap().is_empty());
+    assert!(
+        current
+            .get("effective_blockers")
+            .is_none_or(|b| b == &json!([]))
+    );
+    let payload = current.to_string();
+    for private in [
+        foreign,
+        canonical["issue_id"].as_str().unwrap(),
+        "foreign alias task",
+        "foreign canonical task",
+    ] {
+        assert!(!payload.contains(private));
+    }
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/projects/ops/issues/{foreign}"))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(set(&url, reqwest::Method::PUT, &local, foreign, key), 403);
+    let refused = post(
+        &format!("{claim}/handoff"),
+        key,
+        json!({
+            "execution_id":execution, "base_version":current["version"]
+        }),
+    );
+    assert_eq!(refused.status(), 409);
+    assert_eq!(
+        refused.text().unwrap(),
+        "handoff requires an effective blocker"
+    );
+    let owner = cli(&url, &["show", &local]);
+    assert_eq!(owner["status"], "claimed");
+    assert_eq!(owner["blockers"][0]["issue_id"], foreign);
+    assert_eq!(
+        owner["blockers"][0]["canonical_issue_id"],
+        canonical["issue_id"]
+    );
+
+    let local_blocker = new_issue(&url, "local prerequisite");
+    assert_eq!(
+        set(&url, reqwest::Method::PUT, &local, &local_blocker, USER),
+        204
+    );
+    assert_eq!(
+        inspect()["effective_blockers"],
+        json!([{"issue_id":local_blocker,"canonical_issue_id":local_blocker}])
+    );
+}
