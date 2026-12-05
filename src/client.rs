@@ -14,6 +14,7 @@ use reqwest::{
 };
 use serde::Serialize;
 use shunt::protocol::*;
+use shunt::runner_declaration::{Declaration, EnabledAgent};
 
 use crate::executor::{CommandConfig, USAGE_PARENT};
 use crate::restore::ActivationConflict;
@@ -190,7 +191,25 @@ fn send(
     bail!("Shunt request did not receive a complete acknowledgement")
 }
 
-pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
+#[derive(clap::Args)]
+pub(crate) struct RunnerConfig {
+    /// Restrict pickup to this configured project/workflow/state. Repeat to enable more states.
+    #[arg(
+        long = "enable-agent",
+        value_name = "PROJECT_ID/WORKFLOW_UUID/STATE_UUID"
+    )]
+    enabled_agents: Vec<EnabledAgent>,
+    #[command(flatten)]
+    command: CommandConfig,
+}
+
+pub(crate) fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
+    let declaration = Declaration::local_command().with_enabled_agents(config.enabled_agents);
+    ensure!(
+        serde_json::to_vec(&declaration)?.len() <= 4096,
+        "runner declaration exceeds 4 KiB"
+    );
+    let config = config.command;
     config.validate()?;
     crate::supervisor::enable()?;
     let key = crate::secret("SHUNT_RUNNER_KEY")?;
@@ -207,9 +226,11 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
     let stream_api = api.clone();
     let stream_key = key.clone();
     let listener = std::thread::spawn(move || {
-        listen(stream_api, stream_key, |ready| match send.try_send(ready) {
-            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
-            Err(TrySendError::Disconnected(_)) => bail!("runner handoff stopped"),
+        listen(stream_api, stream_key, &declaration, |ready| {
+            match send.try_send(ready) {
+                Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+                Err(TrySendError::Disconnected(_)) => bail!("runner handoff stopped"),
+            }
         })
     });
     for available in availability {
@@ -256,15 +277,14 @@ pub fn runner(endpoint: &str, config: CommandConfig) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("runner stream thread failed"))?
 }
 
-fn listen(api: Api, key: String, mut offer: impl FnMut(Availability) -> Result<()>) -> Result<()> {
+fn listen(
+    api: Api,
+    key: String,
+    declaration: &Declaration,
+    mut offer: impl FnMut(Availability) -> Result<()>,
+) -> Result<()> {
     loop {
-        let response = api
-            .post(
-                "/v1/work-availability",
-                &key,
-                &shunt::runner_declaration::Declaration::local_command(),
-            )
-            .send();
+        let response = api.post("/v1/work-availability", &key, declaration).send();
         match response {
             Ok(r) if r.status() == StatusCode::OK => match receive(r, &mut offer) {
                 Ok(StreamEnd::Superseded) => return Ok(()),

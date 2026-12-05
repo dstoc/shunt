@@ -94,7 +94,7 @@ enum Command {
         #[command(subcommand)]
         command: project_pause::Command,
     },
-    Runner(executor::CommandConfig),
+    Runner(client::RunnerConfig),
     /// Receive one assignment on stdin and execute it.
     Execute(executor::CommandConfig),
     /// Inspect or follow workflow state, or take an action with the external actor key.

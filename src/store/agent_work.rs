@@ -2,6 +2,7 @@
 use super::agent_routes::{self, Evaluated, Evaluation, Hold, Published, RouteView};
 use super::*;
 use shunt::claim_lifecycle::{IssueStatus, STALL_LIMIT};
+use shunt::runner_declaration::EnabledAgent;
 use shunt_policy::Destination;
 
 pub(crate) const PROJECT: &str = "default";
@@ -85,7 +86,10 @@ fn candidates(
     project: &str,
     workflow: Option<&str>,
     state: Option<&str>,
+    enabled_agents: Option<&[EnabledAgent]>,
 ) -> Result<Vec<Candidate>> {
+    // The declaration is bounded by the wire limit. Apply its tuple set
+    // inside the number-ordered query, before taking a page.
     let sql = format!(
         "SELECT i.id,i.number,i.version,i.state_entry_version,r.decision_id
          FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
@@ -95,11 +99,15 @@ fn candidates(
          AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
            =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision)
          AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)
+         AND (?4 IS NULL OR (i.project_id,i.workflow_id,i.workflow_state) IN (
+             SELECT value->>'project_id',value->>'workflow',value->>'state' FROM json_each(?4)
+         ))
          ORDER BY i.number LIMIT 32",
          ready_predicate()
     );
     let mut query = tx.prepare(&sql)?;
-    let rows = query.query_map(params![project, workflow, state], |row| {
+    let enabled = enabled_agents.map(serde_json::to_string).transpose()?;
+    let rows = query.query_map(params![project, workflow, state, enabled], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get(1)?,
@@ -282,7 +290,14 @@ impl Store {
         )? {
             return Ok(None);
         }
-        let Some(next) = candidates(&tx, PROJECT, None, None)?.into_iter().next() else {
+        let scopes = self
+            .connection
+            .declaration()
+            .and_then(|d| d.enabled_agents());
+        let Some(next) = candidates(&tx, PROJECT, None, None, scopes)?
+            .into_iter()
+            .next()
+        else {
             return Ok(None);
         };
         Ok(Some(tx.query_row(
@@ -322,6 +337,7 @@ impl Store {
             .claim_group(FIXED_CHOICE, &[])
             .ok_or(Error::CapabilityUnavailable)?
             .to_owned();
+        let connection = self.connection.clone();
         let run = self.register_agent(
             key,
             body.request,
@@ -330,7 +346,11 @@ impl Store {
             &group,
             |(tx, project)| {
                 project_pause::allow_pickup(tx)?;
-                if candidates(tx, project, Some(&workflow), Some(&state))?.is_empty() {
+                if !connection
+                    .declaration()
+                    .is_some_and(|d| d.permits_agent(project, &workflow, &state))
+                    || candidates(tx, project, Some(&workflow), Some(&state), None)?.is_empty()
+                {
                     return Err(Error::Conflict("work is no longer available"));
                 }
                 Ok(())
@@ -362,7 +382,11 @@ impl Store {
                 [&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            if candidates(tx, &project, Some(&workflow), Some(&state))?.is_empty() {
+            if !connection
+                .declaration()
+                .is_some_and(|d| d.permits_agent(&project, &workflow, &state))
+                || candidates(tx, &project, Some(&workflow), Some(&state), None)?.is_empty()
+            {
                 return Err(Error::CapabilityUnavailable);
             }
             Ok(())
@@ -385,6 +409,7 @@ impl Store {
         run: Uuid,
         execution: Uuid,
     ) -> Result<Vec<Candidate>> {
+        let connection = self.connection.clone();
         self.with_agent_launch(run, key, execution, |tx, _, _| {
             if project_pause::paused(tx)? {
                 return Ok(Vec::new());
@@ -394,7 +419,15 @@ impl Store {
                 [run.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            candidates(tx, &project, Some(&workflow), Some(&state))
+            // A disconnect did not previously hide the queue. A declared
+            // withdrawal still must hide it while the declaration is active.
+            if connection
+                .declaration()
+                .is_some_and(|d| !d.permits_agent(&project, &workflow, &state))
+            {
+                return Ok(Vec::new());
+            }
+            candidates(tx, &project, Some(&workflow), Some(&state), None)
         })
     }
 
@@ -405,6 +438,7 @@ impl Store {
         body: Claim,
     ) -> Result<Uuid> {
         let supported = self.connection.claim_group(FIXED_CHOICE, &[]).is_some();
+        let connection = self.connection.clone();
         let c = body.candidate;
         self.claim_issue(
             run,
@@ -419,7 +453,7 @@ impl Store {
             },
             |tx, stamp| {
                 project_pause::allow_pickup(tx)?;
-                if !supported {
+                if !supported || !connection.declaration().is_some_and(|d| d.permits_agent(stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
                 let work: bool = tx.query_row(
@@ -448,6 +482,49 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn availability_skips_disabled_states_before_limiting_candidates() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let enabled = Uuid::new_v4();
+        store.db.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,?1,'active','Enabled',2 FROM workflow_heads WHERE id=?2",
+            params![
+                enabled.to_string(),
+                definitions::STARTER_WORKFLOW.to_string()
+            ],
+        )?;
+        store.db.execute(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<34)
+             INSERT INTO issues(number,id,task,workflow_state)
+             SELECT n,printf('00000000-0000-0000-0000-%012d',n),'fixture',
+                     CASE WHEN n=34 THEN ?1 ELSE ?2 END FROM numbers",
+            params![enabled.to_string(), WorkflowStateId::IMPLEMENT.as_str()],
+        )?;
+        store.db.execute_batch(
+            "INSERT INTO agent_routes(
+                 issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                 workflow_revision,policy_revision,decision_id,outcome
+             )
+             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                    h.revision,p.revision,i.id,'agent'
+             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p;",
+        )?;
+        let declaration = shunt::runner_declaration::Declaration::local_command()
+            .with_enabled_agents(vec![
+                format!("default/{}/{enabled}", definitions::STARTER_WORKFLOW)
+                    .parse()
+                    .unwrap(),
+            ]);
+        let generation = store.declare("test-runner", None, declaration)?;
+        let offer = store
+            .availability(generation)?
+            .expect("enabled state beyond the first page");
+        assert_eq!(offer.state, enabled.to_string());
+        Ok(())
+    }
 
     #[test]
     fn registration_replay_and_claim_route_bind_the_run_project() -> anyhow::Result<()> {
@@ -490,7 +567,7 @@ mod tests {
         )?;
         {
             let tx = store.db.unchecked_transaction()?;
-            assert!(candidates(&tx, PROJECT, None, None)?.is_empty());
+            assert!(candidates(&tx, PROJECT, None, None, None)?.is_empty());
         }
         let replay = store.register_available(RUNNER, registration.clone())?;
         assert_eq!(replay.run_id, assignment.run_id);
@@ -714,7 +791,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
              CROSS JOIN routing_policy p WHERE i.number<=2",
         )
         .unwrap();
-        let queue = candidates(&tx, PROJECT, None, None).unwrap();
+        let queue = candidates(&tx, PROJECT, None, None, None).unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].issue, first);
     }
