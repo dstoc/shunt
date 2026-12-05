@@ -420,6 +420,33 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
         ])?;
         assert!(issue.status.success(), "{issue:?}");
     }
+    let another = owner(&[
+        "--project",
+        "sibling",
+        "issue",
+        "create",
+        "--task",
+        "cleared dependency",
+    ])?;
+    assert!(another.status.success(), "{another:?}");
+    let wrong_duplicate = owner(&["issue", "duplicate", "add", "default/1", "sibling/1"])?;
+    assert!(!wrong_duplicate.status.success(), "{wrong_duplicate:?}");
+    assert!(String::from_utf8_lossy(&wrong_duplicate.stderr).contains("unknown project"));
+    // Keep one current edge and a second pair whose latest event is a remove.
+    for (operation, dependent) in [
+        ("block", "sibling/1"),
+        ("unblock", "sibling/1"),
+        ("block", "sibling/1"),
+        ("block", "sibling/2"),
+        ("unblock", "sibling/2"),
+    ] {
+        let result = owner(&["issue", operation, "default/1", dependent])?;
+        assert!(result.status.success(), "{result:?}");
+    }
+    let current = owner(&["issue", "show", "default/1"])?;
+    assert!(current.status.success(), "{current:?}");
+    let current: Value = serde_json::from_slice(&current.stdout)?;
+    let version = current["version"].to_string();
     for args in [
         &[
             "--project",
@@ -442,7 +469,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
             "edit",
             "1",
             "--base-version",
-            "1",
+            &version,
             "--task",
             "open project still writes",
         ],
@@ -459,23 +486,34 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
             (
                 "INSERT INTO issue_blockers(dependent,prerequisite)
                  SELECT local.id,sibling.id FROM issues local JOIN issues sibling
-                 ON local.project_id='default' AND sibling.project_id='sibling'",
+                 ON local.project_id='default' AND sibling.project_id='sibling' AND sibling.number=2",
+                "invalid cross-project blocker or missing owner activity",
+            ),
+            (
+                "DELETE FROM issue_blockers WHERE dependent=(
+                    SELECT id FROM issues WHERE project_id='sibling' AND number=1)",
+                "invalid cross-project blocker or missing owner activity",
+            ),
+            (
+                "INSERT INTO issue_blockers(dependent,prerequisite)
+                 SELECT sibling.id,local.id FROM issues local JOIN issues sibling
+                 ON local.project_id='default' AND sibling.project_id='sibling' AND sibling.number=2",
                 "invalid cross-project blocker or missing owner activity",
             ),
             (
                 "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
                  SELECT a.sequence,i.id,'blocking_relations_added',i.workflow_state,i.version+1
-                 FROM issues i JOIN activity a ON a.kind='issue_edited' WHERE i.project_id='sibling'",
+                 FROM issues i JOIN activity a ON a.kind='issue_edited' WHERE i.project_id='sibling' AND i.number=1",
                 "invalid cross-project blocker or missing owner activity",
             ),
             (
                 "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
                  SELECT a.sequence,i.id,'blocker_completed',i.workflow_state,i.version+1
-                 FROM issues i JOIN activity a ON a.kind='issue_edited' WHERE i.project_id='sibling'",
+                 FROM issues i JOIN activity a ON a.kind='issue_edited' WHERE i.project_id='sibling' AND i.number=1",
                 "blocker activity changed an archived issue",
             ),
             (
-                "UPDATE issues SET duplicate_of=(SELECT id FROM issues WHERE project_id='sibling')
+                "UPDATE issues SET duplicate_of=(SELECT id FROM issues WHERE project_id='sibling' AND number=1)
                  WHERE project_id='default'",
                 "issue relation crosses projects",
             ),

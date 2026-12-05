@@ -792,8 +792,8 @@ fn main() -> Result<()> {
                         (args.blocker.run_scoped_id()?, args.blocked.run_scoped_id()?)
                     } else {
                         (
-                            project.resolve_relation("blocker", &args.blocker)?,
-                            project.resolve_relation("blocked", &args.blocked)?,
+                            project.resolve_blocker_relation("blocker", &args.blocker)?,
+                            project.resolve_blocker_relation("blocked", &args.blocked)?,
                         )
                     };
                     let request = api.request(

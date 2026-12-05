@@ -17,6 +17,8 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "issue relation crosses projects");
+    // Owner set edits record one related endpoint. A latest remove leaves
+    // history without an edge; a latest add must still have its exact edge.
     let consistent: bool = db.query_row(
         "WITH RECURSIVE crossing(dependent,prerequisite) AS MATERIALIZED (
              SELECT b.dependent,b.prerequisite FROM issue_blockers b
@@ -28,25 +30,36 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
          ), reach(origin,id) AS (
              SELECT dependent,prerequisite FROM crossing UNION
              SELECT reach.origin,edges.target FROM reach JOIN edges ON edges.source=reach.id
+         ), history AS MATERIALIZED (
+             SELECT a.issue_id AS dependent,r.issue_id AS prerequisite,a.sequence,
+                    a.kind,r.kind AS related_kind,a.actor,a.run_id,a.claim_id,r.run_id AS related_run
+             FROM activity_related r JOIN activity a ON a.sequence=r.sequence
+             JOIN issues source ON source.id=a.issue_id JOIN issues peer ON peer.id=r.issue_id
+             WHERE source.project_id<>peer.project_id
+             AND (r.kind IN ('blocking_relations_added','blocking_relations_removed')
+                  OR a.kind IN ('blocking_relations_added','blocking_relations_removed'))
+         ), latest AS MATERIALIZED (
+             SELECT dependent,prerequisite,max(sequence) AS sequence FROM history
+             GROUP BY dependent,prerequisite
          )
          SELECT NOT EXISTS(SELECT 1 FROM reach WHERE id=origin)
          AND NOT EXISTS (
-             SELECT 1 FROM activity_related r JOIN activity a ON a.sequence=r.sequence
-             JOIN issues source ON source.id=a.issue_id JOIN issues peer ON peer.id=r.issue_id
-             WHERE r.kind IN ('blocking_relations_added','blocking_relations_removed')
-             AND source.project_id<>peer.project_id
-             AND (a.kind<>r.kind OR a.actor<>'user' OR a.run_id IS NOT NULL
-                  OR a.claim_id IS NOT NULL OR r.run_id IS NOT NULL)
+             SELECT 1 FROM history h
+             WHERE h.kind<>h.related_kind OR h.actor<>'user' OR h.run_id IS NOT NULL
+                OR h.claim_id IS NOT NULL OR h.related_run IS NOT NULL
+                OR EXISTS(SELECT 1 FROM activity_related other WHERE other.sequence=h.sequence
+                          AND other.issue_id<>h.prerequisite)
          )
          AND NOT EXISTS (
-             SELECT 1 FROM crossing link WHERE (
-                 SELECT a.kind FROM activity_related r JOIN activity a ON a.sequence=r.sequence
-                 WHERE r.issue_id=link.prerequisite AND a.issue_id=link.dependent
-                 AND a.actor='user' AND a.run_id IS NULL AND a.claim_id IS NULL
-                 AND a.kind IN ('blocking_relations_added','blocking_relations_removed')
-                 AND r.kind=a.kind AND r.run_id IS NULL
-                 ORDER BY r.sequence DESC LIMIT 1
-             ) IS NOT 'blocking_relations_added'
+             SELECT 1 FROM crossing b LEFT JOIN latest l USING(dependent,prerequisite)
+             WHERE l.sequence IS NULL
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM latest l JOIN activity a ON a.sequence=l.sequence
+             WHERE (a.kind='blocking_relations_added') <> EXISTS(
+                 SELECT 1 FROM issue_blockers b WHERE b.dependent=l.dependent
+                 AND b.prerequisite=l.prerequisite
+             )
          )",
         [],
         |row| row.get(0),
