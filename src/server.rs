@@ -459,9 +459,10 @@ impl IntoResponse for ApiError {
                     Error::CapabilityUnavailable | Error::OfferPairWithdrawn => {
                         StatusCode::SERVICE_UNAVAILABLE
                     }
-                    Error::Database(_) | Error::Json(_) | Error::InvalidActivity => {
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    }
+                    Error::Database(_)
+                    | Error::Json(_)
+                    | Error::InvalidActivity
+                    | Error::InvalidFolderManifest => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 (code, e.to_string())
             }

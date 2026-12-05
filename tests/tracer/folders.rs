@@ -116,6 +116,40 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
     assert!(text.starts_with("PATH\tBYTES\tSHA-256\nempty\t0\t"));
     assert!(text.contains("out/page.html\t19\t"));
     assert!(!text.contains("replacement"));
+    let out = root.path().join("saved-proof");
+    let downloaded = download(&url, USER, "1", first_id, &out)?;
+    assert!(downloaded.status.success(), "{downloaded:?}");
+    assert!(downloaded.stdout.is_empty());
+    assert_eq!(fs::read(out.join("out/page.html"))?, b"original file bytes");
+    assert_eq!(fs::read(out.join("empty"))?, b"");
+    assert!(!out.join("replacement").exists());
+
+    let existing_file = root.path().join("existing-file");
+    fs::write(&existing_file, b"keep me")?;
+    let link = root.path().join("linked-proof");
+    std::os::unix::fs::symlink(&out, &link)?;
+    let dangling = root.path().join("dangling-proof");
+    let unused = root.path().join("unused");
+    std::os::unix::fs::symlink(&unused, &dangling)?;
+    for existing in [&out, &link, &dangling, &existing_file] {
+        let refused = download(&url, USER, &id, first_id, existing)?;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("destination already exists"));
+    }
+    assert_eq!(fs::read_link(&link)?, out);
+    assert_eq!(fs::read_link(&dangling)?, unused);
+    assert!(!unused.exists());
+    assert_eq!(fs::read(&existing_file)?, b"keep me");
+    assert_eq!(fs::read(out.join("out/page.html"))?, b"original file bytes");
+    for (key, scope, error) in [
+        (USER, other.as_str(), "HTTP 404"),
+        (RUNNER, id.as_str(), "HTTP 403"),
+    ] {
+        let denied = download(&url, key, scope, first_id, &unused)?;
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains(error));
+        assert!(!unused.exists());
+    }
     let file_id = file_receipt["version_id"].as_str().unwrap();
     for (key, args, error) in [
         (USER, &["current", &id, "missing"][..], "HTTP 404"),
@@ -130,6 +164,107 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
     }
     server.stop()?;
     assert_eq!(snapshot(&db, &id)?, (4, 2, 3, 4, 3));
+    Ok(())
+}
+
+fn download(
+    url: &str,
+    key: &str,
+    issue: &str,
+    version: &str,
+    out: &Path,
+) -> Result<std::process::Output> {
+    Ok(cli()
+        .env("SHUNT_USER_KEY", key)
+        .args([
+            "--server", url, "artifact", "folder", "download", issue, version, "--out",
+        ])
+        .arg(out)
+        .output()?)
+}
+
+#[test]
+fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source.sqlite");
+    let (server, url) = start_server(&source, root.path())?;
+    let id = issue(&url, "folder transfer failure")?;
+    let receipt: Value = reqwest::blocking::Client::new()
+        .post(format!("{url}/v1/issues/{id}/folders"))
+        .query(&json!({"name":"proof", "base_version":1, "request_id":Uuid::new_v4()}))
+        .bearer_auth(USER)
+        .json(&json!({"files":[file("first", b"first"),file("second", b"second")]}))
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let version = receipt["version_id"].as_str().unwrap();
+    server.stop()?;
+
+    let parent = root.path().join("downloads");
+    fs::create_dir(&parent)?;
+    let target = parent.join("proof");
+    for (label, change, reason) in [
+        (
+            "incomplete",
+            "DELETE FROM artifact_folder_members WHERE folder=? AND path='second'",
+            "Shunt request did not receive a complete acknowledgement",
+        ),
+        (
+            "path",
+            "UPDATE artifact_folder_members SET path='../escaped' WHERE folder=? AND path='second'",
+            "Shunt request did not receive a complete acknowledgement",
+        ),
+        (
+            "hash",
+            "UPDATE artifact_blobs SET content=zeroblob(length(content)) WHERE sha256=(
+            SELECT sha256 FROM artifact_folder_members WHERE folder=? AND path='second')",
+            "folder member SHA-256 mismatch",
+        ),
+        (
+            "oversized",
+            "UPDATE artifact_blobs SET content=zeroblob(length(content)+1) WHERE sha256=(
+            SELECT sha256 FROM artifact_folder_members WHERE folder=? AND path='second')",
+            "Shunt response exceeds 6 bytes",
+        ),
+        (
+            "missing",
+            "DELETE FROM artifact_blobs WHERE sha256=(
+            SELECT sha256 FROM artifact_folder_members WHERE folder=? AND path='second')",
+            "HTTP 404",
+        ),
+    ] {
+        let image = root.path().join(format!("{label}.sqlite"));
+        fs::copy(&source, &image)?;
+        {
+            let db = Connection::open(&image)?;
+            // Supply malformed responses from a disposable image. The
+            // missing-member case deliberately breaks the blob reference.
+            db.pragma_update(None, "foreign_keys", false)?;
+            assert_eq!(db.execute(change, [version])?, 1);
+        }
+        let (server, url) = start_server(&image, root.path())?;
+        let invalid_manifest = matches!(label, "path" | "incomplete");
+        if invalid_manifest {
+            let manifest = reqwest::blocking::Client::new()
+                .get(format!("{url}/v1/issues/{id}/folders/{version}"))
+                .bearer_auth(USER)
+                .send()?;
+            assert_eq!(manifest.status(), 500, "{label}");
+        }
+        let failed = download(&url, USER, &id, version, &target)?;
+        assert!(
+            !failed.status.success() && failed.stdout.is_empty(),
+            "{failed:?}"
+        );
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(stderr.contains(reason), "{label}: {stderr}");
+        if !invalid_manifest {
+            assert!(stderr.contains("folder member \"second\""), "{stderr}");
+        }
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(&parent)?.count(), 0);
+        server.stop()?;
+    }
     Ok(())
 }
 
