@@ -399,7 +399,7 @@ impl Store {
         }
         let initial: String = tx
             .query_row(
-                "SELECT d.initial FROM workflow_heads h JOIN workflow_definitions d ON d.revision=h.revision
+                "SELECT d.initial FROM active_workflow_heads h JOIN workflow_definitions d ON d.revision=h.revision
                  WHERE h.id=? AND (?2 IS NULL OR h.revision=?2)",
                 params![workflow, request.workflow_revision],
                 |r| r.get(0),

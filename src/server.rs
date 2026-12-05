@@ -453,6 +453,8 @@ impl IntoResponse for ApiError {
                     | Error::WorkflowStateInUse { .. }
                     | Error::ArtifactGates(_)
                     | Error::OfferProjectChanged => StatusCode::CONFLICT,
+                    #[cfg(test)]
+                    Error::WorkflowInUse { .. } => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable | Error::OfferPairWithdrawn => {
                         StatusCode::SERVICE_UNAVAILABLE
