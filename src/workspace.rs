@@ -14,6 +14,10 @@ impl Repository {
     /// Freeze a named ref when loading local configuration. Exact IDs need only
     /// be reachable on the executor. Shunt does not create refs to retain them.
     pub fn local(path: PathBuf, requested: String) -> Result<Self> {
+        Self::local_until(path, requested, Instant::now() + LOOKUP_BUDGET)
+    }
+
+    fn local_until(path: PathBuf, requested: String, deadline: Instant) -> Result<Self> {
         ensure!(
             path.is_absolute(),
             "expected an absolute local repository path"
@@ -26,11 +30,11 @@ impl Repository {
                 "HEAD".to_owned()
             } else {
                 let branch = format!("refs/heads/{requested}");
-                git_text(&path, ["check-ref-format", &branch])
+                git_text_until(&path, ["check-ref-format", &branch], deadline)
                     .context("invalid Git branch name")?;
                 branch
             };
-            git_text(
+            git_text_until(
                 &path,
                 [
                     "rev-parse",
@@ -38,6 +42,7 @@ impl Repository {
                     "--end-of-options",
                     &format!("{reference}^{{commit}}"),
                 ],
+                deadline,
             )
             .with_context(|| {
                 format!(
@@ -56,6 +61,7 @@ impl Repository {
 
     /// Resolve a repository declaration on the local filesystem.
     pub fn local_context(path: PathBuf, requested: String) -> Result<Self> {
+        let deadline = Instant::now() + LOOKUP_BUDGET;
         ensure!(
             path.is_absolute(),
             "expected an absolute local repository path"
@@ -63,21 +69,23 @@ impl Repository {
         let root = path
             .canonicalize()
             .context("local repository is unavailable")?;
-        let bare = git_text(&root, ["rev-parse", "--is-bare-repository"])? == "true";
+        let bare =
+            git_text_until(&root, ["rev-parse", "--is-bare-repository"], deadline)? == "true";
         let root_option = if bare {
             "--absolute-git-dir"
         } else {
             "--show-toplevel"
         };
-        let reported = git_text(&root, ["rev-parse", root_option])?;
+        let reported = git_text_until(&root, ["rev-parse", root_option], deadline)?;
         ensure!(
             Path::new(&reported) == root,
             "expected a local Git repository root"
         );
-        let mut repository = Self::local(root.clone(), requested)?;
+        let mut repository = Self::local_until(root.clone(), requested, deadline)?;
         if is_object_id(&repository.revision) {
             ensure!(
-                git_text(&root, ["cat-file", "-t", &repository.commit])? == "commit",
+                git_text_until(&root, ["cat-file", "-t", &repository.commit], deadline)?
+                    == "commit",
                 "local repository object is not a commit"
             );
         }
@@ -196,14 +204,27 @@ fn git() -> Command {
     cmd
 }
 
+const LOOKUP_BUDGET: Duration = Duration::from_secs(8);
+const GIT_COMMAND_BUDGET: Duration = Duration::from_secs(2);
+
 fn git_text<const N: usize>(dir: &Path, args: [&str; N]) -> Result<String> {
+    git_text_until(dir, args, Instant::now() + GIT_COMMAND_BUDGET)
+}
+
+fn git_text_until<const N: usize>(
+    dir: &Path,
+    args: [&str; N],
+    deadline: Instant,
+) -> Result<String> {
+    let now = Instant::now();
+    ensure!(now < deadline, "Git revision lookup timed out");
+    let deadline = deadline.min(now + GIT_COMMAND_BUDGET);
     let mut output = tempfile::tempfile().context("capture Git lookup")?;
     let mut child = git()
         .current_dir(dir)
         .args(args)
         .stdout(output.try_clone()?)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "Git revision lookup failed");
