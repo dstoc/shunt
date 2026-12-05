@@ -268,7 +268,22 @@ fn owner_issue_detail_reads_both_directions_of_a_direct_link() {
     assert_eq!(set(&url, Method::PUT, &dependent, &prerequisite, USER), 204);
     assert_eq!(set(&url, Method::PUT, &indirect, &dependent, USER), 204);
 
+    let detail = |issue: &str| {
+        http()
+            .get(format!("{url}/v1/issues/{issue}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
     let blocker = cli(&url, &["show", "1"]);
+    assert_eq!(detail(&prerequisite), blocker.to_string());
+    assert_eq!(blocker["run"], Value::Null);
+    assert_eq!(blocker["claim"], Value::Null);
+    assert!(blocker.get("transition_evidence").is_none());
     assert_eq!(blocker["blocks"], json!([dependent]));
     assert_eq!(blocker["blocks_truncated"], false);
     assert_eq!(blocker["blockers"], json!([]));
@@ -278,11 +293,17 @@ fn owner_issue_detail_reads_both_directions_of_a_direct_link() {
         json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":false}])
     );
     assert_eq!(blocked["blocks"], json!([indirect]));
+    assert_eq!(detail(&dependent), blocked.to_string());
 
     routing(&url, &[]);
     let agent = Agent::start(&url);
     let claim = agent.claim(&url, &prerequisite);
-    assert_eq!(cli(&url, &["show", "1"])["claim"]["id"], claim);
+    let claimed = cli(&url, &["show", "1"]);
+    assert_eq!(claimed["claim"]["id"], claim);
+    let mut recent = claimed["claim"].clone();
+    recent["outcome"] = Value::Null;
+    assert_eq!(claimed["recent_claims"], json!([recent]));
+    assert_eq!(detail(&prerequisite), claimed.to_string());
     for key in [EXTERNAL, RUNNER, agent.key()] {
         let response = http()
             .get(format!("{url}/v1/issues/{prerequisite}"))
@@ -303,6 +324,93 @@ fn owner_issue_detail_reads_both_directions_of_a_direct_link() {
     let blocked = cli(&url, &["show", &dependent]);
     assert_eq!(blocked["blockers"], json!([]));
     assert_eq!(blocked["blocks"], json!([indirect]));
+}
+
+#[test]
+fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
+    use shunt::protocol::{Finish, Launch, ProcessResult, Receipt, Usage};
+
+    let fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let issue = new_issue(&url, "existing issue-bound attempts");
+    super::activity::stop_activity_server(server);
+    let launch = json!({
+        "issue_id":issue, "task":"existing issue-bound attempts",
+        "repository":{"path":fixture.repo,"revision":"main","commit":fixture.revision},
+        "workflow_state":shunt::workflow::WorkflowStateId::IMPLEMENT, "state_entry_version":1,
+        "workflow_revision":shunt::workflow::WORKFLOW_REVISION, "guidance":"",
+        "model":"local-command", "effort":"none"
+    });
+    let old = Uuid::new_v4();
+    let latest = Uuid::new_v4();
+    let raw = json!({"input_tokens":0,"fixture":{"shape":[null,true,42]}});
+    let process = || ProcessResult::Exited {
+        code: 7,
+        revision: "fixture".into(),
+    };
+    let finish = Finish {
+        process: process(),
+        usage: Some(raw.clone()),
+    };
+    let receipt = Receipt {
+        run_id: latest,
+        process: process(),
+        outcome: "stalled".into(),
+        usage: Some(Usage::from_report(
+            raw,
+            &serde_json::from_value::<Launch>(launch.clone()).unwrap(),
+        )),
+    };
+    // The public runner path now creates state-agent runs. Seed two settled issue-bound rows.
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    db.execute(
+        "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery)
+         VALUES(?1,?2,'runner','fixture',?3,0,'launch_timeout')",
+        rusqlite::params![old.to_string(), issue, launch.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,
+                          execution_id,owner_deadline,finish,receipt)
+         VALUES(?1,?2,'runner','fixture',?3,0,?4,0,?5,?6)",
+        rusqlite::params![
+            latest.to_string(),
+            issue,
+            launch.to_string(),
+            Uuid::new_v4().to_string(),
+            serde_json::to_string(&finish).unwrap(),
+            serde_json::to_string(&receipt).unwrap()
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let (_server, url) = fixture.server("");
+    let detail = cli(&url, &["show", &issue]);
+    assert_eq!(
+        detail["previous_attempts"],
+        json!([
+            {"id":old,"recovery":"launch_timeout","result":null,"launch":launch}
+        ])
+    );
+    assert_eq!(
+        detail["run"],
+        json!({
+            "id":latest, "runner":"runner", "phase":"settled", "launch":launch, "logs":[],
+            "result":receipt, "recovery":null, "stop_pending":false
+        })
+    );
+    assert_eq!(detail["recent_claims"], json!([]));
+    let response = http()
+        .get(format!("{url}/v1/issues/{issue}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(response, detail.to_string());
 }
 
 #[test]

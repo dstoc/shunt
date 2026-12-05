@@ -107,6 +107,94 @@ pub struct Settlement {
 }
 
 #[derive(serde::Serialize)]
+pub(crate) struct OwnerIssueDetail {
+    proposal: Option<proposals::ProposalView>,
+    duplicate_of: Option<String>,
+    blockers: Vec<blockers::Blocker>,
+    blocks: Vec<String>,
+    blocks_truncated: bool,
+    issue_id: Uuid,
+    number: u64,
+    task: String,
+    version: u64,
+    strikes: u32,
+    previous_attempts: Vec<PreviousAttempt>,
+    workflow_state: Option<String>,
+    workflow_state_name: Option<String>,
+    workflow_state_category: Option<String>,
+    state_entry_version: Option<i64>,
+    workflow_revision: u32,
+    status: &'static str,
+    hold_reason: Option<String>,
+    claim: Option<IssueClaim>,
+    recent_claims: Vec<RecentIssueClaim>,
+    run: Option<IssueBoundAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transition_evidence: Option<TransitionEvidence>,
+}
+
+#[derive(serde::Serialize)]
+struct PreviousAttempt {
+    id: String,
+    recovery: Option<String>,
+    result: Option<Receipt>,
+    launch: Launch,
+}
+
+#[derive(serde::Serialize)]
+struct IssueBoundAttempt {
+    id: String,
+    runner: &'static str,
+    phase: &'static str,
+    launch: Launch,
+    logs: Vec<LogChunk>,
+    result: Option<Receipt>,
+    recovery: Option<String>,
+    stop_pending: bool,
+}
+
+#[derive(serde::Serialize)]
+struct IssueClaim {
+    id: String,
+    run_id: String,
+    state_entry: i64,
+}
+
+#[derive(serde::Serialize)]
+struct RecentIssueClaim {
+    #[serde(flatten)]
+    claim: IssueClaim,
+    outcome: Option<String>,
+}
+
+impl IssueClaim {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            run_id: row.get(1)?,
+            state_entry: row.get(2)?,
+        })
+    }
+}
+
+#[derive(serde::Serialize)]
+struct TransitionEvidence {
+    actor: String,
+    action: String,
+    from_entry_version: i64,
+    issue_version: i64,
+    workflow_revision: u32,
+    artifacts: Vec<PinnedArtifact>,
+}
+
+#[derive(serde::Serialize)]
+struct PinnedArtifact {
+    version_id: String,
+    name: String,
+    kind: String,
+}
+
+#[derive(serde::Serialize)]
 pub(crate) struct IssueRunHistory {
     issue_id: Uuid,
     run: agents::AgentHistory,
@@ -593,7 +681,7 @@ impl Store {
         Ok(())
     }
 
-    fn run_view(&self, run: &Run) -> Result<Value> {
+    fn run_view(&self, run: Run) -> Result<IssueBoundAttempt> {
         let mut stmt = self
             .db
             .prepare("SELECT chunk FROM run_logs WHERE run_id=? ORDER BY sequence")?;
@@ -606,16 +694,16 @@ impl Store {
             .as_deref()
             .map(serde_json::from_str::<Receipt>)
             .transpose()?;
-        Ok(json!({
-            "id": run.id,
-            "runner": RUNNER_ID,
-            "phase": run.phase(),
-            "launch": serde_json::from_str::<Launch>(&run.launch)?,
-            "logs": logs,
-            "result": result,
-            "recovery": run.recovery,
-            "stop_pending": run.stop_pending,
-        }))
+        Ok(IssueBoundAttempt {
+            phase: run.phase(),
+            id: run.id,
+            runner: RUNNER_ID,
+            launch: serde_json::from_str(&run.launch)?,
+            logs,
+            result,
+            recovery: run.recovery,
+            stop_pending: run.stop_pending,
+        })
     }
 
     pub fn show(&self, user: &str, id: Uuid) -> Result<Value> {
@@ -624,6 +712,11 @@ impl Store {
     }
 
     pub(crate) fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
+        // Retain the existing JSON object ordering on the wire.
+        Ok(serde_json::to_value(self.owner_issue_detail(project, id)?)?)
+    }
+
+    fn owner_issue_detail(&self, project: &str, id: Uuid) -> Result<OwnerIssueDetail> {
         let issue = id.to_string();
         let (
             number,
@@ -717,7 +810,7 @@ impl Store {
         } else {
             "waiting"
         };
-        let mut view = Value::Null;
+        let mut view = None;
         if let Some(run) = run {
             let mut past = self.db.prepare(
                 "SELECT id, recovery, launch, receipt FROM runs WHERE issue_id=? AND id!=? ORDER BY rowid",
@@ -735,12 +828,12 @@ impl Store {
                     .as_deref()
                     .map(serde_json::from_str::<Receipt>)
                     .transpose()?;
-                previous.push(json!({
-                    "id": id,
-                    "recovery": recovery,
-                    "result": result,
-                    "launch": serde_json::from_str::<Launch>(&launch)?,
-                }));
+                previous.push(PreviousAttempt {
+                    id,
+                    recovery,
+                    result,
+                    launch: serde_json::from_str(&launch)?,
+                });
             }
             status = match run.phase() {
                 "settled" if kind.as_deref() == Some("backlog") => "backlog",
@@ -751,7 +844,7 @@ impl Store {
                 "settled" => "idle",
                 phase => phase,
             };
-            view = self.run_view(&run)?;
+            view = Some(self.run_view(run)?);
         }
         if work
             && let Some(reason) = self.route_hold(
@@ -776,11 +869,15 @@ impl Store {
              FROM activity a WHERE a.sequence=(
                  SELECT sequence FROM transition_evidence WHERE issue=? ORDER BY sequence DESC LIMIT 1
              )",
-            [&issue], |r| Ok((r.get::<_,i64>(0)?, json!({
-                "actor":r.get::<_,String>(1)?, "action":r.get::<_,String>(2)?,
-                "from_entry_version":r.get::<_,i64>(3)?, "issue_version":r.get::<_,i64>(4)?,
-                "workflow_revision":r.get::<_,u32>(5)?
-            }))),
+            [&issue],
+            |r| Ok((r.get::<_, i64>(0)?, TransitionEvidence {
+                actor: r.get(1)?,
+                action: r.get(2)?,
+                from_entry_version: r.get(3)?,
+                issue_version: r.get(4)?,
+                workflow_revision: r.get(5)?,
+                artifacts: Vec::new(),
+            })),
         ).optional()?;
         let evidence = if let Some((sequence, mut transition)) = evidence {
             let mut pins = self.db.prepare(
@@ -791,15 +888,15 @@ impl Store {
                  LEFT JOIN artifact_folders d ON d.id=e.folder_id
                  WHERE e.sequence=? ORDER BY e.position",
             )?;
-            let artifacts = pins
+            transition.artifacts = pins
                 .query_map([sequence], |r| {
-                    Ok(json!({
-                        "version_id":r.get::<_,String>(0)?,
-                        "name":r.get::<_,String>(1)?, "kind":r.get::<_,String>(2)?
-                    }))
+                    Ok(PinnedArtifact {
+                        version_id: r.get(0)?,
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                    })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            transition["artifacts"] = json!(artifacts);
             Some(transition)
         } else {
             None
@@ -807,11 +904,9 @@ impl Store {
         let claim = self.db.query_row(
             "SELECT id,run_id,state_entry FROM claims WHERE issue_id=? AND outcome IS NULL AND state_entry=?",
             params![issue,entry],
-            |row| Ok(json!({"id":row.get::<_,String>(0)?,"run_id":row.get::<_,String>(1)?,"state_entry":row.get::<_,i64>(2)?})),
+            IssueClaim::from_row,
         ).optional()?;
-        let rejected = proposal
-            .as_ref()
-            .is_some_and(|p| p["decision"] == "rejected");
+        let rejected = proposal.as_ref().is_some_and(|p| p.decision == "rejected");
         let effective = IssueStatusInput {
             quarantined: state.is_none(),
             category: match kind.as_deref() {
@@ -853,39 +948,36 @@ impl Store {
              FROM claims c WHERE c.issue_id=? ORDER BY c.rowid DESC LIMIT 32",
             )?
             .query_map([&issue], |row| {
-                Ok(json!({
-                    "id":row.get::<_,String>(0)?, "run_id":row.get::<_,String>(1)?,
-                    "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
-                }))
+                Ok(RecentIssueClaim {
+                    claim: IssueClaim::from_row(row)?,
+                    outcome: row.get(3)?,
+                })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut view = json!({
-            "proposal":proposal,
-            "duplicate_of": duplicate,
-            "blockers": blockers,
-            "blocks": blocks,
-            "blocks_truncated": blocks_truncated,
-            "issue_id": id,
-            "number": number,
-            "task": task,
-            "version": version,
-            "strikes": strikes,
-            "previous_attempts": previous,
-            "workflow_state": state,
-            "workflow_state_name": state_name,
-            "workflow_state_category": kind,
-            "state_entry_version": entry,
-            "workflow_revision": revision,
-            "status": status,
-            "hold_reason": hold,
-            "claim": claim,
-            "recent_claims": recent_claims,
-            "run": view,
-        });
-        if let Some(evidence) = evidence {
-            view["transition_evidence"] = evidence;
-        }
-        Ok(view)
+        Ok(OwnerIssueDetail {
+            proposal,
+            duplicate_of: duplicate,
+            blockers,
+            blocks,
+            blocks_truncated,
+            issue_id: id,
+            number,
+            task,
+            version,
+            strikes,
+            previous_attempts: previous,
+            workflow_state: state,
+            workflow_state_name: state_name,
+            workflow_state_category: kind,
+            state_entry_version: entry,
+            workflow_revision: revision,
+            status,
+            hold_reason: hold,
+            claim,
+            recent_claims,
+            run: view,
+            transition_evidence: evidence,
+        })
     }
 }
 

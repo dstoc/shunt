@@ -597,9 +597,30 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     let child = fs::read_to_string(root.join("proposed")).unwrap();
     let child = child.trim();
     let reference = "Ops Team/2";
+    let detail = || {
+        http()
+            .get(format!("{url}/v1/projects/ops/issues/{child}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
     let proposed = cli(&url, &["show", reference]);
     assert_eq!(proposed["issue_id"], child);
     assert_eq!(proposed["status"], "quarantined");
+    assert_eq!(proposed["workflow_state"], Value::Null);
+    assert_eq!(proposed["state_entry_version"], Value::Null);
+    assert_eq!(
+        proposed["proposal"],
+        json!({
+            "creator_run":run,"requested_state":backlog,"decision":"pending","reviewer":null
+        })
+    );
+    assert!(proposed.get("transition_evidence").is_none());
+    assert_eq!(detail(), proposed.to_string());
 
     let owner_command = |args: &[&str]| {
         let output = command()
@@ -674,6 +695,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     stop(&url, run, &execution);
 
     let completed = cli(&url, &["show", reference]);
+    assert_eq!(detail(), completed.to_string());
     assert_eq!(completed["workflow_state"], terminal.to_string());
     let pin = &completed["transition_evidence"];
     assert_eq!(pin["actor"], "user");
