@@ -1,7 +1,15 @@
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
-pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
+/// Verify persisted run and claim evidence. Callers enforce the supported
+/// project scope before accepting a database.
+pub(crate) fn verify_persisted_runs(db: &Connection) -> Result<()> {
+    verify_settlements(db)?;
+    verify_claims(db)?;
+    verify_sibling_lifecycle(db)
+}
+
+fn verify_settlements(db: &Connection) -> Result<()> {
     // Recognize the terminal projections from usage-settlement-schema.sql at
     // the stored sequence. Both activity joins use their primary keys.
     let consistent: bool = db.query_row(
@@ -56,7 +64,6 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn verify_claims(db: &Connection) -> Result<()> {
-    crate::store::agents::verify_configured_project_runs(db)?;
     verify_agent_launch_scopes(db)?;
     // Issue project and workflow IDs are fixed at creation. If issues can
     // move across either boundary, verify ownership against event-time data.
@@ -225,6 +232,57 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
             pre_start_high_water,
         )?;
     }
+    Ok(())
+}
+
+fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
+    // Match the registration, start, settlement, and stop written for the
+    // same run. Only verified stop after settlement clears an admitted hold.
+    let consistent: bool = db.query_row(
+        "WITH sibling AS MATERIALIZED (
+            SELECT r.id,r.runner,r.execution_id,r.settlement_sequence,r.stop_pending,
+                   r.finish IS NOT NULL AS finished,r.recovery,p.id IS NOT NULL AS known_project
+            FROM runs r LEFT JOIN projects p ON p.id=r.agent_project
+            WHERE r.issue_id IS NULL AND NOT EXISTS (
+                SELECT 1 FROM configured_project configured WHERE configured.id=r.agent_project
+            )
+        ), evidence AS (
+            SELECT a.run_id,
+                   count(*) FILTER (WHERE a.kind='agent_registered') AS registrations,
+                   min(a.sequence) FILTER (WHERE a.kind='agent_registered'
+                       AND a.actor=r.runner AND a.issue_id IS NULL AND a.claim_id IS NULL) AS registered,
+                   min(a.sequence) FILTER (WHERE a.kind='agent_started') AS started,
+                   count(*) FILTER (WHERE a.kind='agent_started') AS starts,
+                   count(*) FILTER (WHERE a.kind='local_stop_verified') AS stops,
+                   count(*) FILTER (WHERE a.kind='local_stop_verified' AND a.actor=r.runner
+                       AND a.issue_id IS NULL AND a.claim_id IS NULL
+                       AND a.sequence>r.settlement_sequence) AS verified_stops
+            FROM activity a JOIN sibling r ON r.id=a.run_id
+            WHERE a.kind IN ('agent_registered','agent_started','local_stop_verified')
+            GROUP BY a.run_id
+        )
+        SELECT NOT EXISTS (
+            SELECT 1 FROM sibling r LEFT JOIN evidence e ON e.run_id=r.id
+            LEFT JOIN activity terminal ON terminal.sequence=r.settlement_sequence
+            WHERE NOT r.known_project
+               OR e.registrations IS NOT 1 OR e.registered IS NULL
+               OR e.registered>=e.started OR e.registered>=r.settlement_sequence
+               OR (r.execution_id IS NULL AND e.starts<>0)
+               OR r.settlement_sequence<=e.started
+               OR (r.settlement_sequence IS NOT NULL AND (
+                    terminal.claim_id IS NOT NULL OR terminal.actor IS NOT CASE
+                        WHEN r.finished THEN r.id
+                        WHEN r.recovery='cancelled' THEN 'user'
+                        ELSE 'server' END
+               ))
+               OR (CASE WHEN r.execution_id IS NOT NULL AND NOT r.stop_pending
+                        THEN e.stops=1 AND e.verified_stops=1
+                        ELSE coalesce(e.stops,0)=0 END) IS NOT TRUE
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent sibling run lifecycle");
     Ok(())
 }
 
