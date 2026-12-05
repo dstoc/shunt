@@ -85,6 +85,19 @@ pub(crate) struct Evaluated {
     outcome: Outcome,
 }
 
+impl Evaluated {
+    pub(crate) fn issue(&self) -> Uuid {
+        self.issue
+    }
+
+    pub(crate) fn targets_external_actor(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Destination(Destination::ExternalActor { .. } | Destination::AnyActor)
+        )
+    }
+}
+
 /// Labels and metadata come from the same issue snapshot. Their writers must
 /// advance the issue version. The caller evaluates the returned work outside SQLite.
 pub(crate) fn observe(

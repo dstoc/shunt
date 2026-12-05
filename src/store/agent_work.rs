@@ -5,7 +5,7 @@ use shunt::claim_lifecycle::{IssueStatus, STALL_LIMIT};
 use shunt::runner_declaration::EnabledAgent;
 use shunt_policy::Destination;
 
-pub(super) const PROJECT: &str = "default";
+pub(crate) const PROJECT: &str = "default";
 // Agent pickup, actor route validity and retry resume share these gates.
 pub(super) const ACTIVE_UNHELD: &str = "s.kind='active' AND i.duplicate_of IS NULL
     AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
@@ -74,8 +74,8 @@ fn next_destination_sql() -> String {
         "SELECT i.id FROM issues i JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
         JOIN routing_policy p ON p.singleton=1 LEFT JOIN agent_routes r ON r.issue_id=i.id
         WHERE i.project_id=?1 AND {} AND p.source IS NOT NULL AND (r.issue_id IS NULL OR
-        (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
-        IS NOT (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision))
+        (r.issue_version,r.state_entry_version,r.project_id,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
+        IS NOT (i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,s.revision,p.revision))
         ORDER BY i.number LIMIT 1",
         ready_predicate()
     )
@@ -261,23 +261,38 @@ impl Store {
             .is_some_and(|(id, _)| id == generation)
     }
 
-    pub(crate) fn next_destination(&mut self) -> Result<Option<(Uuid, Evaluation)>> {
+    pub(crate) fn next_destination(&mut self, project: &str) -> Result<Option<Evaluation>> {
         let tx = self.db.transaction()?;
         let next: Option<String> = tx
-            .query_row(&next_destination_sql(), [PROJECT], |row| row.get(0))
+            .query_row(&next_destination_sql(), [project], |row| row.get(0))
             .optional()?;
         let Some(issue) = next else { return Ok(None) };
         let issue = parse_id(&issue)?;
-        Ok(
-            agent_routes::observe(&tx, issue, PROJECT, IssueStatus::Ready, &[], &json!({}))?
-                .map(|work| (issue, work)),
-        )
+        Ok(agent_routes::observe(
+            &tx,
+            issue,
+            project,
+            IssueStatus::Ready,
+            &[],
+            &json!({}),
+        )?)
     }
 
-    pub(crate) fn publish_destination(&mut self, issue: Uuid, evaluated: Evaluated) -> Result<()> {
+    pub(crate) fn publish_destination(
+        &mut self,
+        project: &str,
+        evaluated: Evaluated,
+    ) -> Result<()> {
+        // Withdrawal triggers also emit actor exits from stored decisions.
+        // Keep sibling actor outcomes out of this projection while actor pickup is configured-only.
+        // A scan loop must not retry suppressed outcomes as fresh, unpublished work.
+        if project != PROJECT && evaluated.targets_external_actor() {
+            return Ok(());
+        }
+        let issue = evaluated.issue();
         let tx = self.db.transaction()?;
         if let Published::Current(Some(change)) =
-            agent_routes::publish(&tx, PROJECT, route_status(&tx, issue)?, evaluated)?
+            agent_routes::publish(&tx, project, route_status(&tx, issue)?, evaluated)?
         {
             if let Some(before) = change.before {
                 route_event(&tx, issue, "route_exited", before)?;
@@ -668,8 +683,8 @@ mod tests {
                 source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
             },
         )?;
-        let (_, work) = store.next_destination()?.unwrap();
-        store.publish_destination(issue, work.evaluate().unwrap())?;
+        let work = store.next_destination(PROJECT)?.unwrap();
+        store.publish_destination(PROJECT, work.evaluate().unwrap())?;
         let generation = store.declare(RUNNER, None, Declaration::local_command())?;
         let registration = Register {
             request: Uuid::new_v4(),
@@ -747,6 +762,127 @@ mod tests {
     }
 
     #[test]
+    fn destination_publication_is_project_scoped() -> anyhow::Result<()> {
+        const SIBLING: &str = "sibling";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let local_issue = Uuid::from_u128(1);
+        let sibling_issue = Uuid::from_u128(2);
+        store.db.execute(
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT ?1,?1,default_workflow_id FROM projects WHERE id='default'",
+            [SIBLING],
+        )?;
+        for (project, issue) in [(PROJECT, local_issue), (SIBLING, sibling_issue)] {
+            store.db.execute(
+                "INSERT INTO issues(project_id,number,id,task)
+                 VALUES (?,1,?,'shared state and issue number')",
+                params![project, issue.to_string()],
+            )?;
+        }
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"agent"} if input.project.id == "sibling"
+destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "default"
+"#
+                .into(),
+            },
+        )?;
+        let evaluate = |store: &mut Store, project, expected| -> Result<Evaluated> {
+            let evaluated = store
+                .next_destination(project)?
+                .unwrap()
+                .evaluate()
+                .unwrap();
+            assert_eq!(evaluated.issue(), expected);
+            Ok(evaluated)
+        };
+        let local = evaluate(&mut store, PROJECT, local_issue)?;
+        store.publish_destination(PROJECT, local)?;
+        let routes = |db: &Connection| -> anyhow::Result<Vec<(String, String, String)>> {
+            Ok(db
+                .prepare("SELECT issue_id,project_id,outcome FROM agent_routes ORDER BY issue_id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let expected_local = (
+            local_issue.to_string(),
+            PROJECT.into(),
+            "external_actor".into(),
+        );
+        assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+
+        let foreign = evaluate(&mut store, SIBLING, sibling_issue)?;
+        store.publish_destination(PROJECT, foreign)?;
+        // Park this issue without changing its route observation.
+        let parked = evaluate(&mut store, SIBLING, sibling_issue)?;
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE id=?",
+            params![STALL_LIMIT, sibling_issue.to_string()],
+        )?;
+        store.publish_destination(SIBLING, parked)?;
+        assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+        store.db.execute(
+            "UPDATE issues SET strikes=0 WHERE id=?",
+            [sibling_issue.to_string()],
+        )?;
+        let stale = evaluate(&mut store, SIBLING, sibling_issue)?;
+        store.db.execute(
+            "UPDATE issues SET version=2 WHERE id=?",
+            [sibling_issue.to_string()],
+        )?;
+        store.publish_destination(SIBLING, stale)?;
+        assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+
+        let current = evaluate(&mut store, SIBLING, sibling_issue)?;
+        store.publish_destination(SIBLING, current)?;
+        assert_eq!(
+            routes(&store.db)?,
+            [
+                expected_local,
+                (sibling_issue.to_string(), SIBLING.into(), "agent".into())
+            ]
+        );
+        let entered = store
+            .db
+            .prepare("SELECT issue_id, route_actor FROM activity WHERE kind='route_entered' ORDER BY sequence")?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            entered,
+            [
+                (local_issue.to_string(), Some(ACTOR_NAME.into())),
+                (sibling_issue.to_string(), None)
+            ]
+        );
+        for (base_revision, destination) in [
+            (2, r#"{"kind":"any_actor"}"#),
+            (3, r#"{"kind":"external_actor","actor":"tracer"}"#),
+        ] {
+            store.install_destination(
+                "test-user",
+                ReplacePolicy {
+                    base_revision,
+                    source: format!("package shunt.routing\ndestination := {destination}"),
+                },
+            )?;
+            let actor = evaluate(&mut store, SIBLING, sibling_issue)?;
+            store.publish_destination(SIBLING, actor)?;
+            assert!(routes(&store.db)?.is_empty());
+        }
+        let actor_events: i64 = store.db.query_row(
+            "SELECT count(*) FROM activity WHERE issue_id=? AND route_actor IS NOT NULL",
+            [sibling_issue.to_string()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(actor_events, 0);
+        Ok(())
+    }
+
+    #[test]
     fn destination_selection_seeks_in_default_project_number_order() {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
@@ -766,7 +902,13 @@ mod tests {
                  FROM numbers;",
             )
             .unwrap();
-        assert_eq!(store.next_destination().unwrap().unwrap().0, first);
+        let evaluated = store
+            .next_destination(PROJECT)
+            .unwrap()
+            .unwrap()
+            .evaluate()
+            .unwrap();
+        assert_eq!(evaluated.issue(), first);
         let mut statement = store.db.prepare(&next_destination_sql()).unwrap();
         assert_eq!(
             statement
