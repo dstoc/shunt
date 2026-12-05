@@ -46,11 +46,10 @@ impl Store {
     pub(crate) fn set_project_default_workflow(
         &mut self,
         key: &str,
+        project: Option<&str>,
         body: SetDefaultWorkflow,
     ) -> Result<(ProjectView, bool)> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         if body.base_revision < 1 {
             return Err(Error::Invalid(
                 "expected a positive default workflow revision",
@@ -59,7 +58,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut control = read(&tx, agent_work::PROJECT)?;
+        let mut control = read(&tx, project)?;
         let workflow = body.workflow_id.to_string();
         let current = control.default_workflow_revision;
         let next = body.base_revision.checked_add(1);

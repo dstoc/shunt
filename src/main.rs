@@ -44,7 +44,7 @@ struct Cli {
         global = true
     )]
     server: String,
-    /// Select a project by exact name or ID for issue list, create, or project pickup controls.
+    /// Select a project by exact name or ID for supported issue and project commands.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -448,9 +448,10 @@ fn main() -> Result<()> {
                     command: project_pause::Command::Show
                         | project_pause::Command::Pause { .. }
                         | project_pause::Command::Resume { .. }
+                        | project_pause::Command::SetDefaultWorkflow { .. }
                 }
             ),
-        "--project is supported only by issue list/create and project show/pause/resume"
+        "--project is supported only by issue list/create and project show/pause/resume/set-default-workflow"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),

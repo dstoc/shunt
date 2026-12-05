@@ -113,17 +113,7 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     let missing = owner(&url, "ops / Night Shift", &["project", "show"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown project"));
-    let unsupported = owner(
-        &url,
-        name,
-        &[
-            "project",
-            "set-default-workflow",
-            default["default_workflow_id"].as_str().unwrap(),
-            "--base-revision",
-            "1",
-        ],
-    );
+    let unsupported = owner(&url, name, &["project", "list"]);
     assert!(!unsupported.status.success());
     assert!(String::from_utf8_lossy(&unsupported.stderr).contains("--project is supported only"));
 
@@ -433,6 +423,153 @@ fn pickup_pause_and_restore_hold_release_independently() {
         issue
     );
     assert_eq!(fs::read_to_string(calls).unwrap(), "invoked\n");
+}
+
+#[test]
+fn owner_changes_only_the_selected_projects_default_workflow() {
+    let mut fixture = Fixture::new();
+    let definition = activity::queue_workflow(&fixture);
+    let graph: Value = serde_json::from_slice(&fs::read(&definition).unwrap()).unwrap();
+    let alternate = graph["id"].as_str().unwrap();
+    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    let configured = project(&url, &["show"]);
+    let starter = configured["default_workflow_id"].as_str().unwrap();
+    let name = "Ops / Night Shift";
+    project(
+        &url,
+        &[
+            "create",
+            "ops-7",
+            "--name",
+            name,
+            "--workflow-id",
+            starter,
+            "--workflow-revision",
+            &shunt::workflow::WORKFLOW_REVISION.to_string(),
+        ],
+    );
+    let scoped = |url: &str, selector: &str, args: &[&str]| -> Value {
+        let output = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", url, "--project", selector])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let update = |url: &str, project: &str, key: &str, base: i64, workflow: &str| {
+        http()
+            .put(format!("{url}/v1/projects/{project}/default-workflow"))
+            .bearer_auth(key)
+            .json(&json!({"base_revision":base,"workflow_id":workflow}))
+            .send()
+            .unwrap()
+    };
+    let before = scoped(&url, name, &["project", "show"]);
+    assert_eq!(before["default_workflow_id"], starter);
+    assert_eq!(before["default_workflow_revision"], 1);
+    let request = Uuid::new_v4().to_string();
+    let create = [
+        "issue",
+        "create",
+        "--task",
+        "existing sibling issue",
+        "--request-id",
+        &request,
+    ];
+    let original = scoped(&url, name, &create);
+    let first = cli(&url, &["show", "ops-7/1"]);
+    assert_eq!(first["issue_id"], original["issue_id"]);
+    assert_eq!(
+        first["workflow_state"],
+        shunt::workflow::WorkflowStateId::IMPLEMENT.as_str()
+    );
+
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(update(&url, "ops-7", key, 1, alternate).status(), 403);
+    }
+    assert_eq!(update(&url, "unknown", USER, 1, alternate).status(), 404);
+    assert_eq!(scoped(&url, "ops-7", &["project", "show"]), before);
+
+    let changed = scoped(
+        &url,
+        name,
+        &[
+            "project",
+            "set-default-workflow",
+            alternate,
+            "--base-revision",
+            "1",
+        ],
+    );
+    assert_eq!(changed["project_id"], "ops-7");
+    assert_eq!(changed["default_workflow_id"], alternate);
+    assert_eq!(changed["default_workflow_revision"], 2);
+    assert_eq!(changed["revision"], before["revision"]);
+    assert_eq!(
+        update(&url, "ops-7", USER, 1, alternate)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        changed
+    );
+    assert_eq!(update(&url, "ops-7", USER, 1, starter).status(), 409);
+    assert_eq!(project(&url, &["show"]), configured);
+    assert_eq!(scoped(&url, name, &create), original);
+    assert_eq!(cli(&url, &["show", "ops-7/1"]), first);
+
+    scoped(
+        &url,
+        "ops-7",
+        &["issue", "create", "--task", "new sibling issue"],
+    );
+    let second = cli(&url, &["show", "ops-7/2"]);
+    assert_eq!(second["workflow_state"], activity::QUEUE_INITIAL);
+    let other = new_issue(&url, "new configured issue");
+    let other = cli(&url, &["show", &other]);
+    assert_eq!(other["workflow_state"], first["workflow_state"]);
+
+    fixture.db = restore::restore_copy(&fixture, server).join("shunt.sqlite");
+    let db = Connection::open_with_flags(&fixture.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let recorded: Vec<(String, String, i64, i64)> = db
+        .prepare(
+            "SELECT project_id,actor,project_default_workflow_revision,definition_revision
+         FROM activity WHERE kind='project_default_workflow_changed'",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        recorded,
+        [(
+            "ops-7".into(),
+            "user".into(),
+            2,
+            graph["revision"].as_i64().unwrap()
+        )]
+    );
+    drop(db);
+
+    let (_server, url) = fixture.server("");
+    assert_eq!(scoped(&url, name, &["project", "show"]), changed);
+    assert_eq!(project(&url, &["show"]), configured);
+    assert_eq!(update(&url, "ops-7", USER, 2, starter).status(), 409);
+    assert_eq!(scoped(&url, name, &create), original);
+    assert_eq!(
+        cli(&url, &["show", "ops-7/1"])["workflow_state"],
+        first["workflow_state"]
+    );
+    assert_eq!(
+        cli(&url, &["show", "ops-7/2"])["workflow_state"],
+        second["workflow_state"]
+    );
 }
 
 #[test]
