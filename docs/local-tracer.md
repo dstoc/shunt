@@ -252,7 +252,7 @@ shunt issue workflow 'Ops / Night/1'
 shunt issue activate 'Ops / Night/1' activate-open --base-version "$version" --workflow-revision "$revision"
 ```
 
-Use the observed version and revision. Copy the exact action slug from `available_actions`. Slugs use lowercase ASCII letters, digits, underscores, and hyphens. For a gated action, pass one `--evidence-version UUID` per gate in definition order. Artifact publication still uses the configured project, so a sibling activation that lacks required evidence remains blocked.
+Use the observed version and revision. Copy the exact action slug from `available_actions`. Slugs use lowercase ASCII letters, digits, underscores, and hyphens. For a gated action, pass one `--evidence-version UUID` per gate in definition order. An activation that lacks required evidence remains blocked.
 
 The owner activation API reads `GET /v1/issues/{id}/activation` or `GET /v1/projects/{project}/issues/{id}/activation`. Post to the same path with `/{action}` appended and supply `base_version`, `workflow_revision`, and optional `evidence_versions`. The qualified path uses a stable project ID.
 
@@ -510,6 +510,8 @@ A direct user can publish a named file of up to 64 KiB. Use the issue version fr
 ```
 
 Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue ID and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
+
+Use `PROJECT/NUMBER` with `artifact upload` to publish in a selected project. The HTTP form is `POST /v1/projects/{project}/issues/{id}/artifacts` with the same upload parameters and body as the configured-project route. Retain the returned version UUID for evidence selection. Artifact read commands use the configured project.
 
 Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.
 

@@ -254,7 +254,7 @@ impl Command {
                 base_version,
                 request_id,
             } => {
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let mut bytes = Vec::new();
                 File::open(file)?
                     .take(LIMIT as u64 + 1)
@@ -267,11 +267,7 @@ impl Command {
                     sha256: hex::encode(digest(&SHA256, &bytes)),
                 };
                 let req = api
-                    .request(
-                        reqwest::Method::POST,
-                        &format!("/v1/issues/{issue}/artifacts"),
-                        &key,
-                    )
+                    .request(reqwest::Method::POST, &format!("{path}/artifacts"), &key)
                     .query(&meta)
                     .body(bytes);
                 crate::print_json(&client::request(req)?)
