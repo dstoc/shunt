@@ -6,11 +6,12 @@ use super::declarations::{agent_history, install_agent_policy};
 const CLAIM: &str = r#"
     cat >/dev/null
     if test -e "$1"; then index=-1; else index=0; fi
-    candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --argjson index "$index" '.[$index]')
-    claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+    candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --argjson index "$index" '.[$index]')
+    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    issue=$(printf '%s' "$candidate" | jq -er .issue)
     version=$(printf '%s' "$candidate" | jq -er .version)
     complete() {
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
     }
     printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"
     mv "$1.$index.tmp" "$1.$index"
@@ -135,9 +136,9 @@ fn verified_stop_releases_capacity_after_interruption() {
         &url,
         r#"
         if test ! -e "$1"; then
-            queue=$("$SHUNT_AGENT_CLI" agent queue | jq -ce 'select(length == 2)')
+            queue=$("$SHUNT_AGENT_CLI" issue queue | jq -ce 'select(length == 2)')
             for pending in $(printf '%s' "$queue" | jq -c '.[]'); do
-                "$SHUNT_AGENT_CLI" agent claim --candidate "$pending" >/dev/null
+                "$SHUNT_AGENT_CLI" issue claim --candidate "$pending" >/dev/null
             done
             printf '%s' '{"input_tokens":81}' > "$SHUNT_USAGE_FILE"
             printf '%s

@@ -57,9 +57,9 @@ struct Cli {
 enum Command {
     /// Start the Shunt HTTP server.
     Serve(server::Options),
-    /// Claim eligible work or manage agent runs.
+    /// Manage agent runs.
     ///
-    /// Use an owner key for history and cancel. For queue, claim, inspect, and take, use a run key with SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION.
+    /// Use an owner key.
     Agent {
         #[command(subcommand)]
         command: agent_cli::Command,
@@ -119,7 +119,7 @@ enum Command {
         #[command(subcommand)]
         command: Workflow,
     },
-    /// Inspect claims, take actions, and propose child issues.
+    /// Propose child issues from a live claim.
     ///
     /// Set SHUNT_API_KEY to the key for the admitted run.
     Run {
@@ -128,7 +128,7 @@ enum Command {
     },
     /// Create, inspect, and manage issues.
     ///
-    /// Set SHUNT_API_KEY to the owner or run key. Agent show, comment, and handoff also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
+    /// Set SHUNT_API_KEY to the owner or run key. Agent show, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -263,39 +263,6 @@ impl WorkflowDefinitionCommand {
 
 #[derive(Subcommand)]
 enum RunCommand {
-    /// Show the task, current workflow, and blockers for a live claim.
-    Inspect {
-        /// Run UUID.
-        id: Uuid,
-        /// Live claim UUID within the run.
-        #[arg(long)]
-        claim_id: Uuid,
-        /// Execution UUID presented at run admission.
-        #[arg(long)]
-        execution_id: Uuid,
-    },
-    /// Take a workflow action on a live claim.
-    Take {
-        /// Run UUID.
-        id: Uuid,
-        /// Live claim UUID within the run.
-        #[arg(long)]
-        claim_id: Uuid,
-        /// Exact action ID from run inspect.
-        action: String,
-        /// Execution UUID presented at run admission.
-        #[arg(long)]
-        execution_id: Uuid,
-        /// Issue version from run inspect.
-        #[arg(long)]
-        base_version: i64,
-        /// Workflow revision from run inspect.
-        #[arg(long)]
-        workflow_revision: u32,
-        /// Current artifact version for one gate. Repeat in definition order.
-        #[arg(long = "evidence-version")]
-        evidence_versions: Vec<Uuid>,
-    },
     /// Propose a quarantined child issue from a live claim.
     Propose {
         /// Run UUID.
@@ -323,6 +290,39 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum Issue {
+    /// List eligible issues for this execution.
+    #[command(hide = true)]
+    Queue,
+    /// Claim a candidate observed with issue queue.
+    #[command(hide = true)]
+    Claim {
+        #[arg(long)]
+        candidate: String,
+        /// Reuse this ID when retrying the same candidate.
+        #[arg(long, default_value_t=Uuid::new_v4())]
+        request_id: Uuid,
+    },
+    /// Show the task and available actions for a claimed issue.
+    #[command(hide = true)]
+    Actions {
+        /// Issue UUID.
+        issue: Uuid,
+    },
+    /// Take a workflow action on this execution's live claim.
+    #[command(hide = true)]
+    Transition {
+        /// Issue UUID.
+        issue: Uuid,
+        /// Exact action ID from issue actions.
+        action: String,
+        #[arg(long)]
+        base_version: i64,
+        #[arg(long)]
+        workflow_revision: u32,
+        /// Current artifact version for one gate. Repeat in definition order.
+        #[arg(long = "evidence-version")]
+        evidence_versions: Vec<Uuid>,
+    },
     /// List or search issues.
     List(issue_list::Options),
     /// Append a comment to an issue.
@@ -517,6 +517,15 @@ fn agent_issue_credentials() -> Result<(Uuid, Uuid, String)> {
     Ok((run, execution, key))
 }
 
+fn require_agent_work_credentials() -> Result<(Uuid, Uuid, String)> {
+    let (run, execution, key) = agent_issue_credentials()?;
+    anyhow::ensure!(
+        api_key::Kind::of(&key) == Some(api_key::Kind::Run),
+        "this command requires a run key in SHUNT_API_KEY"
+    );
+    Ok((run, execution, key))
+}
+
 fn agent_issue_request(
     api: &client::Api,
     id: IssueReference,
@@ -635,40 +644,6 @@ fn main() -> Result<()> {
             let api = client::Api::new(&cli.server)?;
             let key = crate::api_key::read()?;
             let request = match command {
-                RunCommand::Inspect {
-                    id,
-                    claim_id,
-                    execution_id,
-                } => api
-                    .get(&format!("/v1/agents/{id}/claims/{claim_id}/workflow"), &key)
-                    .query(&[("execution_id", execution_id)]),
-                RunCommand::Take {
-                    id,
-                    claim_id,
-                    action,
-                    execution_id,
-                    base_version,
-                    workflow_revision,
-                    evidence_versions,
-                } => {
-                    anyhow::ensure!(
-                        shunt::workflow::valid_id(&action),
-                        "invalid workflow action ID"
-                    );
-                    api.post(
-                        &format!("/v1/agents/{id}/claims/{claim_id}/action"),
-                        &key,
-                        &store::agent_work::Act {
-                            execution_id,
-                            action,
-                            body: TakeClaimAction {
-                                base_version,
-                                workflow_revision,
-                                evidence_versions,
-                            },
-                        },
-                    )
-                }
                 RunCommand::Propose {
                     id,
                     claim_id,
@@ -712,6 +687,57 @@ fn main() -> Result<()> {
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
             let command = match command {
+                Issue::Queue => {
+                    let (run, execution_id, key) = require_agent_work_credentials()?;
+                    return print_json(&client::request_action(
+                        api.get(&format!("/v1/agents/{run}/queue"), &key)
+                            .query(&[("execution_id", execution_id)]),
+                    )?);
+                }
+                Issue::Claim {
+                    candidate,
+                    request_id,
+                } => {
+                    let (run, execution_id, key) = require_agent_work_credentials()?;
+                    return print_json(&client::request_action(api.post(
+                        &format!("/v1/agents/{run}/claims"),
+                        &key,
+                        &store::agent_work::Claim {
+                            execution_id,
+                            request: request_id,
+                            candidate: serde_json::from_str(&candidate)?,
+                        },
+                    ))?);
+                }
+                Issue::Actions { issue } => {
+                    let (run, execution_id, key) = require_agent_work_credentials()?;
+                    return print_json(&client::request_action(
+                        api.get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
+                            .query(&[("execution_id", execution_id)]),
+                    )?);
+                }
+                Issue::Transition {
+                    issue,
+                    action,
+                    base_version,
+                    workflow_revision,
+                    evidence_versions,
+                } => {
+                    let (run, execution_id, key) = require_agent_work_credentials()?;
+                    return print_json(&client::request_action(api.post(
+                        &format!("/v1/agents/{run}/issues/{issue}/action"),
+                        &key,
+                        &store::agent_work::Act {
+                            execution_id,
+                            action,
+                            body: TakeClaimAction {
+                                base_version,
+                                workflow_revision,
+                                evidence_versions,
+                            },
+                        },
+                    ))?);
+                }
                 Issue::Show { id, run } if agent_issue_selected() => {
                     anyhow::ensure!(run.is_none(), "agent issue show does not support --run");
                     let request = agent_issue_request(&api, id, reqwest::Method::GET, "")?;
@@ -820,7 +846,11 @@ fn main() -> Result<()> {
                     ))?;
                     return Ok(());
                 }
-                Issue::Handoff { .. } => unreachable!(),
+                Issue::Handoff { .. }
+                | Issue::Queue
+                | Issue::Claim { .. }
+                | Issue::Actions { .. }
+                | Issue::Transition { .. } => unreachable!(),
                 Issue::Revoke { id, claim } => {
                     let id = project.resolve(&id)?;
                     client::request(api.post(

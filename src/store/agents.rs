@@ -639,8 +639,6 @@ impl Store {
         })
     }
 
-    // The issue-addressed transport is wired separately.
-    #[allow(dead_code)]
     pub(crate) fn issue_claim_action(
         &mut self,
         run: Uuid,
@@ -676,7 +674,6 @@ impl Store {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn issue_claim_workflow(
         &mut self,
         run: Uuid,

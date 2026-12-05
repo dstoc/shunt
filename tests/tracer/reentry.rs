@@ -1833,12 +1833,12 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         jq -e '.context.project_id == "ops"' >/dev/null
         test "${PWD##*/}" = ops
         test "$(cat fixture)" = "committed fixture"
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er .)
-        observed=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        observed=$("$SHUNT_AGENT_CLI" issue actions "$1")
         base=$(printf '%s' "$observed" | jq -er .version)
         revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
         printf '%s' '{"output_tokens":0,"scope":"restored-ops-fixture"}' > "$SHUNT_USAGE_FILE"
         "#,
         &[Path::new(id)],

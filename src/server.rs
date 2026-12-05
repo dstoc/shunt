@@ -255,6 +255,14 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/agents/{id}/issues/{issue}/handoff",
             post(confirm_handoff),
         )
+        .route(
+            "/v1/agents/{id}/issues/{issue}/workflow",
+            get(agent_issue_workflow),
+        )
+        .route(
+            "/v1/agents/{id}/issues/{issue}/action",
+            post(agent_issue_action),
+        )
         .route("/v1/activity", get(activity::subscribe_actor))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
@@ -1060,6 +1068,34 @@ async fn agent_action(
     Ok(Json(
         app.change(move |db| {
             db.claim_action(id, &key, body.execution_id, claim, &body.action, body.body)
+        })
+        .await?,
+    ))
+}
+
+async fn agent_issue_workflow(
+    State(app): State<App>,
+    Path((run, issue)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Query(execution): Query<AgentExecution>,
+) -> Result<Json<ClaimWorkflow>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.issue_claim_workflow(run, &key, execution.execution_id, issue))
+            .await?,
+    ))
+}
+
+async fn agent_issue_action(
+    State(app): State<App>,
+    Path((run, issue)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Act>,
+) -> Result<Json<ActionReceipt>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| {
+            db.issue_claim_action(run, &key, body.execution_id, issue, &body.action, body.body)
         })
         .await?,
     ))

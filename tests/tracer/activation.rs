@@ -176,12 +176,12 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
         &url,
         r#"
         cat >/dev/null
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
+        claim=$("$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" | jq -er '.')
         child=$("$SHUNT_AGENT_CLI" run propose "$SHUNT_AGENT_RUN" --claim-id "$claim" \
             --execution-id "$SHUNT_AGENT_EXECUTION" --task 'Assess prerequisite' \
             --requested-state "$3" --blocks-parent | jq -er .issue_id)
-        version=$("$SHUNT_AGENT_CLI" agent inspect "$claim" | jq -er .version)
+        version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
         "$SHUNT_AGENT_CLI" issue handoff "$2" --base-version "$version" >/dev/null
         printf '%s\n%s\n' "$SHUNT_AGENT_RUN" "$child" > "$1.tmp"
         mv "$1.tmp" "$1"
@@ -320,8 +320,8 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         &url,
         r#"
         cat >/dev/null
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         version=$(printf '%s' "$candidate" | jq -er .version)
         id=$(printf '%s' "$candidate" | jq -er .issue)
         if test "$id" = "$3"; then
@@ -333,7 +333,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
             done
             exit 97
         fi
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$id" complete --base-version "$version" --workflow-revision 2 >/dev/null
         echo "$SHUNT_AGENT_RUN" > "$1.control.tmp"
         mv "$1.control.tmp" "$1.control"
     "#,
@@ -596,19 +596,19 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let child = created["issue_id"].as_str().unwrap();
     assert!(set(&url, Method::PUT, &wait, child, USER).is_success());
     assert_eq!(cli(&url, &["show", &wait])["status"], "blocked");
-    let base = run_cli(
-        &url,
-        key,
-        &[
-            "inspect",
-            run,
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &owner,
-        ],
-    )["version"]
-        .to_string();
+    let base = command()
+        .env("SHUNT_API_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", &owner)
+        .args(["--server", &url, "issue", "actions", &parent])
+        .output()
+        .unwrap();
+    assert!(
+        base.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let base = serde_json::from_slice::<Value>(&base.stdout).unwrap()["version"].to_string();
     let confirmed = super::quarantine::handoff_cli(&url, key, run, &owner, &parent, &base);
     let ver = cli(&url, &["show", child])["version"].to_string();
     let reject = command()
@@ -1327,17 +1327,15 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     );
     let submit = command()
         .env("SHUNT_API_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", execution.to_string())
         .args([
             "--server",
             &url,
-            "run",
-            "take",
-            run,
+            "issue",
+            "transition",
+            &issue,
             "submit",
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &execution.to_string(),
             "--base-version",
             &base.to_string(),
             "--workflow-revision",
