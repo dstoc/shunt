@@ -99,7 +99,6 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::artifact_reaffirmations::verify(db)?;
     verify_configured_evidence(db)?;
     verify_direct_moves(db)?;
-    crate::store::agents::verify_configured_project_runs(db)?;
     verify_persisted_runs(db)?;
     record_activity::verify_comments(db)?;
     record_activity::verify_pending_cancellations(db)?;

@@ -193,7 +193,7 @@ fn send(
 
 #[derive(clap::Args)]
 pub(crate) struct RunnerConfig {
-    /// Restrict pickup to this configured project/workflow/state. Repeat to enable more states.
+    /// Restrict pickup to this project/workflow/state. Repeat to enable more states.
     #[arg(
         long = "enable-agent",
         value_name = "PROJECT_ID/WORKFLOW_UUID/STATE_UUID"

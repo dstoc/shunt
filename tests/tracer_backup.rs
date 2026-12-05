@@ -963,7 +963,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
             ),
             (
                 "UPDATE runs SET agent_project='sibling'",
-                "agent run belongs to an unsupported project",
+                "launch requires one project-scoped local repository",
             ),
         ],
     )?;

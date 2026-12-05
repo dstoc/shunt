@@ -353,22 +353,28 @@ impl App {
     }
 
     async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        while let Some(work) = self
-            .db(|db| db.next_destination(crate::store::agent_work::PROJECT))
-            .await?
-        {
-            let result = tokio::task::spawn_blocking(move || work.evaluate())
-                .await
-                .map_err(|_| ApiError::Internal)?
-                .ok_or(ApiError::Busy)?;
-            let stopped = self.stopped.clone();
-            self.db(move |db| {
-                if stopped.is_stopped() {
-                    return Ok(());
-                }
-                db.publish_destination(crate::store::agent_work::PROJECT, result)
-            })
-            .await?;
+        for project in self.db(|db| Ok(db.dispatch_projects())).await? {
+            loop {
+                let project = project.clone();
+                let Some((work, project)) = self
+                    .db(move |db| Ok(db.next_destination(&project)?.map(|work| (work, project))))
+                    .await?
+                else {
+                    break;
+                };
+                let result = tokio::task::spawn_blocking(move || work.evaluate())
+                    .await
+                    .map_err(|_| ApiError::Internal)?
+                    .ok_or(ApiError::Busy)?;
+                let stopped = self.stopped.clone();
+                self.db(move |db| {
+                    if stopped.is_stopped() {
+                        return Ok(());
+                    }
+                    db.publish_destination(&project, result)
+                })
+                .await?;
+            }
         }
         self.delivery.send_replace(Delivery::Ready);
         Ok(())
