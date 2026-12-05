@@ -330,7 +330,7 @@ fn backup_verification_rejects_existing_revisions_from_the_wrong_issue() -> Resu
             "BEGIN;
              INSERT INTO workflow_states(revision,id,kind,name,position)
              VALUES(13,'00000000-0000-0000-0000-000000000013','active','Work',0);
-             INSERT INTO workflow_heads VALUES('00000000-0000-0000-0000-000000000014',13);
+             INSERT INTO workflow_heads(id,revision) VALUES('00000000-0000-0000-0000-000000000014',13);
              INSERT INTO workflow_definitions(revision,initial,workflow_id,name)
              VALUES(13,'00000000-0000-0000-0000-000000000013','00000000-0000-0000-0000-000000000014','Other');
              INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','server',13);

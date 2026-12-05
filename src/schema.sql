@@ -15,6 +15,7 @@ CREATE INDEX workflow_state_history ON workflow_states(id,revision);
 CREATE TABLE workflow_heads (
     id TEXT PRIMARY KEY,
     revision INTEGER NOT NULL UNIQUE,
+    retired_sequence INTEGER UNIQUE REFERENCES activity(sequence),
     FOREIGN KEY(id,revision) REFERENCES workflow_definitions(workflow_id,revision)
         DEFERRABLE INITIALLY DEFERRED
 ) STRICT;
@@ -113,9 +114,12 @@ CREATE VIEW issue_roots AS
         ) SELECT i.id FROM issues i JOIN chain ON chain.id=i.id WHERE i.duplicate_of IS NULL
     ) END AS canonical FROM issues origin;
 
+CREATE VIEW active_workflow_heads AS
+    SELECT id,revision FROM workflow_heads WHERE retired_sequence IS NULL;
+
 CREATE VIEW current_workflow_states AS
     SELECT h.id AS workflow_id,s.revision,s.id,s.kind
-    FROM workflow_heads h JOIN workflow_states s ON s.revision=h.revision;
+    FROM active_workflow_heads h JOIN workflow_states s ON s.revision=h.revision;
 
 CREATE VIEW direct_blockers AS
     SELECT b.dependent,b.prerequisite,root.id AS canonical,s.kind IS 'terminal' AS complete,
@@ -300,8 +304,9 @@ CREATE TABLE activity (
             AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN project_id IS NOT NULL OR project_pickup_revision IS NOT NULL
             OR project_default_workflow_revision IS NOT NULL THEN 0
-        WHEN kind='workflow_definition_published' THEN
-            issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL AND actor IN ('user','server')
+        WHEN kind IN ('workflow_definition_published','workflow_definition_retired') THEN
+            issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND (actor='user' OR (kind='workflow_definition_published' AND actor='server'))
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
@@ -318,7 +323,7 @@ CREATE TABLE activity (
          AND project_default_workflow_revision IS NULL AND project_archive_revision IS NULL
          AND kind NOT IN ('project_agent_pairs_changed','project_created','project_pickup_paused',
                           'project_pickup_resumed','project_default_workflow_changed',
-                          'project_archived','project_unarchived'))
+                          'project_archived','project_unarchived','workflow_definition_retired'))
          OR valid_subject
     ),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))

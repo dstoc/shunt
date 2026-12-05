@@ -140,7 +140,7 @@ fn next_revision(db: &Connection, floor: u32) -> Result<u32> {
 }
 
 fn validate_install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> Result<()> {
-    let mut definitions = current_definitions(tx).map_err(|_| Error::InvalidActivity)?;
+    let mut definitions = latest_definitions(tx).map_err(|_| Error::InvalidActivity)?;
     definitions.retain(|workflow| workflow.id != definition.id);
     definitions.push(definition.clone());
     validate_instance_definitions(&definitions)
@@ -347,6 +347,66 @@ impl Store {
         Ok(published)
     }
 
+    pub(crate) fn retire_workflow(&mut self, key: &str, id: Uuid, observed: u32) -> Result<()> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        restore::allow_work(&tx)?;
+        let revision = workflow_head(&tx, id)?;
+        if revision != observed {
+            return Err(Error::Conflict(
+                "stale workflow revision. Read the workflow again",
+            ));
+        }
+        let workflow = id.to_string();
+        let live: Option<(String, String)> = tx
+            .query_row(
+                &format!(
+                    "SELECT 'project default',id FROM projects WHERE default_workflow_id=?1
+                UNION ALL SELECT 'issue',id FROM issues WHERE workflow_id=?1
+                UNION ALL SELECT kind,reference FROM ({LIVE_STATE_REFERENCES}) refs
+                WHERE refs.workflow_id=?1 OR (refs.workflow_id IS NULL AND refs.state IN (
+                    SELECT id FROM workflow_states WHERE revision=?2
+                )) LIMIT 1"
+                ),
+                params![workflow, revision],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((kind, reference)) = live {
+            return Err(Error::WorkflowInUse {
+                workflow: id,
+                kind,
+                reference,
+            });
+        }
+        if let Some(scope) = self.connection.declaration().and_then(|declaration| {
+            declaration
+                .enabled_agents()?
+                .iter()
+                .find(|scope| scope.workflow == workflow)
+        }) {
+            return Err(Error::WorkflowInUse {
+                workflow: id,
+                kind: "runner declaration for project".into(),
+                reference: scope.project_id.clone(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_retired','user',?)",
+            [revision],
+        )?;
+        tx.execute(
+            "UPDATE workflow_heads SET retired_sequence=? WHERE id=?",
+            params![tx.last_insert_rowid(), workflow],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn edit_workflow(
         &mut self,
         key: &str,
@@ -488,7 +548,7 @@ fn require_unused_state(
 
 pub(super) fn workflow_head(db: &Connection, id: Uuid) -> Result<u32> {
     db.query_row(
-        "SELECT revision FROM workflow_heads WHERE id=?",
+        "SELECT revision FROM active_workflow_heads WHERE id=?",
         [id.to_string()],
         |row| row.get(0),
     )
@@ -574,7 +634,8 @@ fn canonical(value: &str) -> anyhow::Result<Uuid> {
         .ok_or_else(|| anyhow::anyhow!("invalid workflow UUID"))
 }
 
-fn current_definitions(db: &Connection) -> anyhow::Result<Vec<WorkflowDefinition>> {
+// Validate latest names across retained identities pending a decision on name reuse.
+fn latest_definitions(db: &Connection) -> anyhow::Result<Vec<WorkflowDefinition>> {
     let revisions = db
         .prepare("SELECT revision FROM workflow_heads")?
         .query_map([], |row| row.get(0))?
@@ -597,7 +658,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("missing workflow definition"))?
             .validate()?;
     }
-    validate_instance_definitions(&current_definitions(db)?)?;
+    validate_instance_definitions(&latest_definitions(db)?)?;
     let (states_owned, categories_stable, transitions_owned): (bool, bool, bool) = db.query_row(
         "WITH state_history AS (
             SELECT min(d.workflow_id) <> max(d.workflow_id) AS multiple_owners,
@@ -649,12 +710,74 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(valid, "missing workflow head or scoped state");
+    let retirement_valid: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM workflow_heads h LEFT JOIN activity a ON a.sequence=h.retired_sequence
+             LEFT JOIN activity p ON p.kind='workflow_definition_published' AND p.definition_revision=h.revision
+             WHERE h.retired_sequence IS NOT NULL AND (
+                 a.kind IS NOT 'workflow_definition_retired' OR a.definition_revision IS NOT h.revision
+                 OR NOT a.valid_subject OR p.sequence IS NULL OR p.sequence>=a.sequence
+                 OR EXISTS(SELECT 1 FROM workflow_definitions newer
+                           WHERE newer.workflow_id=h.id AND newer.revision>h.revision)
+             )
+         ) AND NOT EXISTS (
+             SELECT 1 FROM activity a LEFT JOIN workflow_heads h ON h.retired_sequence=a.sequence
+             WHERE a.kind='workflow_definition_retired' AND h.id IS NULL
+         ) AND NOT EXISTS (
+             SELECT 1 FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
+             JOIN workflow_heads h ON h.id=d.workflow_id
+             WHERE (a.project_default_workflow_revision IS NOT NULL OR a.kind='project_agent_pairs_changed')
+                 AND a.sequence>=h.retired_sequence
+         )", [], |row| row.get(0),
+    )?;
+    anyhow::ensure!(retirement_valid, "inconsistent workflow retirement history");
+    let current: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM projects p LEFT JOIN active_workflow_heads h ON h.id=p.default_workflow_id
+             WHERE h.id IS NULL
+         ) AND NOT EXISTS (
+             SELECT 1 FROM issues i LEFT JOIN active_workflow_heads h ON h.id=i.workflow_id
+             WHERE h.id IS NULL
+         )", [], |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        current,
+        "current issue or project default references an inactive workflow"
+    );
     let missing: Option<(String, String)> = prepare_missing_live_state_reference(db)?
         .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     if let Some((kind, reference)) = missing {
         anyhow::bail!("missing current workflow state for {kind} {reference}");
     }
+    verify_retired_run_history(db)
+}
+
+fn verify_retired_run_history(db: &Connection) -> anyhow::Result<()> {
+    use super::agents::{INVALID_LIFECYCLE, LIFECYCLE_EVIDENCE};
+
+    // Retirement requires settlement. The supervising runner may prove stop later.
+    let consistent: bool = db.query_row(
+        &format!(
+            "WITH lifecycle_runs AS MATERIALIZED (
+            SELECT r.id,r.runner,r.execution_id,r.agent_activity_cutoff,r.settlement_sequence,
+                   r.settlement_timestamp,r.stop_pending,r.finish IS NOT NULL AS finished,
+                   r.recovery,h.retired_sequence
+            FROM workflow_heads h JOIN runs r ON r.agent_workflow=h.id
+            WHERE h.retired_sequence IS NOT NULL AND r.issue_id IS NULL
+        ), evidence AS ({LIFECYCLE_EVIDENCE})
+        SELECT NOT EXISTS (
+            SELECT 1 FROM lifecycle_runs r LEFT JOIN evidence e ON e.run_id=r.id
+            LEFT JOIN activity terminal ON terminal.sequence=r.settlement_sequence
+            WHERE ({INVALID_LIFECYCLE})
+               OR e.registered>=r.retired_sequence OR e.started>=r.retired_sequence
+               OR r.settlement_sequence IS NULL OR r.settlement_sequence>=r.retired_sequence
+        )"
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, "inconsistent retired workflow run lifecycle");
     Ok(())
 }
 
@@ -667,11 +790,11 @@ fn prepare_missing_live_state_reference(
         "SELECT kind,reference FROM ({LIVE_STATE_REFERENCES}) AS refs
          WHERE CASE WHEN refs.workflow_id IS NULL THEN
              refs.state IS NULL OR refs.state NOT IN (
-                 SELECT s.id FROM workflow_heads h
+                 SELECT s.id FROM active_workflow_heads h
                  CROSS JOIN workflow_states s ON s.revision=h.revision
              )
          ELSE NOT EXISTS (
-             SELECT 1 FROM workflow_heads h
+             SELECT 1 FROM active_workflow_heads h
              CROSS JOIN workflow_states s ON s.revision=h.revision AND s.id=refs.state
              WHERE h.id=refs.workflow_id
          ) END LIMIT 1"
@@ -682,6 +805,364 @@ fn prepare_missing_live_state_reference(
 mod tests {
     use super::*;
     use rusqlite::StatementStatus::VmStep;
+
+    #[test]
+    fn retirement_fences_live_references_and_preserves_history_under_held_restore()
+    -> anyhow::Result<()> {
+        use crate::store::context::{DeleteContextItem, UpsertContextItem};
+        use shunt::context::{ContextPayload, ContextScope, PromptSpec};
+        use shunt::runner_declaration::Declaration;
+
+        const USER: &str = "test-user";
+        const RUNNER: &str = "test-runner";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow = Uuid::from_u128(713);
+        let state = Uuid::from_u128(714);
+        let terminal = Uuid::from_u128(717);
+        let input = serde_json::to_vec(&WorkflowDefinition {
+            id: workflow,
+            revision: 0,
+            name: "Retirement fixture".into(),
+            description: None,
+            initial_state_id: state,
+            states: vec![
+                State {
+                    id: state,
+                    category: StateCategory::Active,
+                    name: "Run".into(),
+                    position: 0,
+                },
+                State {
+                    id: terminal,
+                    category: StateCategory::Terminal,
+                    name: "Done".into(),
+                    position: 1,
+                },
+            ],
+            transitions: vec![],
+        })?;
+        let published = store.create_workflow(USER, &input)?;
+        let revision = published.revision;
+        let create_project = |workflow_id, workflow_revision| crate::project_pause::CreateProject {
+            id: "ops".into(),
+            name: "Ops".into(),
+            workflow_id,
+            workflow_revision,
+        };
+        store.owner_create_project(USER, create_project(workflow, revision))?;
+        let retire = |store: &mut Store| store.retire_workflow(USER, workflow, revision);
+        let blocked = |result, expected_kind: &str, expected_reference: &str| {
+            assert!(
+                matches!(result, Err(Error::WorkflowInUse { ref kind, ref reference, .. })
+                if kind == expected_kind && reference == expected_reference),
+                "{result:?}"
+            );
+        };
+        assert!(matches!(
+            store.retire_workflow(RUNNER, workflow, revision),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            store.retire_workflow(USER, workflow, revision + 1),
+            Err(Error::Conflict(_))
+        ));
+        blocked(retire(&mut store), "project default", "ops");
+        store.set_project_pickup(
+            USER,
+            Some("ops"),
+            crate::project_pause::SetPickup {
+                base_revision: 1,
+                paused: true,
+            },
+        )?;
+        store.set_project_archived(USER, Some("ops"), 1, true)?;
+        blocked(retire(&mut store), "project default", "ops");
+        assert!(matches!(
+            store.set_project_default_workflow(
+                USER,
+                Some("ops"),
+                crate::project_pause::SetDefaultWorkflow {
+                    base_revision: 1,
+                    workflow_id: STARTER_WORKFLOW,
+                },
+            ),
+            Err(Error::Conflict("project is archived"))
+        ));
+        store.set_project_archived(USER, Some("ops"), 2, false)?;
+        store.set_project_default_workflow(
+            USER,
+            Some("ops"),
+            crate::project_pause::SetDefaultWorkflow {
+                base_revision: 1,
+                workflow_id: STARTER_WORKFLOW,
+            },
+        )?;
+
+        // The issue guard must also cover rows outside #161's current-state projection.
+        let issue = Uuid::from_u128(715).to_string();
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task,workflow_id,workflow_state,state_entry_version)
+             VALUES('ops',1,?1,'quarantined fixture',?2,NULL,NULL)",
+            params![issue, workflow.to_string()],
+        )?;
+        blocked(retire(&mut store), "issue", &issue);
+        store.db.execute(
+            "UPDATE issues SET workflow_state=?, state_entry_version=1 WHERE id=?",
+            params![terminal.to_string(), issue],
+        )?;
+        blocked(retire(&mut store), "issue", &issue);
+        store
+            .db
+            .execute("DELETE FROM issues WHERE id=?", [&issue])?;
+
+        let item = Uuid::from_u128(716);
+        store.owner_context_put(
+            USER,
+            Some("ops"),
+            UpsertContextItem {
+                item_id: item,
+                base_revision: 0,
+                position: 0,
+                name: "retained prompt".into(),
+                scope: ContextScope::ProjectState {
+                    project_id: "ops".into(),
+                    state_id: state,
+                },
+                payload: ContextPayload::Prompt(PromptSpec {
+                    body: "history".into(),
+                    required: false,
+                }),
+            },
+        )?;
+        blocked(retire(&mut store), "context item", &item.to_string());
+        let original_prompt =
+            serde_json::to_value(store.owner_context_show(USER, Some("ops"), item, Some(1))?)?;
+        store.owner_context_delete(
+            USER,
+            Some("ops"),
+            DeleteContextItem {
+                item_id: item,
+                base_revision: 1,
+            },
+        )?;
+
+        let generation = store.declare(
+            RUNNER,
+            None,
+            Declaration::local_command().with_enabled_agents(Some(vec![
+                format!("ops/{workflow}/{state}").parse().unwrap(),
+            ])),
+        )?;
+        blocked(retire(&mut store), "runner declaration for project", "ops");
+        assert!(store.stream_closed(generation));
+        store.set_agent_pairs(
+            USER,
+            "default",
+            state,
+            super::super::agent_settings::SetPairs {
+                base_revision: 0,
+                pairs: vec![],
+            },
+        )?;
+        let run = store.register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            ("default", &workflow.to_string(), &state.to_string()),
+            "local",
+            |_| Ok(()),
+        )?;
+        blocked(retire(&mut store), "unsettled run", &run.to_string());
+        let key = store.keys.issue(run);
+        let execution = Uuid::new_v4();
+        store.admit_agent(run, &key, execution, |_| Ok(()))?;
+        blocked(retire(&mut store), "unsettled run", &run.to_string());
+        store.finish(
+            run,
+            &key,
+            execution,
+            Finish {
+                process: ProcessResult::Exited {
+                    code: 0,
+                    revision: "test".into(),
+                },
+                usage: None,
+            },
+        )?;
+        assert_eq!(store.agent_history(USER, run)?["stop_pending"], true);
+        assert_eq!(store.owner_workflow(USER, workflow, None)?, published);
+        retire(&mut store)?;
+
+        let check_retired = |store: &mut Store| -> anyhow::Result<()> {
+            assert!(matches!(
+                store.owner_workflow(USER, workflow, None),
+                Err(Error::MissingWorkflow)
+            ));
+            assert_eq!(
+                store.owner_workflow(USER, workflow, Some(revision))?,
+                published
+            );
+            assert_eq!(store.create_workflow(USER, &input)?, published);
+            assert_eq!(
+                serde_json::to_value(store.owner_context_show(
+                    USER,
+                    Some("ops"),
+                    item,
+                    Some(1)
+                )?)?,
+                original_prompt
+            );
+            Ok(())
+        };
+        check_retired(&mut store)?;
+        assert!(matches!(
+            store.edit_workflow(USER, workflow, &serde_json::to_vec(&published)?),
+            Err(Error::MissingWorkflow)
+        ));
+        assert!(matches!(
+            store.create(
+                USER,
+                None,
+                CreateIssue {
+                    workflow_revision: Some(revision),
+                    request_id: Uuid::new_v4(),
+                    task: "retired selector".into(),
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                }
+            ),
+            Err(Error::Invalid("unknown current workflow revision"))
+        ));
+        assert!(matches!(
+            store.set_project_default_workflow(
+                USER,
+                Some("ops"),
+                crate::project_pause::SetDefaultWorkflow {
+                    base_revision: 2,
+                    workflow_id: workflow,
+                }
+            ),
+            Err(Error::MissingWorkflow)
+        ));
+        drop(store);
+        check_retired(&mut fixture.open())?;
+
+        let scratch = tempfile::tempdir()?;
+        let bundle = scratch.path().join("bundle");
+        let restored = scratch.path().join("restored");
+        let reference = schema_reference()?;
+        crate::backup::backup(&fixture.path(), &bundle, &reference)?;
+        crate::backup::verify(&bundle, &reference)?;
+        assert!(
+            crate::backup::restore(&bundle, &restored, &reference)?
+                .restore
+                .is_some()
+        );
+        let restored_db = restored.join("shunt.sqlite");
+        let mut restored_store = fixture.open_path(&restored_db);
+        check_retired(&mut restored_store)?;
+        assert_eq!(
+            restored_store.agent_history(USER, run)?["stop_pending"],
+            true
+        );
+        restored_store.ownership(
+            run,
+            RUNNER,
+            OwnershipReport {
+                execution_id: execution,
+                observation: Ownership::Stopped,
+            },
+        )?;
+        assert_eq!(
+            restored_store.agent_history(USER, run)?["stop_pending"],
+            false
+        );
+        drop(restored_store);
+        let stopped = scratch.path().join("stopped");
+        crate::backup::backup(&restored_db, &stopped, &reference)?;
+        crate::backup::verify(&stopped, &reference)?;
+
+        let rehash = |bundle: &std::path::Path| -> anyhow::Result<()> {
+            let bytes = std::fs::read(bundle.join("shunt.sqlite"))?;
+            let manifest = bundle.join("manifest.json");
+            let mut metadata: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+            metadata["bytes"] = json!(bytes.len());
+            metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &bytes
+            )));
+            std::fs::write(manifest, serde_json::to_vec(&metadata)?)?;
+            Ok(())
+        };
+        let refuse = |bundle: &std::path::Path, reason: &str| {
+            let refused = scratch.path().join("refused");
+            for result in [
+                crate::backup::verify(bundle, &reference),
+                crate::backup::restore(bundle, &refused, &reference),
+            ] {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(reason), "{error:#}");
+            }
+            assert!(!refused.exists());
+        };
+        let old_image = std::fs::read(bundle.join("shunt.sqlite"))?;
+        let old_manifest = std::fs::read(bundle.join("manifest.json"))?;
+        let corrupt = scratch.path().join("corrupt");
+        std::fs::create_dir(&corrupt)?;
+        for (kind, reason) in [
+            (
+                "run_finished",
+                "inconsistent retired workflow run lifecycle",
+            ),
+            (
+                "project_agent_pairs_changed",
+                "inconsistent workflow retirement history",
+            ),
+        ] {
+            let image = corrupt.join("shunt.sqlite");
+            std::fs::write(&image, &old_image)?;
+            std::fs::write(corrupt.join("manifest.json"), &old_manifest)?;
+            let db = Connection::open(&image)?;
+            let later: i64 =
+                db.query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE activity SET sequence=? WHERE kind=?",
+                    params![later, kind]
+                )?,
+                1
+            );
+            if kind == "run_finished" {
+                assert_eq!(
+                    db.execute(
+                        "UPDATE runs SET settlement_sequence=? WHERE id=?",
+                        params![later, run.to_string()]
+                    )?,
+                    1
+                );
+            }
+            drop(db);
+            rehash(&corrupt)?;
+            refuse(&corrupt, reason);
+        }
+        assert_eq!(std::fs::read(bundle.join("shunt.sqlite"))?, old_image);
+        assert_eq!(std::fs::read(bundle.join("manifest.json"))?, old_manifest);
+
+        let image = bundle.join("shunt.sqlite");
+        let db = Connection::open(&image)?;
+        db.execute(
+            "UPDATE projects SET default_workflow_id=? WHERE id='ops'",
+            [workflow.to_string()],
+        )?;
+        drop(db);
+        rehash(&bundle)?;
+        refuse(
+            &bundle,
+            "current issue or project default references an inactive workflow",
+        );
+        Ok(())
+    }
 
     #[test]
     fn live_reference_verification_work_does_not_grow_with_archived_revisions() -> anyhow::Result<()>

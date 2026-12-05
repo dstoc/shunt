@@ -63,6 +63,12 @@ pub enum Error {
         kind: String,
         reference: String,
     },
+    #[error("cannot retire workflow {workflow}: referenced by {kind} {reference}")]
+    WorkflowInUse {
+        workflow: Uuid,
+        kind: String,
+        reference: String,
+    },
     #[error("{0}")]
     Invalid(&'static str),
     #[error("artifact evidence does not satisfy this action")]
@@ -83,7 +89,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 50;
+pub(crate) const SCHEMA_VERSION: u32 = 51;
 
 #[cfg(test)]
 enum RunAccess {

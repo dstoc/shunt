@@ -108,14 +108,9 @@ fn reject_action(response: Response) -> anyhow::Error {
 
 pub(crate) fn request_project_archive(request: RequestBuilder) -> Result<Vec<u8>> {
     send(request, Some(4), None, |response| {
-        let status = response.status();
-        if status != StatusCode::CONFLICT {
-            return rejected(response);
-        }
-        let mut reason = String::new();
-        if response.take(128).read_to_string(&mut reason).is_ok()
-            && matches!(
-                reason.as_str(),
+        reject_conflict_detail(response, 128, |reason| {
+            matches!(
+                reason,
                 "pause project pickup before archiving"
                     | "project has a live claim"
                     | "project has a pending reservation"
@@ -125,11 +120,42 @@ pub(crate) fn request_project_archive(request: RequestBuilder) -> Result<Vec<u8>
                     | "archive revision exhausted"
                     | "dispatch held after restore"
             )
-        {
-            return anyhow::anyhow!("Shunt request rejected (HTTP 409): {reason}");
-        }
-        anyhow::anyhow!("Shunt request rejected (HTTP 409)")
+        })
     })
+}
+
+pub(crate) fn request_workflow_retirement(
+    request: RequestBuilder,
+    id: uuid::Uuid,
+) -> Result<Vec<u8>> {
+    let prefix = format!("cannot retire workflow {id}: referenced by ");
+    send(
+        request,
+        Some(4),
+        Some(shunt::workflow_graph::MAX_WORKFLOW_EDIT_BYTES as u64),
+        |response| reject_conflict_detail(response, 512, |reason| reason.starts_with(&prefix)),
+    )
+}
+
+fn reject_conflict_detail(
+    response: Response,
+    limit: u64,
+    allowed: impl FnOnce(&str) -> bool,
+) -> anyhow::Error {
+    if response.status() != StatusCode::CONFLICT {
+        return rejected(response);
+    }
+    let mut reason = String::new();
+    if response.take(limit + 1).read_to_string(&mut reason).is_ok()
+        && reason.len() as u64 <= limit
+        && allowed(&reason)
+    {
+        return anyhow::anyhow!(
+            "Shunt request rejected (HTTP 409): {}",
+            reason.escape_debug()
+        );
+    }
+    anyhow::anyhow!("Shunt request rejected (HTTP 409)")
 }
 
 pub fn request_restore_activation(request: RequestBuilder) -> Result<Vec<u8>> {
@@ -168,7 +194,7 @@ fn send(
     request: RequestBuilder,
     limit: Option<usize>,
     max_bytes: Option<u64>,
-    rejection: fn(Response) -> anyhow::Error,
+    rejection: impl FnOnce(Response) -> anyhow::Error,
 ) -> Result<Vec<u8>> {
     let mut delay = Duration::from_millis(100);
     let request = request.timeout(Duration::from_secs(10));
