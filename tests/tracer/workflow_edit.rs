@@ -93,7 +93,6 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     graph["states"][0]["category"] = json!("backlog");
     assert_eq!(edit(&url, USER, &graph).status(), 422);
     graph["states"] = json!([original["states"][0]]);
-    graph["transitions"] = json!([]);
     assert_eq!(edit(&url, USER, &graph).status(), 422);
 
     let barrier = std::sync::Barrier::new(2);
@@ -966,4 +965,190 @@ fn near_limit_workflow_round_trips_cli_and_api() {
     let fresh = raw(serde_json::to_vec(&saved).unwrap());
     assert_eq!(fresh.status(), 200);
     assert_eq!(fresh.json::<Value>().unwrap()["revision"], 11);
+}
+
+fn without_starter_done(mut graph: Value) -> Value {
+    let done = WorkflowStateId::DONE.as_str();
+    graph["states"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|state| state["id"] != done);
+    graph["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|edge| edge["source_state_id"] != done && edge["destination_state_id"] != done);
+    graph
+}
+
+#[test]
+fn state_removal_checks_current_issues_in_a_sibling_project() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let original = head(&url, STARTER);
+    quarantine::post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Ops","workflow_id":STARTER,"workflow_revision":original["revision"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    let sibling: Value = quarantine::post(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({"task":"Sibling issue","request_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let issue = sibling["issue_id"].as_str().unwrap();
+    stop_activity_server(server);
+    // Seed the current entry of this real sibling issue without launching
+    // another runner. The edit and owner read both use the running server.
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .execute(
+                "UPDATE issues SET workflow_state=?,version=2,state_entry_version=2 WHERE id=?",
+                [WorkflowStateId::DONE.as_str(), issue],
+            )
+            .unwrap(),
+        1
+    );
+    let (_server, url) = f.server("");
+    let before = cli(&url, &["show", "Ops/1"]);
+    assert_eq!(before["issue_id"], issue);
+    assert_eq!(before["workflow_state"], WorkflowStateId::DONE.as_str());
+    let result = edit(&url, USER, &without_starter_done(original.clone()));
+    assert_eq!(result.status(), 409);
+    assert_eq!(
+        result.text().unwrap(),
+        format!(
+            "cannot remove state {}: referenced by issue {issue}",
+            WorkflowStateId::DONE.as_str()
+        )
+    );
+    assert_eq!(head(&url, STARTER), original);
+    assert_eq!(cli(&url, &["show", "Ops/1"]), before);
+}
+
+#[test]
+fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restore() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    declarations::install_agent_policy(&url);
+    let parent = blockers::new_issue(&url, "Parent");
+    let agent = blockers::Agent::start(&url);
+    let claim = agent.claim(&url, &parent);
+    let target = WorkflowStateId::DONE.as_str();
+    let issue: Value = quarantine::post(
+        &format!("{url}/v1/agents/{}/claims/{claim}/proposals", agent.id()),
+        agent.key(),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
+            "task":"Pending destination","requested_state":target}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let issue = issue["issue_id"].as_str().unwrap();
+    let pending = cli(&url, &["show", issue]);
+    assert!(pending["workflow_state"].is_null());
+    assert_eq!(pending["proposal"]["requested_state"], target);
+    let original = head(&url, STARTER);
+    let removal = without_starter_done(original.clone());
+    let refused = |kind: &str, reference: &str| {
+        let response = edit(&url, USER, &removal);
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.text().unwrap(),
+            format!("cannot remove state {target}: referenced by {kind} {reference}")
+        );
+        assert_eq!(head(&url, STARTER), original);
+    };
+    refused("pending proposal", issue);
+    assert_eq!(cli(&url, &["show", issue]), pending);
+    quarantine::post(
+        &format!("{url}/v1/issues/{issue}/review"),
+        USER,
+        json!({"base_version":pending["version"],"decision":"reject"}),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let item = Uuid::new_v4().to_string();
+    let context = format!("{url}/v1/context/items/{item}");
+    http()
+        .put(&context)
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"global_state","state_id":target},"position":0,"name":"Fixture prompt",
+            "payload":{"kind":"prompt","body":"Archived context"}
+        }}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    refused("context item", &item);
+    http()
+        .delete(&context)
+        .bearer_auth(USER)
+        .query(&[("base_revision", 1)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    agent.finish(&url, &f.revision, 0);
+    let settled = agent.history(&url);
+    assert_eq!(settled["stop_pending"], true);
+    let current: Value = edit(&url, USER, &removal)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(current["states"], removal["states"]);
+    assert_eq!(current["transitions"], removal["transitions"]);
+    assert_ne!(current["revision"], original["revision"]);
+    assert_eq!(agent.history(&url), settled);
+    let rejected = cli(&url, &["show", issue]);
+    assert_eq!(rejected["proposal"]["decision"], "rejected");
+    assert_eq!(rejected["proposal"]["requested_state"], target);
+    drop(agent);
+
+    f.db = restore::restore_copy(&f, server).join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    assert_eq!(head(&url, STARTER), current);
+    assert_eq!(
+        read(
+            &url,
+            STARTER,
+            Some(shunt::workflow::WORKFLOW_REVISION),
+            USER
+        )
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap(),
+        original
+    );
+    assert_eq!(cli(&url, &["show", issue]), rejected);
+    assert_eq!(
+        declarations::agent_history(&url, settled["run_id"].as_str().unwrap()),
+        settled
+    );
+    let context_history: Value = http()
+        .get(format!("{url}/v1/context/items/{item}"))
+        .bearer_auth(USER)
+        .query(&[("revision", 1)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(context_history["payload"]["body"], "Archived context");
+    let held = edit(&url, USER, &current);
+    assert_eq!(held.status(), 409);
+    assert_eq!(held.text().unwrap(), "dispatch held after restore");
 }

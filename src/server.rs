@@ -439,9 +439,10 @@ impl IntoResponse for ApiError {
                     Error::Missing | Error::MissingArtifact | Error::MissingWorkflow => {
                         StatusCode::NOT_FOUND
                     }
-                    Error::Conflict(_) | Error::ArtifactGates(_) | Error::OfferProjectChanged => {
-                        StatusCode::CONFLICT
-                    }
+                    Error::Conflict(_)
+                    | Error::WorkflowStateInUse { .. }
+                    | Error::ArtifactGates(_)
+                    | Error::OfferProjectChanged => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
                     Error::Database(_) | Error::Json(_) | Error::InvalidActivity => {

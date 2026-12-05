@@ -372,15 +372,26 @@ impl Store {
             .ok_or(Error::InvalidActivity)?;
         if definition.initial_state_id != current.initial_state_id
             || current.states.iter().any(|old| {
-                !definition
+                definition
                     .states
                     .iter()
-                    .any(|state| state.id == old.id && state.category == old.category)
+                    .find(|state| state.id == old.id)
+                    .is_some_and(|state| state.category != old.category)
             })
         {
             return Err(Error::Invalid(
-                "edits must preserve existing state IDs, categories, and the initial state",
+                "edits must preserve existing state categories and the initial state",
             ));
+        }
+        let mut removed = current
+            .states
+            .iter()
+            .filter(|old| !definition.states.iter().any(|state| state.id == old.id));
+        if let Some(state) = removed.next() {
+            if removed.next().is_some() {
+                return Err(Error::Invalid("remove at most one state per edit"));
+            }
+            require_unused_state(&tx, &self.connection, id, state.id)?;
         }
         validate_install(&tx, &definition)?;
         check_response_bound(&mut definition)?;
@@ -402,6 +413,70 @@ impl Store {
         tx.commit()?;
         Ok(published)
     }
+}
+
+fn require_unused_state(
+    tx: &Transaction<'_>,
+    runner: &RunnerConnection,
+    workflow: Uuid,
+    state: Uuid,
+) -> Result<()> {
+    let workflow = workflow.to_string();
+    let id = state.to_string();
+    let reference: Option<(String, String)> = tx
+        .query_row(
+            "SELECT 'issue', i.id FROM issues i WHERE i.workflow_id=?1 AND i.workflow_state=?2
+             UNION ALL
+             SELECT 'pending proposal', i.id FROM issues i JOIN proposals p ON p.child=i.id
+             WHERE i.workflow_id=?1 AND p.requested_state=?2 AND p.decision IS NULL
+             UNION ALL
+             SELECT 'unsettled run', r.id FROM runs r
+             WHERE r.finish IS NULL AND r.recovery IS NULL AND (
+                 (r.agent_workflow=?1 AND r.agent_state=?2) OR
+                 (r.issue_id IS NOT NULL AND json_extract(r.launch,'$.workflow_state')=?2
+                  AND EXISTS (SELECT 1 FROM workflow_definitions d
+                      WHERE d.revision=json_extract(r.launch,'$.workflow_revision')
+                        AND d.workflow_id=?1)))
+             UNION ALL
+             SELECT 'context item', v.item_id FROM context_item_versions v
+             WHERE v.state_id=?2 AND v.payload IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM context_item_versions newer
+                 WHERE newer.item_id=v.item_id AND newer.revision>v.revision)
+             UNION ALL
+             SELECT 'prompt', v.item FROM prompt_versions v
+             WHERE v.workflow_id=?1 AND v.state=?2 AND v.body IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM prompt_versions newer
+                 WHERE newer.item=v.item AND newer.revision>v.revision)
+             UNION ALL
+             SELECT 'journal in project', j.project_id FROM journals j WHERE j.state_id=?2
+             UNION ALL
+             SELECT 'legacy journal for workflow', j.workflow_id FROM journal_entries j
+             WHERE j.workflow_id=?1 AND j.state=?2
+             LIMIT 1",
+            params![workflow, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((kind, reference)) = reference {
+        return Err(Error::WorkflowStateInUse {
+            state,
+            kind,
+            reference,
+        });
+    }
+    if let Some(scope) = runner.declaration().and_then(|declaration| {
+        declaration
+            .enabled_agents()?
+            .iter()
+            .find(|scope| scope.workflow == workflow && scope.state == id)
+    }) {
+        return Err(Error::WorkflowStateInUse {
+            state,
+            kind: "runner declaration for project".into(),
+            reference: scope.project_id.clone(),
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn workflow_head(db: &Connection, id: Uuid) -> Result<u32> {
