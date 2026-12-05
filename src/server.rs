@@ -652,23 +652,22 @@ async fn show(
     Path(id): Path<Uuid>,
     h: HeaderMap,
     actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let key = bearer(&h)?;
     let actor = issue_actor(actor)?;
-    Ok(Json(
-        app.db(move |db| match actor {
-            Some(scope) => db.show_for_agent(&key, scope, id),
-            None => db.show(&key, id),
-        })
-        .await?,
-    ))
+    Ok(match actor {
+        Some(scope) => {
+            Json(app.db(move |db| db.show_for_agent(&key, scope, id)).await?).into_response()
+        }
+        None => Json(app.db(move |db| db.show(&key, id)).await?).into_response(),
+    })
 }
 
 async fn run_usage(
     State(app): State<App>,
     Path((issue, run)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<crate::store::IssueUsage>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
         app.db(move |db| db.run_usage(&key, issue, run)).await?,

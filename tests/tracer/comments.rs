@@ -664,13 +664,29 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             .is_empty()
     );
     let observed = agent_cli(&["show", &issue]);
-    assert_eq!(observed["issue_id"], issue);
-    assert_eq!(observed["task"], "agent observation target");
-    assert_eq!(observed["version"], 1);
-    assert_eq!(observed["claimed"], false);
-    for owner_field in ["run", "recent_claims", "previous_attempts", "hold_reason"] {
-        assert!(observed.get(owner_field).is_none(), "{owner_field}");
-    }
+    let run_view = |issue: &str| {
+        let from_http: Value = read(&url, issue, key, &scope)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(agent_cli(&["show", issue]), from_http);
+        from_http
+    };
+    assert_eq!(
+        observed,
+        json!({
+            "issue_id": issue,
+            "number": 1,
+            "task": "agent observation target",
+            "version": 1,
+            "workflow_state": shunt::workflow::WorkflowStateId::IMPLEMENT,
+            "state_entry_version": 1,
+            "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
+            "claimed": false,
+        })
+    );
+    assert_eq!(run_view(&issue), observed);
     let owner_view = cli(&url, &["show", &issue]);
     let number = owner_view["number"].to_string();
     assert_eq!(cli(&url, &["show", &number])["issue_id"], issue);
@@ -808,13 +824,38 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     let fresh = json!({"request_id":Uuid::new_v4(),"blind":true,"body":"fresh on claimed issue"});
     assert_eq!(append(&url, &issue, key, &scope, &fresh).status(), 409);
     assert_eq!(agent_cli(&comment_args), receipt);
+    let claimed = run_view(&issue);
+    let mut expected = observed.clone();
+    expected["version"] = receipt["issue_version"].clone();
+    expected["claimed"] = json!(true);
+    assert_eq!(claimed, expected);
+    let proposal: Value = post(
+        &format!("{url}/v1/agents/{run}/issues/{issue}/proposals"),
+        key,
+        json!({
+            "execution_id": execution,
+            "request_id": Uuid::new_v4(),
+            "parent_base_version": claimed["version"],
+            "task": "pending observation",
+        }),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let child = proposal["issue_id"].as_str().unwrap();
     assert_eq!(
-        read(&url, &issue, key, &scope)
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .unwrap()["claimed"],
-        true
+        run_view(child),
+        json!({
+            "issue_id": child,
+            "number": 3,
+            "task": "pending observation",
+            "version": 1,
+            "workflow_state": null,
+            "state_entry_version": null,
+            "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
+            "claimed": false,
+        })
     );
     let listed = cli(&url, &["comments", &issue]);
     assert_eq!(listed["items"].as_array().unwrap().len(), 1);
