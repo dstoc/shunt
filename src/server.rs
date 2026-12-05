@@ -957,7 +957,7 @@ async fn start(
     let key = bearer(&h)?;
     let plan_key = key.clone();
     let admission = app
-        .db(move |db| db.plan_agent_admission(id, &plan_key, body.execution_id))
+        .db(move |db| db.plan_registered_admission(id, &plan_key, body.execution_id))
         .await?;
     if let Admission::Pending(plan) = admission {
         let (plan, repository) = if plan.needs_lookup() {

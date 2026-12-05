@@ -93,12 +93,14 @@ fn pending_admission(
     id: &str,
     seed: &str,
     execution: Uuid,
+    required_project: Option<&str>,
 ) -> Result<(Option<i64>, String)> {
     let (old, cutoff, stored): (Option<String>, Option<i64>, String) = db
         .query_row(
             "SELECT execution_id,agent_activity_cutoff,launch FROM runs
-         WHERE id=? AND issue_id IS NULL AND seed_id=? AND recovery IS NULL AND finish IS NULL",
-            params![id, seed],
+         WHERE id=?1 AND issue_id IS NULL AND seed_id=?2 AND recovery IS NULL AND finish IS NULL
+           AND (?3 IS NULL OR agent_project=?3)",
+            params![id, seed, required_project],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
@@ -363,19 +365,34 @@ impl Store {
         Ok(id)
     }
 
-    pub(crate) fn plan_agent_admission(
+    pub(crate) fn plan_registered_admission(
         &mut self,
         run: Uuid,
         key: &str,
         execution: Uuid,
+    ) -> Result<Admission> {
+        self.plan_agent_admission(run, key, execution, Some(agent_work::PROJECT))
+    }
+
+    fn plan_agent_admission(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        required_project: Option<&str>,
     ) -> Result<Admission> {
         if !self.keys.valid_run(run, key) {
             return Err(Error::Unauthorized);
         }
         self.sweep_at((self.clock)())?;
         let id = run.to_string();
-        let (cutoff, stored) =
-            pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
+        let (cutoff, stored) = pending_admission(
+            &self.db,
+            &id,
+            self.keys.fingerprint(),
+            execution,
+            required_project,
+        )?;
         if let Some(cutoff) = cutoff {
             return Ok(Admission::Replay(cutoff));
         }
@@ -394,6 +411,7 @@ impl Store {
         plan: AdmissionPlan,
         key: &str,
         repository: Result<Option<Repository>>,
+        required_project: Option<&str>,
         check: impl FnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<i64> {
         if !self.keys.valid_run(plan.run, key) {
@@ -407,7 +425,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Return a concurrent exact admission before interpreting its rival lookup.
-        let (cutoff, stored) = pending_admission(&tx, &id, seed, plan.execution)?;
+        let (cutoff, stored) = pending_admission(&tx, &id, seed, plan.execution, required_project)?;
         if let Some(cutoff) = cutoff {
             return Ok(cutoff);
         }
@@ -472,11 +490,11 @@ impl Store {
         execution: Uuid,
         check: impl FnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<i64> {
-        match self.plan_agent_admission(run, key, execution)? {
+        match self.plan_agent_admission(run, key, execution, None)? {
             Admission::Replay(cutoff) => Ok(cutoff),
             Admission::Pending(plan) => {
                 let repository = plan.resolve_repository();
-                self.finish_agent_admission(*plan, key, repository, check)
+                self.finish_agent_admission(*plan, key, repository, None, check)
             }
         }
     }
@@ -1124,7 +1142,7 @@ mod tests {
             Err(Error::Unauthorized)
         ));
 
-        let plan = |store: &mut Store| store.plan_agent_admission(run, &key, execution);
+        let plan = |store: &mut Store| store.plan_agent_admission(run, &key, execution, None);
         let expect_pending = |store: &mut Store| -> anyhow::Result<AdmissionPlan> {
             match plan(store)? {
                 Admission::Pending(plan) => Ok(*plan),
@@ -1166,7 +1184,7 @@ mod tests {
         let unresolved = missing.resolve_repository();
         assert!(matches!(unresolved, Err(Error::Conflict(_))));
         assert!(matches!(
-            store.finish_agent_admission(missing, &key, unresolved, |_| Ok(())),
+            store.finish_agent_admission(missing, &key, unresolved, None, |_| Ok(())),
             Err(Error::Conflict(_))
         ));
         assert_pending(&store)?;
@@ -1176,7 +1194,7 @@ mod tests {
         let previous_lookup = stale.resolve_repository();
         let winner = update(&mut store, &mut edit, 3, "HEAD")?;
         assert!(matches!(
-            store.finish_agent_admission(stale, &key, previous_lookup, |_| Ok(())),
+            store.finish_agent_admission(stale, &key, previous_lookup, None, |_| Ok(())),
             Err(Error::Conflict(
                 "repository context changed during admission"
             ))
@@ -1186,16 +1204,20 @@ mod tests {
         let mismatched = expect_pending(&mut store)?;
         let configured_checkout = Repository::local(configured.clone(), "HEAD".into())?;
         assert!(matches!(
-            store.finish_agent_admission(mismatched, &key, Ok(Some(configured_checkout)), |_| {
-                Ok(())
-            }),
+            store.finish_agent_admission(
+                mismatched,
+                &key,
+                Ok(Some(configured_checkout)),
+                None,
+                |_| { Ok(()) }
+            ),
             Err(Error::InvalidActivity)
         ));
         assert_pending(&store)?;
 
         let current = expect_pending(&mut store)?;
         let repository = current.resolve_repository();
-        let cutoff = store.finish_agent_admission(current, &key, repository, |_| Ok(()))?;
+        let cutoff = store.finish_agent_admission(current, &key, repository, None, |_| Ok(()))?;
         let inputs = store.agent_inputs(run, &key, execution)?;
         let commit = Repository::local(declared.clone(), "main".into())?.commit;
         assert_eq!(inputs.activity_cutoff, cutoff);
@@ -1214,7 +1236,7 @@ mod tests {
         assert_eq!(provenance.checkout_dir, "workspace");
         assert!(matches!(plan(&mut store)?, Admission::Replay(replay) if replay == cutoff));
         assert!(matches!(
-            store.plan_agent_admission(run, &key, Uuid::new_v4()),
+            store.plan_agent_admission(run, &key, Uuid::new_v4(), None),
             Err(Error::Unauthorized)
         ));
         let frozen = serde_json::from_str(&stored(&store)?)?;
