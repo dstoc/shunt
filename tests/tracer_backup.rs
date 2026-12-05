@@ -189,7 +189,9 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
         [],
     )?;
     source.execute_batch("INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline)
-        VALUES('r','i','runner','fingerprint','{}',42);
+        SELECT 'r',i.id,'runner','fingerprint',
+               json_object('workflow_state',i.workflow_state,'workflow_revision',h.revision),42
+        FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id='i';
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
         VALUES('previous','i','old-runner','fingerprint','{}',1,'old-owner',2,'interrupted',1);
         INSERT INTO activity(kind,actor,issue_id,run_id,workflow_state)
@@ -950,7 +952,10 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         &database,
         &[
             (&wrong_state, ERROR),
-            (&wrong_workflow, ERROR),
+            (
+                &wrong_workflow,
+                "missing current workflow state for unsettled run",
+            ),
             (
                 "UPDATE runs SET launch=json_set(launch,'$.workflow_revision',32)",
                 ERROR,

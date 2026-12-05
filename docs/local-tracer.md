@@ -283,7 +283,7 @@ Use the direct user key. Read the current definition, edit the JSON, and submit 
 "$bin" --server "$url" workflow definition show "$workflow_id" --revision "$old_revision"
 ```
 
-The edit publishes a new revision. Preserve the initial state and the IDs and categories of retained states. An edit can remove one noninitial state after clearing its live references and removing its incident transitions. A conflict identifies a remaining reference. Earlier revisions stay readable. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
+The edit publishes a new revision. Preserve the initial state and the IDs of retained states. A state UUID keeps its category, including when the original workflow re-adds it. Use a fresh UUID for a different category. An edit can remove one noninitial state after clearing its live references and removing its incident transitions. A conflict identifies a remaining reference. Earlier revisions stay readable. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
 
 The CLI writes compact JSON. The edit endpoint allows up to 68,881 bytes for a complete definition, including the space required to canonicalize UUIDs from a 64 KiB startup file. The CLI also accepts formatted files up to 275,524 bytes and compacts them before sending. Startup still requires a workflow definition of 64 KiB or less.
 
