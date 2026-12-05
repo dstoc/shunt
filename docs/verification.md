@@ -35,7 +35,7 @@ CARGO_NET_OFFLINE=true scripts/all-checks.sh
 
 ## First end-to-end milestone
 
-For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh schema 44 database, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. This schema has no migration from earlier databases.
+For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh schema 45 database, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. This schema has no migration from earlier databases.
 
 The [installed command check](first-release-acceptance.md#run-the-installed-command-check) adds a canonical startup graph, a claimed agent action, external acceptance at an observed route and workflow revision, exact evidence, and held restore. The regular tracer suite tests these failure boundaries against local processes and SQLite:
 

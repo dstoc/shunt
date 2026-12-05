@@ -105,13 +105,45 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
             },
         )?
         .issue_id;
-    store.set_project_pickup(
-        USER,
-        crate::project_pause::SetPickup {
+    use crate::project_pause::SetPickup;
+    let (before, changed) = project_pause::set_pickup(
+        &mut store.db,
+        "ops",
+        SetPickup {
             base_revision: 1,
             paused: true,
         },
     )?;
+    assert!(changed);
+    assert_eq!((before.paused, before.revision), (true, 2));
+    let untouched = store.project_pickup(USER)?;
+    assert_eq!((untouched.paused, untouched.revision), (false, 1));
+    store.set_project_pickup(
+        USER,
+        SetPickup {
+            base_revision: 1,
+            paused: true,
+        },
+    )?;
+    let (resumed, changed) = project_pause::set_pickup(
+        &mut store.db,
+        "ops",
+        SetPickup {
+            base_revision: 2,
+            paused: false,
+        },
+    )?;
+    assert!(changed);
+    assert_eq!((resumed.paused, resumed.revision), (false, 3));
+    let (_, changed) = project_pause::set_pickup(
+        &mut store.db,
+        "ops",
+        SetPickup {
+            base_revision: 2,
+            paused: false,
+        },
+    )?;
+    assert!(!changed);
     Ok((primary, sibling, workflow.revision))
 }
 

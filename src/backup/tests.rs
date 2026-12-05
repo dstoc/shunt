@@ -107,12 +107,28 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
                 ),
             ]
         );
-        let pickup: (String, bool, u32) = db.query_row(
-            "SELECT id,pickup_paused,pickup_revision FROM configured_project",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        let mut pickup =
+            db.prepare("SELECT id,pickup_paused,pickup_revision FROM projects ORDER BY id")?;
+        assert_eq!(
+            pickup
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<(String, bool, u32)>>>()?,
+            [("default".into(), true, 2), ("ops".into(), false, 3)]
+        );
+        let mut history = db.prepare(
+            "SELECT project_id,kind,project_pickup_revision FROM activity
+             WHERE project_pickup_revision IS NOT NULL ORDER BY sequence",
         )?;
-        assert_eq!(pickup, ("default".into(), true, 2));
+        assert_eq!(
+            history
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<(String, String, u32)>>>()?,
+            [
+                ("ops".into(), "project_pickup_paused".into(), 2),
+                ("default".into(), "project_pickup_paused".into(), 2),
+                ("ops".into(), "project_pickup_resumed".into(), 3),
+            ]
+        );
     }
 
     let image = bundle.join(DATABASE);
@@ -141,6 +157,15 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
             "DELETE FROM activity WHERE project_id='default' AND kind='project_pickup_paused'",
             "inconsistent project pickup history",
         ),
+        (
+            "DELETE FROM activity WHERE project_id='ops' AND kind='project_pickup_paused'",
+            "inconsistent project pickup history",
+        ),
+        (
+            "UPDATE activity SET project_id='default'
+             WHERE project_id='ops' AND kind='project_pickup_resumed'",
+            "inconsistent project pickup history",
+        ),
     ] {
         fs::write(&image, &snapshot)?;
         assert_eq!(Connection::open(&image)?.execute(change, [])?, 1);
@@ -161,8 +186,7 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
 #[test]
 fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Result<()> {
     let db = crate::store::schema_reference()?;
-    // The offline ownership check is exercised directly. The public backup
-    // boundary still rejects any database with a second project.
+    // Exercise the claim-ownership check directly with both projects present.
     db.execute_batch(
         "INSERT INTO projects(id,name,default_workflow_id)
          SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default';
