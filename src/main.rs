@@ -53,22 +53,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start the Shunt HTTP server.
     Serve(server::Options),
+    /// Claim eligible work or manage agent runs.
+    ///
+    /// History and cancel use SHUNT_USER_KEY. Queue, claim, inspect, and take use SHUNT_RUN_KEY, SHUNT_AGENT_RUN, and SHUNT_AGENT_EXECUTION.
     Agent {
         #[command(subcommand)]
         command: agent_cli::Command,
     },
     /// Show the effective API origin and which client keys are set.
     Config(cli_config::Options),
-    /// Maintain scoped launch context with the direct user key.
+    /// Manage scoped launch context.
     #[command(
-        after_help = "To select a project by exact name or ID, put --project before context.\n\n  shunt --project 'Ops / West' context list"
+        after_help = "Set SHUNT_USER_KEY to the direct user key. To select a project by exact name or ID, put --project before context.\n\n  shunt --project 'Ops / West' context list"
     )]
     Context {
         #[command(subcommand)]
         command: owner_context::Command,
     },
-    /// Maintain the live state journal with the direct user key.
+    /// Manage the live state journal.
+    ///
+    /// Set SHUNT_USER_KEY to the direct user key.
     Journal {
         #[command(subcommand)]
         command: owner_journal::Command,
@@ -78,7 +84,9 @@ enum Command {
         #[command(subcommand)]
         command: Restore,
     },
-    /// Publish and retrieve issue evidence with the direct user key.
+    /// Publish and retrieve issue evidence.
+    ///
+    /// Set SHUNT_USER_KEY to the direct user key.
     Artifact {
         #[command(subcommand)]
         command: artifacts::Command,
@@ -88,6 +96,7 @@ enum Command {
         #[command(subcommand)]
         command: backup::Command,
     },
+    /// Export settled run usage for a project and time window.
     Usage {
         #[command(subcommand)]
         command: usage_export::Command,
@@ -97,19 +106,27 @@ enum Command {
         #[command(subcommand)]
         command: project_pause::Command,
     },
+    /// Connect a local runner and execute assigned work.
     Runner(client::RunnerConfig),
     /// Receive one assignment on stdin and execute it.
     Execute(executor::CommandConfig),
-    /// Inspect or follow workflow state, or take an action with the external actor key.
+    /// Inspect and manage workflow state and definitions.
+    ///
+    /// Inspect, take, and watch use SHUNT_EXTERNAL_KEY. Definition commands use SHUNT_USER_KEY.
     Workflow {
         #[command(subcommand)]
         command: Workflow,
     },
-    /// Operate on an admitted attempt with its run key.
+    /// Inspect claims, take actions, and propose child issues.
+    ///
+    /// Set SHUNT_RUN_KEY to the key for the admitted run.
     Run {
         #[command(subcommand)]
         command: RunCommand,
     },
+    /// Create, inspect, and manage issues.
+    ///
+    /// Owner commands use SHUNT_USER_KEY. Agent show, comment, and handoff use SHUNT_RUN_KEY, SHUNT_AGENT_RUN, and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -118,9 +135,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Restore {
+    /// Show the dispatch hold on this restored copy.
     Status,
+    /// Release the restored copy’s dispatch hold.
     Activate {
+        /// Current restore UUID from restore status.
         restore_id: Uuid,
+        /// Confirm that the original deployment is fenced.
         #[arg(long, required = true)]
         original_fenced: bool,
     },
@@ -128,16 +149,20 @@ enum Restore {
 
 #[derive(Subcommand)]
 enum Workflow {
-    /// Read or edit a workflow definition with the direct user key.
+    /// Read or edit a workflow definition.
+    ///
+    /// Set SHUNT_USER_KEY to the direct user key.
     Definition {
         #[command(subcommand)]
         command: WorkflowDefinitionCommand,
     },
     /// Follow one issue as newline-delimited JSON.
     Watch(workflow_watch::Watch),
-    Inspect {
-        id: Uuid,
-    },
+    /// Show an issue’s workflow and route.
+    Inspect { id: Uuid },
+    /// Take a routed workflow action.
+    ///
+    /// Set SHUNT_EXTERNAL_KEY to the key for the routed actor.
     Take {
         id: Uuid,
         action: String,
@@ -148,6 +173,7 @@ enum Workflow {
         base_version: i64,
         #[arg(long)]
         workflow_revision: u32,
+        /// Route decision UUID from workflow inspect.
         #[arg(long)]
         route_decision: Uuid,
     },
@@ -235,39 +261,59 @@ impl WorkflowDefinitionCommand {
 
 #[derive(Subcommand)]
 enum RunCommand {
+    /// Show the task, current workflow, and blockers for a live claim.
     Inspect {
+        /// Run UUID.
         id: Uuid,
+        /// Live claim UUID within the run.
         #[arg(long)]
         claim_id: Uuid,
+        /// Execution UUID presented at run admission.
         #[arg(long)]
         execution_id: Uuid,
     },
+    /// Take a workflow action on a live claim.
     Take {
+        /// Run UUID.
         id: Uuid,
+        /// Live claim UUID within the run.
         #[arg(long)]
         claim_id: Uuid,
+        /// Exact action ID from run inspect.
         action: String,
+        /// Execution UUID presented at run admission.
         #[arg(long)]
         execution_id: Uuid,
+        /// Issue version from run inspect.
         #[arg(long)]
         base_version: i64,
+        /// Workflow revision from run inspect.
         #[arg(long)]
         workflow_revision: u32,
+        /// Current artifact version for one gate. Repeat in definition order.
         #[arg(long = "evidence-version")]
         evidence_versions: Vec<Uuid>,
     },
+    /// Propose a quarantined child issue from a live claim.
     Propose {
+        /// Run UUID.
         id: Uuid,
+        /// Live claim UUID within the run.
         #[arg(long)]
         claim_id: Uuid,
+        /// Execution UUID presented at run admission.
         #[arg(long)]
         execution_id: Uuid,
+        /// Task for the proposed child issue.
         #[arg(long)]
         task: String,
+        /// Requested workflow state ID. Omit to use the initial state.
         #[arg(long)]
         requested_state: Option<String>,
+        /// Make the proposed child block the claimed issue.
         #[arg(long)]
         blocks_parent: bool,
+        /// Reuse this UUID when retrying the same proposal.
         #[arg(long, default_value_t=Uuid::new_v4())]
         request_id: Uuid,
     },
@@ -275,32 +321,37 @@ enum RunCommand {
 
 #[derive(Subcommand)]
 enum Issue {
-    /// List or search issues as the direct owner.
+    /// List or search issues.
     List(issue_list::Options),
-    /// Append a comment as the direct owner or an admitted agent.
+    /// Append a comment to an issue.
     Comment {
         id: IssueReference,
         #[command(flatten)]
         comment: issue_comments::AppendComment,
     },
-    /// Read one page of comments as the direct owner.
+    /// Read one page of issue comments.
     Comments {
         id: IssueReference,
         #[command(flatten)]
         page: issue_comments::ListComments,
     },
-    /// Replace the task at an observed version as the direct owner.
+    /// Replace an issue’s task.
     Edit {
         id: IssueReference,
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
-    /// Inspect configured backlog actions with the direct owner key.
+    #[command(
+        about = "Show how to activate a backlog issue.",
+        after_help = "Use the direct owner key. Copy the action ID, issue version, and workflow revision into issue activate. Pass --evidence-version once per required gate in definition order."
+    )]
     Workflow {
         /// Issue UUID, project/number, or number in the configured project.
         id: IssueReference,
     },
-    /// Take a configured backlog-to-active action as the direct owner.
+    /// Activate a backlog issue.
+    ///
+    /// Use the direct owner key and the observations from issue workflow.
     Activate {
         /// Issue UUID, project/number, or number in the configured project.
         id: IssueReference,
@@ -314,7 +365,7 @@ enum Issue {
         #[arg(long = "evidence-version")]
         evidence_versions: Vec<Uuid>,
     },
-    /// Move an issue to another active state of its workflow as the direct owner.
+    /// Move an issue to another active state in its workflow.
     Move {
         id: IssueReference,
         #[arg(long)]
@@ -324,13 +375,13 @@ enum Issue {
         #[arg(long)]
         workflow_revision: u32,
     },
-    /// Resume one parked issue at an observed version as the direct owner.
+    /// Resume a parked issue.
     Resume {
         id: IssueReference,
         #[arg(long)]
         base_version: i64,
     },
-    /// Revoke one exact issue claim as the direct owner.
+    /// Revoke an issue claim.
     Revoke {
         id: IssueReference,
         #[arg(long)]
@@ -343,16 +394,19 @@ enum Issue {
         #[arg(long)]
         base_version: i64,
     },
+    /// Approve a quarantined issue at its observed version.
     Approve {
         id: IssueReference,
         #[arg(long)]
         base_version: i64,
     },
+    /// Reject a quarantined issue at its observed version.
     Reject {
         id: IssueReference,
         #[arg(long)]
         base_version: i64,
     },
+    /// Create an issue in the selected project.
     Create {
         #[arg(long)]
         task: String,
@@ -376,7 +430,7 @@ enum Issue {
     Block(BlockerArgs),
     /// Remove the first issue as a blocker of the second.
     Unblock(BlockerArgs),
-    /// Set, move, or remove a declared duplicate relation with the direct user key.
+    /// Manage declared duplicate relations.
     Duplicate {
         #[command(subcommand)]
         command: Duplicate,
@@ -387,7 +441,7 @@ enum Issue {
         #[arg(long)]
         run: Uuid,
     },
-    /// Show an issue or read an agent run that claimed it.
+    #[command(about = "Show an issue.")]
     Show {
         /// Issue UUID, project/number, or number in the configured project.
         id: IssueReference,
@@ -416,15 +470,18 @@ struct BlockerArgs {
 
 #[derive(Subcommand)]
 enum Duplicate {
+    /// Declare an issue as a duplicate of another issue.
     Add {
         issue: IssueReference,
         target: IssueReference,
     },
+    /// Change the declared duplicate target.
     Move {
         issue: IssueReference,
         from: IssueReference,
         to: IssueReference,
     },
+    /// Remove the declared duplicate relation to the given target.
     Remove {
         issue: IssueReference,
         target: IssueReference,

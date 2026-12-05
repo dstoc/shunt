@@ -447,3 +447,70 @@ fn help_names_the_server_setting_without_displaying_its_value() {
         assert_no_marker(&output);
     }
 }
+
+#[test]
+fn run_help_describes_each_verb_and_the_inputs_it_expects() {
+    for (verb, description, input_help) in [
+        (
+            "inspect",
+            "Show the task, current workflow, and blockers",
+            "Live claim UUID within the run",
+        ),
+        (
+            "take",
+            "Take a workflow action on a live claim",
+            "Exact action ID from run inspect",
+        ),
+        (
+            "propose",
+            "Propose a quarantined child issue",
+            "Reuse this UUID when retrying the same proposal",
+        ),
+    ] {
+        let output = cli().args(["run", verb, "--help"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(description), "{help}");
+        assert!(help.contains(input_help), "{help}");
+    }
+}
+
+#[test]
+fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
+    let output = cli().args(["issue", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let listing = String::from_utf8(output.stdout).unwrap();
+    for (verb, summary, details) in [
+        (
+            "show",
+            "Show an issue.",
+            ["--run", "including its ordered log chunks"],
+        ),
+        (
+            "workflow",
+            "Show how to activate a backlog issue.",
+            [
+                "issue activate",
+                "--evidence-version once per required gate",
+            ],
+        ),
+    ] {
+        assert!(
+            listing.lines().any(|line| {
+                line.trim_start()
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(name, description)| {
+                        name == verb && description.trim() == summary
+                    })
+            }),
+            "{listing}"
+        );
+        let output = cli().args(["issue", verb, "--help"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(help.lines().next(), Some(summary));
+        for detail in details {
+            assert!(help.contains(detail), "{help}");
+        }
+    }
+}
