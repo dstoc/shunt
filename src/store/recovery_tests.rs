@@ -116,10 +116,11 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
     )?;
     assert!(changed);
     assert_eq!((before.paused, before.revision), (true, 2));
-    let untouched = store.project_pickup(USER)?;
+    let untouched = store.project_pickup(USER, None)?;
     assert_eq!((untouched.paused, untouched.revision), (false, 1));
     store.set_project_pickup(
         USER,
+        None,
         SetPickup {
             base_revision: 1,
             paused: true,

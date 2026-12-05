@@ -538,6 +538,10 @@ The HTTP update uses `PUT /v1/project/default-workflow` with `base_revision` and
 
 ## Pause project pickup
 
-Use the direct owner key. Run `shunt project show` to inspect the pickup flag and revision for the configured project. Use that revision with `shunt project pause --base-revision N` or `shunt project resume --base-revision N`. The API uses GET and PUT at `/v1/project/pickup`. PUT accepts `base_revision` and `paused`.
+Use the direct owner key. Run `shunt --project NAME project show` to read the saved `paused` setting and its `revision`. Pass that revision to `shunt --project NAME project pause --base-revision N` or `shunt --project NAME project resume --base-revision N`. The selector accepts the exact project name or ID. Omit it to control the configured project.
+
+The API uses GET and PUT at `/v1/projects/{project_id}/pickup` and `/v1/project/pickup` for the configured-project shorthand. PUT accepts `base_revision` and `paused`.
+
+`agent_pickup_supported` reports whether the server supports agent pickup for that project. It is true only for the configured project. You can change a sibling project’s saved setting. Resuming that setting does not enable runner pickup or external actor routing.
 
 A pause holds new agent work. Existing claims can finish, and authorized actor actions remain available. Resume rechecks the current route and capacity. A restore hold still requires separate fenced activation.
