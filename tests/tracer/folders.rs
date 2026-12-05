@@ -110,6 +110,11 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
         serde_json::from_slice::<Value>(&shown.stdout)?,
         json!([empty["entry"], page["entry"]])
     );
+    let help = invoke(USER, &["show", "--help"])?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    assert!(help.contains("type FolderManifest = Array<Entry>;"));
+    assert!(help.contains("bytes: number"));
     let plain = invoke(USER, &["show", "1", first_id])?;
     assert!(plain.status.success());
     let text = String::from_utf8(plain.stdout)?;

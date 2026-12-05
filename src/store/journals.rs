@@ -33,7 +33,7 @@ pub(crate) struct JournalRewriteRequest {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 pub(crate) struct JournalWriteReceipt {
     pub project_id: String,
     pub state_id: Uuid,
@@ -43,7 +43,7 @@ pub(crate) struct JournalWriteReceipt {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 pub(crate) struct LiveJournal {
     pub project_id: String,
     pub state_id: Uuid,
@@ -53,7 +53,7 @@ pub(crate) struct LiveJournal {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 pub(crate) struct JournalVersionRecord {
     pub project_id: String,
     pub state_id: Uuid,

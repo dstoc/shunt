@@ -22,20 +22,20 @@ pub(crate) struct CreateProject {
     pub workflow_revision: u32,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct ProjectRecord {
     pub id: String,
     pub name: String,
     pub default_workflow_id: Uuid,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct ProjectPage {
     pub items: Vec<ProjectRecord>,
     pub next_after: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub(crate) struct ProjectView {
     pub project_id: String,
     pub name: String,

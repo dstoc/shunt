@@ -1,9 +1,73 @@
-use clap::Command;
-use clap::error::ErrorKind;
+use std::{any::TypeId, collections::HashSet};
 
-use crate::api_key::Kind;
+use clap::error::ErrorKind;
+use clap::{Arg, ArgAction, Command};
+use shunt::workflow_graph::WorkflowDefinition;
+use ts_rs::{Config, TS, TypeVisitor};
+use uuid::Uuid;
+
+use crate::{
+    api_key::Kind,
+    artifacts::{NamePage, Receipt, VersionPage, folder::Entry},
+    backup::Report,
+    issue_list::IssuePage,
+    owner_context::Item,
+    project_pause::{ProjectPage, ProjectRecord, ProjectView},
+    store::{
+        agent_settings::Setting,
+        agent_work::Candidate,
+        context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
+        journals::{JournalVersionRecord, JournalWriteReceipt, LiveJournal, owner::JournalPage},
+    },
+};
 
 pub(crate) fn matches(command: Command) -> clap::ArgMatches {
+    let command = command
+        .mut_subcommand("issue", |issue| {
+            issue
+                .mut_subcommand("list", |list| with_json_help(list, list_json_help()))
+                .mut_subcommand("claim", |claim| with_json_help(claim, claim_json_help()))
+                .mut_subcommand("queue", |queue| {
+                    with_json_help(
+                        queue,
+                        format!(
+                            "JSON Output\nUse a run key. Pass one candidate to issue claim --candidate.\n\n{}",
+                            json_types::<Vec<Candidate>>(Some("IssueQueue")),
+                        ),
+                    )
+                })
+        })
+        .mut_subcommand("artifact", artifact_help)
+        .mut_subcommand("workflow", |workflow| {
+            workflow.mut_subcommand("definition", |definition| {
+                definition.mut_subcommands(workflow_help)
+            })
+        })
+        .mut_subcommand("serve", |serve| {
+            with_json_help(
+                serve,
+                format!("JSON Input (--workflow-definition)\nSupply the definition revision.\n{WORKFLOW_INPUT}\n\n{}", json_types::<WorkflowDefinition>(None)),
+            )
+        })
+        .mut_subcommand("project", |project| project.mut_subcommands(project_help))
+        .mut_subcommand("context", |context| context.mut_subcommands(context_help))
+        .mut_subcommand("journal", |journal| journal.mut_subcommands(journal_help))
+        .mut_subcommand("backup", |backup| {
+            backup.mut_subcommands(|sub| {
+                if !matches!(sub.get_name(), "create" | "verify" | "restore") {
+                    return sub;
+                }
+                let hint = if sub.get_name() == "restore" {
+                    "A successful restore includes restore information."
+                } else {
+                    "This command omits the restore field."
+                };
+                with_json_help(
+                    sub,
+                    format!("JSON Output\n{hint}\n\n{}", json_types::<Report>(None)),
+                )
+            })
+        });
     match command.clone().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -19,6 +83,256 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
             error.exit();
         }
     }
+}
+
+fn artifact_help(command: Command) -> Command {
+    command
+        .mut_subcommands(|sub| match sub.get_name() {
+            "list" => typed_help::<NamePage>(sub, "JSON Output (--json)\nThe default output is a table. Pass next_after to --after.", None),
+            "show" => typed_help::<VersionPage>(sub, "JSON Output (--json)\nThe default output is a table.\nA null next_before means there are no older versions.", None),
+            "upload" | "current" | "reaffirm" => typed_help::<Receipt>(sub, "JSON Output", None),
+            _ => sub,
+        })
+        .mut_subcommand("folder", |folder| {
+            folder.mut_subcommands(|sub| match sub.get_name() {
+                "upload" | "current" => typed_help::<Receipt>(sub, "JSON Output", None),
+                "show" => typed_help::<Vec<Entry>>(sub, "JSON Output (--json)\nThe default output is a table.", Some("FolderManifest")),
+                _ => sub,
+            })
+        })
+}
+
+const WORKFLOW_INPUT: &str = "Unknown fields are rejected.\n\
+    Input also accepts null for description, actors, kind, and content_type_prefix.";
+
+fn workflow_help(command: Command) -> Command {
+    let revision = match command.get_name() {
+        "show" => return typed_help::<WorkflowDefinition>(command, "JSON Output", None),
+        "create" => "Omit revision when creating a workflow.",
+        "edit" => "Use the revision from workflow definition show.",
+        _ => return command,
+    };
+    with_json_help(
+        command,
+        format!(
+            "JSON Input (FILE)\n{revision}\n{WORKFLOW_INPUT}\n\nJSON Output\nThe published definition includes its saved revision.\n\n{}",
+            json_types::<WorkflowDefinition>(None),
+        ),
+    )
+}
+
+fn project_help(command: Command) -> Command {
+    match command.get_name() {
+        "list" => {
+            typed_help::<ProjectPage>(command, "JSON Output\nPass next_after to --after.", None)
+        }
+        "create" => typed_help::<ProjectRecord>(command, "JSON Output", None),
+        "show" | "set-default-workflow" | "pause" | "resume" | "archive" | "unarchive" => {
+            typed_help::<ProjectView>(command, "JSON Output", None)
+        }
+        "agent-pairs" | "set-agent-pairs" => typed_help::<Setting>(
+            command,
+            "JSON Output\nA null pairs value means the state has no saved setting.\nAn empty array means pickup is disabled.",
+            None,
+        ),
+        _ => command,
+    }
+}
+
+fn context_help(command: Command) -> Command {
+    match command.get_name() {
+        "list" => {
+            typed_help::<ContextPage>(command, "JSON Output\nPass next_cursor to --cursor.", None)
+        }
+        "show" => typed_help::<ContextItemRecord>(
+            command,
+            "JSON Output\nA deleted revision has a null payload.",
+            None,
+        ),
+        "delete" => typed_help::<ContextRevisionReceipt>(command, "JSON Output", None),
+        "put" => {
+            let config = json_config();
+            let mut types = Definitions::new(&config);
+            types.visit::<Item>();
+            let input = types.take();
+            types.visit::<ContextRevisionReceipt>();
+            with_json_help(
+                command,
+                format!(
+                    "JSON Input (--file)\nUnknown fields are rejected.\nOmit required in a prompt to use true.\nA repository reference can be omitted or null.\n\n{input}\n\nJSON Output\n{}",
+                    types.take(),
+                ),
+            )
+        }
+        _ => command,
+    }
+}
+
+fn journal_help(command: Command) -> Command {
+    match command.get_name() {
+        "history" => {
+            typed_help::<JournalPage>(command, "JSON Output\nPass next_cursor to --cursor.", None)
+        }
+        "append" | "rewrite" => typed_help::<JournalWriteReceipt>(command, "JSON Output", None),
+        "show" => with_json_help(
+            command,
+            format!(
+                "JSON Output\nWithout --version, returns LiveJournal.\nWith --version, returns JournalVersionRecord.\n\n{}\n\n{}",
+                json_types::<LiveJournal>(None),
+                json_types::<JournalVersionRecord>(None),
+            ),
+        ),
+        _ => command,
+    }
+}
+
+fn typed_help<T: TS + 'static>(command: Command, heading: &str, alias: Option<&str>) -> Command {
+    with_json_help(command, format!("{heading}\n\n{}", json_types::<T>(alias)))
+}
+
+fn with_json_help(command: Command, help: String) -> Command {
+    // Adding long help would otherwise change Clap's existing short-help hint.
+    command
+        .disable_help_flag(true)
+        .next_display_order(None)
+        .arg(
+            Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(ArgAction::Help)
+                .help("Print help"),
+        )
+        .after_long_help(help)
+}
+
+fn json_config() -> Config {
+    // Serde emits i64 and u64 as JSON numbers. TS's default is bigint.
+    Config::new().with_large_int("number")
+}
+
+struct Definitions<'a> {
+    config: &'a Config,
+    seen: HashSet<TypeId>,
+    declarations: Vec<String>,
+}
+
+impl<'a> Definitions<'a> {
+    fn new(config: &'a Config) -> Self {
+        Self {
+            config,
+            seen: HashSet::new(),
+            declarations: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) -> String {
+        // Keep the root first and make dependency order independent of the visitor.
+        if let Some((_, dependencies)) = self.declarations.split_first_mut() {
+            dependencies.sort_unstable();
+        }
+        let declarations = self.declarations.join("\n\n");
+        self.declarations.clear();
+        declarations
+    }
+}
+
+impl TypeVisitor for Definitions<'_> {
+    fn visit<T: TS + 'static + ?Sized>(&mut self) {
+        if T::output_path().is_some() && self.seen.insert(TypeId::of::<T>()) {
+            self.declarations
+                .push(wrap_unions(format_record(T::decl(self.config))));
+            T::visit_dependencies(self);
+        }
+    }
+}
+
+fn json_types<T: TS + 'static>(alias: Option<&str>) -> String {
+    let config = json_config();
+    let mut types = Definitions::new(&config);
+    if let Some(alias) = alias {
+        types
+            .declarations
+            .push(format!("type {alias} = {};", T::name(&config)));
+        T::visit_generics(&mut types);
+        T::visit_dependencies(&mut types);
+    } else {
+        types.visit::<T>();
+    }
+    types.take()
+}
+
+fn format_record(declaration: String) -> String {
+    // Split only simple records whose fields cannot contain a comma. Keep
+    // generated syntax intact for unions, quoted names, and richer field types.
+    let Some((head, body)) = declaration.split_once(" = { ") else {
+        return declaration;
+    };
+    let Some(body) = body.strip_suffix(", };") else {
+        return declaration;
+    };
+    let fields: Vec<_> = body.split(", ").collect();
+    if !fields.iter().all(|field| {
+        field.split_once(": ").is_some_and(|(name, ty)| {
+            name.trim_end_matches('?')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && ty
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_<>[] |&".contains(&b))
+        })
+    }) {
+        return declaration;
+    }
+    format!("{head} = {{\n  {},\n}};", fields.join(",\n  "))
+}
+
+fn wrap_unions(declaration: String) -> String {
+    if declaration.len() <= 96 || declaration.contains('\n') {
+        return declaration;
+    }
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut output = String::new();
+    for (index, ch) in declaration.char_indices() {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if ch == '\\' => escaped = true,
+            Some(delimiter) if ch == delimiter => quote = None,
+            None if matches!(ch, '"' | '\'' | '`') => quote = Some(ch),
+            None if ch == '|' && declaration[index..].starts_with("| ") => {
+                output.push_str(declaration[start..index].trim_end());
+                output.push_str("\n  ");
+                start = index;
+            }
+            _ => {}
+        }
+    }
+    output.push_str(&declaration[start..]);
+    output
+}
+
+fn list_json_help() -> String {
+    format!(
+        "JSON Output (--json)\n\
+         The default output is a table. Owner and run keys use the same JSON shape.\n\
+         Pass next_cursor to --cursor with the same filters. null means no next page.\n\n\
+         {}",
+        json_types::<IssuePage>(None),
+    )
+}
+
+fn claim_json_help() -> String {
+    format!(
+        "JSON Input (--candidate)\n\
+         Pass one item from issue queue unchanged.\n\n\
+         {}\n\n\
+         JSON Output\n\
+         The claim UUID is a JSON string.\n\n\
+         {}",
+        json_types::<Candidate>(None),
+        json_types::<Uuid>(Some("ClaimId")),
+    )
 }
 
 fn for_kind(mut command: Command, kind: Kind) -> Command {
@@ -95,4 +409,63 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
         }
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::issue_list::IssueSummary;
+    use serde_json::{Value, json};
+
+    fn check_fields(wire: Value, declaration: &str) {
+        for (field, value) in wire.as_object().unwrap() {
+            let ty = match value {
+                Value::Number(_) => "number",
+                Value::Null => "string | null",
+                Value::String(_) => "string",
+                _ => panic!("unexpected fixture field {field}"),
+            };
+            assert!(
+                declaration.contains(&format!("{field}: {ty}")),
+                "{field} in {declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_help_uses_the_wire_names_numeric_types_and_required_nullable_fields() {
+        let id = Uuid::new_v4();
+        let candidate = Candidate {
+            issue: id,
+            number: i64::MAX,
+            version: 17,
+        };
+        let input = serde_json::to_value(&candidate).unwrap();
+        let round_trip: Candidate = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(round_trip.number, i64::MAX);
+        let claim = claim_json_help();
+        check_fields(input, &claim);
+        assert!(!claim.contains("entry:") && !claim.contains("decision:"));
+        assert_eq!(serde_json::to_value(id).unwrap(), json!(id.to_string()));
+        assert!(claim.contains("type ClaimId = string;"));
+
+        let page = IssuePage {
+            items: vec![IssueSummary {
+                issue_id: id.to_string(),
+                number: i64::MAX,
+                task: "fixture".into(),
+                version: 17,
+                workflow_revision: 2,
+                workflow_state: None,
+            }],
+            next_cursor: None,
+        };
+        let wire = serde_json::to_value(&page).unwrap();
+        let list = list_json_help();
+        assert!(wire["next_cursor"].is_null());
+        assert!(list.contains("next_cursor: string | null"));
+        assert!(list.contains("items: Array<IssueSummary>"));
+        check_fields(wire["items"][0].clone(), &list);
+        assert!(!list.contains("bigint"));
+    }
 }

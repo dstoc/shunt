@@ -68,7 +68,7 @@ pub(crate) struct Reaffirm {
     pub request_id: Uuid,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub struct Receipt {
     pub version_id: String,
     pub issue_version: i64,
@@ -98,20 +98,20 @@ pub(crate) struct ShowVersions {
     pub before: Option<i64>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct NamePage {
     pub items: Vec<FileName>,
     pub next_after: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct FileName {
     pub name: String,
     #[serde(flatten)]
     pub current: Receipt,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct VersionPage {
     pub name: String,
     pub current: Receipt,

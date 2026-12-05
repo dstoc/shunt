@@ -50,7 +50,7 @@ fn visible_head_exists(tx: &Transaction<'_>, item: Uuid, project: &str) -> Resul
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct ContextPage {
     items: Vec<ContextRevisionReceipt>,
     next_cursor: Option<String>,

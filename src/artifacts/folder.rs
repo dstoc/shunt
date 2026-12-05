@@ -20,7 +20,7 @@ const MAX_CONTENT: usize = 256 * 1024;
 pub(crate) const MAX_PAYLOAD: usize = 512 * 1024;
 const MAX_PATH: usize = 240;
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
     pub path: String,

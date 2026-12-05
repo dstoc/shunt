@@ -37,7 +37,7 @@ fn valid(pairs: &[ModelEffort<'_>]) -> bool {
         })
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Pair {
     pub(crate) model: String,
@@ -53,7 +53,7 @@ impl Pair {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct Setting {
     revision: i64,
     pairs: Option<Vec<Pair>>,

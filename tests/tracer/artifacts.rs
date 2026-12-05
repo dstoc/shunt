@@ -55,6 +55,21 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
         run(&url, &["artifact", "show", id, name, "--json"])?,
         serde_json::json!({"name": name, "current": receipt, "history": [], "next_before": null})
     );
+    let help = owner_cli(&url)
+        .args(["artifact", "show", "--help"])
+        .output()?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    assert!(help.contains("JSON Output (--json)"));
+    assert!(help.contains("\n  current: Receipt,\n  history: Array<Receipt>,\n"));
+    assert!(help.contains("\n  next_before: number | null,\n"));
+    assert_eq!(help.matches("type Receipt =").count(), 1);
+    for field in receipt.as_object().unwrap().keys() {
+        assert!(help.contains(&format!("\n  {field}: ")));
+    }
+    let short = owner_cli(&url).args(["artifact", "show", "-h"]).output()?;
+    assert!(short.status.success());
+    assert!(!String::from_utf8(short.stdout)?.contains("JSON Output"));
     assert_eq!(
         run(&url, &["artifact", "list", &number, "--json"])?,
         serde_json::json!({
@@ -62,6 +77,17 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
             "next_after": null
         })
     );
+    let help = owner_cli(&url)
+        .args(["artifact", "list", "--help"])
+        .output()?;
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout)?;
+    assert!(help.contains("items: Array<FileName>"));
+    assert!(help.contains("next_after: string | null"));
+    assert!(help.contains("name: string"));
+    assert!(help.contains("version_id: string"));
+    assert!(help.contains("issue_version: number"));
+    assert!(!help.contains("current:"));
     assert_eq!(
         run(&url, &["artifact", "list", other, "--json"])?,
         serde_json::json!({"items": [], "next_after": null})

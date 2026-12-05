@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct JournalVersionMetadata {
     version: i64,
     activity_sequence: i64,
@@ -10,7 +10,7 @@ pub(crate) struct JournalVersionMetadata {
     base_version: Option<i64>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct JournalPage {
     project_id: String,
     state_id: Uuid,
