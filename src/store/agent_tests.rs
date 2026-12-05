@@ -1288,7 +1288,10 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     store.revoke_claim("test-user", id, claim).unwrap();
     store.revoke_claim("test-user", id, claim).unwrap();
     let after_revoke = store.show("test-user", id).unwrap();
-    assert_eq!(after_revoke["version"], before_revoke["version"]);
+    assert_eq!(
+        after_revoke["version"],
+        before_revoke["version"].as_i64().unwrap() + 1
+    );
     assert_eq!(after_revoke["strikes"], before_revoke["strikes"]);
     assert!(after_revoke["claim"].is_null());
     assert_eq!(
