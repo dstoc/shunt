@@ -568,4 +568,12 @@ The API uses GET and PUT at `/v1/projects/{project_id}/pickup` and `/v1/project/
 
 Sibling agent work needs a project-scoped local repository declaration with an explicit ref. A missing or invalid declaration keeps the tuple out of offers and fresh registration. Issue detail shows `repository_declaration_required`. If the launch lookup fails, it shows `repository_unavailable` while that reservation and declaration remain current on the server. Correct the declaration and cancel an abandoned pending run as the owner, or let it expire. A failed lookup does not release the slot by itself.
 
-A pause holds new agent work. Existing claims can finish, and authorized actor actions remain available. Resume rechecks the current route and capacity. A restore hold still requires separate fenced activation.
+A pause holds new agent work. Existing claims can finish, and authorized actor actions remain available while the project is unarchived. Resume rechecks the current route and capacity. A restore hold still requires separate fenced activation.
+
+## Archive or unarchive a project
+
+Pause pickup first. Use `shunt --project NAME project show` to read `archived` and `archive_revision`. Run `shunt --project NAME project archive --base-revision N` with that archive revision. Archive refuses while the project has a pending reservation, live claim, running agent, or unresolved verified-stop hold. Let the existing run finish or cancel it explicitly with `shunt agent cancel RUN`. For an admitted run, wait for its supervising runner to verify stop. Omitting the project selector targets the configured project.
+
+Archived projects remain readable. They accept no fresh work or project writes. Run `shunt --project NAME project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `project resume --base-revision N` with the pickup `revision` from `project show`.
+
+The HTTP update uses `PUT /v1/projects/{project_id}/archive` or `PUT /v1/project/archive` with `base_revision` and `archived`. An exact retry of a committed change returns the current project status without repeating the update.

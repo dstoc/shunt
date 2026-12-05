@@ -3,9 +3,10 @@ use super::*;
 use crate::project_pause::{ProjectView, SetDefaultWorkflow, SetPickup};
 use rusqlite::TransactionBehavior;
 
-fn read(db: &Connection, project: &str, pickup_supported: bool) -> Result<ProjectView> {
+pub(super) fn read(db: &Connection, project: &str, pickup_supported: bool) -> Result<ProjectView> {
     Ok(db.query_row(
-        "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision,name
+        "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision,name,
+                archived,archive_revision
          FROM projects WHERE id=?",
         [project],
         |row| {
@@ -17,6 +18,8 @@ fn read(db: &Connection, project: &str, pickup_supported: bool) -> Result<Projec
                 agent_pickup_supported: pickup_supported,
                 paused: row.get(2)?,
                 revision: row.get(3)?,
+                archived: row.get(6)?,
+                archive_revision: row.get(7)?,
             })
         },
     )?)

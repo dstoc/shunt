@@ -1707,7 +1707,7 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
     let owner = "test-user";
     let checkpoint = |s: &mut Store, reason| -> anyhow::Result<()> {
         let before = s.current_activity_sequence()?;
-        assert!(matches!(s.set_project_archived(owner, "default", 1, true),
+        assert!(matches!(s.set_project_archived(owner, None, 1, true),
             Err(Error::Conflict(message)) if message == reason));
         assert_eq!(s.current_activity_sequence()?, before);
         assert!(!project_archive::archived(&s.db, "default")?);
@@ -1766,15 +1766,11 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
         "CREATE TEMP TRIGGER fail_archive BEFORE INSERT ON activity WHEN NEW.kind='project_archived'
          BEGIN SELECT RAISE(ABORT,'fixture'); END;",
     )?;
-    assert!(
-        store
-            .set_project_archived(owner, "default", 1, true)
-            .is_err()
-    );
+    assert!(store.set_project_archived(owner, None, 1, true).is_err());
     assert!(!project_archive::archived(&store.db, "default")?);
     store.db.execute_batch("DROP TRIGGER fail_archive")?;
-    store.set_project_archived(owner, "default", 1, true)?;
-    store.set_project_archived(owner, "default", 1, true)?;
+    store.set_project_archived(owner, None, 1, true)?;
+    store.set_project_archived(owner, None, 1, true)?;
     assert_eq!(
         count(
             &store,
@@ -1819,9 +1815,9 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
 
     let mut store = fixture.open();
     assert!(project_archive::archived(&store.db, "default")?);
-    store.set_project_archived(owner, "default", 2, false)?;
+    store.set_project_archived(owner, None, 2, false)?;
     // A delayed archive replay must leave the later unarchive in effect.
-    store.set_project_archived(owner, "default", 1, true)?;
+    store.set_project_archived(owner, None, 1, true)?;
     assert!(!project_archive::archived(&store.db, "default")?);
     let pickup = store.project_pickup(owner, None)?;
     assert_eq!((pickup.paused, pickup.revision), (true, 4));
@@ -1899,7 +1895,7 @@ destination := {"kind":"agent"} if input.project.id == "ops"
         store.actor_workflow(first, "ext_test")?.route_decision,
         before.route_decision
     );
-    store.set_project_archived(owner, "default", 1, true)?;
+    store.set_project_archived(owner, None, 1, true)?;
     let after = store.actor_workflow(first, "ext_test")?;
     assert!(after.route_decision.is_none() && after.view.available_actions.is_empty());
     let activity = store

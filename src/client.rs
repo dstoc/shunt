@@ -106,6 +106,32 @@ fn reject_action(response: Response) -> anyhow::Error {
     anyhow::anyhow!("Shunt request rejected (HTTP 409)")
 }
 
+pub(crate) fn request_project_archive(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, Some(4), None, |response| {
+        let status = response.status();
+        if status != StatusCode::CONFLICT {
+            return rejected(response);
+        }
+        let mut reason = String::new();
+        if response.take(128).read_to_string(&mut reason).is_ok()
+            && matches!(
+                reason.as_str(),
+                "pause project pickup before archiving"
+                    | "project has a live claim"
+                    | "project has a pending reservation"
+                    | "project has a running agent"
+                    | "project is awaiting verified stop"
+                    | "stale project archive revision"
+                    | "archive revision exhausted"
+                    | "dispatch held after restore"
+            )
+        {
+            return anyhow::anyhow!("Shunt request rejected (HTTP 409): {reason}");
+        }
+        anyhow::anyhow!("Shunt request rejected (HTTP 409)")
+    })
+}
+
 pub fn request_restore_activation(request: RequestBuilder) -> Result<Vec<u8>> {
     send(request, Some(4), None, |mut response| {
         if response.status() == StatusCode::CONFLICT

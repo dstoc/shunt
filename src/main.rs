@@ -450,10 +450,12 @@ fn main() -> Result<()> {
                         command: project_pause::Command::Show
                             | project_pause::Command::Pause { .. }
                             | project_pause::Command::Resume { .. }
+                            | project_pause::Command::Archive { .. }
+                            | project_pause::Command::Unarchive { .. }
                             | project_pause::Command::SetDefaultWorkflow { .. }
                     }
             ),
-        "--project is supported only by context, issue list/create, and project show/pause/resume/set-default-workflow"
+        "--project is supported only by context, issue list/create, and project show/pause/resume/archive/unarchive/set-default-workflow"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),

@@ -746,3 +746,208 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     activity::stop_activity_server(server);
     assert_eq!(counts(&fixture.db), [3, 3, 3, 1, 1]);
 }
+
+#[test]
+fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    install_agent_policy(&url);
+    let first = new_issue(&url, "archive fixture");
+    let initial = project(&url, &["show"]);
+    assert_eq!(initial["archive_revision"], 1);
+    let archive = |key, base, archived| {
+        http()
+            .put(format!("{url}/v1/project/archive"))
+            .bearer_auth(key)
+            .json(&json!({"base_revision":base,"archived":archived}))
+            .send()
+            .unwrap()
+    };
+    for denied in [RUNNER, EXTERNAL] {
+        assert_eq!(archive(denied, 1, true).status(), 403);
+    }
+    let refuse = |reason| {
+        let response = archive(USER, 1, true);
+        assert_eq!(response.status(), 409);
+        assert!(response.text().unwrap().contains(reason));
+        assert_eq!(project(&url, &["show"])["archive_revision"], 1);
+    };
+    refuse("pause project pickup before archiving");
+
+    let (stream, assignment) = super::declarations::launch_fixture(&url);
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    project(&url, &["pause", "--base-revision", "1"]);
+    assert_eq!(agent_history(&url, run)["claims"], json!([]));
+    refuse("project has a pending reservation");
+    project(&url, &["resume", "--base-revision", "2"]);
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    project(&url, &["pause", "--base-revision", "3"]);
+    refuse("project has a running agent");
+    post(
+        &format!("{url}/v1/runs/{run}/finish"),
+        key,
+        json!({"execution_id":execution,
+            "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+    )
+    .error_for_status()
+    .unwrap();
+    refuse("project is awaiting verified stop");
+    stop(&url, run, &Uuid::new_v4().to_string());
+    refuse("project is awaiting verified stop");
+    let refused = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server",
+            &url,
+            "project",
+            "archive",
+            "--base-revision",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("project is awaiting verified stop"));
+    stop(&url, run, &execution.to_string());
+    drop(stream);
+
+    project(
+        &url,
+        &[
+            "create",
+            "ops",
+            "--name",
+            "Operations",
+            "--workflow-id",
+            initial["default_workflow_id"].as_str().unwrap(),
+            "--workflow-revision",
+            &shunt::workflow::WORKFLOW_REVISION.to_string(),
+        ],
+    );
+    let scoped = |args: &[&str]| {
+        let out = command()
+            .env("SHUNT_USER_KEY", USER)
+            .args(["--server", &url, "--project", "Operations"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let sibling_issue = scoped(&["issue", "create", "--task", "live sibling claim"]);
+    let repository = http().put(format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4()))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"ops-repo",
+            "payload":{"kind":"repository","source":fixture.repo,"reference":"HEAD","checkout_dir":"ops"}
+        }})).send().unwrap();
+    assert!(
+        repository.status().is_success(),
+        "{}",
+        repository.text().unwrap()
+    );
+    let scope = format!(
+        "ops/{}/{}",
+        initial["default_workflow_id"].as_str().unwrap(),
+        shunt::workflow::WorkflowStateId::IMPLEMENT.as_str()
+    );
+    let declaration = shunt::runner_declaration::Declaration::local_command()
+        .with_enabled_agents(Some(vec![scope.parse().unwrap()]));
+    let mut sibling_stream = BufReader::new(
+        connect_work(
+            &url,
+            RUNNER,
+            &serde_json::to_value(declaration).unwrap(),
+            WAIT,
+        )
+        .error_for_status()
+        .unwrap(),
+    );
+    let offer = frame(&mut sibling_stream);
+    assert_eq!(offer["project_id"], "ops");
+    let sibling: Value = super::declarations::register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let sibling_run = sibling["run_id"].as_str().unwrap();
+    let sibling_key = sibling["run_key"].as_str().unwrap();
+    let sibling_execution = Uuid::new_v4();
+    post(
+        &format!("{url}/v1/runs/{sibling_run}/start"),
+        sibling_key,
+        json!({"execution_id":sibling_execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let sibling_claim =
+        super::declarations::claim_fixture(&url, sibling_run, sibling_key, sibling_execution);
+    let sibling_before = agent_history(&url, sibling_run);
+    assert_eq!(sibling_before["phase"], "running");
+    assert_eq!(sibling_before["claims"][0]["id"], sibling_claim);
+    assert_eq!(
+        sibling_before["claims"][0]["issue_id"],
+        sibling_issue["issue_id"]
+    );
+    assert!(sibling_before["claims"][0]["outcome"].is_null());
+
+    let archived = project(&url, &["archive", "--base-revision", "1"]);
+    assert_eq!(archived["archived"], true);
+    assert_eq!(archived["archive_revision"], 2);
+    assert_eq!(archive(USER, 1, true).json::<Value>().unwrap(), archived);
+    assert_eq!(archive(USER, 1, false).status(), 409);
+    assert_eq!(cli(&url, &["show", &first])["task"], "archive fixture");
+    assert_eq!(
+        post(
+            &format!("{url}/v1/issues"),
+            USER,
+            json!({"task":"must be refused","request_id":Uuid::new_v4()})
+        )
+        .status(),
+        409
+    );
+    assert_eq!(set(&url, USER, 4, false).status(), 409);
+    assert_eq!(agent_history(&url, sibling_run), sibling_before);
+    post(
+        &format!("{url}/v1/agents/{sibling_run}/cancel"),
+        USER,
+        Value::Null,
+    )
+    .error_for_status()
+    .unwrap();
+    stop(&url, sibling_run, &sibling_execution.to_string());
+    drop(sibling_stream);
+    assert_no_available_work(&url);
+
+    scoped(&["project", "pause", "--base-revision", "1"]);
+    assert_eq!(
+        scoped(&["project", "archive", "--base-revision", "1"])["project_id"],
+        "ops"
+    );
+    assert_eq!(scoped(&["project", "show"])["archived"], true);
+    assert_eq!(project(&url, &["show"]), archived);
+    let opened = project(&url, &["unarchive", "--base-revision", "2"]);
+    assert_eq!(
+        (opened["archived"].as_bool(), opened["paused"].as_bool()),
+        (Some(false), Some(true))
+    );
+    assert_eq!(opened["revision"], 4);
+    // A delayed successful archive retry reports the current project and leaves it open.
+    assert_eq!(archive(USER, 1, true).json::<Value>().unwrap(), opened);
+    new_issue(&url, "writes after unarchive");
+    assert_no_available_work(&url);
+    project(&url, &["resume", "--base-revision", "4"]);
+    assert_eq!(
+        frame(&mut availability_stream(&url, WAIT))["project_id"],
+        "default"
+    );
+    assert_eq!(scoped(&["project", "show"])["archived"], true);
+}

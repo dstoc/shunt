@@ -151,6 +151,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             get(project_pickup).put(set_project_pickup),
         )
         .route(
+            crate::project_pause::ARCHIVE_PATH,
+            put(set_project_archived),
+        )
+        .route(
             crate::project_pause::DEFAULT_WORKFLOW_PATH,
             put(set_project_default_workflow),
         )
@@ -699,6 +703,32 @@ async fn set_project_pickup(
         app.db(move |db| {
             let (control, changed) = db.set_project_pickup(&key, project.as_deref(), body)?;
             if changed && control.agent_pickup_supported {
+                wake.send_replace(());
+            }
+            Ok(control)
+        })
+        .await?,
+    ))
+}
+
+async fn set_project_archived(
+    State(app): State<App>,
+    project: Option<Path<String>>,
+    h: HeaderMap,
+    Json(body): Json<crate::project_pause::SetArchive>,
+) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
+    let key = bearer(&h)?;
+    let project = project.map(|Path(project)| project);
+    let wake = app.wake.clone();
+    Ok(Json(
+        app.db(move |db| {
+            let (control, changed) = db.set_project_archived(
+                &key,
+                project.as_deref(),
+                body.base_revision,
+                body.archived,
+            )?;
+            if changed {
                 wake.send_replace(());
             }
             Ok(control)

@@ -1,4 +1,4 @@
-//! Pause-first archive controls. The prototype has no transport entry point.
+//! Pause-first archive controls.
 use super::*;
 use rusqlite::TransactionBehavior;
 
@@ -40,15 +40,15 @@ pub(super) fn allow_issue_write(db: &Connection, issue: &str) -> Result<()> {
 }
 
 impl Store {
-    #[allow(dead_code)] // Exercise the real transaction without exposing a public command.
-    pub(super) fn set_project_archived(
+    pub(crate) fn set_project_archived(
         &mut self,
         key: &str,
-        project: &str,
+        project: Option<&str>,
         base_revision: i64,
         value: bool,
-    ) -> Result<()> {
-        let project = self.owner_registry_project(key, project)?;
+    ) -> Result<(crate::project_pause::ProjectView, bool)> {
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let pickup_supported = self.project_supports_pickup(project);
         if base_revision < 1 {
             return Err(Error::Invalid("expected a positive archive revision"));
         }
@@ -63,12 +63,8 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (current, actual, paused): (i64, bool, bool) = tx.query_row(
-            "SELECT archive_revision,archived,pickup_paused FROM projects WHERE id=?",
-            [project],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if current != base_revision {
+        let mut control = project_pause::read(&tx, project, pickup_supported)?;
+        if control.archive_revision != base_revision {
             let replay: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM activity WHERE project_id=?
                  AND project_archive_revision=? AND kind=?)",
@@ -76,17 +72,17 @@ impl Store {
                 |r| r.get(0),
             )?;
             return if replay {
-                Ok(())
+                Ok((control, false))
             } else {
                 Err(Error::Conflict("stale project archive revision"))
             };
         }
-        if actual == value {
-            return Ok(());
+        if control.archived == value {
+            return Ok((control, false));
         }
         restore::allow_work(&tx)?;
         if value {
-            if !paused {
+            if !control.paused {
                 return Err(Error::Conflict("pause project pickup before archiving"));
             }
             let claim: bool = tx.query_row(
@@ -126,7 +122,9 @@ impl Store {
             params![kind,project,next],
         )?;
         tx.commit()?;
-        Ok(())
+        control.archived = value;
+        control.archive_revision = next;
+        Ok((control, true))
     }
 }
 
