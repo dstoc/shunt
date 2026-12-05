@@ -4,7 +4,9 @@ Shunt is a self-hosted work orchestrator in Rust. It moves issues through workfl
 
 [Run an issue locally](docs/local-tracer.md). Start the loopback server and runner, execute a trusted command in a fresh Git checkout, then restart the server and read the result from SQLite with `shunt issue show`.
 
-Shunt currently supports one Linux runner with one slot, model `local-command`, and `fixed` effort. Live Codex execution remains unverified. The [Codex transport test](tests/fixtures/codex_transport/README.md) uses a synthetic peer.
+The built-in Linux runner has one slot and uses the `local-command` model with `fixed` effort. [Explicit project, workflow, and state settings](docs/local-tracer.md#declare-capacity-and-launch-an-agent) let eligible projects share that slot. The [two-project local trial](tests/tracer/two_project_pickup.rs#L94) exercised one shared workflow with separate repository context, project pause and archive, and held restore.
+
+Live Codex execution and provider behavior remain unverified. The [Codex transport test](tests/fixtures/codex_transport/README.md) uses a synthetic peer.
 
 ## Operator guide
 
@@ -16,6 +18,12 @@ Shunt currently supports one Linux runner with one slot, model `local-command`, 
 - Manage prerequisites with [direct blockers](docs/local-tracer.md#direct-blockers) and resolve [duplicate issues](docs/local-tracer.md#duplicate-issues). A blocker clears when its canonical issue enters its terminal state.
 - [Review quarantined work and inspect a handoff](docs/local-tracer.md#propose-work-review-it-and-confirm-a-handoff). After reassignment, use the direct user key with `shunt issue show ISSUE_ID --run RUN_ID` to read the earlier attempt’s logs and result.
 - [Stop the server cleanly](docs/local-tracer.md#reopen-the-result) and wait for it to exit before you [create, verify or restore an offline backup](docs/offline-backup.md).
+
+[Build from main](docs/installed-server.md#build-from-source) to see the unreleased generated JSON types in long help. The current release, [v0.2.2](https://github.com/dstoc/shunt/releases/tag/v0.2.2), predates these sections. The following command shows the `ConfigReport` type used by `shunt config --json`.
+
+```sh
+shunt config --help
+```
 
 ## Development
 
