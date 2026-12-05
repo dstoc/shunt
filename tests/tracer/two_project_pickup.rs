@@ -629,6 +629,19 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     stop_activity_server(server);
 
     let db = Connection::open(&fixture.db).unwrap();
+    let default_result: (String, String) = db
+        .query_row(
+            "SELECT a.action,c.outcome FROM claims c JOIN activity a ON a.claim_id=c.id
+         WHERE c.id=?1 AND c.run_id=?2 AND c.issue_id=?3 AND a.kind='issue_transitioned'",
+            rusqlite::params![
+                default_stamp["claim"].as_str().unwrap(),
+                default_run,
+                default
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(default_result, ("deliver".into(), "transitioned".into()));
     let lifecycle = |run: &str| {
         db.prepare("SELECT kind FROM activity WHERE run_id=? AND kind IN
             ('agent_registered','agent_started','issue_claimed','run_finished','local_stop_verified','agent_cancelled')
