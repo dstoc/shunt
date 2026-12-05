@@ -345,10 +345,16 @@ const ACTOR_ROUTE_PAGE: usize = 32;
 #[derive(Default)]
 pub(crate) struct ActorRouteScan {
     grant_id: Option<Uuid>,
+    project_cutoff: i64,
     after_project: String,
-    // A missing project starts at issue number zero. None marks exhaustion
-    // until the scheduler picks up the next wake.
-    after_issue: BTreeMap<String, Option<i64>>,
+    // Each project keeps its first turn's upper bound until the pass ends.
+    // None marks a project exhausted for this pass.
+    issue_pages: BTreeMap<String, Option<ActorIssuePage>>,
+}
+
+struct ActorIssuePage {
+    after: i64,
+    through: i64,
 }
 
 pub(crate) enum ActorRouteTurn {
@@ -475,14 +481,19 @@ impl Store {
         if scan.grant_id != Some(grant.grant_id) {
             *scan = ActorRouteScan {
                 grant_id: Some(grant.grant_id),
+                project_cutoff: activity::high_water(&tx)?,
                 ..Default::default()
             };
         }
         let project: Option<String> = match grant.scope {
             external_project_grants::GrantScope::All => tx
                 .query_row(
-                    "SELECT id FROM projects WHERE id>?1 ORDER BY id LIMIT 1",
-                    [&scan.after_project],
+                    "SELECT p.id FROM projects p WHERE p.id>?1 AND EXISTS(
+                         SELECT 1 FROM activity a WHERE a.project_id=p.id
+                           AND a.project_default_workflow_revision=1 AND a.kind='project_created'
+                           AND a.sequence<=?2
+                     ) ORDER BY p.id LIMIT 1",
+                    params![scan.after_project, scan.project_cutoff],
                     |row| row.get(0),
                 )
                 .optional()?,
@@ -497,29 +508,39 @@ impl Store {
             external_project_grants::GrantScope::Revoked => return Ok(ActorRouteTurn::Done),
         };
         let Some(project) = project else {
-            if scan.after_issue.values().any(Option::is_some) {
+            if scan.issue_pages.values().any(Option::is_some) {
                 scan.after_project.clear();
                 return Ok(ActorRouteTurn::Continue);
             }
             return Ok(ActorRouteTurn::Done);
         };
         scan.after_project.clone_from(&project);
-        let after = scan.after_issue.entry(project.clone()).or_insert(Some(0));
-        let Some(number) = *after else {
+        let position = match scan.issue_pages.entry(project.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let through = tx.query_row(
+                    "SELECT coalesce(max(number),0) FROM issues WHERE project_id=?",
+                    [&project],
+                    |row| row.get(0),
+                )?;
+                entry.insert(Some(ActorIssuePage { after: 0, through }))
+            }
+        };
+        let Some(page) = position else {
             return Ok(ActorRouteTurn::Continue);
         };
         let Some(grant_id) = Self::actor_grant_id(&tx, audit, &project)? else {
-            *after = None;
+            *position = None;
             return Ok(ActorRouteTurn::Continue);
         };
         if project_archive::archived(&tx, &project)? {
-            *after = None;
+            *position = None;
             return Ok(ActorRouteTurn::Continue);
         }
         let mut query = tx.prepare(&format!(
             "WITH page AS MATERIALIZED (
                  SELECT id,number FROM issues
-                 WHERE project_id=?1 AND number>?2 ORDER BY number LIMIT ?3
+                 WHERE project_id=?1 AND number>?2 AND number<=?3 ORDER BY number LIMIT ?4
              )
              SELECT page.id,page.number,EXISTS(
                  SELECT 1 FROM issues i JOIN current_workflow_states s
@@ -534,11 +555,11 @@ impl Store {
              FROM page ORDER BY page.number",
             ready_predicate()
         ))?;
-        let mut rows = query.query(params![project, number, ACTOR_ROUTE_PAGE])?;
+        let mut rows = query.query(params![project, page.after, page.through, ACTOR_ROUTE_PAGE])?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
             count += 1;
-            *after = Some(row.get(1)?);
+            page.after = row.get(1)?;
             if row.get::<_, bool>(2)? {
                 let issue = parse_id(&row.get::<_, String>(0)?)?;
                 let work = Self::observe_destination(&tx, issue, &project, Some(grant_id))?;
@@ -548,8 +569,8 @@ impl Store {
                 });
             }
         }
-        if count < ACTOR_ROUTE_PAGE {
-            *after = None;
+        if count < ACTOR_ROUTE_PAGE || page.after == page.through {
+            *position = None;
         }
         Ok(ActorRouteTurn::Continue)
     }
@@ -1974,7 +1995,10 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store.next_actor_destination(&mut scan)?,
             ActorRouteTurn::Continue
         ));
-        assert_eq!(scan.after_issue["a-sparse"], Some(ACTOR_ROUTE_PAGE as i64));
+        assert_eq!(
+            scan.issue_pages["a-sparse"].as_ref().unwrap().after,
+            ACTOR_ROUTE_PAGE as i64
+        );
         let ActorRouteTurn::Evaluate(_, work) = store.next_actor_destination(&mut scan)? else {
             anyhow::bail!("later project lost its turn");
         };
@@ -1991,6 +2015,89 @@ destination := {"kind":"external_actor","actor":"tracer"}
             }
         }
         assert!(found);
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_actor_pass_defers_new_projects_and_issue_tails() -> anyhow::Result<()> {
+        use external_project_grants::GrantRequest;
+        const USER: &str = "test-user";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let project = |store: &mut Store, id: &str| {
+            store.owner_create_project(
+                USER,
+                crate::project_pause::CreateProject {
+                    id: id.into(),
+                    name: id.into(),
+                    workflow_id: definitions::STARTER_WORKFLOW,
+                    workflow_revision: WORKFLOW_REVISION,
+                },
+            )
+        };
+        let issue = |store: &mut Store, project: &str| {
+            store.create_in_project(
+                project,
+                CreateIssue {
+                    task: "actor work".into(),
+                    request_id: Uuid::new_v4(),
+                    workflow_revision: None,
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )
+        };
+        store.set_external_project_grant(USER, 0, GrantRequest::All)?;
+        project(&mut store, "a-first")?;
+        issue(&mut store, "a-first")?;
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        let mut scan = ActorRouteScan::default();
+        let ActorRouteTurn::Evaluate(first, work) = store.next_actor_destination(&mut scan)? else {
+            anyhow::bail!("first turn did not find the initial route");
+        };
+        assert_eq!(first, "a-first");
+        store.publish_destination(&first, work.evaluate().unwrap())?;
+
+        project(&mut store, "z-later")?;
+        issue(&mut store, "z-later")?;
+        let mut done = false;
+        for _ in 0..6 {
+            issue(&mut store, "a-first")?;
+            match store.next_actor_destination(&mut scan)? {
+                ActorRouteTurn::Done => {
+                    done = true;
+                    break;
+                }
+                ActorRouteTurn::Continue => (),
+                ActorRouteTurn::Evaluate(_, _) => {
+                    anyhow::bail!("post-cutoff work extended the pass")
+                }
+            }
+        }
+        assert!(done, "appends kept the pass open");
+        let mut scan = ActorRouteScan::default();
+        let ActorRouteTurn::Evaluate(first, _) = store.next_actor_destination(&mut scan)? else {
+            anyhow::bail!("the new pass omitted an appended issue");
+        };
+        assert_eq!(first, "a-first");
+        assert!(matches!(
+            store.next_actor_destination(&mut scan)?,
+            ActorRouteTurn::Continue
+        ));
+        let ActorRouteTurn::Evaluate(later, _) = store.next_actor_destination(&mut scan)? else {
+            anyhow::bail!("the new pass omitted the new project");
+        };
+        assert_eq!(later, "z-later");
         Ok(())
     }
 

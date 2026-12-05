@@ -331,6 +331,12 @@ struct App {
     delivery: watch::Sender<Delivery>,
 }
 
+#[derive(Default)]
+struct DispatchScan {
+    actor: crate::store::agent_work::ActorRouteScan,
+    rescan: bool,
+}
+
 impl App {
     async fn sweep(&self) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -351,7 +357,7 @@ impl App {
     async fn schedule(self) {
         let mut wake = self.wake.subscribe();
         loop {
-            if let Err(error) = self.dispatch_ready().await {
+            if let Err(error) = self.dispatch_ready(&mut wake).await {
                 if !matches!(error, ApiError::Busy) {
                     self.delivery.send_replace(Delivery::Failed);
                     eprintln!("dispatch failed; retrying");
@@ -365,15 +371,16 @@ impl App {
         }
     }
 
-    async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        let mut actor_scan = crate::store::agent_work::ActorRouteScan::default();
-        while self.dispatch_round(&mut actor_scan).await? {}
+    async fn dispatch_ready(&self, wake: &mut watch::Receiver<()>) -> Result<(), ApiError> {
+        let mut scan = DispatchScan::default();
+        while self.dispatch_round(&mut scan, wake).await? {}
         Ok(())
     }
 
     async fn dispatch_round(
         &self,
-        actor_scan: &mut crate::store::agent_work::ActorRouteScan,
+        scan: &mut DispatchScan,
+        wake: &mut watch::Receiver<()>,
     ) -> Result<bool, ApiError> {
         let mut worked = false;
         for project in self.db(|db| Ok(db.dispatch_projects())).await? {
@@ -392,16 +399,25 @@ impl App {
         if self.stopped.is_stopped() {
             return Ok(false);
         }
-        let mut scan = std::mem::take(actor_scan);
-        let (scan, turn) = self
+        let mut actor = std::mem::take(&mut scan.actor);
+        let (actor, turn) = self
             .db(move |db| {
-                let turn = db.next_actor_destination(&mut scan)?;
-                Ok((scan, turn))
+                let turn = db.next_actor_destination(&mut actor)?;
+                Ok((actor, turn))
             })
             .await?;
-        *actor_scan = scan;
+        scan.actor = actor;
+        // Consume wakes between turns without rewinding unfinished pages.
+        if wake.has_changed().unwrap_or(false) {
+            wake.borrow_and_update();
+            scan.rescan = true;
+        }
         use crate::store::agent_work::ActorRouteTurn;
         match turn {
+            ActorRouteTurn::Done if std::mem::take(&mut scan.rescan) => {
+                scan.actor = Default::default();
+                worked = true;
+            }
             ActorRouteTurn::Done => (),
             ActorRouteTurn::Continue => worked = true,
             ActorRouteTurn::Evaluate(project, work) => {
@@ -1308,9 +1324,12 @@ destination := {"kind":"external_actor","actor":"tracer"}
             wake,
             delivery,
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), app.dispatch_ready())
-            .await?
-            .map_err(|_| anyhow::anyhow!("dispatch rejected the grant"))?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.dispatch_ready(&mut app.wake.subscribe()),
+        )
+        .await?
+        .map_err(|_| anyhow::anyhow!("dispatch rejected the grant"))?;
         assert_eq!(app.store.lock().unwrap().dispatch_projects(), ["default"]);
         drop(app);
         let route: (String, String, String) = rusqlite::Connection::open(db)?.query_row(
@@ -1321,6 +1340,101 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(
             route,
             ("ops".into(), "tracer".into(), grant.grant_id.to_string())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wake_rescans_exhausted_actor_project_while_runner_work_continues() -> anyhow::Result<()>
+    {
+        const OWNER: &str = "test-user";
+        let mut store = Store::open(
+            std::path::Path::new(":memory:"),
+            crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("ext_test"))?,
+            Err("fixture has no runner repository".into()),
+            String::new(),
+            None,
+        )?;
+        let workflow = Uuid::parse_str(&store.project_pickup(OWNER, None)?.default_workflow_id)?;
+        store.owner_create_project(
+            OWNER,
+            crate::project_pause::CreateProject {
+                id: "ops".into(),
+                name: "Operations".into(),
+                workflow_id: workflow,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        use crate::store::external_project_grants::GrantRequest;
+        store.set_external_project_grant(OWNER, 0, GrantRequest::Selected(&["ops".into()]))?;
+        let issue = || CreateIssue {
+            task: "routing fixture".into(),
+            request_id: Uuid::new_v4(),
+            workflow_revision: None,
+            blocked_by: Default::default(),
+            blocks: Default::default(),
+            duplicate_of: None,
+        };
+        for _ in 0..8 {
+            store.create_in_project("default", issue())?;
+        }
+        store.install_destination(
+            OWNER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"agent"} if input.project.id == "default"
+destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "ops"
+"#
+                .into(),
+            },
+        )?;
+        let (_shutdown, stopped) = watch::channel(());
+        let (delivery, _) = watch::channel(Delivery::Ready);
+        let (wake, mut changes) = watch::channel(());
+        let app = App {
+            store: Arc::new(Mutex::new(store)),
+            repository_lookups: Arc::new(Semaphore::new(1)),
+            stopped: Stopped(stopped),
+            wake,
+            delivery,
+        };
+        let mut scan = DispatchScan::default();
+        assert!(
+            app.dispatch_round(&mut scan, &mut changes)
+                .await
+                .ok()
+                .unwrap()
+        );
+
+        // The first round exhausted the empty sibling. Every following
+        // round still has unrelated default work and the same grant UUID.
+        let new_issue = issue();
+        assert!(
+            app.change(move |db| db.create_in_project("ops", new_issue))
+                .await
+                .is_ok()
+        );
+        app.wake.send_replace(());
+        assert!(changes.has_changed()?);
+        assert!(
+            app.dispatch_round(&mut scan, &mut changes)
+                .await
+                .ok()
+                .unwrap()
+        );
+        assert!(app.store.lock().unwrap().next_destination("ops")?.is_some());
+        assert!(
+            app.dispatch_round(&mut scan, &mut changes)
+                .await
+                .ok()
+                .unwrap()
+        );
+        let mut store = app.store.lock().unwrap();
+        assert!(store.next_destination("default")?.is_some());
+        assert!(
+            store.next_destination("ops")?.is_none(),
+            "wake did not restart the exhausted actor scan"
         );
         Ok(())
     }
@@ -1433,7 +1547,7 @@ destination := {"kind":"agent"}
             delivery,
         };
         assert!(
-            app.dispatch_round(&mut Default::default())
+            app.dispatch_round(&mut Default::default(), &mut app.wake.subscribe())
                 .await
                 .ok()
                 .unwrap()
@@ -1491,7 +1605,10 @@ destination := {"kind":"agent"}
 
         // Drive the real SSE body without a background scheduler so only the
         // withdrawn registration can emit the final replacement frame.
-        app.dispatch_ready().await.ok().unwrap();
+        app.dispatch_ready(&mut app.wake.subscribe())
+            .await
+            .ok()
+            .unwrap();
         let mut runner = HeaderMap::new();
         runner.insert(
             header::AUTHORIZATION,
@@ -1556,7 +1673,10 @@ destination := {"kind":"agent"}
             .await
             .is_ok()
         );
-        app.dispatch_ready().await.ok().unwrap();
+        app.dispatch_ready(&mut app.wake.subscribe())
+            .await
+            .ok()
+            .unwrap();
         let replacement = offer(&mut frames).await;
         assert_eq!(replacement.project_id, "ops");
 
