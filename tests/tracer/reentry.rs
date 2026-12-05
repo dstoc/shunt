@@ -1758,3 +1758,107 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         assert!(output.status.success(), "{output:?}");
     }
 }
+
+#[test]
+fn unarchive_rejects_old_workflow_action_while_pickup_stays_paused() {
+    let mut f = Fixture::new();
+    let (process, url) = server(&f);
+    policy(&url, 1, ACTOR);
+    let local = create(&url, &["--workflow-revision", "13"]);
+    for action in ["send", "accept"] {
+        issue_action(
+            &url,
+            &local,
+            action,
+            json!({"base_version":version(&url,&local)}),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({
+            "id":"ops","name":"Ops","workflow_id":"00000000-0000-0000-0000-000000000061",
+            "workflow_revision":13
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+    let foreign: Value = post(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({
+            "request_id": Uuid::new_v4(), "task": "foreign prerequisite"
+        }),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let foreign = foreign["issue_id"].as_str().unwrap();
+    assert_eq!(
+        super::blockers::set(&url, reqwest::Method::PUT, &local, foreign, USER),
+        204
+    );
+    let proof = publish(&url, &local);
+    let pre_archive = show(&url, &local);
+    let control = |url: &str, resource, body: Value| -> Value {
+        http()
+            .put(format!("{url}/v1/project/{resource}"))
+            .bearer_auth(USER)
+            .json(&body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    control(&url, "pickup", json!({"base_revision":1,"paused":true}));
+    control(&url, "archive", json!({"base_revision":1,"archived":true}));
+    let restored = restore::restore_copy(&f, process);
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
+    f.db = restored.join("shunt.sqlite");
+    let (_process, url) = f.server("");
+    post(
+        &format!("{url}/v1/restore"),
+        USER,
+        json!({
+            "restore_id":receipt["restore"]["restore_id"],"original_fenced":true
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+    let unarchived = control(&url, "archive", json!({"base_revision":2,"archived":false}));
+    assert_eq!(unarchived["paused"], true);
+    assert_eq!(unarchived["archived"], false);
+    let after = show(&url, &local);
+    assert_eq!(
+        after["version"],
+        pre_archive["version"].as_i64().unwrap() + 1
+    );
+    assert_eq!(
+        after["state_entry_version"],
+        pre_archive["state_entry_version"]
+    );
+    let reopen = |view: &Value| {
+        terminal_write(
+            &url,
+            &local,
+            "reopen",
+            USER,
+            view,
+            json!({
+                "base_version":view["version"],"evidence_versions":[proof]
+            }),
+        )
+    };
+    let refused = reopen(&pre_archive);
+    assert_eq!(refused.status(), 409);
+    assert!(refused.text().unwrap().contains("stale base_version"));
+    let result: Value = reopen(&after).error_for_status().unwrap().json().unwrap();
+    assert_eq!(result["workflow_state"], BUILD);
+    assert_eq!(show(&url, &local)["status"], "blocked");
+}

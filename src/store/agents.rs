@@ -673,7 +673,14 @@ impl Store {
             })?;
             let mut view = transitions::workflow(tx, &issue, shunt::workflow::Actor::Run)?;
             gates::preflight(tx, &issue, &mut view)?;
-            Ok(ClaimWorkflow { view, task })
+            let blockers = proposals::effective_blockers(tx, &issue)?;
+            let has_effective_blocker = !blockers.is_empty();
+            view.effective_blockers = proposals::visible_blockers(tx, &project, blockers)?;
+            Ok(ClaimWorkflow {
+                view,
+                task,
+                has_effective_blocker,
+            })
         })
     }
 

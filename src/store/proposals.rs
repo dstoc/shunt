@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<HandoffBlocker>> {
-    Ok(blockers::project_blockers(db, issue)?
+    Ok(blockers::direct(db, issue)?
         .into_iter()
         .filter(blockers::Blocker::holds)
         .map(|b| HandoffBlocker {
@@ -10,6 +10,39 @@ pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<Han
             canonical_issue_id: b.canonical_issue_id,
         })
         .collect())
+}
+
+pub(super) fn visible_blockers(
+    db: &Connection,
+    project: &str,
+    blockers: Vec<HandoffBlocker>,
+) -> Result<Vec<HandoffBlocker>> {
+    let mut same_project = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM issues WHERE id=?1 AND project_id=?3)
+            AND EXISTS(SELECT 1 FROM issues WHERE id=?2 AND project_id=?3)",
+    )?;
+    let mut visible = Vec::new();
+    for blocker in blockers {
+        if same_project.query_row(
+            params![blocker.issue_id, blocker.canonical_issue_id, project],
+            |row| row.get(0),
+        )? {
+            visible.push(blocker);
+        }
+    }
+    Ok(visible)
+}
+
+fn agent_handoff(db: &Connection, project: &str, proof: Handoff) -> Result<AgentHandoff> {
+    let total = proof.blockers.len();
+    let blockers = visible_blockers(db, project, proof.blockers)?;
+    Ok(AgentHandoff {
+        has_hidden_blocker: blockers.len() < total,
+        proof: Handoff {
+            base_version: proof.base_version,
+            blockers,
+        },
+    })
 }
 
 pub(super) fn decode_handoff(base_version: i64, blockers: &str) -> Result<Handoff> {
@@ -181,24 +214,29 @@ impl Store {
         key: &str,
         claim: Uuid,
         body: ConfirmHandoff,
-    ) -> Result<Handoff> {
+    ) -> Result<AgentHandoff> {
         self.agent_transaction(id, key, body.execution_id, |tx, run| {
             let claim = claim.to_string();
-            let prior: Option<(i64, String)> = tx.query_row(
-                "SELECT h.base_version,h.blockers FROM claim_handoffs h
-                 JOIN claims c ON c.id=h.claim_id WHERE c.id=? AND c.run_id=? AND c.outcome='handed_off'",
-                params![claim, run],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()?;
+            let (project, _) = agents::agent_scope(tx, run)?;
+            let prior: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT h.base_version,h.blockers FROM claim_handoffs h
+                 JOIN claims c ON c.id=h.claim_id JOIN issues i ON i.id=c.issue_id
+                 WHERE c.id=? AND c.run_id=? AND c.outcome='handed_off' AND i.project_id=?",
+                    params![claim, run, project],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
             if let Some((base_version, blockers)) = prior {
                 if base_version == body.base_version {
-                    return decode_handoff(base_version, &blockers);
+                    return agent_handoff(tx, &project, decode_handoff(base_version, &blockers)?);
                 }
                 return Err(Error::Conflict(
                     "handoff already confirmed at a different version",
                 ));
             }
             let (issue, version) = agents::current_claim(tx, run, &claim)?;
+            issues::require_project_issue(tx, &project, &issue)?;
             restore::allow_work(tx)?;
             if version != body.base_version {
                 return Err(Error::Conflict(
@@ -213,13 +251,23 @@ impl Store {
                 "INSERT INTO claim_handoffs(claim_id,base_version,blockers) VALUES(?,?,?)",
                 params![claim, version, serde_json::to_string(&blockers)?],
             )?;
-            tx.execute("UPDATE claims SET outcome='handed_off' WHERE id=?", [&claim])?;
-            tx.execute("UPDATE issues SET strikes=0,version=version+1 WHERE id=?", [&issue])?;
+            tx.execute(
+                "UPDATE claims SET outcome='handed_off' WHERE id=?",
+                [&claim],
+            )?;
+            tx.execute(
+                "UPDATE issues SET strikes=0,version=version+1 WHERE id=?",
+                [&issue],
+            )?;
             agents::claim_event(tx, "claim_handoff_confirmed", &claim)?;
-            Ok(Handoff {
-                base_version: version,
-                blockers,
-            })
+            agent_handoff(
+                tx,
+                &project,
+                Handoff {
+                    base_version: version,
+                    blockers,
+                },
+            )
         })
     }
 }

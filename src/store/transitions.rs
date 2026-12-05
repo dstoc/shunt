@@ -292,11 +292,7 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
         workflow_revision: revision,
         available_actions,
         artifact_gates: Default::default(),
-        effective_blockers: if actor == Actor::Run {
-            proposals::effective_blockers(db, issue)?
-        } else {
-            vec![]
-        },
+        effective_blockers: vec![],
         status,
         entry: state
             .zip(entry_version)
