@@ -42,7 +42,7 @@ pub(super) fn handoff_cli(
         .args([
             "--server",
             url,
-            "run",
+            "issue",
             "handoff",
             issue,
             "--base-version",

@@ -75,6 +75,20 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
         403
     );
 
+    let help = command()
+        .args(["issue", "handoff", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("shunt issue handoff"));
+    assert!(help.contains("<ISSUE_UUID>"));
+    assert!(help.contains("--base-version <BASE_VERSION>"));
+    let old = command()
+        .args(["run", "handoff", "--help"])
+        .output()
+        .unwrap();
+    assert!(!old.status.success());
     let first_version = first_before["version"].to_string();
     for (missing, diagnostic) in [
         ("SHUNT_AGENT_RUN", "configure SHUNT_AGENT_RUN"),
@@ -90,7 +104,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
             .args([
                 "--server",
                 &url,
-                "run",
+                "issue",
                 "handoff",
                 &first,
                 "--base-version",

@@ -271,13 +271,6 @@ enum RunCommand {
         #[arg(long, default_value_t=Uuid::new_v4())]
         request_id: Uuid,
     },
-    /// Release this execution's claim on an issue with an effective blocker.
-    Handoff {
-        #[arg(value_name = "ISSUE_UUID")]
-        issue: Uuid,
-        #[arg(long)]
-        base_version: i64,
-    },
 }
 
 #[derive(Subcommand)]
@@ -323,6 +316,13 @@ enum Issue {
         id: IssueReference,
         #[arg(long)]
         claim: Uuid,
+    },
+    /// Release this execution's claim on an issue with an effective blocker.
+    Handoff {
+        #[arg(value_name = "ISSUE_UUID")]
+        issue: Uuid,
+        #[arg(long)]
+        base_version: i64,
     },
     Approve {
         id: IssueReference,
@@ -552,24 +552,6 @@ fn main() -> Result<()> {
             };
             print_json(&bytes)
         }
-        Command::Run {
-            command:
-                RunCommand::Handoff {
-                    issue,
-                    base_version,
-                },
-        } => {
-            let api = client::Api::new(&cli.server)?;
-            let (run, execution_id, key) = agent_issue_credentials()?;
-            print_json(&client::request_action(api.post(
-                &format!("/v1/agents/{run}/issues/{issue}/handoff"),
-                &key,
-                &ConfirmHandoff {
-                    execution_id,
-                    base_version,
-                },
-            ))?)
-        }
         Command::Run { command } => {
             let api = client::Api::new(&cli.server)?;
             let key = secret("SHUNT_RUN_KEY")?;
@@ -627,9 +609,26 @@ fn main() -> Result<()> {
                         blocks_parent,
                     },
                 ),
-                RunCommand::Handoff { .. } => unreachable!(),
             };
             print_json(&client::request_action(request)?)
+        }
+        Command::Issue {
+            command:
+                Issue::Handoff {
+                    issue,
+                    base_version,
+                },
+        } => {
+            let api = client::Api::new(&cli.server)?;
+            let (run, execution_id, key) = agent_issue_credentials()?;
+            print_json(&client::request_action(api.post(
+                &format!("/v1/agents/{run}/issues/{issue}/handoff"),
+                &key,
+                &ConfirmHandoff {
+                    execution_id,
+                    base_version,
+                },
+            ))?)
         }
         Command::Issue { command } => {
             let api = client::Api::new(&cli.server)?;
@@ -718,6 +717,7 @@ fn main() -> Result<()> {
                     ))?;
                     return Ok(());
                 }
+                Issue::Handoff { .. } => unreachable!(),
                 Issue::Revoke { id, claim } => {
                     let id = project.resolve(&id)?;
                     client::request(api.post(
