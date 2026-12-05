@@ -1,4 +1,4 @@
-//! Persist project controls. Dispatch uses the configured project.
+//! Persist project controls and read pickup pause by stable project ID.
 use super::*;
 use crate::project_pause::{ProjectView, SetDefaultWorkflow, SetPickup};
 use rusqlite::TransactionBehavior;
@@ -22,16 +22,16 @@ fn read(db: &Connection, project: &str) -> Result<ProjectView> {
     )?)
 }
 
-pub(super) fn paused(db: &Connection) -> Result<bool> {
+pub(super) fn paused(db: &Connection, project: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT pickup_paused FROM configured_project JOIN projects USING(id) WHERE id=?",
-        [agent_work::PROJECT],
+        "SELECT pickup_paused FROM projects WHERE id=?",
+        [project],
         |row| row.get(0),
     )?)
 }
 
-pub(super) fn allow_pickup(db: &Connection) -> Result<()> {
-    if paused(db)? {
+pub(super) fn allow_pickup(db: &Connection, project: &str) -> Result<()> {
+    if paused(db, project)? {
         return Err(Error::Conflict("project agent pickup is paused"));
     }
     Ok(())
