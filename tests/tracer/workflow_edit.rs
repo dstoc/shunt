@@ -311,7 +311,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let (server, url) = f.server("");
     let call = |args: &[&str]| {
         let output = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .env_remove("SHUNT_EXTERNAL_KEY")
             .args(["--server", &url, "workflow", "definition"])
             .args(args)
@@ -719,7 +719,7 @@ fn owner_retires_unused_definition_and_reads_it_under_held_restore() {
     .unwrap();
     let retirement_cli = |key: &str| {
         command()
-            .env("SHUNT_USER_KEY", key)
+            .env("SHUNT_API_KEY", key)
             .args([
                 "--server",
                 &url,
@@ -821,7 +821,7 @@ fn owner_creates_shared_workflow_and_replays_original_after_edit_and_restore() {
     fs::write(&file, serde_json::to_vec_pretty(&definition).unwrap()).unwrap();
     let create = || {
         let output = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", &url, "workflow", "definition", "create"])
             .arg(&file)
             .output()
@@ -1013,7 +1013,7 @@ fn near_limit_workflow_round_trips_cli_and_api() {
     let address_id = Uuid::from_u128(900).to_string();
     let call = |args: &[&str]| {
         let output = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", &url, "workflow", "definition"])
             .args(args)
             .output()

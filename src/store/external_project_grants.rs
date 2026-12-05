@@ -365,8 +365,8 @@ mod tests {
 
     const USER: &str = "fixture-owner";
     const RUNNER: &str = "fixture-runner";
-    const KEY: &str = "ext_fixture";
-    const NEW_KEY: &str = "ext_replacement";
+    const KEY: &str = "sk-she-fixture";
+    const NEW_KEY: &str = "sk-she-replacement";
 
     fn open(path: &Path, key: Option<&str>) -> anyhow::Result<Store> {
         Store::open(
@@ -436,6 +436,21 @@ mod tests {
 
         let first = set(&mut store, 0, &["ops", "default"])?.unwrap();
         assert_eq!(first.generation, 1);
+        let payload = KEY.strip_prefix(crate::api_key::EXTERNAL_PREFIX).unwrap();
+        assert!(matches!(
+            read(&store, payload, "ops"),
+            Err(Error::Unauthorized)
+        ));
+
+        let seed = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[0xab; 32]);
+        let audit_id = |bearer: &str| {
+            let mut input = b"shunt/external-audit-id/v1\0".to_vec();
+            input.extend_from_slice(bearer.as_bytes());
+            let signed = ring::hmac::sign(&seed, &input);
+            uuid::Builder::from_custom_bytes(signed.as_ref()[..16].try_into().unwrap()).into_uuid()
+        };
+        assert_eq!(first.key_audit_id, audit_id(KEY));
+        assert_ne!(first.key_audit_id, audit_id(payload));
         assert_eq!(
             set(&mut store, 1, &["default", "ops"])?.as_ref(),
             Some(&first)

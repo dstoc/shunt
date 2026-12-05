@@ -81,7 +81,7 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
             assert_eq!(activate(USER, id, false), 422);
             assert!(
                 command()
-                    .env("SHUNT_USER_KEY", USER)
+                    .env("SHUNT_API_KEY", USER)
                     .args([
                         "--server",
                         &url,
@@ -263,7 +263,7 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
             cli.env("SHUNT_SERVER", &url);
         }
         let output = cli
-            .env("SHUNT_USER_KEY", key)
+            .env("SHUNT_API_KEY", key)
             .args(["restore", "activate", identity, "--original-fenced"])
             .output()
             .unwrap();

@@ -2,9 +2,9 @@ use super::blockers::{issue_activity, new_issue, set};
 use super::*;
 use shunt::workflow::WorkflowStateId;
 
-fn invoke(url: &str, credential: &str, key: &str, args: &[&str]) -> std::process::Output {
+fn invoke(url: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
-        .env(credential, key)
+        .env("SHUNT_API_KEY", key)
         .args(["--server", url])
         .args(args)
         .output()
@@ -25,7 +25,7 @@ fn ok(output: std::process::Output) -> Value {
 pub(super) fn run_cli(url: &str, key: &str, args: &[&str]) -> Value {
     let mut full = vec!["run"];
     full.extend_from_slice(args);
-    ok(invoke(url, "SHUNT_RUN_KEY", key, &full))
+    ok(invoke(url, key, &full))
 }
 pub(super) fn handoff_cli(
     url: &str,
@@ -36,7 +36,7 @@ pub(super) fn handoff_cli(
     version: &str,
 ) -> Value {
     ok(command()
-        .env("SHUNT_RUN_KEY", key)
+        .env("SHUNT_API_KEY", key)
         .env("SHUNT_AGENT_RUN", run)
         .env("SHUNT_AGENT_EXECUTION", execution)
         .args([
@@ -208,7 +208,6 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     );
     ok(invoke(
         &url,
-        "SHUNT_USER_KEY",
         USER,
         &["issue", "approve", &child, "--base-version", "2"],
     ));
@@ -276,7 +275,7 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
         .to_owned();
     let open = new_issue(&url, "open canonical");
     let alias = new_issue(&url, "alias");
-    let direct = |args: &[&str]| ok(invoke(&url, "SHUNT_USER_KEY", USER, args));
+    let direct = |args: &[&str]| ok(invoke(&url, USER, args));
     direct(&["issue", "duplicate", "add", &child, &open]);
     direct(&["issue", "duplicate", "add", &alias, &child]);
     let peer = cli(
@@ -480,7 +479,6 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     let review = |decision, reference| {
         ok(invoke(
             &url,
-            "SHUNT_USER_KEY",
             USER,
             &["issue", decision, reference, "--base-version", "1"],
         ));
@@ -537,7 +535,6 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     for action in ["pause", "archive"] {
         ok(invoke(
             &url,
-            "SHUNT_USER_KEY",
             USER,
             &[
                 "--project",
@@ -595,7 +592,6 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     assert!(frame(&mut subscription)["issue"].is_null());
     ok(invoke(
         &url,
-        "SHUNT_USER_KEY",
         USER,
         &["issue", "approve", child, "--base-version", "1"],
     ));

@@ -397,7 +397,7 @@ mod tests {
         };
         insert_routes(&store, QUALIFIED_SNAPSHOT_LIMIT)?;
         let high_water = activity::high_water(&store.db)?;
-        let snapshot = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        let snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
         assert_eq!(snapshot.grant_id, grant.grant_id);
         assert_eq!(snapshot.high_water, high_water);
         assert_eq!(snapshot.issues.len(), QUALIFIED_SNAPSHOT_LIMIT);
@@ -415,22 +415,22 @@ mod tests {
         }
         assert_eq!(
             store
-                .qualified_actor_snapshot("ext_test", "tracer", "peer")?
+                .qualified_actor_snapshot("sk-she-test", "tracer", "peer")?
                 .issues
                 .len(),
             1
         );
         assert_eq!(
             store
-                .open_actor_activity("ext_test", true, None, None)?
+                .open_actor_activity("sk-she-test", true, None, None)?
                 .issues
                 .len(),
             1
         );
         for (key, actor, project) in [
-            ("ext_test", "tracer", "default"),
-            ("ext_test", "tracer", "outside"),
-            ("ext_test", "other", "ops"),
+            ("sk-she-test", "tracer", "default"),
+            ("sk-she-test", "tracer", "outside"),
+            ("sk-she-test", "other", "ops"),
             ("test-user", "tracer", "ops"),
         ] {
             assert!(matches!(
@@ -440,7 +440,7 @@ mod tests {
         }
         insert_routes(&store, QUALIFIED_SNAPSHOT_LIMIT + 1)?;
         assert!(matches!(
-            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Conflict(QUALIFIED_SNAPSHOT_OVERFLOW))
         ));
         store.db.execute(
@@ -454,7 +454,7 @@ mod tests {
              SELECT 'ops',n,printf('aaaaaaaa-0000-4000-8000-%012d',n),'unmatched' FROM numbers",
             params![QUALIFIED_SNAPSHOT_LIMIT + 2, QUALIFIED_ROUTE_LIMIT + 1],
         )?;
-        let sparse = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        let sparse = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
         assert_eq!(sparse.issues.len(), 1);
         assert_eq!(sparse.issues[0].issue_id, snapshot.issues[0].issue_id);
 
@@ -466,12 +466,12 @@ mod tests {
         )?;
         insert_routes(&store, QUALIFIED_ROUTE_LIMIT + 1)?;
         assert!(matches!(
-            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Conflict(QUALIFIED_ROUTE_OVERFLOW))
         ));
         assert_eq!(
             store
-                .qualified_actor_snapshot("ext_test", "tracer", "peer")?
+                .qualified_actor_snapshot("sk-she-test", "tracer", "peer")?
                 .issues
                 .len(),
             1
@@ -483,7 +483,7 @@ mod tests {
         )?;
         assert_eq!(
             store
-                .qualified_actor_snapshot("ext_test", "tracer", "ops")?
+                .qualified_actor_snapshot("sk-she-test", "tracer", "ops")?
                 .issues
                 .len(),
             1
@@ -494,7 +494,7 @@ mod tests {
         )?;
         insert_routes(&store, 2)?;
         assert!(matches!(
-            store.qualified_actor_snapshot("ext_test", "tracer", "peer"),
+            store.qualified_actor_snapshot("sk-she-test", "tracer", "peer"),
             Err(Error::InvalidActivity)
         ));
         assert_eq!(activity::high_water(&store.db)?, high_water);
@@ -536,7 +536,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         store.publish_destination("ops", route)?;
         assert_eq!(
             store
-                .qualified_actor_snapshot("ext_test", "tracer", "ops")?
+                .qualified_actor_snapshot("sk-she-test", "tracer", "ops")?
                 .issues
                 .len(),
             1
@@ -551,7 +551,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let mut store = fixture.open();
         store.set_external_project_grant("test-user", 1, GrantRequest::Selected(&[]))?;
         assert!(matches!(
-            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
         ));
         drop(store);
@@ -559,24 +559,24 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let report = backup::restore(&bundle, &restored, &reference)?;
         let mut store = fixture.open_path(&restored.join("shunt.sqlite"));
         assert!(matches!(
-            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
         ));
         store.activate_restored("test-user", report.restore.unwrap().restore_id, true)?;
         assert!(matches!(
-            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
         ));
         let current = store
             .set_external_project_grant("test-user", 2, GrantRequest::All)?
             .unwrap();
         assert_ne!(current.grant_id, prior.grant_id);
-        let empty = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        let empty = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
         assert_eq!(empty.grant_id, current.grant_id);
         assert!(empty.issues.is_empty());
         let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
         store.publish_destination("ops", route)?;
-        let snapshot = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        let snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
         assert_eq!(snapshot.grant_id, current.grant_id);
         assert_eq!(snapshot.issues.len(), 1);
         assert!(snapshot.high_water > empty.high_water);
@@ -635,7 +635,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         add_related(&store, own_sequence, &sibling)?;
         let replay_end = add_primary(&store, &local, "another_actor")?;
 
-        let opened = store.open_actor_activity("ext_test", false, None, None)?;
+        let opened = store.open_actor_activity("sk-she-test", false, None, None)?;
         assert_eq!(opened.high_water, replay_end);
         let window = store.activity_page_end(after, Some(opened.high_water))?;
         assert_eq!(window, boundary);
@@ -653,7 +653,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(continued.events[0]["membership"], "updated");
 
         // Reopen from a committed checkpoint, then follow a new live event.
-        let resumed = store.open_actor_activity("ext_test", false, None, None)?;
+        let resumed = store.open_actor_activity("sk-she-test", false, None, None)?;
         let replay = store.actor_activity_page(
             &resumed,
             continued.through,

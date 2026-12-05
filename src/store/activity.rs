@@ -190,7 +190,7 @@ mod tests {
         };
         for issue_id in [sibling, Uuid::nil()] {
             assert!(matches!(
-                store.open_activity("ext_test", query(issue_id)),
+                store.open_activity("sk-she-test", query(issue_id)),
                 Err(Error::Missing)
             ));
         }
@@ -198,7 +198,7 @@ mod tests {
             store.open_activity("test-user", query(local)),
             Err(Error::Unauthorized)
         ));
-        let subscription = store.open_activity("ext_test", query(local))?;
+        let subscription = store.open_activity("sk-she-test", query(local))?;
         assert_eq!(subscription.issue.unwrap().issue_id, local);
         assert_eq!(subscription.high_water, high_water(&store.db)?);
         Ok(())
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn first_scan_sees_a_commit_between_snapshot_and_tail() -> anyhow::Result<()> {
-        let actor = "ext_fixture";
+        let actor = "sk-she-fixture";
         let mut store = Store::open(
             Path::new(":memory:"),
             Keys::new(&"ab".repeat(32), "user", "runner", Some(actor))?,

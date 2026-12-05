@@ -35,7 +35,7 @@ This checkpoint requires a fresh database. Keep the matching v0.2.0 binary for e
 
 ## Inspect client settings
 
-Run `shunt config` to see the API origin the CLI will use. `--server` takes precedence over `SHUNT_SERVER`, which takes precedence over the default. Use `shunt config --json` for machine-readable output.
+Run `shunt config` to see the API origin the CLI will use. `--server` takes precedence over `SHUNT_SERVER`, which takes precedence over the default. The command also reports whether the client has `SHUNT_API_KEY` set. Use `shunt config --json` to include its recognized kind. Both forms omit the bearer value.
 
 The report shows which client key variables are set. It prints only key names and presence. An invalid origin produces an error without printing the supplied value. This command reads local settings and makes no server request.
 

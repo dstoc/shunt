@@ -915,7 +915,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
     let id = issue(&mut store);
     let sub = store
         .open_activity(
-            "ext_test",
+            "sk-she-test",
             shunt::activity::IssueQuery {
                 issue_id: id,
                 state: None,
@@ -924,7 +924,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
         )
         .unwrap();
     let actor = store
-        .open_actor_activity("ext_test", false, None, None)
+        .open_actor_activity("sk-she-test", false, None, None)
         .unwrap();
     let (run, key, execution) = launch(&mut store);
     let (project, state) = agents::agent_scope(&store.db, &run.to_string()).unwrap();
@@ -1858,7 +1858,7 @@ destination := {"kind":"agent"} if input.project.id == "ops"
         .evaluate()
         .unwrap();
     store.publish_destination("default", route)?;
-    let before = store.actor_workflow(first, "ext_test")?;
+    let before = store.actor_workflow(first, "sk-she-test")?;
     let issue_query = || shunt::activity::IssueQuery {
         issue_id: first,
         state: None,
@@ -1866,7 +1866,7 @@ destination := {"kind":"agent"} if input.project.id == "ops"
     };
     assert!(
         !store
-            .open_activity("ext_test", issue_query())?
+            .open_activity("sk-she-test", issue_query())?
             .issue
             .unwrap()
             .available_actions
@@ -1882,21 +1882,21 @@ destination := {"kind":"agent"} if input.project.id == "ops"
         },
     )?;
     assert_eq!(
-        store.actor_workflow(first, "ext_test")?.route_decision,
+        store.actor_workflow(first, "sk-she-test")?.route_decision,
         before.route_decision
     );
     store.set_project_archived(owner, None, 1, true)?;
-    let after = store.actor_workflow(first, "ext_test")?;
+    let after = store.actor_workflow(first, "sk-she-test")?;
     assert!(after.route_decision.is_none() && after.view.available_actions.is_empty());
     let activity = store
-        .open_activity("ext_test", issue_query())?
+        .open_activity("sk-she-test", issue_query())?
         .issue
         .unwrap();
     assert_eq!(activity.issue_id, first);
     assert!(activity.available_actions.is_empty());
     let stale = store.actor_action(
         first,
-        "ext_test",
+        "sk-she-test",
         "complete",
         ExternalAction {
             base_version: before.view.version,
@@ -1958,7 +1958,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(unchanged[field], archived_issue[field]);
     }
     assert!(store.next_destination("default")?.is_none());
-    let inspection = store.actor_workflow(first, "ext_test")?;
+    let inspection = store.actor_workflow(first, "sk-she-test")?;
     assert_eq!(inspection.view.workflow_revision, updated.revision);
     assert!(inspection.route_decision.is_none() && inspection.view.available_actions.is_empty());
     drop(store);

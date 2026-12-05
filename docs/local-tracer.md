@@ -42,11 +42,15 @@ git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
 
 Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The optional external actor key permits workflow inspection and the action advertised to that actor in this tracer instance. Keep the same values across the restart.
 
+Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. Server provisioning uses the separate variables shown below. Each configured key must have the prefix for its role.
+
+Settle active runs and verify their stops with the old build before switching. The new build issues prefixed run keys. Configure clients and the server with matching new-format owner, runner, and integration keys. Keep the server seed separate. A bearer with a different prefix is a different integration credential.
+
 ```bash
-user_key=$(openssl rand -hex 32)
-runner_key=$(openssl rand -hex 32)
+user_key=sk-shu-$(openssl rand -hex 32)
+runner_key=sk-shn-$(openssl rand -hex 32)
 seed=$(openssl rand -hex 32)
-external_key=ext_$(openssl rand -hex 32)
+external_key=sk-she-$(openssl rand -hex 32)
 start_server() {
     SHUNT_USER_KEY="$user_key" SHUNT_RUNNER_KEY="$runner_key" SHUNT_SERVER_SEED="$seed" \
         SHUNT_EXTERNAL_KEY="$external_key" \
@@ -77,11 +81,11 @@ jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination :
     '{base_revision: $base, source: $source}' |
     policy --request PUT --header 'Content-Type: application/json' --data-binary @- > /dev/null
 
-issue() { SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue "$@"; }
-history_for() { SHUNT_USER_KEY="$user_key" "$bin" --server "$url" agent history "$1"; }
+issue() { SHUNT_API_KEY="$user_key" "$bin" --server "$url" issue "$@"; }
+history_for() { SHUNT_API_KEY="$user_key" "$bin" --server "$url" agent history "$1"; }
 id=$(issue create --task 'Verify the fixture checkout' | jq -er .issue_id)
 
-SHUNT_RUNNER_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
+SHUNT_API_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
     cat >/dev/null
     test "$(cat fixture.txt)" = shunt-fixture
     candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
@@ -145,7 +149,7 @@ Use the printed reference with `issue show` or `issue edit` for a selected proje
 issue list --number 1
 state=$(issue show "$id" | jq -er .workflow_state)
 issue list --search 'review checklist' --state "$state" --workflow-revision 2 --limit 10
-SHUNT_USER_KEY="$user_key" "$bin" --server "$url" --project default issue list --number 1 --json
+SHUNT_API_KEY="$user_key" "$bin" --server "$url" --project default issue list --number 1 --json
 ```
 
 Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Use the top-level `--project` flag with `issue list` or `issue create` to select a project by exact ID or name. With no selector, the CLI uses the configured project. The explicit HTTP form is `GET /v1/projects/default/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
@@ -155,7 +159,7 @@ Pages return up to 32 items in ascending issue-number order. For smaller pages, 
 ## Create an issue
 
 ```sh
-SHUNT_USER_KEY="$user_key" "$bin" --server "$url" --project default issue create --task 'Review the checklist'
+SHUNT_API_KEY="$user_key" "$bin" --server "$url" --project default issue create --task 'Review the checklist'
 ```
 
 With no selector, `issue create` uses the configured project. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A request ID replays the same create within its project. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
@@ -192,9 +196,7 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 Inside an admitted executor, use `"$SHUNT_AGENT_CLI" issue show "$id"` and
 `"$SHUNT_AGENT_CLI" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the checklist.'`.
 These calls use issue UUIDs. `issue show --run` remains an owner command and is unavailable in agent mode.
-For these commands, setting any of `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`,
-or `SHUNT_RUN_KEY` selects agent mode and requires all three. The executor
-sets them automatically. Owner mode requires all three variables to be unset.
+For these commands, a run key in `SHUNT_API_KEY` or either agent ID variable selects agent mode. Supply the run key and both IDs. The executor sets them automatically. For owner mode use the owner key and leave both agent ID variables unset.
 
 An admitted agent can also use its run bearer with `GET /v1/issues/{id}` and
 `POST /v1/issues/{id}/comments`. Supply `run_id` and `execution_id` together as
@@ -232,10 +234,10 @@ A gated action requires the latest version of the exact artifact name on the iss
 
 External workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
 
-For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
+For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
 ```bash
-actor() { SHUNT_EXTERNAL_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
+actor() { SHUNT_API_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
 observation=$(actor inspect "$id")
 actor take "$id" "$action" \
     --base-version "$(jq -er .version <<< "$observation")" \
@@ -329,7 +331,7 @@ Initialize schema 52 at a fresh database path. Keep the binary that created any 
 Use the direct user key. Get the run ID from an issue's `recent_claims` or from a run ID reported by the runner. Use `agent history` to check the run before canceling it.
 
 ```sh
-SHUNT_USER_KEY="$user_key" "$bin" --server "$url" agent cancel "$run"
+SHUNT_API_KEY="$user_key" "$bin" --server "$url" agent cancel "$run"
 ```
 
 Cancellation ends the run's authority and revokes its outstanding claims without strikes. Each released issue keeps its current workflow entry and returns to ordinary eligibility checks. An admitted run retains the runner slot until the matching executor and its managed descendants have stopped and the supervising daemon has reported exact stop proof. A replacement daemon cannot verify stop for the prior daemon's process tree.
@@ -349,8 +351,8 @@ An issue parks after three consecutive stalls and stays out of both the agent an
 Use the direct owner key and the version you observed in `issue show`. The example assumes `id` identifies a parked issue in the configured project.
 
 ```bash
-version=$(SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue show "$id" | jq -er .version)
-SHUNT_USER_KEY="$user_key" "$bin" --server "$url" issue resume "$id" --base-version "$version"
+version=$(SHUNT_API_KEY="$user_key" "$bin" --server "$url" issue show "$id" | jq -er .version)
+SHUNT_API_KEY="$user_key" "$bin" --server "$url" issue resume "$id" --base-version "$version"
 ```
 
 Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. A stale version or a restore hold returns HTTP 409. After a lost response, read the current issue and its activity before attempting another resume.
@@ -411,7 +413,7 @@ issue unblock "$p" "$d"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. An admitted execution can add or remove a blocker when both endpoints are in its run's project and one is covered by its live claim in the current state entry. Use `SHUNT_RUN_KEY` with `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
+The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. An admitted execution can add or remove a blocker when both endpoints are in its run's project and one is covered by its live claim in the current state entry. Set `SHUNT_API_KEY` to a run key for `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
 
 ```bash
 "$bin" --server "$url" issue block "$p" "$d" \
@@ -449,7 +451,7 @@ Changing a duplicate can remove an issue or a dependent from an agent queue. An 
 
 ## Propose work, review it and confirm a handoff
 
-The trusted executor-side client uses `SHUNT_RUN_KEY`. It needs the run ID, admitted execution ID, and current claim ID. Keep this credential within the trusted command and its Shunt client. In the guide's shell, with `run_id`, `execution_id`, `claim_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
+The trusted executor-side client uses a run key in `SHUNT_API_KEY`. It needs the run ID, admitted execution ID, and current claim ID. Keep this credential within the trusted command and its Shunt client. In the guide's shell, with `run_id`, `execution_id`, `claim_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
 
 ```bash
 "$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
@@ -475,7 +477,7 @@ To hand work off, inspect the current parent version through `run inspect`. The 
 "$bin" --server "$url" issue handoff "$issue_uuid" --base-version "$parent_version"
 ```
 
-Use the issue UUID and version you observed. The command reads `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and `SHUNT_RUN_KEY` from the agent environment. The HTTP equivalent is `POST /v1/agents/{run}/issues/{issue}/handoff` with `execution_id` and `base_version`.
+Use the issue UUID and version you observed. The command reads `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and a run key in `SHUNT_API_KEY` from the agent environment. The HTTP equivalent is `POST /v1/agents/{run}/issues/{issue}/handoff` with `execution_id` and `base_version`.
 
 A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 

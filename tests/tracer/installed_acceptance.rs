@@ -13,9 +13,9 @@ const WORK: &str = "00000000-0000-0000-0000-000000000064";
 const CHECK: &str = "00000000-0000-0000-0000-000000000065";
 const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
 
-fn call(url: &str, name: &str, key: &str, args: &[&str]) -> std::process::Output {
+fn call(url: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
-        .env(name, key)
+        .env("SHUNT_API_KEY", key)
         .args(["--server", url])
         .args(args)
         .output()
@@ -205,7 +205,7 @@ fn installed_command_acceptance() {
     let agent = |args: &[&str]| {
         read_json(
             command()
-                .env("SHUNT_RUN_KEY", key)
+                .env("SHUNT_API_KEY", key)
                 .env("SHUNT_AGENT_RUN", run)
                 .env("SHUNT_AGENT_EXECUTION", &execution)
                 .args(["--server", &url, "agent"])
@@ -252,7 +252,6 @@ fn installed_command_acceptance() {
     let publish = || {
         read_json(call(
             &url,
-            "SHUNT_USER_KEY",
             USER,
             &[
                 "artifact",
@@ -271,12 +270,7 @@ fn installed_command_acceptance() {
     assert_eq!(cli(&url, &note), receipt);
     let mut changed = note;
     changed[7] = "Different note";
-    conflict(call(
-        &url,
-        "SHUNT_USER_KEY",
-        USER,
-        &[&["issue"], changed.as_slice()].concat(),
-    ));
+    conflict(call(&url, USER, &[&["issue"], changed.as_slice()].concat()));
     let comments = cli(&url, &["comments", id]);
     assert_eq!(comments["items"].as_array().unwrap().len(), 1);
 
@@ -288,12 +282,7 @@ fn installed_command_acceptance() {
             && event["issue_version"] == uploaded_version
     });
     drop(queue);
-    let observed = read_json(call(
-        &url,
-        "SHUNT_EXTERNAL_KEY",
-        EXTERNAL,
-        &["workflow", "inspect", id],
-    ));
+    let observed = read_json(call(&url, EXTERNAL, &["workflow", "inspect", id]));
     assert_eq!(observed["version"], uploaded_version);
     let revision = observed["workflow_revision"].to_string();
     let route = observed["route_decision"].as_str().unwrap();
@@ -308,7 +297,6 @@ fn installed_command_acceptance() {
 
     let accepted = read_json(call(
         &url,
-        "SHUNT_EXTERNAL_KEY",
         EXTERNAL,
         &[
             "workflow",
@@ -402,13 +390,13 @@ fn installed_command_acceptance() {
     let canceled = canceled["run_id"].as_str().unwrap();
     let pre_cancel = cli(&url, &["show", dependent]);
     let cancel = ["agent", "cancel", canceled];
-    for (name, key) in [("SHUNT_USER_KEY", EXTERNAL), ("SHUNT_USER_KEY", RUNNER)] {
-        let denied = call(&url, name, key, &cancel);
+    for key in [EXTERNAL, RUNNER] {
+        let denied = call(&url, key, &cancel);
         assert!(!denied.status.success());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 403"));
     }
     for _ in 0..2 {
-        let stopped = call(&url, "SHUNT_USER_KEY", USER, &cancel);
+        let stopped = call(&url, USER, &cancel);
         assert!(
             stopped.status.success(),
             "{}",
@@ -488,11 +476,11 @@ fn installed_command_acceptance() {
     });
     fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
     let (_server, url) = fixture.server("");
-    let restore = call(&url, "SHUNT_USER_KEY", USER, &["restore", "status"]);
+    let restore = call(&url, USER, &["restore", "status"]);
     let status = read_json(restore);
     let hold = status["restore_id"].as_str().unwrap();
     let activate = ["restore", "activate", hold, "--original-fenced"];
-    conflict(call(&url, "SHUNT_USER_KEY", USER, &activate));
+    conflict(call(&url, USER, &activate));
     assert_eq!(cli(&url, &["show", id])["transition_evidence"], pin);
     assert_eq!(cli(&url, &["comments", id]), comments);
     assert_eq!(cli(&url, &note), receipt);
@@ -509,7 +497,6 @@ fn installed_command_acceptance() {
     assert!(
         call(
             &url,
-            "SHUNT_USER_KEY",
             USER,
             &["artifact", "download", id, proof, dest.to_str().unwrap()]
         )
@@ -522,7 +509,7 @@ fn installed_command_acceptance() {
     assert_eq!(cli(&url, &["show", &witness])["claim"], Value::Null);
     assert_no_available_work(&url);
     assert_eq!(
-        read_json(call(&url, "SHUNT_USER_KEY", USER, &activate))["restore_id"],
+        read_json(call(&url, USER, &activate))["restore_id"],
         Value::Null
     );
 

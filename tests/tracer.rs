@@ -77,9 +77,9 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_shunt");
-const USER: &str = "synthetic-direct-user-key";
-const RUNNER: &str = "synthetic-tracer-runner-key";
-const EXTERNAL: &str = "ext_synthetic-workflow-actor";
+const USER: &str = "sk-shu-synthetic-direct-user-key";
+const RUNNER: &str = "sk-shn-synthetic-tracer-runner-key";
+const EXTERNAL: &str = "sk-she-synthetic-workflow-actor";
 const SEED: &str = "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -237,7 +237,7 @@ impl Fixture {
 
 fn cli(url: &str, args: &[&str]) -> Value {
     let output = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", url, "issue"])
         .args(args)
         .output()
@@ -287,10 +287,10 @@ fn allow_fixed_pair(url: &str, project: &str, state: &str) {
 
 fn runner_command(url: &str) -> Command {
     let mut cmd = command();
-    // Deliberately give the daemon both credentials to test the child environment allowlist.
+    // Deliberately give the daemon unused server credentials to test the child environment allowlist.
     cmd.env("SHUNT_EXTERNAL_KEY", EXTERNAL)
         .env("SHUNT_USER_KEY", USER)
-        .env("SHUNT_RUNNER_KEY", RUNNER)
+        .env("SHUNT_API_KEY", RUNNER)
         .args(["--server", url, "runner"]);
     cmd
 }
@@ -351,8 +351,8 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         test "$(cat fixture)" = "committed fixture"
         test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}"
         if test -r "/proc/$PPID/environ"; then
-            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|RUN_KEY)=' || exit 90
-            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE '[0-9a-f]{64}' || exit 91
+            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|API_KEY)=' || exit 90
+            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE 'sk-shr-[0-9a-f]{64}' || exit 91
         fi
         input=$(cat)
         case "$input" in *run_key*) exit 92;; esac
@@ -1309,3 +1309,129 @@ mod supervision;
 #[cfg(target_os = "linux")]
 #[path = "tracer/inherited_output.rs"]
 mod inherited_output;
+
+#[test]
+fn server_checks_typed_bearers_against_the_requested_role() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let issue = cli(&url, &["create", "--task", "typed bearer fixture"])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let inspect = command()
+        .env("SHUNT_API_KEY", USER)
+        .args(["--server", &url, "workflow", "inspect", &issue])
+        .output()
+        .unwrap();
+    assert!(
+        inspect.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let owner_view: Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(owner_view["issue_id"], issue);
+    assert!(owner_view["route_decision"].is_null());
+
+    declarations::install_agent_policy(&url);
+    let agent = blockers::Agent::start(&url);
+    assert!(agent.key().starts_with("sk-shr-"));
+    let execution = agent.execution.to_string();
+    let scoped = format!(
+        "{url}/v1/issues/{issue}?run_id={}&execution_id={execution}",
+        agent.id()
+    );
+
+    for (path, valid, invalid) in [
+        (
+            format!("{url}/v1/issues/{issue}"),
+            USER,
+            "sk-shu-placeholder",
+        ),
+        (
+            format!("{url}/v1/issues/{issue}/workflow"),
+            EXTERNAL,
+            "sk-she-placeholder",
+        ),
+        (
+            format!("{url}/v1/runner/holds"),
+            RUNNER,
+            "sk-shn-placeholder",
+        ),
+        (scoped, agent.key(), "sk-shr-placeholder"),
+    ] {
+        for (key, expected) in [(valid, 200), (invalid, 403)] {
+            assert_eq!(
+                http().get(&path).bearer_auth(key).send().unwrap().status(),
+                expected
+            );
+        }
+    }
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/issues/{issue}"))
+            .bearer_auth(EXTERNAL)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/runner/holds"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+}
+
+#[test]
+fn server_rejects_untyped_or_wrong_kind_provisioning_without_echoing_keys() {
+    let fixture = Fixture::new();
+    for (name, prefix, wrong_kind) in [
+        ("SHUNT_USER_KEY", "sk-shu-", "sk-shn-synthetic-wrong-kind"),
+        ("SHUNT_RUNNER_KEY", "sk-shn-", "sk-shr-synthetic-wrong-kind"),
+        (
+            "SHUNT_EXTERNAL_KEY",
+            "sk-she-",
+            "sk-shu-synthetic-wrong-kind",
+        ),
+    ] {
+        for value in [
+            "synthetic-no-prefix",
+            wrong_kind,
+            prefix,
+            &format!("{prefix}synthetic-unsafe\nvalue"),
+        ] {
+            let mut server = Process(
+                command()
+                    .env("SHUNT_SERVER_SEED", SEED)
+                    .env("SHUNT_USER_KEY", USER)
+                    .env("SHUNT_RUNNER_KEY", RUNNER)
+                    .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
+                    .env(name, value)
+                    .args(["serve", "--listen", "127.0.0.1:0", "--database"])
+                    .arg(&fixture.db)
+                    .arg("--repository")
+                    .arg(&fixture.repo)
+                    .args(["--revision", "main"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            assert!(!server.wait_for_exit().success());
+            let output = BufReader::new(server.0.stdout.take().unwrap())
+                .lines()
+                .next();
+            assert!(output.is_none());
+            let diagnostic = std::io::read_to_string(server.0.stderr.take().unwrap()).unwrap();
+            assert!(diagnostic.contains(&format!(
+                "{name} must be a typed bearer with prefix {prefix}"
+            )));
+            assert!(!diagnostic.contains("synthetic-"));
+            assert!(!fixture.db.exists());
+        }
+    }
+}

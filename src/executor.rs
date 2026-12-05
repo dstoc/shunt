@@ -64,7 +64,7 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
     );
     let harness_env = [
         ("SHUNT_SERVER", endpoint.to_owned()),
-        ("SHUNT_RUN_KEY", key.clone()),
+        (crate::api_key::ENV, key.clone()),
         ("SHUNT_AGENT_RUN", assignment.run_id.to_string()),
         ("SHUNT_AGENT_EXECUTION", start.execution_id.to_string()),
         (

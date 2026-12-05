@@ -93,13 +93,12 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     for (missing, diagnostic) in [
         ("SHUNT_AGENT_RUN", "configure SHUNT_AGENT_RUN"),
         ("SHUNT_AGENT_EXECUTION", "configure SHUNT_AGENT_EXECUTION"),
-        ("SHUNT_RUN_KEY", "configure SHUNT_RUN_KEY"),
+        ("SHUNT_API_KEY", "configure SHUNT_API_KEY"),
     ] {
         let output = command()
             .env("SHUNT_AGENT_RUN", run)
             .env("SHUNT_AGENT_EXECUTION", &execution_text)
-            .env("SHUNT_RUN_KEY", key)
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", key)
             .env_remove(missing)
             .args([
                 "--server",

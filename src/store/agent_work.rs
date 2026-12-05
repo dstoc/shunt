@@ -1774,7 +1774,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         assert_eq!(project_event(&store, issue)?.as_deref(), Some(ACTOR_NAME));
         assert!(
             store
-                .open_actor_activity("ext_test", true, None, None)?
+                .open_actor_activity("sk-she-test", true, None, None)?
                 .issues
                 .is_empty()
         );

@@ -32,7 +32,7 @@ fn revoke(url: &str, issue: &str, claim: &str, key: &str) -> u16 {
 
 fn owner_command(url: &str, args: &[&str]) {
     let out = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", url])
         .args(args)
         .output()

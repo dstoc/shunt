@@ -94,7 +94,7 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 
         let mut status = cli();
         status
-            .env("SHUNT_USER_KEY", "fixture-only")
+            .env("SHUNT_API_KEY", "sk-shu-fixture-only")
             .args(["--server", endpoint, "restore", "status"]);
         assert_eq!(
             parse_report(bounded_output(status).await),
@@ -125,7 +125,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                     METADATA
                         if headers
                             .get("authorization")
-                            .is_some_and(|value| value == "Bearer denied") =>
+                            .is_some_and(|value| value == "Bearer sk-shu-denied") =>
                     {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
@@ -155,7 +155,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let owner = || {
         let mut command = cli();
         command
-            .env("SHUNT_USER_KEY", "fixture-only")
+            .env("SHUNT_API_KEY", "sk-shu-fixture-only")
             .args(["--server", &origin]);
         command
     };
@@ -285,7 +285,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
 
     let mut denied = owner();
     denied
-        .env("SHUNT_USER_KEY", "denied")
+        .env("SHUNT_API_KEY", "sk-shu-denied")
         .args(["issue", "show", &reference]);
     let output = bounded_output(denied).await;
     assert!(!output.status.success() && output.stdout.is_empty());
@@ -335,41 +335,57 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
 async fn config_reports_key_presence_without_contacting_the_api() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    for (value, kind) in [
+        (None, None),
+        (
+            Some(OsString::from("sk-shu-synthetic-owner-marker")),
+            Some("owner"),
+        ),
+        (
+            Some(OsString::from("sk-shn-synthetic-runner-marker")),
+            Some("runner"),
+        ),
+        (
+            Some(OsString::from("sk-she-synthetic-external-marker")),
+            Some("integration"),
+        ),
+        (
+            Some(OsString::from("sk-shr-synthetic-run-marker")),
+            Some("run"),
+        ),
+        (
+            Some(OsString::from_vec(b"synthetic-key-marker-\xff".to_vec())),
+            None,
+        ),
+    ] {
+        let mut command = cli();
+        if let Some(ref value) = value {
+            command.env("SHUNT_API_KEY", value);
+        }
+        command
+            .env("SHUNT_SERVER_SEED", "synthetic-seed-marker")
+            .args(["config", "--json", "--server", &endpoint]);
+        let output = bounded_output(command).await;
+        assert_no_marker(&output);
+        assert_eq!(
+            parse_report(output),
+            json!({
+                "server":{"origin":endpoint,"source":"--server"},
+                "key":{"name":"SHUNT_API_KEY","present":value.is_some(),
+                       "source":value.is_some().then_some("environment"),"kind":kind}
+            })
+        );
+    }
     let mut command = cli();
     command
-        .env("SHUNT_USER_KEY", "synthetic-owner-marker")
-        .env("SHUNT_EXTERNAL_KEY", "")
-        .env(
-            "SHUNT_RUN_KEY",
-            OsString::from_vec(b"synthetic-run-marker-\xff".to_vec()),
-        )
-        .env("SHUNT_SERVER_SEED", "synthetic-seed-marker")
-        .args(["config", "--json", "--server", &endpoint]);
-    let json = parse_report(bounded_output(command).await);
-    assert_eq!(
-        json,
-        json!({
-            "server":{"origin":endpoint,"source":"--server"},
-            "keys":[
-                {"name":"SHUNT_USER_KEY","present":true,"source":"environment"},
-                {"name":"SHUNT_EXTERNAL_KEY","present":true,"source":"environment"},
-                {"name":"SHUNT_RUN_KEY","present":true,"source":"environment"},
-                {"name":"SHUNT_RUNNER_KEY","present":false,"source":null},
-            ]
-        })
-    );
-    let mut command = cli();
-    command
-        .env("SHUNT_RUNNER_KEY", "synthetic-runner-marker")
+        .env("SHUNT_API_KEY", "sk-shn-synthetic-runner-marker")
         .args(["config", "--server", &endpoint]);
     let output = bounded_output(command).await;
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!(
-            "API origin {endpoint} (--server)\nSHUNT_USER_KEY unset\nSHUNT_EXTERNAL_KEY unset\nSHUNT_RUN_KEY unset\nSHUNT_RUNNER_KEY set (environment)\n"
-        )
+        format!("API origin {endpoint} (--server)\nSHUNT_API_KEY set (environment)\n")
     );
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -446,4 +462,321 @@ fn help_names_the_server_setting_without_displaying_its_value() {
         assert!(help.contains(expected));
         assert_no_marker(&output);
     }
+}
+
+#[test]
+fn run_help_describes_each_verb_and_the_inputs_it_expects() {
+    for (verb, description, input_help) in [
+        (
+            "inspect",
+            "Show the task, current workflow, and blockers",
+            "Live claim UUID within the run",
+        ),
+        (
+            "take",
+            "Take a workflow action on a live claim",
+            "Exact action ID from run inspect",
+        ),
+        (
+            "propose",
+            "Propose a quarantined child issue",
+            "Reuse this UUID when retrying the same proposal",
+        ),
+    ] {
+        let output = cli().args(["run", verb, "--help"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains(description), "{help}");
+        assert!(help.contains(input_help), "{help}");
+    }
+}
+
+#[test]
+fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
+    let output = cli().args(["issue", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let listing = String::from_utf8(output.stdout).unwrap();
+    for (verb, summary, details) in [
+        (
+            "show",
+            "Show an issue.",
+            ["--run", "including its ordered log chunks"],
+        ),
+        (
+            "workflow",
+            "Show how to activate a backlog issue.",
+            [
+                "issue activate",
+                "--evidence-version once per required gate",
+            ],
+        ),
+    ] {
+        assert!(
+            listing.lines().any(|line| {
+                line.trim_start()
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(name, description)| {
+                        name == verb && description.trim() == summary
+                    })
+            }),
+            "{listing}"
+        );
+        let output = cli().args(["issue", verb, "--help"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(help.lines().next(), Some(summary));
+        for detail in details {
+            assert!(help.contains(detail), "{help}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn typed_help_is_offline_and_preserves_the_full_parser() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let render = |key: Option<&str>, args: &[&str]| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        command.args(["--server", &origin]).args(args);
+        command
+    };
+    let help = |output: Output| {
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(output.stderr.is_empty());
+        assert_no_marker(&output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (key, visible, hidden) in [
+        (None, "workflow", ""),
+        (Some("sk-shu-synthetic-owner"), "project", "runner"),
+        (Some("sk-she-synthetic-integration"), "workflow", "issue"),
+        (Some("sk-shn-synthetic-runner"), "runner", "agent"),
+        (Some("sk-shr-synthetic-run"), "issue", "workflow"),
+        (Some("synthetic-unknown"), "runner", ""),
+    ] {
+        let page = help(bounded_output(render(key, &["--help"])).await);
+        let entry = |name| {
+            page.lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(entry(visible));
+        if !hidden.is_empty() {
+            assert!(!entry(hidden));
+        }
+        if key.is_some_and(|key| key.starts_with("sk-shn-")) {
+            for name in ["issue", "workflow", "agent", "run", "serve", "execute"] {
+                assert!(!entry(name));
+            }
+            assert!(entry("backup") && entry("config"));
+        }
+    }
+
+    let run = Some("sk-shr-synthetic-run");
+    let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
+    assert!(issue_help.contains("handoff"));
+    assert!(
+        !issue_help
+            .lines()
+            .any(|line| line.trim_start().starts_with("move "))
+    );
+    for args in [&["issue", "show", "--help"][..], &["help", "issue", "show"]] {
+        let show = help(bounded_output(render(run, args)).await);
+        assert!(!show.contains("--run"));
+    }
+    let owner = Some("sk-shu-synthetic-owner");
+    for (key, visible, hidden) in [
+        (
+            owner,
+            &["definition", "inspect"][..],
+            &["take", "watch"][..],
+        ),
+        (
+            Some("sk-she-synthetic-integration"),
+            &["inspect", "take", "watch"],
+            &["definition"],
+        ),
+    ] {
+        let workflow = help(bounded_output(render(key, &["help", "workflow"])).await);
+        let entry = |name| {
+            workflow
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(visible.iter().copied().all(entry));
+        assert!(!hidden.iter().copied().any(entry));
+    }
+    let show = help(bounded_output(render(owner, &["help", "issue", "show"])).await);
+    assert!(show.contains("--run"));
+    let block = help(bounded_output(render(run, &["issue", "block", "--help"])).await);
+    assert!(block.contains("--run-id") && block.contains("--claim-id"));
+    let block = help(bounded_output(render(owner, &["issue", "block", "--help"])).await);
+    assert!(!block.contains("--run-id") && !block.contains("--claim-id"));
+
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let output = bounded_output(render(run, &["issue", "show", id, "--run", id])).await;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("agent issue show does not support --run")
+    );
+    let mut partial = render(owner, &["issue", "show", id]);
+    partial.env("SHUNT_AGENT_RUN", id);
+    let output = bounded_output(partial).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("configure SHUNT_AGENT_EXECUTION"));
+    let output = bounded_output(render(
+        Some("sk-shu-synthetic-\nunsafe"),
+        &["issue", "show", id],
+    ))
+    .await;
+    assert!(!output.status.success());
+    assert_no_marker(&output);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    for (key, args, visible, hidden) in [
+        (
+            "sk-shr-synthetic-run",
+            &[][..],
+            &["agent", "run", "issue"][..],
+            &["runner", "project", "workflow"][..],
+        ),
+        (
+            "sk-shn-synthetic-runner",
+            &[],
+            &["runner", "backup", "config"],
+            &["agent", "run", "issue", "workflow", "serve"],
+        ),
+        (
+            "sk-shr-synthetic-run",
+            &["agent"],
+            &["queue", "claim", "inspect", "take"],
+            &["history", "cancel"],
+        ),
+        (
+            "sk-shn-synthetic-runner",
+            &["backup"],
+            &["create", "verify", "restore"],
+            &[],
+        ),
+    ] {
+        let mut command = cli();
+        command.env("SHUNT_API_KEY", key).args(args);
+        let output = bounded_output(command).await;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_no_marker(&output);
+
+        let page = String::from_utf8(output.stderr).unwrap();
+        let (_, commands) = page.split_once("Commands:").unwrap();
+        let entry = |name| {
+            commands
+                .lines()
+                .take_while(|line| *line != "Options:")
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(visible.iter().copied().all(entry), "{page}");
+        assert!(!hidden.iter().copied().any(entry), "{page}");
+    }
+    let no_subcommand = |key| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        command.args(["--server", &origin]);
+        command
+    };
+    let plain = bounded_output(no_subcommand(None)).await;
+    let typed = bounded_output(no_subcommand(Some("sk-shr-synthetic-run"))).await;
+    assert_eq!(plain.status.code(), Some(2));
+    assert_eq!(typed.status, plain.status);
+    assert_eq!(typed.stdout, plain.stdout);
+    assert_eq!(typed.stderr, plain.stderr);
+    assert_no_marker(&typed);
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn typed_placeholders_are_forwarded_verbatim() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let sent = sent.clone();
+            async move {
+                sent.send((uri, headers["authorization"].as_bytes().to_vec()))
+                    .unwrap();
+                StatusCode::FORBIDDEN
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    for (key, args, path) in [
+        (
+            "sk-shu-synthetic-owner.+=!",
+            &["issue", "show", id][..],
+            format!("/v1/issues/{id}"),
+        ),
+        (
+            "sk-she-synthetic-integration.*",
+            &["workflow", "inspect", id],
+            format!("/v1/issues/{id}/workflow"),
+        ),
+        (
+            "sk-shn-synthetic-runner!?",
+            &["runner", "--", "/bin/true"],
+            "/v1/runner/holds".into(),
+        ),
+        (
+            "sk-shr-synthetic-non-hex",
+            &["issue", "show", id],
+            format!("/v1/issues/{id}"),
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", key)
+            .args(["--server", &origin])
+            .args(args);
+        if key.starts_with("sk-shr-") {
+            command
+                .env("SHUNT_AGENT_RUN", id)
+                .env("SHUNT_AGENT_EXECUTION", id);
+        }
+        let output = bounded_output(command).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 403"));
+        assert_no_marker(&output);
+        let (uri, value) = received.try_recv().unwrap();
+        assert_eq!(uri.path(), path);
+        assert_eq!(value, format!("Bearer {key}").as_bytes());
+        if key.starts_with("sk-shr-") {
+            assert_eq!(
+                uri.query().unwrap(),
+                format!("run_id={id}&execution_id={id}")
+            );
+        } else {
+            assert!(uri.query().is_none());
+        }
+    }
+    server.abort();
 }

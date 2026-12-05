@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn issue_workflow_inspect_and_take_require_the_configured_project() -> anyhow::Result<()> {
         const USER: &str = "test-user";
-        const EXTERNAL: &str = "ext_test";
+        const EXTERNAL: &str = "sk-she-test";
 
         let fixture = Fixture::new();
         let mut store = fixture.open();

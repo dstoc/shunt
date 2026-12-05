@@ -28,7 +28,7 @@ impl Command {
     pub(crate) fn run(self, endpoint: &str, project: Option<&str>) -> anyhow::Result<()> {
         let Self::Export(query) = self;
         let api = crate::client::Api::new(endpoint)?;
-        let key = crate::secret("SHUNT_USER_KEY")?;
+        let key = crate::api_key::read()?;
         let path = match project {
             Some(selector) => {
                 let id = ConfiguredProject {

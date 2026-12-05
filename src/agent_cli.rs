@@ -3,7 +3,7 @@ use shunt::protocol::TakeClaimAction;
 use uuid::Uuid;
 
 use crate::store::agent_work::{Act, Claim};
-use crate::{client, print_json, secret};
+use crate::{client, print_json};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -30,9 +30,9 @@ pub(crate) enum Command {
         #[arg(long = "evidence-version")]
         evidence_versions: Vec<Uuid>,
     },
-    /// Inspect an agent run as its owner.
+    /// Inspect an agent run.
     History { run: Uuid },
-    /// Cancel an agent run on the configured runner as its direct owner.
+    /// Cancel an agent run on the configured runner.
     Cancel { run: Uuid },
 }
 
@@ -42,20 +42,20 @@ impl Command {
         match self {
             Self::History { run } => {
                 return print_json(&client::request(
-                    api.get(&format!("/v1/agents/{run}"), &secret("SHUNT_USER_KEY")?),
+                    api.get(&format!("/v1/agents/{run}"), &crate::api_key::read()?),
                 )?);
             }
             Self::Cancel { run } => {
                 client::request(api.post(
                     &format!("/v1/agents/{run}/cancel"),
-                    &secret("SHUNT_USER_KEY")?,
+                    &crate::api_key::read()?,
                     &(),
                 ))?;
                 return Ok(());
             }
             _ => {}
         }
-        let key = secret("SHUNT_RUN_KEY")?;
+        let key = crate::api_key::read()?;
         let run = Uuid::parse_str(&std::env::var("SHUNT_AGENT_RUN")?)?;
         let execution_id = Uuid::parse_str(&std::env::var("SHUNT_AGENT_EXECUTION")?)?;
         let route = format!("/v1/agents/{run}");
