@@ -344,6 +344,7 @@ END;
 
 CREATE TABLE external_project_grants (
     generation INTEGER PRIMARY KEY CHECK(generation>0),
+    grant_id TEXT NOT NULL UNIQUE,
     sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
     key_audit_id TEXT NOT NULL,
     scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked'))

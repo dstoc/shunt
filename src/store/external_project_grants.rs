@@ -41,6 +41,8 @@ impl GrantScope {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct GrantObservation {
     pub generation: i64,
+    /// Identifies this generation even if restore reuses its number and sequence.
+    pub grant_id: Uuid,
     pub key_audit_id: Uuid,
     pub sequence: i64,
     pub scope: GrantScope,
@@ -53,23 +55,35 @@ pub(crate) struct ProjectGrant {
     pub replay_floor: i64,
 }
 
+fn parse_grant_id(value: &str) -> Result<Uuid> {
+    let id = parse_id(value)?;
+    if id.get_version_num() != 4
+        || id.get_variant() != uuid::Variant::RFC4122
+        || id.to_string() != value
+    {
+        return Err(Error::InvalidActivity);
+    }
+    Ok(id)
+}
+
 fn latest(db: &Connection) -> Result<Option<GrantObservation>> {
     let row = db
         .query_row(
-            "SELECT generation,key_audit_id,sequence,scope
+            "SELECT generation,grant_id,key_audit_id,sequence,scope
              FROM external_project_grants ORDER BY generation DESC LIMIT 1",
             [],
             |r| {
                 Ok((
                     r.get(0)?,
                     r.get::<_, String>(1)?,
-                    r.get(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(generation, id, sequence, scope)| {
+    row.map(|(generation, grant_id, key_audit_id, sequence, scope)| {
         let scope = match scope.as_str() {
             "selected" => GrantScope::Selected,
             "all" => GrantScope::All,
@@ -78,7 +92,8 @@ fn latest(db: &Connection) -> Result<Option<GrantObservation>> {
         };
         Ok(GrantObservation {
             generation,
-            key_audit_id: parse_id(&id)?,
+            grant_id: parse_grant_id(&grant_id)?,
+            key_audit_id: parse_id(&key_audit_id)?,
             sequence,
             scope,
         })
@@ -97,11 +112,12 @@ fn write(
     let generation = previous.checked_add(1).ok_or(Error::Conflict(
         "external project grant generation exhausted",
     ))?;
+    let grant_id = Uuid::new_v4();
     let kind = if scope.active() { GRANTED } else { REVOKED };
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
-        "INSERT INTO external_project_grants(generation,sequence,key_audit_id,scope) VALUES(?,?,?,?)",
-        params![generation, sequence, audit_id.to_string(), scope.as_str()],
+        "INSERT INTO external_project_grants(generation,grant_id,sequence,key_audit_id,scope) VALUES(?,?,?,?,?)",
+        params![generation, grant_id.to_string(), sequence, audit_id.to_string(), scope.as_str()],
     )?;
     for project in projects {
         tx.execute(
@@ -111,6 +127,7 @@ fn write(
     }
     Ok(GrantObservation {
         generation,
+        grant_id,
         key_audit_id: audit_id,
         sequence,
         scope,
@@ -296,10 +313,15 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     anyhow::ensure!(!invalid, "invalid external project grant history");
-    let mut statement = db.prepare("SELECT DISTINCT key_audit_id FROM external_project_grants")?;
+    let mut statement = db.prepare("SELECT grant_id,key_audit_id FROM external_project_grants")?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
+        let grant_id: String = row.get(0)?;
+        anyhow::ensure!(
+            parse_grant_id(&grant_id).is_ok(),
+            "invalid external project grant ID"
+        );
+        let id: String = row.get(1)?;
         anyhow::ensure!(
             Uuid::parse_str(&id)
                 .is_ok_and(|value| value.get_version_num() == 8 && value.to_string() == id),
@@ -574,6 +596,7 @@ mod tests {
         backup::backup(&source, &bundle, &reference)?;
         let mut store = open(&source, Some(KEY))?;
         set(&mut store, 2, &[])?;
+        let source_regrant = set(&mut store, 3, &["ops"])?.unwrap();
         drop(store);
 
         let report = backup::restore(&bundle, &target, &reference)?;
@@ -595,37 +618,52 @@ mod tests {
         store.activate_restored(USER, restore_id, true)?;
         assert!(read(&store, KEY, "ops")?.is_none());
         assert!(read(&store, KEY, "later")?.is_none());
-        assert_eq!(set(&mut store, 3, &["ops"])?.unwrap().generation, 4);
-        assert!(read(&store, KEY, "ops")?.is_some());
+        let restored_regrant = set(&mut store, 3, &["ops"])?.unwrap();
+        assert_eq!(restored_regrant.generation, 4);
+        assert_eq!(restored_regrant.generation, source_regrant.generation);
+        assert_eq!(restored_regrant.sequence, source_regrant.sequence);
+        assert_eq!(restored_regrant.key_audit_id, source_regrant.key_audit_id);
+        assert_ne!(restored_regrant.grant_id, source_regrant.grant_id);
+        assert_eq!(
+            set(&mut store, 4, &["ops"])?.as_ref(),
+            Some(&restored_regrant)
+        );
+        drop(store);
+        let store = open(&target.join("shunt.sqlite"), Some(KEY))?;
+        assert_eq!(read(&store, KEY, "ops")?.unwrap().grant, restored_regrant);
         drop(store);
 
         let image = bundle.join("shunt.sqlite");
-        Connection::open(&image)?.execute(
-            "UPDATE external_project_grant_members SET project_id='later' WHERE generation=1",
-            [],
-        )?;
-        let bytes = std::fs::read(&image)?;
         let manifest_path = bundle.join("manifest.json");
-        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
-        manifest["bytes"] = json!(bytes.len());
-        manifest["sha256"] = json!(hex::encode(ring::digest::digest(
-            &ring::digest::SHA256,
-            &bytes
-        )));
-        std::fs::write(manifest_path, serde_json::to_vec(&manifest)?)?;
         let invalid = root.join("invalid");
-        for result in [
-            backup::verify(&bundle, &reference),
-            backup::restore(&bundle, &invalid, &reference),
+        for (corruption, error) in [
+            (
+                "UPDATE external_project_grant_members SET project_id='later' WHERE generation=1;",
+                "invalid external project grant history",
+            ),
+            (
+                "UPDATE external_project_grant_members SET project_id='ops' WHERE generation=1;
+                 UPDATE external_project_grants SET grant_id=key_audit_id WHERE generation=1;",
+                "invalid external project grant ID",
+            ),
         ] {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("invalid external project grant history")
-            );
+            Connection::open(&image)?.execute_batch(corruption)?;
+            let bytes = std::fs::read(&image)?;
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+            manifest["bytes"] = json!(bytes.len());
+            manifest["sha256"] = json!(hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &bytes
+            )));
+            std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+            for result in [
+                backup::verify(&bundle, &reference),
+                backup::restore(&bundle, &invalid, &reference),
+            ] {
+                assert!(result.unwrap_err().to_string().contains(error));
+            }
+            assert!(!invalid.exists());
         }
-        assert!(!invalid.exists());
         Ok(())
     }
 }
