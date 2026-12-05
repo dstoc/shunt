@@ -309,7 +309,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 48 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 49 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -360,7 +360,7 @@ curl --fail-with-body -sS -X PUT -H "Authorization: Bearer $SHUNT_USER_KEY" \
 
 Replace `base_revision` with the value from your GET response when a setting already exists. Send `"pairs":[]` to clear the setting.
 
-A stale revision returns HTTP 409. Read the setting again before retrying a changed write. A change affects fresh launches and claims. Existing claims can finish. A restored instance holds these writes until owner activation.
+A stale revision returns HTTP 409. Read the setting again before retrying a changed write. A change affects fresh launches and claims. Existing claims can finish. If a pair is withdrawn before admission, the pending reservation still holds the slot until cancellation or expiry. An admitted execution retains its existing stop obligation. A restored instance holds these writes until owner activation.
 
 ## Declare capacity and launch an agent
 

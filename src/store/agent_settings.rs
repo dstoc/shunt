@@ -113,6 +113,36 @@ pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
         !invalid_event,
         "invalid project/state agent setting activity"
     );
+    let baseline = serde_json::to_string(&[FIXED_CHOICE])?;
+    let valid_provenance: bool = db.query_row(
+        "WITH changes AS MATERIALIZED (
+             SELECT project_id,workflow_state,count(*) AS updates FROM activity
+             WHERE kind='project_agent_pairs_changed'
+             GROUP BY project_id,workflow_state
+         )
+         SELECT EXISTS(
+             SELECT 1 FROM project_state_agent_settings WHERE (project_id,state_id)=(?1,?2)
+             AND (revision<>1 OR pairs=?3)
+         ) AND NOT EXISTS(
+             SELECT 1 FROM changes c LEFT JOIN project_state_agent_settings s
+             ON (s.project_id,s.state_id)=(c.project_id,c.workflow_state)
+             WHERE s.project_id IS NULL
+         ) AND NOT EXISTS(
+             SELECT 1 FROM project_state_agent_settings s LEFT JOIN changes c
+             ON (s.project_id,s.state_id)=(c.project_id,c.workflow_state)
+             WHERE s.revision<>coalesce(c.updates,0)+((s.project_id,s.state_id)=(?1,?2))
+         )",
+        params![
+            agent_work::PROJECT,
+            WorkflowStateId::IMPLEMENT.as_str(),
+            baseline
+        ],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        valid_provenance,
+        "inconsistent project/state agent setting provenance"
+    );
     Ok(())
 }
 
@@ -283,7 +313,7 @@ mod tests {
         assert!(store.availability(generation)?.is_none());
         assert!(matches!(
             store.register_available(RUNNER, register.clone()),
-            Err(Error::CapabilityUnavailable)
+            Err(Error::OfferPairWithdrawn)
         ));
         assert_eq!(
             store
@@ -542,38 +572,57 @@ mod tests {
 
         drop(store);
 
-        // Rehash the mutated disposable bundle so rejection requires validating
-        // its settings, rather than finding a stale manifest checksum.
+        // Rehash each deliberately inconsistent copy so the validator checks
+        // durable evidence beyond the manifest checksum.
         let image = bundle.join("shunt.sqlite");
-        let db = Connection::open(&image)?;
-        db.execute(
-            "UPDATE project_state_agent_settings SET pairs=? WHERE project_id='ops'",
-            [serde_json::to_string(&[FIXED_CHOICE; 2])?],
-        )?;
-        drop(db);
-        let bytes = std::fs::read(&image)?;
+        let original = std::fs::read(&image)?;
         let manifest = bundle.join("manifest.json");
         let mut metadata: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        metadata["bytes"] = json!(bytes.len());
-        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
-            &ring::digest::SHA256,
-            &bytes
-        )));
-        std::fs::write(manifest, serde_json::to_vec(&metadata)?)?;
-        assert!(
-            crate::backup::verify(&bundle, &reference)
-                .unwrap_err()
-                .to_string()
-                .contains("invalid project/state agent pairs")
-        );
-        let invalid_restore = scratch.path().join("invalid");
-        assert!(
-            crate::backup::restore(&bundle, &invalid_restore, &reference)
-                .unwrap_err()
-                .to_string()
-                .contains("invalid project/state agent pairs")
-        );
-        assert!(!invalid_restore.exists());
+        let provenance_error = "inconsistent project/state agent setting provenance";
+        for (case, sql, error) in [
+            (
+                "duplicate-pair",
+                "UPDATE project_state_agent_settings SET pairs=json_array(json_extract(pairs,'$[0]'),json_extract(pairs,'$[0]')) WHERE project_id='ops'",
+                "invalid project/state agent pairs",
+            ),
+            (
+                "missing-events",
+                "DELETE FROM activity WHERE kind='project_agent_pairs_changed' AND project_id='ops'",
+                provenance_error,
+            ),
+            (
+                "missing-row",
+                "DELETE FROM project_state_agent_settings WHERE project_id='ops'",
+                provenance_error,
+            ),
+            (
+                "stale-revision",
+                "UPDATE project_state_agent_settings SET revision=revision+1 WHERE project_id='default'",
+                provenance_error,
+            ),
+        ] {
+            std::fs::write(&image, &original)?;
+            let db = Connection::open(&image)?;
+            assert!(db.execute(sql, [])? > 0);
+            drop(db);
+            let bytes = std::fs::read(&image)?;
+            metadata["bytes"] = json!(bytes.len());
+            metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &bytes
+            )));
+            std::fs::write(&manifest, serde_json::to_vec(&metadata)?)?;
+            let invalid_restore = scratch.path().join(case);
+            for result in [
+                crate::backup::verify(&bundle, &reference),
+                crate::backup::restore(&bundle, &invalid_restore, &reference),
+            ] {
+                let actual = result.unwrap_err().to_string();
+                assert!(actual.contains(error), "{case}: {actual}");
+            }
+            assert!(!invalid_restore.exists());
+            assert_eq!(std::fs::read(&image)?, bytes);
+        }
         Ok(())
     }
 }

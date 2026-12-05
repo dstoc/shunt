@@ -603,7 +603,7 @@ impl Store {
                     return Err(Error::Conflict("work is no longer available"));
                 }
                 if !agent_settings::allows_fixed(tx, project, &state)? {
-                    return Err(Error::CapabilityUnavailable);
+                    return Err(Error::OfferPairWithdrawn);
                 }
                 if project != PROJECT
                     && agents::sibling_repository_declaration(
@@ -794,14 +794,16 @@ mod tests {
              SELECT revision,?1,'active','Allowed',2 FROM workflow_heads WHERE id=?2",
             params![allowed, workflow],
         )?;
-        store.db.execute(
-            "UPDATE project_state_agent_settings SET revision=2,pairs='[]' WHERE project_id=?1 AND state_id=?2",
-            params![PROJECT, withdrawn],
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            parse_id(withdrawn)?,
+            agent_settings::SetPairs {
+                base_revision: 1,
+                pairs: vec![],
+            },
         )?;
-        store.db.execute(
-            "INSERT INTO project_state_agent_settings VALUES(?1,?2,1,?3)",
-            params![PROJECT, allowed, serde_json::to_string(&[FIXED_CHOICE])?],
-        )?;
+        allow_fixed_fixture(&mut store, PROJECT, &[&allowed])?;
         let generation = store.declare("test-runner", None, Declaration::local_command())?;
         let sql = availability_with_settings_sql();
         let plan = store

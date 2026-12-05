@@ -68,6 +68,8 @@ pub enum Error {
     ArtifactGates(Vec<shunt::artifact_gate::GateCheck>),
     #[error("another project now has the next pickup offer")]
     OfferProjectChanged,
+    #[error("offered model and effort pair is no longer allowed")]
+    OfferPairWithdrawn,
     #[error("frozen runner capability is currently unavailable")]
     CapabilityUnavailable,
     #[error("invalid stored activity")]

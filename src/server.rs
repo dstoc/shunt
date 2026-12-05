@@ -450,7 +450,9 @@ impl IntoResponse for ApiError {
                     | Error::ArtifactGates(_)
                     | Error::OfferProjectChanged => StatusCode::CONFLICT,
                     Error::Unauthorized => StatusCode::FORBIDDEN,
-                    Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+                    Error::CapabilityUnavailable | Error::OfferPairWithdrawn => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                     Error::Database(_) | Error::Json(_) | Error::InvalidActivity => {
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
@@ -931,7 +933,9 @@ async fn register_agent(
             let result = db.register_available(&key, body);
             if matches!(
                 result,
-                Err(Error::OfferProjectChanged | Error::Conflict(REPOSITORY_DECLARATION_REQUIRED))
+                Err(Error::OfferProjectChanged
+                    | Error::OfferPairWithdrawn
+                    | Error::Conflict(REPOSITORY_DECLARATION_REQUIRED))
             ) {
                 // The runner may have buffered the previous offer while its
                 // slot was busy. Republish the current choice.
@@ -1170,7 +1174,11 @@ mod tests {
         let mut store = Store::open(
             std::path::Path::new(":memory:"),
             crate::auth::Keys::new(&"ab".repeat(32), OWNER, RUNNER, None).unwrap(),
-            Err("no configured checkout for this fixture".into()),
+            Ok(Repository {
+                path: "/synthetic-default".into(),
+                revision: "main".into(),
+                commit: "fixture".into(),
+            }),
             String::new(),
             None,
         )
@@ -1307,10 +1315,133 @@ destination := {"kind":"agent"}
         ));
         assert!(update(OWNER, 1).await.is_ok());
         assert!(!notified.has_changed().unwrap());
-        let store = app.store.lock().unwrap();
         assert_eq!(
-            store.availability(generation).unwrap().unwrap().project_id,
+            app.store
+                .lock()
+                .unwrap()
+                .availability(generation)
+                .unwrap()
+                .unwrap()
+                .project_id,
             "ops"
+        );
+
+        // Drive the real SSE body without a background scheduler so only the
+        // withdrawn registration can emit the final replacement frame.
+        app.dispatch_ready().await.ok().unwrap();
+        let mut runner = HeaderMap::new();
+        runner.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {RUNNER}").parse().unwrap(),
+        );
+        let response = work_availability(
+            State(app.clone()),
+            runner.clone(),
+            Json(
+                Declaration::local_command().with_enabled_agents(Some(
+                    ["default", "ops"]
+                        .map(|project| format!("{project}/{workflow}/{state}").parse().unwrap())
+                        .into(),
+                )),
+            ),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let mut frames = response.into_body().into_data_stream();
+        assert!(
+            frames
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with(b": connected")
+        );
+        async fn offer(
+            frames: &mut axum::body::BodyDataStream,
+        ) -> crate::store::agent_work::Availability {
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(2), frames.next())
+                .await
+                .expect("availability frame deadline")
+                .unwrap()
+                .unwrap();
+            let data = std::str::from_utf8(&bytes)
+                .unwrap()
+                .strip_prefix("data: ")
+                .unwrap();
+            serde_json::from_str(data).unwrap()
+        }
+        let stale = offer(&mut frames).await;
+        assert_eq!(stale.project_id, "default");
+        assert_eq!(offer(&mut frames).await.project_id, "default");
+
+        let mut owner = HeaderMap::new();
+        owner.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {OWNER}").parse().unwrap(),
+        );
+        assert!(
+            set_agent_pairs(
+                State(app.clone()),
+                Path(("default".into(), Uuid::parse_str(state).unwrap())),
+                owner,
+                Json(crate::store::agent_settings::SetPairs {
+                    base_revision: 1,
+                    pairs: vec![]
+                }),
+            )
+            .await
+            .is_ok()
+        );
+        app.dispatch_ready().await.ok().unwrap();
+        let replacement = offer(&mut frames).await;
+        assert_eq!(replacement.project_id, "ops");
+
+        let mut delivery = app.delivery.subscribe();
+        let mut wrong_generation = stale.clone();
+        wrong_generation.generation = Uuid::new_v4();
+        assert!(matches!(
+            register_agent(
+                State(app.clone()),
+                runner.clone(),
+                Json(Register {
+                    request: Uuid::new_v4(),
+                    available: wrong_generation,
+                })
+            )
+            .await,
+            Err(ApiError::Domain(Error::CapabilityUnavailable))
+        ));
+        assert!(!delivery.has_changed().unwrap());
+        assert!(matches!(
+            register_agent(
+                State(app.clone()),
+                runner.clone(),
+                Json(Register {
+                    request: Uuid::new_v4(),
+                    available: stale,
+                })
+            )
+            .await,
+            Err(ApiError::Domain(Error::OfferPairWithdrawn))
+        ));
+        assert!(delivery.has_changed().unwrap());
+        delivery.borrow_and_update();
+        let repeated = offer(&mut frames).await;
+        assert_eq!(repeated.project_id, replacement.project_id);
+        assert_eq!(repeated.workflow, replacement.workflow);
+        assert_eq!(repeated.state, replacement.state);
+        assert!(
+            register_agent(
+                State(app),
+                runner,
+                Json(Register {
+                    request: Uuid::new_v4(),
+                    available: repeated,
+                })
+            )
+            .await
+            .is_ok()
         );
     }
 }
