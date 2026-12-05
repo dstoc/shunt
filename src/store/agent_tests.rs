@@ -706,8 +706,8 @@ fn claim_action_fences_head_changes_and_replays_the_exact_receipt() {
         .view;
     assert_eq!(after.version, before.version);
     assert_eq!(
-        after.entry.unwrap().entry_version,
-        before.entry.unwrap().entry_version
+        after.entry.into_option().unwrap().entry_version,
+        before.entry.into_option().unwrap().entry_version
     );
     assert_ne!(after.workflow_revision, before.workflow_revision);
     assert!(matches!(
@@ -765,7 +765,7 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
     let observed = store.issue_claim_workflow(run, &key, execution, target)?;
     assert_eq!(observed.view.issue_id, target);
     let old_version = observed.view.version;
-    let entry = observed.view.entry.unwrap();
+    let entry = observed.view.entry.into_option().unwrap();
 
     assert!(matches!(
         store.issue_claim_workflow(run, &key, execution, foreign),

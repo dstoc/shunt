@@ -13,7 +13,7 @@ pub(crate) struct ActorActivity {
     pub kind: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub(crate) struct ActorIssue {
     issue_id: String,
     workflow_revision: u32,
@@ -22,7 +22,7 @@ pub(crate) struct ActorIssue {
     version: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(tag = "membership", rename_all = "snake_case")]
 pub(crate) enum ActorEvent {
     Entered(ActorChange),
@@ -30,7 +30,7 @@ pub(crate) enum ActorEvent {
     Exited { sequence: i64, issue_id: String },
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub(crate) struct ActorChange {
     sequence: i64,
     timestamp: i64,

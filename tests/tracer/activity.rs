@@ -387,7 +387,17 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     let first = next(&frames);
     assert_eq!(first, frame(&mut sse));
     assert_eq!(first["type"], "snapshot");
-    assert_eq!(first["issue"]["issue_id"], issue);
+    let mut expected_issue = workflow_view(&url, &issue);
+    expected_issue
+        .as_object_mut()
+        .unwrap()
+        .remove("route_decision");
+    assert_eq!(first["issue"], expected_issue);
+    assert_eq!(
+        first["issue"]["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
+    assert_eq!(first["issue"]["state_entry_version"], 1);
     let starting = first["high_water"].as_i64().unwrap();
     take(&url, &other, "complete");
     let before_restart = next(&frames);

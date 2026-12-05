@@ -609,6 +609,27 @@ fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
     assert!(!short.contains("JSON Output"), "{short}");
 }
 
+fn assert_workflow_declarations(page: &str, root: &str, extra: &[&str]) {
+    let mut names: Vec<_> = page
+        .lines()
+        .filter_map(|line| line.strip_prefix("type "))
+        .map(|line| line.split_once(" = ").unwrap().0)
+        .collect();
+    let mut expected = vec![
+        root,
+        "ArtifactKind",
+        "ArtifactRequirement",
+        "GateCheck",
+        "HandoffBlocker",
+        "StateEntry",
+        "WorkflowStateId",
+    ];
+    expected.extend_from_slice(extra);
+    names.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(names, expected, "{page}");
+}
+
 #[test]
 fn issue_output_help_uses_the_selected_key_kind() {
     let render = |key, verb| {
@@ -651,6 +672,38 @@ fn issue_output_help_uses_the_selected_key_kind() {
         let contextual = render(key, verb);
         assert!(contextual.contains(expected), "{contextual}");
         assert!(!render(None, verb).contains("JSON Output"));
+    }
+    for (key, verb, root, has_route) in [
+        (owner, "actions", "ExternalWorkflow", true),
+        (integration, "actions", "ExternalWorkflow", true),
+        (run, "actions", "ClaimWorkflow", false),
+        (integration, "transition", "WorkflowView", false),
+        (owner, "workflow", "WorkflowView", false),
+        (owner, "activate", "WorkflowView", false),
+    ] {
+        let page = render(key, verb);
+        assert_workflow_declarations(&page, root, &[]);
+        assert!(page.contains("type StateEntry ="), "{page}");
+        assert!(page.contains("workflow_state: WorkflowStateId"), "{page}");
+        assert!(page.contains("state_entry_version: number"), "{page}");
+        assert!(
+            page.contains("{ [K in keyof StateEntry]?: never }"),
+            "{page}"
+        );
+        assert!(page.contains("artifact_gates?:"), "{page}");
+        assert!(page.contains("effective_blockers?:"), "{page}");
+        assert_eq!(page.contains("route_decision:"), has_route, "{page}");
+        assert_eq!(
+            page.contains("has_effective_blocker: boolean"),
+            key == run,
+            "{page}"
+        );
+    }
+    assert!(render(owner, "workflow").contains("Copy the action ID"));
+    for verb in ["workflow", "activate"] {
+        for key in [None, run, integration] {
+            assert!(!render(key, verb).contains("type WorkflowView ="));
+        }
     }
     assert!(!render(owner, "show").contains("type AgentIssueView"));
     assert_eq!(
@@ -734,6 +787,43 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(visible.iter().copied().all(entry));
         assert!(!hidden.iter().copied().any(entry));
     }
+    for args in [
+        &["workflow", "watch", "--help"][..],
+        &["workflow", "watch", "--queue", "--help"][..],
+    ] {
+        let watch = help(bounded_output(render(integration, args)).await);
+        for text in [
+            "NDJSON Output",
+            "Each stdout line is one frame.",
+            "ISSUE emits IssueActivity events.",
+            "--queue emits ActorEvent events for the configured project.",
+            "type WatchFrame =",
+            "issue: WorkflowView",
+            "issues: Array<ActorIssue>",
+            "type WatchEvent = IssueActivity | ActorEvent;",
+            r#"{ "membership": "exited", sequence: number, issue_id: string, }"#,
+            r#"{ "type": "checkpoint", phase: Phase, through: number, }"#,
+        ] {
+            assert!(watch.contains(text), "{text} in {watch}");
+        }
+        assert_workflow_declarations(
+            &watch,
+            "WatchFrame",
+            &[
+                "ActorChange",
+                "ActorEvent",
+                "ActorIssue",
+                "IssueActivity",
+                "Membership",
+                "Phase",
+                "WatchEvent",
+                "WorkflowView",
+            ],
+        );
+        assert!(!watch.contains("grant_id") && !watch.contains("route_decision"));
+    }
+    let short = help(bounded_output(render(integration, &["workflow", "watch", "-h"])).await);
+    assert!(!short.contains("NDJSON Output"));
     let work_verbs = ["queue", "claim", "actions", "transition"];
     for key in [
         run,

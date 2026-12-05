@@ -13,7 +13,7 @@ pub struct IssueQuery {
     pub kind: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Membership {
     Entered,

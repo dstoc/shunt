@@ -124,7 +124,7 @@ pub(super) fn current_publication(
 }
 
 pub(super) fn preflight(db: &Connection, issue: &str, view: &mut WorkflowView) -> Result<()> {
-    let Some(entry) = &view.entry else {
+    let Some(entry) = view.entry.as_ref() else {
         return Ok(());
     };
     let mut query = db.prepare(

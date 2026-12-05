@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(transparent)]
 pub struct WorkflowStateId(Cow<'static, str>);
 
@@ -47,7 +47,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 /// The entry version stays fixed for the duration of this visit to the state.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
 pub struct StateEntry {
     #[serde(rename = "workflow_state")]
     pub state: WorkflowStateId,
