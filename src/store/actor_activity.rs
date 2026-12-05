@@ -5,6 +5,27 @@ use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership};
 const SNAPSHOT_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 64;
 
+const QUALIFIED_SCAN_LIMIT: usize = 8192;
+const QUALIFIED_SNAPSHOT_LIMIT: usize = 1024;
+const QUALIFIED_SCAN_OVERFLOW: &str = "qualified actor snapshot exceeds the 8192-issue scan budget";
+const QUALIFIED_SNAPSHOT_OVERFLOW: &str = "qualified actor snapshot exceeds 1024 matching issues";
+
+#[allow(dead_code)] // Transport is wired in a later slice.
+pub(crate) struct QualifiedActorSnapshot {
+    pub grant_id: Uuid,
+    pub high_water: i64,
+    pub issues: Vec<QualifiedActorIssue>,
+}
+
+#[allow(dead_code)] // Keep the snapshot projection fixed-size until transport is wired.
+pub(crate) struct QualifiedActorIssue {
+    pub issue_id: Uuid,
+    pub workflow_revision: u32,
+    pub workflow_state: Uuid,
+    pub state_entry_version: i64,
+    pub version: i64,
+}
+
 pub(crate) struct ActorActivity {
     pub high_water: i64,
     pub issues: Vec<Value>,
@@ -82,6 +103,80 @@ pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
 }
 
 impl Store {
+    #[allow(dead_code)] // Qualified transport is wired in a later slice.
+    pub(crate) fn qualified_actor_snapshot(
+        &mut self,
+        key: &str,
+        actor: &str,
+        project: &str,
+    ) -> Result<QualifiedActorSnapshot> {
+        let tx = self.db.transaction()?;
+        let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
+            .filter(|_| project != agent_work::PROJECT)
+            .ok_or(Error::Unauthorized)?;
+        let grant_id = scope.grant.grant_id;
+        let high_water = activity::high_water(&tx)?;
+        // Bound the physical project-number range before visiting routes. A
+        // truncated candidate range cannot prove a complete queue snapshot.
+        let too_many: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM issues WHERE project_id=?1
+                           ORDER BY number LIMIT 1 OFFSET ?2)",
+            params![project, QUALIFIED_SCAN_LIMIT],
+            |row| row.get(0),
+        )?;
+        if too_many {
+            return Err(Error::Conflict(QUALIFIED_SCAN_OVERFLOW));
+        }
+        let mut issues = Vec::new();
+        {
+            // Transfer only fixed-width identifiers and integers from SQLite.
+            // A malformed identifier fails the whole snapshot.
+            let mut query = tx.prepare(
+                "SELECT CASE WHEN octet_length(i.id)=36 THEN i.id END,
+                        r.workflow_revision,
+                        CASE WHEN octet_length(r.state_id)=36 THEN r.state_id END,
+                        r.state_entry_version,r.issue_version
+                 FROM issues i CROSS JOIN agent_routes r ON r.issue_id=i.id
+                 WHERE i.project_id=?1 AND r.project_id=i.project_id
+                   AND r.grant_id=?2 AND i.strikes<?3
+                   AND EXISTS(SELECT 1 FROM actor_route_projection a
+                              WHERE a.issue_id=i.id AND a.project_id=?1 AND a.route_actor=?4)
+                 ORDER BY i.number LIMIT ?5",
+            )?;
+            let mut rows = query.query(params![
+                project,
+                grant_id.to_string(),
+                STALL_LIMIT.get(),
+                actor,
+                QUALIFIED_SNAPSHOT_LIMIT + 1,
+            ])?;
+            while let Some(row) = rows.next()? {
+                if issues.len() == QUALIFIED_SNAPSHOT_LIMIT {
+                    return Err(Error::Conflict(QUALIFIED_SNAPSHOT_OVERFLOW));
+                }
+                let identifier = |index| -> Result<Uuid> {
+                    row.get::<_, Option<String>>(index)?
+                        .as_deref()
+                        .and_then(shunt::context::parse_canonical_uuid)
+                        .ok_or(Error::InvalidActivity)
+                };
+                issues.push(QualifiedActorIssue {
+                    issue_id: identifier(0)?,
+                    workflow_revision: row.get(1)?,
+                    workflow_state: identifier(2)?,
+                    state_entry_version: row.get(3)?,
+                    version: row.get(4)?,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(QualifiedActorSnapshot {
+            grant_id,
+            high_water,
+            issues,
+        })
+    }
+
     pub(crate) fn open_actor_activity(
         &mut self,
         key: &str,
@@ -239,6 +334,238 @@ impl Store {
 mod tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    fn snapshot_project(store: &mut Store, project: &str) -> Result<()> {
+        store.owner_create_project(
+            "test-user",
+            crate::project_pause::CreateProject {
+                id: project.into(),
+                name: project.into(),
+                workflow_id: definitions::STARTER_WORKFLOW,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_snapshot_is_complete_and_rejects_overflow_before_returning() -> anyhow::Result<()>
+    {
+        use external_project_grants::GrantRequest;
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        for project in ["ops", "peer", "outside"] {
+            snapshot_project(&mut store, project)?;
+        }
+        store.db.execute(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<?)
+             INSERT INTO issues(project_id,number,id,task)
+             SELECT 'ops',n,printf('aaaaaaaa-0000-4000-8000-%012d',n),'existing' FROM numbers",
+            [QUALIFIED_SNAPSHOT_LIMIT + 1],
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task)
+             VALUES ('peer',1,'bbbbbbbb-0000-4000-8000-000000000001','peer'),
+                    ('default',1,'cccccccc-0000-4000-8000-000000000001','default')",
+            [],
+        )?;
+        let grant = store
+            .set_external_project_grant(
+                "test-user",
+                0,
+                GrantRequest::Selected(&["ops".into(), "peer".into(), "default".into()]),
+            )?
+            .unwrap();
+        let insert_routes = |store: &Store, through: usize| -> Result<()> {
+            store.db.execute(
+                "INSERT INTO agent_routes(
+                     issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                     workflow_revision,policy_revision,decision_id,outcome,target,grant_id
+                 )
+                 SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                        h.revision,p.revision,i.id,'external_actor','tracer',
+                        CASE WHEN i.project_id<>'default' THEN ?1 END
+                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
+                 WHERE i.number<=?2 ON CONFLICT(issue_id) DO NOTHING",
+                params![grant.grant_id.to_string(), through],
+            )?;
+            Ok(())
+        };
+        insert_routes(&store, QUALIFIED_SNAPSHOT_LIMIT)?;
+        let high_water = activity::high_water(&store.db)?;
+        let snapshot = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        assert_eq!(snapshot.grant_id, grant.grant_id);
+        assert_eq!(snapshot.high_water, high_water);
+        assert_eq!(snapshot.issues.len(), QUALIFIED_SNAPSHOT_LIMIT);
+        for (index, issue) in snapshot.issues.iter().enumerate() {
+            assert_eq!(
+                issue.issue_id.to_string(),
+                format!("aaaaaaaa-0000-4000-8000-{:012}", index + 1)
+            );
+            assert_eq!(issue.workflow_revision, WORKFLOW_REVISION);
+            assert_eq!(
+                issue.workflow_state.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str()
+            );
+            assert_eq!((issue.state_entry_version, issue.version), (1, 1));
+        }
+        assert_eq!(
+            store
+                .qualified_actor_snapshot("ext_test", "tracer", "peer")?
+                .issues
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .open_actor_activity("ext_test", true, None, None)?
+                .issues
+                .len(),
+            1
+        );
+        for (key, actor, project) in [
+            ("ext_test", "tracer", "default"),
+            ("ext_test", "tracer", "outside"),
+            ("ext_test", "other", "ops"),
+            ("test-user", "tracer", "ops"),
+        ] {
+            assert!(matches!(
+                store.qualified_actor_snapshot(key, actor, project),
+                Err(Error::Unauthorized)
+            ));
+        }
+        insert_routes(&store, QUALIFIED_SNAPSHOT_LIMIT + 1)?;
+        assert!(matches!(
+            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            Err(Error::Conflict(QUALIFIED_SNAPSHOT_OVERFLOW))
+        ));
+        store.db.execute(
+            "DELETE FROM agent_routes WHERE project_id='ops' AND issue_id NOT IN
+                  (SELECT id FROM issues WHERE project_id='ops' AND number=1)",
+            [],
+        )?;
+        store.db.execute(
+            "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
+             INSERT INTO issues(project_id,number,id,task)
+             SELECT 'ops',n,printf('aaaaaaaa-0000-4000-8000-%012d',n),'unmatched' FROM numbers",
+            params![QUALIFIED_SNAPSHOT_LIMIT + 2, QUALIFIED_SCAN_LIMIT + 1],
+        )?;
+        assert!(matches!(
+            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            Err(Error::Conflict(QUALIFIED_SCAN_OVERFLOW))
+        ));
+        assert_eq!(
+            store
+                .qualified_actor_snapshot("ext_test", "tracer", "peer")?
+                .issues
+                .len(),
+            1
+        );
+        store.db.execute(
+            "DELETE FROM issues WHERE project_id='ops' AND number=?",
+            [QUALIFIED_SCAN_LIMIT + 1],
+        )?;
+        assert_eq!(
+            store
+                .qualified_actor_snapshot("ext_test", "tracer", "ops")?
+                .issues
+                .len(),
+            1
+        );
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task) VALUES ('peer',2,?,'invalid identifier')",
+            ["x".repeat(4096)],
+        )?;
+        insert_routes(&store, 2)?;
+        assert!(matches!(
+            store.qualified_actor_snapshot("ext_test", "tracer", "peer"),
+            Err(Error::InvalidActivity)
+        ));
+        assert_eq!(activity::high_water(&store.db)?, high_water);
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_snapshot_fences_revoked_and_restored_grants() -> anyhow::Result<()> {
+        use crate::backup;
+        use external_project_grants::GrantRequest;
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        snapshot_project(&mut store, "ops")?;
+        store.create_in_project(
+            "ops",
+            CreateIssue {
+                task: "qualified work".into(),
+                request_id: Uuid::new_v4(),
+                workflow_revision: None,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        let prior = store
+            .set_external_project_grant("test-user", 0, GrantRequest::All)?
+            .unwrap();
+        let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
+        store.publish_destination("ops", route)?;
+        assert_eq!(
+            store
+                .qualified_actor_snapshot("ext_test", "tracer", "ops")?
+                .issues
+                .len(),
+            1
+        );
+        drop(store);
+
+        let scratch = tempfile::tempdir()?;
+        let bundle = scratch.path().join("bundle");
+        let restored = scratch.path().join("restored");
+        let reference = schema_reference()?;
+        backup::backup(&fixture.path(), &bundle, &reference)?;
+        let mut store = fixture.open();
+        store.set_external_project_grant("test-user", 1, GrantRequest::Selected(&[]))?;
+        assert!(matches!(
+            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            Err(Error::Unauthorized)
+        ));
+        drop(store);
+
+        let report = backup::restore(&bundle, &restored, &reference)?;
+        let mut store = fixture.open_path(&restored.join("shunt.sqlite"));
+        assert!(matches!(
+            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            Err(Error::Unauthorized)
+        ));
+        store.activate_restored("test-user", report.restore.unwrap().restore_id, true)?;
+        assert!(matches!(
+            store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
+            Err(Error::Unauthorized)
+        ));
+        let current = store
+            .set_external_project_grant("test-user", 2, GrantRequest::All)?
+            .unwrap();
+        assert_ne!(current.grant_id, prior.grant_id);
+        let empty = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        assert_eq!(empty.grant_id, current.grant_id);
+        assert!(empty.issues.is_empty());
+        let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
+        store.publish_destination("ops", route)?;
+        let snapshot = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        assert_eq!(snapshot.grant_id, current.grant_id);
+        assert_eq!(snapshot.issues.len(), 1);
+        assert!(snapshot.high_water > empty.high_water);
+        Ok(())
+    }
 
     #[test]
     fn actor_replay_and_tail_skip_foreign_projections_without_losing_position() -> anyhow::Result<()>
