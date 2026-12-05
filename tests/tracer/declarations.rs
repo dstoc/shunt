@@ -434,10 +434,11 @@ fn withdrawing_an_enabled_agent_fences_new_work_and_preserves_replay() {
 // Accept the first candidate, then release it through the ordinary CLI.
 pub(super) const COMPLETE_FIRST: &str = r#"
     cat >/dev/null
-    candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-    claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+    candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    issue=$(printf '%s' "$candidate" | jq -er .issue)
     version=$(printf '%s' "$candidate" | jq -er .version)
-    "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+    "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
     echo "$SHUNT_AGENT_RUN" > "$1.run.tmp"
     mv "$1.run.tmp" "$1.run"
     echo invoked >> "$1"

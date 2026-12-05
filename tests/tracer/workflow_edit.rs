@@ -150,16 +150,14 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     );
     assert_eq!(actor_after["version"], actor_before["version"]);
     assert_eq!(actor_after["workflow_revision"], current["revision"]);
-    let mut stale_route = actor_after.clone();
-    stale_route["route_decision"] = actor_before["route_decision"].clone();
     assert_eq!(
         actor_write(
             &url,
             &routed,
             "complete",
             EXTERNAL,
-            &stale_route,
-            actor_base.clone()
+            &actor_after,
+            json!({"base_version":actor_after["version"].as_i64().unwrap() - 1})
         )
         .status(),
         409

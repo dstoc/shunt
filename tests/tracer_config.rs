@@ -465,29 +465,24 @@ fn help_names_the_server_setting_without_displaying_its_value() {
 }
 
 #[test]
-fn run_help_describes_each_verb_and_the_inputs_it_expects() {
-    for (verb, description, input_help) in [
-        (
-            "inspect",
-            "Show the task, current workflow, and blockers",
-            "Live claim UUID within the run",
-        ),
-        (
-            "take",
-            "Take a workflow action on a live claim",
-            "Exact action ID from run inspect",
-        ),
-        (
-            "propose",
-            "Propose a quarantined child issue",
-            "Reuse this UUID when retrying the same proposal",
-        ),
+fn run_help_describes_propose_and_retires_the_old_claim_verbs() {
+    let output = cli().args(["run", "propose", "--help"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("Propose a quarantined child issue"), "{help}");
+    assert!(
+        help.contains("Reuse this UUID when retrying the same proposal"),
+        "{help}"
+    );
+    for (group, verbs) in [
+        ("run", &["inspect", "take"][..]),
+        ("workflow", &["take"][..]),
+        ("agent", &["queue", "claim", "inspect", "take"][..]),
     ] {
-        let output = cli().args(["run", verb, "--help"]).output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains(description), "{help}");
-        assert!(help.contains(input_help), "{help}");
+        for verb in verbs {
+            let output = cli().args([group, verb, "--help"]).output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+        }
     }
 }
 
@@ -553,7 +548,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (None, "workflow", ""),
         (Some("sk-shu-synthetic-owner"), "project", "runner"),
-        (Some("sk-she-synthetic-integration"), "workflow", "issue"),
+        (Some("sk-she-synthetic-integration"), "workflow", "agent"),
         (Some("sk-shn-synthetic-runner"), "runner", "agent"),
         (Some("sk-shr-synthetic-run"), "issue", "workflow"),
         (Some("synthetic-unknown"), "runner", ""),
@@ -576,6 +571,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     }
 
     let run = Some("sk-shr-synthetic-run");
+    let integration = Some("sk-she-synthetic-integration");
     let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
     assert!(issue_help.contains("handoff"));
     assert!(
@@ -594,11 +590,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             &["definition", "inspect"][..],
             &["take", "watch"][..],
         ),
-        (
-            Some("sk-she-synthetic-integration"),
-            &["inspect", "take", "watch"],
-            &["definition"],
-        ),
+        (integration, &["inspect", "watch"], &["definition", "take"]),
     ] {
         let workflow = help(bounded_output(render(key, &["help", "workflow"])).await);
         let entry = |name| {
@@ -608,6 +600,24 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         };
         assert!(visible.iter().copied().all(entry));
         assert!(!hidden.iter().copied().any(entry));
+    }
+    let work_verbs = ["queue", "claim", "actions", "transition"];
+    for key in [
+        run,
+        owner,
+        None,
+        integration,
+        Some("sk-shn-synthetic-runner"),
+    ] {
+        let page = help(bounded_output(render(key, &["issue", "--help"])).await);
+        for verb in work_verbs {
+            assert_eq!(
+                page.lines()
+                    .any(|line| line.split_whitespace().next() == Some(verb)),
+                key == run || (key == integration && verb == "transition"),
+                "{page}"
+            );
+        }
     }
     let show = help(bounded_output(render(owner, &["help", "issue", "show"])).await);
     assert!(show.contains("--run"));
@@ -622,6 +632,32 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("agent issue show does not support --run")
     );
+    let mut wrong_key = render(owner, &["issue", "actions", id]);
+    wrong_key
+        .env("SHUNT_AGENT_RUN", id)
+        .env("SHUNT_AGENT_EXECUTION", id);
+    let output = bounded_output(wrong_key).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a run key"));
+    let mut mixed = render(
+        integration,
+        &[
+            "issue",
+            "transition",
+            id,
+            "complete",
+            "--base-version",
+            "1",
+            "--workflow-revision",
+            "2",
+        ],
+    );
+    mixed.env("SHUNT_AGENT_RUN", id);
+    let output = bounded_output(mixed).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("without agent execution context"));
     let mut partial = render(owner, &["issue", "show", id]);
     partial.env("SHUNT_AGENT_RUN", id);
     let output = bounded_output(partial).await;
@@ -649,8 +685,8 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         (
             "sk-shr-synthetic-run",
             &[][..],
-            &["agent", "run", "issue"][..],
-            &["runner", "project", "workflow"][..],
+            &["run", "issue"][..],
+            &["agent", "runner", "project", "workflow"][..],
         ),
         (
             "sk-shn-synthetic-runner",
@@ -660,9 +696,9 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         ),
         (
             "sk-shr-synthetic-run",
-            &["agent"],
-            &["queue", "claim", "inspect", "take"],
-            &["history", "cancel"],
+            &["issue"],
+            &["queue", "claim", "actions", "transition"],
+            &["list", "activate"],
         ),
         (
             "sk-shn-synthetic-runner",

@@ -21,13 +21,14 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     let release = fixture.root.path().join("release");
     let script = r#"
         cat >/dev/null
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        issue=$(printf '%s' "$candidate" | jq -er .issue)
         version=$(printf '%s' "$candidate" | jq -er .version)
         echo "$3" >> "$1"
         for i in $(seq 1 600); do
             if test -f "$2"; then
-                "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+                "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
                 echo owner-result
                 exit 0
             fi

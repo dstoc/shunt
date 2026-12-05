@@ -542,19 +542,19 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
         r#"
         jq -e '.context.project_id == "ops"' >/dev/null
         test "$(cat fixture)" = "committed fixture"
-        agent() { "$SHUNT_AGENT_CLI" agent "$@"; }
+        agent() { "$SHUNT_AGENT_CLI" issue "$@"; }
         candidate() { agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)'; }
         complete() {
-            observed=$(agent inspect "$1")
+            observed=$(agent actions "$1")
             base=$(printf '%s' "$observed" | jq -er .version)
             revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
-            agent take "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
+            agent transition "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
         }
         parent_claim=$(agent claim --candidate "$(candidate "$2")" | jq -er .)
         child=$("$SHUNT_AGENT_CLI" run propose "$SHUNT_AGENT_RUN" --claim-id "$parent_claim" \
             --execution-id "$SHUNT_AGENT_EXECUTION" --requested-state "$3" \
             --task 'child needs evidence' | jq -er .issue_id)
-        complete "$parent_claim"
+        complete "$2"
         printf '%s\n' "$child" > "$1/proposed.tmp"
         mv "$1/proposed.tmp" "$1/proposed"
         for attempt in $(seq 1 300); do
@@ -566,8 +566,8 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
         touch "$1/backlog-checked"
         for attempt in $(seq 1 300); do
             if selected=$(candidate "$child"); then
-                claim=$(agent claim --candidate "$selected" | jq -er .)
-                complete "$claim"
+                agent claim --candidate "$selected" >/dev/null
+                complete "$child"
                 exit 0
             fi
             sleep .05

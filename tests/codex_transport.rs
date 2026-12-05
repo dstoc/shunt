@@ -44,7 +44,7 @@ async fn drive(case: &str, ready: &Path, issue: &str) -> Result<u8> {
         let output = std::process::Command::new(
             std::env::var_os("SHUNT_AGENT_CLI").context("agent executable")?,
         )
-        .arg("agent")
+        .arg("issue")
         .args(args)
         .output()?;
         ensure!(output.status.success(), "fixture agent command failed");
@@ -53,7 +53,7 @@ async fn drive(case: &str, ready: &Path, issue: &str) -> Result<u8> {
     let queue = agent(&["queue"])?;
     let candidate = queue
         .as_array()
-        .context("agent queue")?
+        .context("issue queue")?
         .iter()
         .find(|candidate| candidate["issue"] == issue)
         .context("fixture issue missing from queue")?;

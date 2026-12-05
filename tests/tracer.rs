@@ -357,8 +357,8 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         input=$(cat)
         case "$input" in *run_key*) exit 92;; esac
         case "$input" in *"verify the fixture"*) :;; *) exit 93;; esac
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-        "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         echo "$PWD" >> "$1"
         cp "$2" "$SHUNT_USAGE_FILE"
         echo tracer-log-marker
@@ -1169,8 +1169,8 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
             index=0
             gate="$2"
         fi
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --argjson index "$index" '.[$index]')
-        "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --argjson index "$index" '.[$index]')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         echo "$PWD" >> "$1"
         printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"
         mv "$1.$index.tmp" "$1.$index"
@@ -1272,10 +1272,11 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
         &url,
         &registered,
         r#"cat >/dev/null
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        issue=$(printf '%s' "$candidate" | jq -er .issue)
         version=$(printf '%s' "$candidate" | jq -er .version)
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
         echo history-marker
         "#,
         &[],

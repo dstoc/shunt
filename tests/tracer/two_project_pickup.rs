@@ -29,11 +29,11 @@ project = inputs["context"]["project_id"]
 expected = {"default": "committed fixture", "ops": "ops committed fixture"}
 assert pathlib.Path("fixture").read_text().strip() == expected[project]
 def agent(*args):
-    return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "agent", *args], timeout=5))
+    return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", *args], timeout=5))
 queue = agent("queue")
 assert queue and [item["number"] for item in queue] == sorted(item["number"] for item in queue)
 claim = agent("claim", "--candidate", json.dumps(queue[0]))
-observed = agent("inspect", claim)
+observed = agent("actions", queue[0]["issue"])
 task = observed["task"]
 record = root / task
 temp = root / (task + ".tmp")
@@ -49,9 +49,9 @@ if task == "ops-restart":
     while not (root / "resume").exists():
         assert time.monotonic() < deadline, "restart gate deadline"
         time.sleep(.02)
-    assert agent("inspect", claim)["issue_id"] == observed["issue_id"]
+    assert agent("actions", queue[0]["issue"])["issue_id"] == observed["issue_id"]
 assert "deliver" in observed["available_actions"] and "complete" not in observed["available_actions"]
-agent("take", claim, "deliver", "--base-version", str(observed["version"]),
+agent("transition", queue[0]["issue"], "deliver", "--base-version", str(observed["version"]),
       "--workflow-revision", str(observed["workflow_revision"]))
 print(project + ":" + expected[project])
 "#;

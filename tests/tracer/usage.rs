@@ -32,10 +32,11 @@ touch previous-run
 test ! -e "$SHUNT_USAGE_FILE"
 printf '%s\n%s\n' "$PWD" "$SHUNT_USAGE_FILE" >> "$2"
 cat >/dev/null
-candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+"$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+issue=$(printf '%s' "$candidate" | jq -er .issue)
 version=$(printf '%s' "$candidate" | jq -er .version)
-"$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+"$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
 printf '%s' "$SHUNT_AGENT_RUN" > "$5.tmp"
 mv "$5.tmp" "$5"
 case "$(cat "$4")" in

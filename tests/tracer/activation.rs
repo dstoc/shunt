@@ -63,7 +63,6 @@ fn actor_observation(url: &str, issue: &str) -> Value {
 
 fn guarded(mut body: Value, observation: &Value) -> Value {
     body["workflow_revision"] = observation["workflow_revision"].clone();
-    body["route_decision"] = observation["route_decision"].clone();
     body
 }
 
@@ -75,18 +74,17 @@ fn actor_take(
     observation: &Value,
     extra: &[&str],
 ) -> std::process::Output {
-    let mut args = vec!["take", issue, action, "--base-version"];
+    let mut args = vec!["transition", issue, action, "--base-version"];
     let base = version.to_string();
     let revision = observation["workflow_revision"].to_string();
-    args.extend([
-        &base,
-        "--workflow-revision",
-        &revision,
-        "--route-decision",
-        observation["route_decision"].as_str().unwrap(),
-    ]);
+    args.extend([&base, "--workflow-revision", &revision]);
     args.extend_from_slice(extra);
-    workflow(url, &args)
+    command()
+        .env("SHUNT_API_KEY", EXTERNAL)
+        .args(["--server", url, "issue"])
+        .args(&args)
+        .output()
+        .unwrap()
 }
 
 fn finish_agent(
@@ -176,12 +174,12 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
         &url,
         r#"
         cat >/dev/null
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
+        claim=$("$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" | jq -er '.')
         child=$("$SHUNT_AGENT_CLI" run propose "$SHUNT_AGENT_RUN" --claim-id "$claim" \
             --execution-id "$SHUNT_AGENT_EXECUTION" --task 'Assess prerequisite' \
             --requested-state "$3" --blocks-parent | jq -er .issue_id)
-        version=$("$SHUNT_AGENT_CLI" agent inspect "$claim" | jq -er .version)
+        version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
         "$SHUNT_AGENT_CLI" issue handoff "$2" --base-version "$version" >/dev/null
         printf '%s\n%s\n' "$SHUNT_AGENT_RUN" "$child" > "$1.tmp"
         mv "$1.tmp" "$1"
@@ -320,8 +318,8 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         &url,
         r#"
         cat >/dev/null
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         version=$(printf '%s' "$candidate" | jq -er .version)
         id=$(printf '%s' "$candidate" | jq -er .issue)
         if test "$id" = "$3"; then
@@ -333,7 +331,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
             done
             exit 97
         fi
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$id" complete --base-version "$version" --workflow-revision 2 >/dev/null
         echo "$SHUNT_AGENT_RUN" > "$1.control.tmp"
         mv "$1.control.tmp" "$1.control"
     "#,
@@ -444,7 +442,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         &["create", "--task", "dependent", "--blocked-by", &issue],
     );
     let dep = dep["issue_id"].as_str().unwrap();
-    let path = format!("{url}/v1/issues/{issue}/workflow");
+    let path = format!("{url}/v1/integration/issues/{issue}/transition");
     let base = cli(&url, &["show", &issue])["version"].as_i64().unwrap();
     let post = |path: &str, key: &str, body: Value| {
         http()
@@ -596,19 +594,19 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let child = created["issue_id"].as_str().unwrap();
     assert!(set(&url, Method::PUT, &wait, child, USER).is_success());
     assert_eq!(cli(&url, &["show", &wait])["status"], "blocked");
-    let base = run_cli(
-        &url,
-        key,
-        &[
-            "inspect",
-            run,
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &owner,
-        ],
-    )["version"]
-        .to_string();
+    let base = command()
+        .env("SHUNT_API_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", &owner)
+        .args(["--server", &url, "issue", "actions", &parent])
+        .output()
+        .unwrap();
+    assert!(
+        base.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base.stderr)
+    );
+    let base = serde_json::from_slice::<Value>(&base.stdout).unwrap()["version"].to_string();
     let confirmed = super::quarantine::handoff_cli(&url, key, run, &owner, &parent, &base);
     let ver = cli(&url, &["show", child])["version"].to_string();
     let reject = command()
@@ -805,38 +803,9 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     "#
         ),
     );
-    let observe = |url: &str, issue: &str| -> (String, String) {
-        let mut observed = Value::Null;
-        wait_until(|| {
-            let response = workflow(url, &["inspect", issue]);
-            assert!(response.status.success());
-            observed = serde_json::from_slice(&response.stdout).unwrap();
-            observed["route_decision"].is_string()
-        });
-        (
-            observed["workflow_revision"].to_string(),
-            observed["route_decision"].as_str().unwrap().to_owned(),
-        )
-    };
-    let take = |url: &str, id: &str, action: &str, base: &str, revision: &str, route: &str| {
-        workflow(
-            url,
-            &[
-                "take",
-                id,
-                action,
-                "--base-version",
-                base,
-                "--workflow-revision",
-                revision,
-                "--route-decision",
-                route,
-            ],
-        )
-    };
     let id = imported(&url, "retained entry");
-    let (revision, route) = observe(&url, &id);
-    let activated = take(&url, &id, "activate", "1", &revision, &route);
+    let observation = actor_observation(&url, &id);
+    let activated = actor_take(&url, &id, "activate", 1, &observation, &[]);
     assert!(
         activated.status.success(),
         "{}",
@@ -871,13 +840,13 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let frozen = launch(&url);
     let history = agent_history(&url, run);
     for action in ["activate", "complete"] {
-        let rejected = take(
+        let rejected = actor_take(
             &url,
             &id,
             action,
-            &view["version"].to_string(),
-            &revision,
-            &route,
+            view["version"].as_i64().unwrap(),
+            &observation,
+            &[],
         );
         assert!(!rejected.status.success());
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 409"));
@@ -987,8 +956,8 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
         ],
     );
     let fresh = fresh["issue_id"].as_str().unwrap();
-    let (revision, route) = observe(&url, fresh);
-    let changed = take(&url, fresh, "activate", "1", &revision, &route);
+    let observation = actor_observation(&url, fresh);
+    let changed = actor_take(&url, fresh, "activate", 1, &observation, &[]);
     assert!(changed.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&changed.stdout).unwrap()["workflow_state"],
@@ -1025,7 +994,9 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         let take = |url: &str, key: &str, body: Value| {
             let observation = actor_observation(url, &issue);
             http()
-                .post(format!("{url}/v1/issues/{issue}/workflow/activate"))
+                .post(format!(
+                    "{url}/v1/integration/issues/{issue}/transition/activate"
+                ))
                 .bearer_auth(key)
                 .json(&guarded(body, &observation))
                 .send()
@@ -1305,12 +1276,13 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     let current = cli(&url, &["show", &issue]);
     assert_eq!(current["claim"]["id"], claim);
     let base = current["version"].as_i64().unwrap();
-    let issue_action = |name: &str| format!("{url}/v1/issues/{issue}/workflow/{name}");
+    let issue_action =
+        |name: &str| format!("{url}/v1/integration/issues/{issue}/transition/{name}");
     assert_eq!(
         post(
             &issue_action("submit"),
             EXTERNAL,
-            json!({"base_version":base,"workflow_revision":13,"route_decision":Uuid::new_v4()})
+            json!({"base_version":base,"workflow_revision":13})
         )
         .status(),
         409
@@ -1327,17 +1299,15 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     );
     let submit = command()
         .env("SHUNT_API_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", execution.to_string())
         .args([
             "--server",
             &url,
-            "run",
-            "take",
-            run,
+            "issue",
+            "transition",
+            &issue,
             "submit",
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &execution.to_string(),
             "--base-version",
             &base.to_string(),
             "--workflow-revision",
@@ -1417,21 +1387,27 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     let current_observation = actor_observation(&url, &issue);
     let current_body =
         json!({"base_version":current_observation["version"],"evidence_versions":[evidence]});
-    let mut stale_route = current_observation.clone();
-    stale_route["route_decision"] = observed["route_decision"].clone();
     let mut stale_revision = current_observation.clone();
     stale_revision["workflow_revision"] = json!(12);
-    for stale in [stale_route, stale_revision] {
-        assert_eq!(
-            post(
-                &issue_action("accept"),
-                EXTERNAL,
-                guarded(current_body.clone(), &stale),
-            )
-            .status(),
-            409
-        );
-    }
+    assert_eq!(
+        post(
+            &issue_action("accept"),
+            EXTERNAL,
+            guarded(current_body, &stale_revision),
+        )
+        .status(),
+        409
+    );
+    let missing_proof = post(
+        &issue_action("accept"),
+        EXTERNAL,
+        guarded(
+            json!({"base_version":current_observation["version"]}),
+            &current_observation,
+        ),
+    );
+    assert_eq!(missing_proof.status(), 409);
+    assert!(missing_proof.json::<Value>().unwrap()["artifact_gates"].is_array());
     let accept = actor_take(
         &url,
         &issue,
@@ -1730,7 +1706,7 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
     let observed = actor_observation(&url, &issue);
     let action = |url: &str, observation: &Value, base: &Value, versions: Value| {
         post(
-            &format!("{url}/v1/issues/{issue}/workflow/accept"),
+            &format!("{url}/v1/integration/issues/{issue}/transition/accept"),
             EXTERNAL,
             guarded(
                 json!({"base_version":base,"evidence_versions":versions}),
@@ -1742,10 +1718,10 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
         action(&url, &observed, &before["version"], json!(third)).status(),
         409
     );
-    assert_eq!(
-        action(&url, &before, &observed["version"], json!(third)).status(),
-        409
-    );
+    assert_ne!(observed["route_decision"], before["route_decision"]);
+    let stale_evidence = action(&url, &observed, &observed["version"], json!(second));
+    assert_eq!(stale_evidence.status(), 409);
+    assert!(stale_evidence.json::<Value>().unwrap()["artifact_gates"].is_array());
     let duplicate = [third[0].clone(), third[0].clone()];
     assert_eq!(
         action(&url, &observed, &observed["version"], json!(duplicate)).status(),

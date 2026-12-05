@@ -245,22 +245,28 @@ fn admitted_agent_advances_one_live_claim_and_hands_off_the_other() {
 
     let first_version = first_before["version"].to_string();
     let workflow_revision = first_before["workflow_revision"].to_string();
-    run_cli(
-        &url,
-        key,
-        &[
-            "take",
-            run,
-            "--claim-id",
-            first_claim,
+    let output = command()
+        .env("SHUNT_API_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", &execution_text)
+        .args([
+            "--server",
+            &url,
+            "issue",
+            "transition",
+            &first,
             "complete",
-            "--execution-id",
-            &execution_text,
             "--base-version",
             &first_version,
             "--workflow-revision",
             &workflow_revision,
-        ],
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 
     let advanced = cli(&url, &["show", &first]);
