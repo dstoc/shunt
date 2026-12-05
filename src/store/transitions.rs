@@ -244,7 +244,9 @@ impl Store {
         body: LifecycleAction,
     ) -> Result<WorkflowView> {
         let project = scope.project(self, key)?;
-        self.sweep_at((self.clock)())?;
+        if matches!(scope, OwnerLifecycle::Configured) {
+            self.sweep_at((self.clock)())?;
+        }
         let tx = self.db.transaction()?;
         let issue = id.to_string();
         issues::require_project_issue(&tx, project, &issue)?;
