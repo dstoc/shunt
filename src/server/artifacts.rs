@@ -17,6 +17,21 @@ pub(super) async fn upload(
     ))
 }
 
+pub(super) async fn upload_selected(
+    State(app): State<App>,
+    Path((project, issue)): Path<(String, Uuid)>,
+    Query(meta): Query<Upload>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Json<Receipt>, ApiError> {
+    let key = bearer(&headers)?;
+    let checked = meta.check(bytes).map_err(ApiError::Domain)?;
+    Ok(Json(
+        app.change(move |db| db.publish_artifact_in_scope(&key, Some(&project), issue, checked))
+            .await?,
+    ))
+}
+
 pub(super) async fn reaffirm(
     State(app): State<App>,
     Path(issue): Path<Uuid>,
