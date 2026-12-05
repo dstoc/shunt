@@ -13,6 +13,7 @@ Live Codex execution and provider behavior remain unverified. The [Codex transpo
 - [Install and run Shunt](docs/installed-server.md).
 - [Find issues](docs/local-tracer.md#find-issues) by number, task text or workflow state.
 - [Start with a configured workflow](docs/first-release-acceptance.md#verified-installed-shunt-flow) and follow an agent claim through external acceptance.
+- [Publish a file as workflow evidence](docs/local-tracer.md#store-one-file-as-issue-evidence) from an admitted agent or with the owner key.
 - [Configure Rego routing](docs/local-tracer.md#instance-routing-policy). Read or replace the instance policy and inspect why an issue is waiting.
 - [Follow issue activity](docs/issue-activity.md). Stream changes for one issue and resume from a saved checkpoint after a disconnect.
 - Manage prerequisites with [direct blockers](docs/local-tracer.md#direct-blockers) and resolve [duplicate issues](docs/local-tracer.md#duplicate-issues). A blocker clears when its canonical issue enters its terminal state.
