@@ -1319,19 +1319,47 @@ fn server_checks_typed_bearers_against_the_requested_role() {
         .as_str()
         .unwrap()
         .to_owned();
-    let inspect = command()
-        .env("SHUNT_API_KEY", USER)
-        .args(["--server", &url, "workflow", "inspect", &issue])
-        .output()
-        .unwrap();
-    assert!(
-        inspect.status.success(),
-        "{}",
-        String::from_utf8_lossy(&inspect.stderr)
+    let actions = |key: &str| {
+        let mut cmd = command();
+        cmd.env("SHUNT_API_KEY", key)
+            .args(["--server", &url, "issue", "actions", &issue]);
+        cmd
+    };
+    let verify_actions = |output: std::process::Output, path: &str, key: &str| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let http_view = http()
+            .get(format!("{url}{path}"))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap();
+        assert_eq!(view, http_view);
+        assert_eq!(view["issue_id"], issue);
+        view
+    };
+    let owner_view = verify_actions(
+        actions(USER).output().unwrap(),
+        &format!("/v1/issues/{issue}/workflow"),
+        USER,
     );
-    let owner_view: Value = serde_json::from_slice(&inspect.stdout).unwrap();
-    assert_eq!(owner_view["issue_id"], issue);
     assert!(owner_view["route_decision"].is_null());
+    let actor_view = verify_actions(
+        actions(EXTERNAL).output().unwrap(),
+        &format!("/v1/issues/{issue}/workflow"),
+        EXTERNAL,
+    );
+    for view in [owner_view, actor_view] {
+        assert!(view.get("task").is_none());
+        assert!(view.get("has_effective_blocker").is_none());
+    }
 
     declarations::install_agent_policy(&url);
     let agent = blockers::Agent::start(&url);
@@ -1342,6 +1370,27 @@ fn server_checks_typed_bearers_against_the_requested_role() {
         agent.id()
     );
 
+    let agent_actions = || {
+        let mut cmd = actions(agent.key());
+        cmd.env("SHUNT_AGENT_RUN", agent.id())
+            .env("SHUNT_AGENT_EXECUTION", &execution);
+        cmd
+    };
+    let unclaimed = agent_actions().output().unwrap();
+    assert!(!unclaimed.status.success());
+    assert!(String::from_utf8_lossy(&unclaimed.stderr).contains("HTTP 403"));
+    agent.claim(&url, &issue);
+    let agent_view = verify_actions(
+        agent_actions().output().unwrap(),
+        &format!(
+            "/v1/agents/{}/issues/{issue}/workflow?execution_id={execution}",
+            agent.id()
+        ),
+        agent.key(),
+    );
+    assert_eq!(agent_view["task"], "typed bearer fixture");
+    assert_eq!(agent_view["has_effective_blocker"], false);
+    assert!(agent_view.get("route_decision").is_none());
     for (path, valid, invalid) in [
         (
             format!("{url}/v1/issues/{issue}"),

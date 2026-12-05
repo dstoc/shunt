@@ -29,15 +29,6 @@ const DEFINITION: &str = r#"{
     ]
 }"#;
 
-fn workflow(url: &str, args: &[&str]) -> std::process::Output {
-    command()
-        .env("SHUNT_API_KEY", EXTERNAL)
-        .args(["--server", url, "workflow"])
-        .args(args)
-        .output()
-        .unwrap()
-}
-
 fn route_wait_state(url: &str, state: &str) {
     install_routing_policy(
         url,
@@ -53,7 +44,11 @@ fn route_wait_state(url: &str, state: &str) {
 fn actor_observation(url: &str, issue: &str) -> Value {
     let mut observation = Value::Null;
     wait_until(|| {
-        let output = workflow(url, &["inspect", issue]);
+        let output = command()
+            .env("SHUNT_API_KEY", EXTERNAL)
+            .args(["--server", url, "issue", "actions", issue])
+            .output()
+            .unwrap();
         assert!(output.status.success());
         observation = serde_json::from_slice(&output.stdout).unwrap();
         observation["route_decision"].is_string()

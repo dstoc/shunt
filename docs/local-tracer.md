@@ -234,11 +234,10 @@ A gated action requires the latest version of the exact artifact name on the iss
 
 External workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
 
-For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `workflow inspect "$id"` and pass the observed issue version and workflow revision to `issue transition`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
+For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `issue actions "$id"` and pass the observed issue version and workflow revision to `issue transition`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
 ```bash
-actor() { SHUNT_API_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
-observation=$(actor inspect "$id")
+observation=$(SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue actions "$id")
 SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue transition "$id" "$action" \
     --base-version "$(jq -er .version <<< "$observation")" \
     --workflow-revision "$(jq -er .workflow_revision <<< "$observation")"

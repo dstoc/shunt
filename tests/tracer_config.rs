@@ -510,7 +510,7 @@ fn create_help_respects_credential_modes_and_retires_old_verbs() {
     }
     for (group, verbs) in [
         ("run", &["inspect", "take", "propose"][..]),
-        ("workflow", &["take"][..]),
+        ("workflow", &["inspect", "take"][..]),
         ("agent", &["queue", "claim", "inspect", "take"][..]),
     ] {
         for verb in verbs {
@@ -621,10 +621,10 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (
             owner,
-            &["definition", "inspect"][..],
-            &["take", "watch"][..],
+            &["definition"][..],
+            &["inspect", "take", "watch"][..],
         ),
-        (integration, &["inspect", "watch"], &["definition", "take"]),
+        (integration, &["watch"], &["definition", "inspect", "take"]),
     ] {
         let workflow = help(bounded_output(render(key, &["help", "workflow"])).await);
         let entry = |name| {
@@ -648,7 +648,11 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             assert_eq!(
                 page.lines()
                     .any(|line| line.split_whitespace().next() == Some(verb)),
-                key == run || (key == integration && verb == "transition"),
+                match verb {
+                    "actions" => key == run || key == owner || key == integration || key.is_none(),
+                    "transition" => key == run || key == integration,
+                    _ => key == run,
+                },
                 "{page}"
             );
         }
@@ -792,6 +796,24 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --project"));
+    let output = bounded_output(render(
+        owner,
+        &["--project", "default", "issue", "actions", id],
+    ))
+    .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--project is supported only"));
+    for key in [owner, integration] {
+        let mut partial_actions = render(key, &["issue", "actions", id]);
+        partial_actions.env("SHUNT_AGENT_RUN", id);
+        let output = bounded_output(partial_actions).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("configure SHUNT_AGENT_EXECUTION")
+        );
+    }
     let mut partial = render(owner, &["issue", "show", id]);
     partial.env("SHUNT_AGENT_RUN", id);
     let output = bounded_output(partial).await;
@@ -916,7 +938,7 @@ async fn typed_placeholders_are_forwarded_verbatim() {
         ),
         (
             "sk-she-synthetic-integration.*",
-            &["workflow", "inspect", id],
+            &["issue", "actions", id],
             format!("/v1/issues/{id}/workflow"),
         ),
         (
