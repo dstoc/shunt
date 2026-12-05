@@ -494,6 +494,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" => matches!(kind, Owner | Integration),
+                "artifact" => matches!(kind, Owner | Run),
                 "runner" => kind == Runner,
                 _ => kind == Owner,
             };
@@ -512,6 +513,16 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                     verb
                 }
             })
+        })
+        .mut_subcommand("artifact", |sub| {
+            if kind == Run {
+                sub.mut_subcommands(|verb| {
+                    let visible = verb.get_name() == "upload";
+                    verb.hide(!visible)
+                })
+            } else {
+                sub
+            }
         })
         .mut_subcommand("workflow", |sub| {
             sub.mut_subcommands(|verb| {

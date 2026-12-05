@@ -247,12 +247,13 @@ mod tests {
              INSERT INTO activity(sequence,kind,actor,issue_id,issue_version,workflow_state)
                  VALUES(10,'issue_created','user','i',1,'earlier'),
                        (20,'issue_transitioned','user','i',4,'current'),
+                       (12,'artifact_published','user','i',3,'earlier'),
                        (30,'artifact_reaffirmed','user','i',6,'current'),
                        (40,'issue_directly_moved','user','i',8,'later');
              INSERT INTO artifact_blobs(sha256,content) VALUES(zeroblob(32),X'00');
-             INSERT INTO artifact_versions(id,issue,name,request_id,base_version,state_entry_version,sha256)
-                 VALUES('10000000-0000-4000-8000-000000000001','i','proof','upload',2,1,zeroblob(32)),
-                       ('10000000-0000-4000-8000-000000000002','i','proof',NULL,5,4,zeroblob(32));
+             INSERT INTO artifact_versions(id,issue,name,request_id,base_version,state_entry_version,sha256,publication_sequence)
+                 VALUES('10000000-0000-4000-8000-000000000001','i','proof','upload',2,1,zeroblob(32),12),
+                       ('10000000-0000-4000-8000-000000000002','i','proof',NULL,5,4,zeroblob(32),NULL);
              INSERT INTO artifact_reaffirmations(issue,request_id,sequence,file_id,source_file)
                  VALUES('i','10000000-0000-4000-8000-000000000003',30,
                         '10000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001');",

@@ -748,6 +748,9 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         if !hidden.is_empty() {
             assert!(!entry(hidden));
         }
+        if key.is_some_and(|key| key.starts_with("sk-shr-")) {
+            assert!(entry("artifact"));
+        }
         if key.is_some_and(|key| key.starts_with("sk-shn-")) {
             for name in ["issue", "workflow", "agent", "run", "serve", "execute"] {
                 assert!(!entry(name));
@@ -758,6 +761,24 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
 
     let run = Some("sk-shr-synthetic-run");
     let integration = Some("sk-she-synthetic-integration");
+    for mode in ["--help", "-h"] {
+        for (key, owner) in [(run, false), (Some("sk-shu-synthetic-owner"), true)] {
+            let page = help(bounded_output(render(key, &["artifact", mode])).await);
+            let listed = |name| {
+                page.lines()
+                    .any(|line| line.split_whitespace().next() == Some(name))
+            };
+            assert!(listed("upload"));
+            for verb in [
+                "list", "show", "get", "current", "download", "reaffirm", "folder",
+            ] {
+                assert_eq!(listed(verb), owner, "{verb}: {page}");
+            }
+        }
+    }
+    let upload = help(bounded_output(render(run, &["artifact", "upload", "--help"])).await);
+    assert!(upload.contains("Agents pass the issue UUID"));
+    assert!(upload.contains("type Receipt ="));
     let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
     assert!(issue_help.contains("handoff"));
     assert!(

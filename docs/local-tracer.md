@@ -322,7 +322,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 52 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 53 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -514,6 +514,8 @@ A direct user can publish a named file of up to 64 KiB. Use the issue version fr
 Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue reference, the exact version UUID, and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
 
 Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish or download a file in a selected project. The HTTP forms are `POST /v1/projects/{project}/issues/{id}/artifacts` and `GET /v1/projects/{project}/issues/{id}/artifacts/{version}`. Retain the returned version UUID for evidence selection and historical downloads. Other artifact read commands use the configured project.
+
+An admitted agent uses the same upload command with the issue UUID, the observed issue version, and the run credentials injected by the executor. Shunt resolves the agent's live claim on that issue in its current state visit. An exact retry returns the original receipt only while that same claim remains live. Use a fresh request UUID for new evidence under a later claim. The HTTP form is `POST /v1/agents/{run}/executions/{execution}/issues/{issue}/artifacts` with the same metadata and file bytes as the owner upload.
 
 Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.
 

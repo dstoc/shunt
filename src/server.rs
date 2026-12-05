@@ -254,6 +254,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             post(propose_child),
         )
         .route(
+            "/v1/agents/{id}/executions/{execution}/issues/{issue}/artifacts",
+            post(artifacts::upload_for_agent).layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
+        )
+        .route(
             "/v1/agents/{id}/issues/{issue}/handoff",
             post(confirm_handoff),
         )
