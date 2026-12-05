@@ -47,6 +47,96 @@ pub(super) fn create(
     Ok(())
 }
 
+impl Store {
+    pub(crate) fn owner_projects(
+        &self,
+        key: &str,
+        configured_only: bool,
+        selector: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<crate::project_pause::ProjectPage> {
+        use crate::project_pause::{PROJECT_PAGE_LIMIT, ProjectPage, ProjectRecord};
+        let configured = self.owner_issue_project(key, None)?;
+        if selector.is_some() && after.is_some() {
+            return Err(Error::Invalid("choose a project selector or a page cursor"));
+        }
+        if let Some(cursor) = after {
+            shunt::context::validate_id(cursor, "invalid project page cursor")
+                .map_err(Error::Invalid)?;
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT id,name,default_workflow_id FROM projects
+             WHERE (?1 IS NULL OR id=?1) AND id>?2
+               AND (?3 IS NULL OR id=?3 OR name=?3)
+             ORDER BY id LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![
+            configured_only.then_some(configured),
+            after.unwrap_or(""),
+            selector,
+            PROJECT_PAGE_LIMIT + 1,
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                default_workflow_id: parse_id(&row.get::<_, String>(2)?)?,
+            });
+        }
+        let next_after = if items.len() > PROJECT_PAGE_LIMIT {
+            items.pop();
+            items.last().map(|item| item.id.clone())
+        } else {
+            None
+        };
+        Ok(ProjectPage { items, next_after })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_create_project(
+        &mut self,
+        key: &str,
+        body: crate::project_pause::CreateProject,
+    ) -> Result<crate::project_pause::ProjectRecord> {
+        self.owner_issue_project(key, None)?;
+        let mut tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        restore::allow_work(&tx)?;
+        create(
+            &mut tx,
+            &body.id,
+            &body.name,
+            body.workflow_id,
+            body.workflow_revision,
+        )?;
+        tx.commit()?;
+        Ok(crate::project_pause::ProjectRecord {
+            id: body.id,
+            name: body.name,
+            default_workflow_id: body.workflow_id,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_registry_project<'a>(
+        &self,
+        key: &str,
+        project: &'a str,
+    ) -> Result<&'a str> {
+        self.owner_issue_project(key, None)?;
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+            [project],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(Error::Missing);
+        }
+        Ok(project)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
