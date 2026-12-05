@@ -10,6 +10,7 @@ mod journals;
 mod owner_activation;
 mod owner_projects;
 mod qualified_activity;
+mod qualified_transition;
 mod usage_export;
 
 use shunt::workflow_graph::{MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
@@ -266,6 +267,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route("/v1/activity", get(activity::subscribe_actor))
         .merge(qualified_activity::routes())
+        .merge(qualified_transition::routes())
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route(

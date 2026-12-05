@@ -90,6 +90,7 @@ async fn start(
         delivery: watch::channel(Delivery::Ready).0,
     };
     let router = routes()
+        .merge(super::super::qualified_transition::routes())
         .route("/v1/activity", get(super::super::activity::subscribe_actor))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -366,6 +367,247 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
         StatusCode::UNPROCESSABLE_ENTITY
     );
     restored_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> anyhow::Result<()> {
+    use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
+
+    let scratch = tempfile::tempdir()?;
+    let source = scratch.path().join("transition-source");
+    let mut store = open(&source)?;
+    for project in ["ops", "outside"] {
+        store.owner_create_project(
+            OWNER,
+            CreateProject {
+                id: project.into(),
+                name: project.into(),
+                workflow_id: WORKFLOW,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+    }
+    let issue = |store: &mut Store, project| -> anyhow::Result<Uuid> {
+        Ok(store
+            .create_in_project(
+                project,
+                CreateIssue {
+                    task: "qualified transition fixture".into(),
+                    request_id: Uuid::new_v4(),
+                    workflow_revision: None,
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )?
+            .issue_id)
+    };
+    let first = issue(&mut store, "ops")?;
+    let next = issue(&mut store, "ops")?;
+    let outside = issue(&mut store, "outside")?;
+    let local = issue(&mut store, "default")?;
+    store.set_external_project_grant(OWNER, 0, GrantRequest::Selected(&["ops".into()]))?;
+    store.install_destination(OWNER, ReplacePolicy {
+        base_revision: 1,
+        source: "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"}".into(),
+    })?;
+    let (app, url, server, _shutdown) = start(store).await?;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let post = |url: &str, project, id, key: &str, body: Value| {
+        client
+            .post(format!(
+                "{url}/v1/integration/projects/{project}/issues/{id}/transition/complete"
+            ))
+            .bearer_auth(key)
+            .json(&body)
+    };
+    let ready =
+        |base_version| json!({"base_version":base_version,"workflow_revision":WORKFLOW_REVISION});
+    let refresh = |app: App| async move {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            app.dispatch_ready(&mut app.wake.subscribe()),
+        )
+        .await?
+        .map_err(|e| anyhow::anyhow!("fixture request failed with {}", e.into_response().status()))
+    };
+    refresh(app.clone()).await?;
+    let current = |app: App, id, project: &'static str| async move {
+        app.db(move |db| db.show_in_project(project, id))
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("fixture request failed with {}", e.into_response().status())
+            })
+    };
+    let before = current(app.clone(), first, "ops").await?;
+    for (project, id, key, body, expected) in [
+        ("ops", first, OWNER, ready(1), 403),
+        ("ops", first, "sk-she-unconfigured", ready(1), 403),
+        ("outside", outside, INTEGRATION, ready(1), 403),
+        ("outside", Uuid::new_v4(), INTEGRATION, ready(1), 403),
+        ("default", local, INTEGRATION, ready(1), 403),
+        ("ops", outside, INTEGRATION, ready(1), 404),
+        ("ops", first, INTEGRATION, ready(2), 409),
+        (
+            "ops",
+            first,
+            INTEGRATION,
+            json!({"base_version":1,"workflow_revision":WORKFLOW_REVISION+1}),
+            409,
+        ),
+        (
+            "ops",
+            first,
+            INTEGRATION,
+            json!({"base_version":1,"workflow_revision":WORKFLOW_REVISION,"evidence_versions":[Uuid::new_v4()]}),
+            409,
+        ),
+    ] {
+        let reply = post(&url, project, id, key, body.clone()).send().await?;
+        assert_eq!(reply.status(), expected);
+        if body.get("evidence_versions").is_some() {
+            assert!(reply.json::<Value>().await?["artifact_gates"].is_array());
+        }
+        assert_eq!(current(app.clone(), first, "ops").await?, before);
+    }
+    let mut feed = Feed::new(
+        client
+            .get(format!("{url}/v1/projects/ops/activity"))
+            .bearer_auth(INTEGRATION)
+            .send()
+            .await?,
+    );
+    let (_, snapshot) = feed.frame().await?;
+    assert_eq!(snapshot["issues"].as_array().unwrap().len(), 2);
+    let updated: Value = post(&url, "ops", first, INTEGRATION, ready(1))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(updated["workflow_state"], WorkflowStateId::DONE.as_str());
+    assert_eq!(updated["version"], 2);
+    let (_, page) = feed.frame().await?;
+    assert_eq!(
+        page["events"],
+        json!([{
+            "issue_id":first,"membership":"exited","workflow_revision":WORKFLOW_REVISION,
+            "workflow_state":WorkflowStateId::IMPLEMENT,"issue_version":2,
+        }])
+    );
+    drop(feed);
+
+    edit(&app, "ops", next).await;
+    let old_route = app
+        .db(|db| db.next_destination("ops"))
+        .await
+        .map_err(|e| anyhow::anyhow!("fixture request failed with {}", e.into_response().status()))?
+        .expect("pending old-generation route")
+        .evaluate()
+        .expect("valid old-generation policy");
+    let untouched = current(app.clone(), next, "ops").await?;
+    assert!(
+        app.db(|db| db.set_external_project_grant(OWNER, 1, GrantRequest::Selected(&[])))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        post(&url, "ops", next, INTEGRATION, ready(2))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert!(
+        app.db(|db| db.set_external_project_grant(OWNER, 2, GrantRequest::All))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        post(&url, "ops", next, INTEGRATION, ready(2))
+            .send()
+            .await?
+            .status(),
+        409
+    );
+    assert_eq!(
+        current(app.clone(), next, "ops").await?["version"],
+        untouched["version"]
+    );
+    assert!(
+        app.db(move |db| db.publish_destination("ops", old_route))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        post(&url, "ops", next, INTEGRATION, ready(2))
+            .send()
+            .await?
+            .status(),
+        409
+    );
+    assert_eq!(
+        current(app.clone(), next, "ops").await?["version"],
+        untouched["version"]
+    );
+    refresh(app.clone()).await?;
+
+    server.abort();
+    let _ = server.await;
+    drop(app);
+
+    let connection = rusqlite::Connection::open(&source)?;
+    let (generation, key_recorded, row_matches, writes): (i64, bool, bool, i64) = connection
+        .query_row(
+            "SELECT g.generation,g.key_audit_id IS NOT NULL,
+                a.route_project_id='ops' AND a.actor='external:tracer' AND a.issue_id=?1
+                    AND a.issue_version=2 AND a.workflow_revision=?2 AND a.action='complete',
+                (SELECT count(*) FROM activity WHERE kind='issue_transitioned')
+         FROM activity a JOIN external_project_grants g ON g.grant_id=a.route_grant_id
+         WHERE a.kind='issue_transitioned'",
+            rusqlite::params![first.to_string(), WORKFLOW_REVISION],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+    assert_eq!(
+        (generation, key_recorded, row_matches, writes),
+        (1, true, true, 1)
+    );
+    drop(connection);
+
+    let reference = crate::store::schema_reference()?;
+    let bundle = scratch.path().join("transition-bundle");
+    backup::backup(&source, &bundle, &reference)?;
+    backup::verify(&bundle, &reference)?;
+    let restored = scratch.path().join("transition-restored");
+    backup::restore(&bundle, &restored, &reference)?;
+    let (restored_app, restored_url, restored_server, _shutdown) =
+        start(open(&restored.join("shunt.sqlite"))?).await?;
+    assert_eq!(
+        post(&restored_url, "ops", next, INTEGRATION, ready(2))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(current(restored_app, next, "ops").await?["version"], 2);
+    restored_server.abort();
+    let _ = restored_server.await;
+
+    let corrupted = scratch.path().join("transition-corrupt");
+    std::fs::copy(&source, &corrupted)?;
+    rusqlite::Connection::open(&corrupted)?.execute(
+        "UPDATE activity SET route_actor=NULL,route_project_id=NULL,route_grant_id=NULL
+         WHERE kind='issue_transitioned'",
+        [],
+    )?;
+    let unpublished = scratch.path().join("invalid-transition-bundle");
+    let rejection = backup::backup(&corrupted, &unpublished, &reference).unwrap_err();
+    assert!(format!("{rejection:#}").contains("invalid qualified actor transition attribution"));
+    assert!(!unpublished.exists());
     Ok(())
 }
 

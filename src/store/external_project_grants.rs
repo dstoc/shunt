@@ -384,6 +384,37 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         |r| r.get(0),
     )?;
     anyhow::ensure!(!invalid_lineage, "invalid qualified actor activity lineage");
+    // The state write withdraws the authorized route immediately before
+    // recording the transition. The two rows must agree on the grant and
+    // issue change even when a later grant has replaced it.
+    let invalid_action: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
+             LEFT JOIN activity exit ON exit.sequence=a.sequence-1
+             WHERE a.kind='issue_transitioned'
+               AND (a.route_grant_id IS NOT NULL
+                    OR (i.project_id<>'default' AND a.actor='external:'||?1))
+               AND (a.actor IS NOT ('external:'||?1) OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
+                    OR a.route_grant_id IS NULL OR a.route_project_id IS NOT i.project_id
+                    OR exit.kind IS NOT 'route_exited' OR exit.actor IS NOT 'server'
+                    OR exit.issue_id IS NOT a.issue_id OR exit.issue_version IS NOT a.issue_version
+                    OR exit.workflow_state IS NOT a.from_state
+                    OR exit.route_project_id IS NOT a.route_project_id
+                    OR exit.route_grant_id IS NOT a.route_grant_id
+                    OR NOT EXISTS (
+                        SELECT 1 FROM workflow_edges e JOIN workflow_states source
+                          ON (source.revision,source.id)=(e.revision,e.source)
+                        WHERE (e.revision,e.source,e.action,e.destination)=
+                              (a.workflow_revision,a.from_state,a.action,a.workflow_state)
+                          AND e.external AND source.kind='active'))
+         )",
+        [ACTOR_NAME],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !invalid_action,
+        "invalid qualified actor transition attribution"
+    );
     anyhow::ensure!(
         restore::identity(db)?.is_none() || !latest(db)?.is_some_and(|grant| grant.scope.active()),
         "held restore contains an active explicit external project grant"

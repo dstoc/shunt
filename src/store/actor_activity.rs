@@ -106,11 +106,14 @@ const ACTIVITY_SQL: &str = "
 // Read at most one lookahead per branch, then merge before decoding payloads.
 // Cap identifier bytes even on a malformed image. The related payload join
 // uses only the projected row and has no dependency on the primary subject.
+// Qualified transitions record their authorizing grant after the route exit.
+// Only the exit describes queue membership.
 const QUALIFIED_PAGE_SQL: &str = "
     WITH primary_keys AS (
         SELECT a.sequence,0 AS related,CASE WHEN octet_length(a.issue_id)=36 THEN a.issue_id END AS issue_id
         FROM activity a INDEXED BY qualified_primary_actor_activity
         WHERE a.route_project_id=?1 AND a.route_grant_id=?2 AND a.sequence>?3
+          AND a.kind<>'issue_transitioned'
         ORDER BY a.sequence LIMIT ?7
     ), related_keys AS (
         SELECT r.sequence,1 AS related,CASE WHEN octet_length(r.issue_id)=36 THEN r.issue_id END AS issue_id
