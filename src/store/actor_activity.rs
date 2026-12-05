@@ -5,9 +5,10 @@ use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership};
 const SNAPSHOT_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 64;
 
-const QUALIFIED_SCAN_LIMIT: usize = 8192;
+const QUALIFIED_ROUTE_LIMIT: usize = 8192;
 const QUALIFIED_SNAPSHOT_LIMIT: usize = 1024;
-const QUALIFIED_SCAN_OVERFLOW: &str = "qualified actor snapshot exceeds the 8192-issue scan budget";
+const QUALIFIED_ROUTE_OVERFLOW: &str =
+    "qualified actor snapshot exceeds 8192 project and grant route candidates";
 const QUALIFIED_SNAPSHOT_OVERFLOW: &str = "qualified actor snapshot exceeds 1024 matching issues";
 
 #[allow(dead_code)] // Transport is wired in a later slice.
@@ -115,17 +116,20 @@ impl Store {
             .filter(|_| project != agent_work::PROJECT)
             .ok_or(Error::Unauthorized)?;
         let grant_id = scope.grant.grant_id;
+        let grant_key = grant_id.to_string();
         let high_water = activity::high_water(&tx)?;
-        // Bound the physical project-number range before visiting routes. A
-        // truncated candidate range cannot prove a complete queue snapshot.
+        // Bound the exact route range in this transaction before checking
+        // eligibility. Truncating the range could omit a matching route.
         let too_many: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM issues WHERE project_id=?1
-                           ORDER BY number LIMIT 1 OFFSET ?2)",
-            params![project, QUALIFIED_SCAN_LIMIT],
+            "SELECT EXISTS(
+                 SELECT 1 FROM agent_routes INDEXED BY qualified_actor_route_scope
+                 WHERE project_id=?1 AND grant_id=?2 LIMIT 1 OFFSET ?3
+             )",
+            params![project, grant_key, QUALIFIED_ROUTE_LIMIT],
             |row| row.get(0),
         )?;
         if too_many {
-            return Err(Error::Conflict(QUALIFIED_SCAN_OVERFLOW));
+            return Err(Error::Conflict(QUALIFIED_ROUTE_OVERFLOW));
         }
         let mut issues = Vec::new();
         {
@@ -136,16 +140,16 @@ impl Store {
                         r.workflow_revision,
                         CASE WHEN octet_length(r.state_id)=36 THEN r.state_id END,
                         r.state_entry_version,r.issue_version
-                 FROM issues i CROSS JOIN agent_routes r ON r.issue_id=i.id
-                 WHERE i.project_id=?1 AND r.project_id=i.project_id
-                   AND r.grant_id=?2 AND i.strikes<?3
+                 FROM agent_routes r INDEXED BY qualified_actor_route_scope
+                 CROSS JOIN issues i ON (i.id,i.project_id)=(r.issue_id,r.project_id)
+                 WHERE r.project_id=?1 AND r.grant_id=?2 AND i.strikes<?3
                    AND EXISTS(SELECT 1 FROM actor_route_projection a
                               WHERE a.issue_id=i.id AND a.project_id=?1 AND a.route_actor=?4)
                  ORDER BY i.number LIMIT ?5",
             )?;
             let mut rows = query.query(params![
                 project,
-                grant_id.to_string(),
+                grant_key,
                 STALL_LIMIT.get(),
                 actor,
                 QUALIFIED_SNAPSHOT_LIMIT + 1,
@@ -448,11 +452,22 @@ mod tests {
             "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
              INSERT INTO issues(project_id,number,id,task)
              SELECT 'ops',n,printf('aaaaaaaa-0000-4000-8000-%012d',n),'unmatched' FROM numbers",
-            params![QUALIFIED_SNAPSHOT_LIMIT + 2, QUALIFIED_SCAN_LIMIT + 1],
+            params![QUALIFIED_SNAPSHOT_LIMIT + 2, QUALIFIED_ROUTE_LIMIT + 1],
         )?;
+        let sparse = store.qualified_actor_snapshot("ext_test", "tracer", "ops")?;
+        assert_eq!(sparse.issues.len(), 1);
+        assert_eq!(sparse.issues[0].issue_id, snapshot.issues[0].issue_id);
+
+        // The overflow must precede eligibility filtering. Keep only one
+        // eligible route even though this project and grant have 8193 rows.
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE project_id='ops' AND number>1",
+            [STALL_LIMIT],
+        )?;
+        insert_routes(&store, QUALIFIED_ROUTE_LIMIT + 1)?;
         assert!(matches!(
             store.qualified_actor_snapshot("ext_test", "tracer", "ops"),
-            Err(Error::Conflict(QUALIFIED_SCAN_OVERFLOW))
+            Err(Error::Conflict(QUALIFIED_ROUTE_OVERFLOW))
         ));
         assert_eq!(
             store
@@ -462,8 +477,9 @@ mod tests {
             1
         );
         store.db.execute(
-            "DELETE FROM issues WHERE project_id='ops' AND number=?",
-            [QUALIFIED_SCAN_LIMIT + 1],
+            "DELETE FROM agent_routes WHERE issue_id=
+                 (SELECT id FROM issues WHERE project_id='ops' AND number=?)",
+            [QUALIFIED_ROUTE_LIMIT + 1],
         )?;
         assert_eq!(
             store

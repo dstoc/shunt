@@ -21,3 +21,6 @@ CREATE TABLE agent_routes (
     CHECK ((grant_id IS NOT NULL) = (project_id <> 'default' AND outcome='external_actor')),
     CHECK (grant_id IS NULL OR target IS 'tracer')
 ) STRICT;
+
+CREATE INDEX qualified_actor_route_scope ON agent_routes(project_id,grant_id)
+    WHERE grant_id IS NOT NULL;
