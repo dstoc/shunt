@@ -214,6 +214,27 @@ fn availability_default_sql() -> String {
     candidate_sql("i.workflow_id,i.workflow_state", "issues i", "", 1)
 }
 
+fn availability_with_settings_sql() -> String {
+    // Resolve the set of eligible workflow states before touching issue rows.
+    // Each state seeks its first candidate in the existing ordered range.
+    let allowed = agent_settings::allows_sql("?1", "s.id");
+    let first = candidate_sql(
+        "i.number",
+        "issues i INDEXED BY issues_availability_tail",
+        "AND i.workflow_id=eligible.workflow_id AND i.workflow_state=eligible.id",
+        1,
+    );
+    format!(
+        "WITH eligible AS MATERIALIZED (
+             SELECT s.workflow_id,s.id FROM current_workflow_states s
+             WHERE s.kind='active' AND {allowed}
+         )
+         SELECT workflow_id,workflow_state FROM issues WHERE (project_id,number)=(?1,(
+             SELECT min(({first})) FROM eligible
+         ))"
+    )
+}
+
 fn first_availability(
     db: &Connection,
     generation: Uuid,
@@ -235,15 +256,8 @@ fn first_availability(
             |row| row.get(0),
         )?;
         if has_settings {
-            let allowed = agent_settings::allows_sql("i.project_id", "i.workflow_state");
-            let sql = candidate_sql(
-                "i.workflow_id,i.workflow_state",
-                "issues i",
-                &format!("AND {allowed}"),
-                1,
-            );
             return Ok(db
-                .prepare_cached(&sql)?
+                .prepare_cached(&availability_with_settings_sql())?
                 .query_row(
                     params![project, FIXED_CHOICE.model, FIXED_CHOICE.effort],
                     read_offer,
@@ -759,6 +773,87 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_declaration_seeks_past_withdrawn_state_backlog() -> anyhow::Result<()> {
+        use rusqlite::StatementStatus::{Run, Sort, VmStep};
+
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        let withdrawn = WorkflowStateId::IMPLEMENT.as_str();
+        let allowed = Uuid::from_u128(71).to_string();
+        store.db.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,?1,'active','Allowed',2 FROM workflow_heads WHERE id=?2",
+            params![allowed, workflow],
+        )?;
+        store.db.execute(
+            "INSERT INTO project_state_agent_settings VALUES(?1,?2,2,'[]'),(?1,?3,1,?4)",
+            params![
+                PROJECT,
+                withdrawn,
+                allowed,
+                serde_json::to_string(&[FIXED_CHOICE])?
+            ],
+        )?;
+        let generation = store.declare("test-runner", None, Declaration::local_command())?;
+        let sql = availability_with_settings_sql();
+        let plan = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(
+                params![PROJECT, FIXED_CHOICE.model, FIXED_CHOICE.effort],
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH i USING INDEX issues_availability_tail")),
+            "{plan:?}"
+        );
+        let mut measurements = Vec::new();
+        for (from, through) in [(1, 32), (33, 65_536)] {
+            store.db.execute(
+                "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
+                 INSERT INTO issues(number,id,task,workflow_state)
+                 SELECT n,printf('00000000-0000-0000-0000-%012d',n),'withdrawn',?3 FROM numbers",
+                params![from, through, withdrawn],
+            )?;
+            store.db.execute(
+                "INSERT INTO issues(number,id,task,workflow_state)
+                 VALUES(?1,'00000000-0000-0000-0000-999999999999','later eligible work',?2)
+                 ON CONFLICT(id) DO UPDATE SET number=excluded.number",
+                params![through + 1, allowed],
+            )?;
+            store.db.execute(
+                "INSERT OR IGNORE INTO agent_routes(
+                     issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                     workflow_revision,policy_revision,decision_id,outcome
+                 )
+                 SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                        h.revision,p.revision,i.id,'agent'
+                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
+                 WHERE i.number>=?1",
+                 [from],
+            )?;
+            assert_eq!(store.availability(generation)?.unwrap().state, allowed);
+            let stmt = store.db.prepare_cached(&sql)?;
+            assert_eq!(stmt.reset_status(Run), 1);
+            assert_eq!(stmt.reset_status(Sort), 0);
+            let steps = stmt.reset_status(VmStep);
+            measurements.push(steps);
+            eprintln!("omitted declaration, {through} withdrawn issues: {steps} VM steps");
+            // Leave room for the next batch of withdrawn issues.
+            store.db.execute(
+                "UPDATE issues SET number=100000 WHERE workflow_state=?",
+                [&allowed],
+            )?;
+        }
+        assert!(measurements[1] < 5_000, "VM steps: {measurements:?}");
+        assert_eq!(measurements[0], measurements[1]);
+        Ok(())
+    }
 
     #[test]
     fn availability_bounds_dense_sparse_and_sibling_backlogs() -> anyhow::Result<()> {
