@@ -737,6 +737,285 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
 }
 
 #[test]
+fn owner_uploads_file_evidence_by_qualified_issue_number() {
+    let mut fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let project = owner(&url, &["project", "show"]);
+    let workflow = project["default_workflow_id"].as_str().unwrap();
+    let state = WorkflowStateId::IMPLEMENT.as_str();
+    owner(
+        &url,
+        &[
+            "project",
+            "create",
+            "ops",
+            "--name",
+            "Ops Team",
+            "--workflow-id",
+            workflow,
+            "--workflow-revision",
+            &shunt::workflow::WORKFLOW_REVISION.to_string(),
+        ],
+    );
+    allow_sibling_fixed_pair(&url);
+    http().put(format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4()))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"repo",
+            "payload":{"kind":"repository","source":fixture.repo,"reference":"HEAD","checkout_dir":"ops"}
+        }})).send().unwrap().error_for_status().unwrap();
+    let mut graph = owner(&url, &["workflow", "definition", "show", workflow]);
+    graph["transitions"][0]["requirements"] = json!([{"kind":"file","name":"proof"}]);
+    let edited: Value = http()
+        .put(format!("{url}/v1/workflows/{workflow}"))
+        .bearer_auth(USER)
+        .json(&graph)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let default = cli(&url, &["create", "--task", "default issue 1"]);
+    let sibling = owner(
+        &url,
+        &[
+            "--project",
+            "ops",
+            "issue",
+            "create",
+            "--task",
+            "ops issue 1",
+        ],
+    );
+    let issue = sibling["issue_id"].as_str().unwrap();
+    declarations::install_agent_policy(&url);
+    let declaration =
+        serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{state}").parse().unwrap(),
+        ])))
+        .unwrap();
+    let mut work = BufReader::new(
+        connect_work(&url, RUNNER, &declaration, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let offer = frame(&mut work);
+    assert_eq!(offer["project_id"], "ops");
+    let run: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let id = run["run_id"].as_str().unwrap();
+    let key = run["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    post(
+        &format!("{url}/v1/runs/{id}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let claim = declarations::claim_fixture(&url, id, key, execution);
+    let claim_path = format!("{url}/v1/agents/{id}/claims/{claim}");
+    let inspect = || -> Value {
+        http()
+            .get(format!("{claim_path}/workflow"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let before = inspect();
+    assert_eq!(before["issue_id"], issue);
+    assert_eq!(before["artifact_gates"]["complete"][0]["status"], "missing");
+
+    let file = fixture.root.path().join("evidence");
+    let bytes = b"immutable sibling evidence";
+    fs::write(&file, bytes).unwrap();
+    let upload = |url: &str, base: &str, request: &str| {
+        command()
+            .env("SHUNT_USER_KEY", USER)
+            .args([
+                "--server",
+                url,
+                "artifact",
+                "upload",
+                "Ops Team/1",
+                "proof",
+                file.to_str().unwrap(),
+                "--base-version",
+                base,
+                "--request-id",
+                request,
+            ])
+            .output()
+            .unwrap()
+    };
+    let success = |output: std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let request = Uuid::new_v4().to_string();
+    let receipt = success(upload(&url, "1", &request));
+    assert_eq!(receipt["issue_version"], 2);
+    assert_eq!(success(upload(&url, "1", &request)), receipt);
+
+    let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes));
+    let attempt = |suffix: &str, key, name, base, request_id: &str| {
+        http()
+            .post(format!("{url}/v1/{suffix}/artifacts"))
+            .bearer_auth(key)
+            .query(&[
+                ("name", name),
+                ("base_version", base),
+                ("request_id", request_id),
+                ("sha256", &hash),
+            ])
+            .body(bytes.as_slice())
+            .send()
+            .unwrap()
+    };
+    let target = format!("projects/ops/issues/{issue}");
+    for other_key in [EXTERNAL, RUNNER, key] {
+        assert_eq!(
+            attempt(&target, other_key, "proof", "1", &request).status(),
+            403
+        );
+    }
+    let wrong = attempt(
+        &format!("projects/default/issues/{issue}"),
+        USER,
+        "proof",
+        "1",
+        &request,
+    );
+    let missing = attempt(
+        &format!("projects/ops/issues/{}", Uuid::nil()),
+        USER,
+        "proof",
+        "1",
+        &request,
+    );
+    assert_eq!(wrong.status(), 404);
+    assert_eq!(missing.status(), wrong.status());
+    assert_eq!(missing.bytes().unwrap(), wrong.bytes().unwrap());
+    assert_eq!(
+        attempt(&format!("issues/{issue}"), USER, "proof", "1", &request).status(),
+        404
+    );
+    assert_eq!(
+        attempt(&target, USER, "different", "1", &request).status(),
+        409
+    );
+    assert_eq!(
+        attempt(&target, USER, "proof", "1", &Uuid::new_v4().to_string()).status(),
+        409
+    );
+    assert_eq!(cli(&url, &["show", "1"])["issue_id"], default["issue_id"]);
+    assert_eq!(cli(&url, &["show", "1"])["version"], 1);
+
+    let observed = inspect();
+    assert_eq!(observed["version"], receipt["issue_version"]);
+    assert_eq!(
+        observed["state_entry_version"],
+        before["state_entry_version"]
+    );
+    assert_eq!(observed["workflow_state"], before["workflow_state"]);
+    let gate = &observed["artifact_gates"]["complete"][0];
+    assert_eq!(gate["status"], "satisfied");
+    assert_eq!(gate["version_id"], receipt["version_id"]);
+    post(
+        &format!("{claim_path}/action"),
+        key,
+        json!({"execution_id":execution,"action":"complete","body":{
+            "base_version":receipt["issue_version"],"workflow_revision":edited["revision"],
+            "evidence_versions":[receipt["version_id"]]
+        }}),
+    )
+    .error_for_status()
+    .unwrap();
+    let completed = cli(&url, &["show", "ops/1"]);
+    assert_eq!(
+        completed["transition_evidence"]["artifacts"][0]["version_id"],
+        receipt["version_id"]
+    );
+    post(
+        &format!("{url}/v1/runs/{id}/finish"),
+        key,
+        json!({"execution_id":execution,
+        "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+    )
+    .error_for_status()
+    .unwrap();
+    stop(&url, id, &execution.to_string());
+    drop(work);
+    owner(
+        &url,
+        &[
+            "--project",
+            "ops",
+            "project",
+            "pause",
+            "--base-revision",
+            "1",
+        ],
+    );
+    owner(
+        &url,
+        &[
+            "--project",
+            "ops",
+            "project",
+            "archive",
+            "--base-revision",
+            "1",
+        ],
+    );
+    assert_eq!(success(upload(&url, "1", &request)), receipt);
+    let denied = attempt(&target, USER, "proof", "3", &Uuid::new_v4().to_string());
+    assert_eq!(denied.status(), 409);
+    assert!(denied.text().unwrap().contains("project is archived"));
+    assert_eq!(cli(&url, &["show", "ops/1"])["version"], 3);
+    owner(
+        &url,
+        &[
+            "--project",
+            "ops",
+            "project",
+            "unarchive",
+            "--base-revision",
+            "2",
+        ],
+    );
+
+    fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
+    let (restored, url) = fixture.server("");
+    assert_eq!(success(upload(&url, "1", &request)), receipt);
+    let held = success(upload(&url, "3", &Uuid::new_v4().to_string()));
+    assert_eq!(held["issue_version"], 4);
+    assert_eq!(
+        cli(&url, &["show", "ops/1"])["transition_evidence"],
+        completed["transition_evidence"]
+    );
+    stop_activity_server(restored);
+    let db = Connection::open(&fixture.db).unwrap();
+    let versions: Vec<i64> = db.prepare(
+        "SELECT issue_version FROM activity WHERE issue_id=? AND kind='artifact_published' ORDER BY sequence",
+    ).unwrap().query_map([issue], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(versions, [2, 4]);
+}
+
+#[test]
 fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");

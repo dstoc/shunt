@@ -7,12 +7,23 @@ const PAGE_SIZE: usize = 32;
 
 impl Store {
     pub fn publish_artifact(&mut self, key: &str, issue: Uuid, body: Checked) -> Result<Receipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.publish_artifact_in_scope(key, None, issue, body)
+    }
+
+    pub(crate) fn publish_artifact_in_scope(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        body: Checked,
+    ) -> Result<Receipt> {
+        let project = match project {
+            Some(project) => self.owner_registry_project(key, project)?,
+            None => self.owner_issue_project(key, None)?,
+        };
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&tx, project, &issue)?;
         let meta = body.upload;
         let request = meta.request_id.to_string();
         let existing = tx.query_row(
