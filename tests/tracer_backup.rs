@@ -353,6 +353,34 @@ fn startup_and_offline_restore_still_require_the_configured_singleton() -> Resul
 }
 
 #[test]
+fn startup_and_offline_restore_reject_an_altered_singleton_name() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[
+            (
+                "UPDATE projects SET name='Default' WHERE id='default'",
+                "expected only the configured default project",
+            ),
+            (
+                "UPDATE projects SET name=printf('%05000d',0) WHERE id='default'",
+                "expected only the configured default project",
+            ),
+        ],
+    )?;
+    let image = root.path().join("bundle/shunt.sqlite");
+    let before = std::fs::read(&image)?;
+    assert!(start_server(&image, root.path()).is_err());
+    assert_eq!(std::fs::read(&image)?, before);
+    Ok(())
+}
+
+#[test]
 fn offline_commands_require_creation_to_pin_the_bootstrap_starter_revision() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("source.sqlite");
