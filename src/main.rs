@@ -61,6 +61,9 @@ enum Command {
     /// Show the effective API origin and which client keys are set.
     Config(cli_config::Options),
     /// Maintain scoped launch context with the direct user key.
+    #[command(
+        after_help = "To select a project by exact name or ID, put --project before context.\n\n  shunt --project 'Ops / West' context list"
+    )]
     Context {
         #[command(subcommand)]
         command: owner_context::Command,

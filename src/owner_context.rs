@@ -34,14 +34,17 @@ pub(crate) struct Put {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// List context item metadata.
+    /// List metadata for up to 32 context items per page.
     List {
+        /// Pass next_cursor unchanged to continue the same snapshot in the same project.
         #[arg(long)]
         cursor: Option<String>,
     },
     /// Read the latest or an exact retained revision.
     Show {
+        /// Context item UUID from context list.
         item: Uuid,
+        /// Exact retained revision to read. Defaults to the latest revision.
         #[arg(long)]
         revision: Option<i64>,
     },
