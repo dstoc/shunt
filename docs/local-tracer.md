@@ -473,15 +473,16 @@ Loss of the daemon or host before cleanup, failure to verify local stop, or a fi
 
 ### Export settled agent runs by time
 
-Use the direct user key with `usage export` to extract usage and settlements for this server's configured project.
+Use the direct user key with `usage export` to extract usage and settlements. The command uses the configured project by default. To select another project, put `--project` with its exact name or ID before `usage`.
 
 ```sh
 "$bin" --server "$url" usage export --since 1767225600 --until 1767312000
+"$bin" --server "$url" --project 'Ops / West' usage export --since 1767225600 --until 1767312000
 ```
 
 The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes a run ID, settlement timestamp, outcome or recovery reason, and recorded usage with `usage_scope: "agent_run"`. There is one row per settled run. Runs without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
 
-The API is `GET /v1/runs/usage` with query parameters `since` and `until`. Both interfaces return an `items` array and `next_cursor`. Pass that cursor with the same project and time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
+The API is `GET /v1/runs/usage` for the configured project or `GET /v1/projects/{project}/runs/usage` with a stable project ID. Both use the query parameters `since` and `until` and return an `items` array and `next_cursor`. Pass that cursor with the same project and time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
 
 ## Store one file as issue evidence
 
