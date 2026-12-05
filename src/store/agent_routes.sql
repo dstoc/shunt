@@ -11,7 +11,7 @@ CREATE TABLE agent_routes (
     decision_id TEXT NOT NULL UNIQUE,
     outcome TEXT NOT NULL CHECK (outcome IN (
         'agent', 'external_actor', 'user', 'any_user', 'any_actor',
-        'undefined', 'conflicting', 'invalid', 'evaluation_failed'
+        'undefined', 'conflicting', 'invalid', 'evaluation_failed', 'actor_pickup_unsupported'
     )),
     target TEXT,
     CHECK ((target IS NOT NULL) = (outcome IN ('external_actor', 'user')))

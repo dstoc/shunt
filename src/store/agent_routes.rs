@@ -54,6 +54,7 @@ pub(crate) enum Hold {
     Conflicting,
     Invalid,
     EvaluationFailed,
+    ActorPickupUnsupported,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -95,6 +96,12 @@ impl Evaluated {
             self.outcome,
             Outcome::Destination(Destination::ExternalActor { .. } | Destination::AnyActor)
         )
+    }
+    pub(crate) fn hold_external_actor(mut self) -> Self {
+        if self.targets_external_actor() {
+            self.outcome = Outcome::Held(Hold::ActorPickupUnsupported);
+        }
+        self
     }
 }
 
@@ -178,6 +185,7 @@ fn stored(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Stored>> {
                 "conflicting" => Outcome::Held(Hold::Conflicting),
                 "invalid" => Outcome::Held(Hold::Invalid),
                 "evaluation_failed" => Outcome::Held(Hold::EvaluationFailed),
+                "actor_pickup_unsupported" => Outcome::Held(Hold::ActorPickupUnsupported),
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
             Ok(Stored { observed: observation(row)?, decision, outcome })
@@ -261,6 +269,7 @@ pub(crate) fn publish(
         Outcome::Held(Hold::Conflicting) => ("conflicting", None),
         Outcome::Held(Hold::Invalid) => ("invalid", None),
         Outcome::Held(Hold::EvaluationFailed) => ("evaluation_failed", None),
+        Outcome::Held(Hold::ActorPickupUnsupported) => ("actor_pickup_unsupported", None),
         Outcome::Held(Hold::MissingPolicy | Hold::Pending) => {
             return Err(rusqlite::Error::InvalidQuery);
         }
