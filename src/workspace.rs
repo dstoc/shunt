@@ -1,7 +1,9 @@
 //! Resolve the tracer's local repository configuration and materialize a fresh checkout.
 
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::TempDir;
@@ -19,20 +21,15 @@ impl Repository {
         let commit = if is_object_id(&requested) {
             requested.to_ascii_lowercase()
         } else {
+            ensure!(path.is_dir(), "configured local repository is unavailable");
             let reference = if requested == "HEAD" {
                 "HEAD".to_owned()
             } else {
                 let branch = format!("refs/heads/{requested}");
-                ensure!(
-                    git()
-                        .args(["check-ref-format", &branch])
-                        .status()?
-                        .success(),
-                    "invalid Git branch name"
-                );
+                git_text(&path, ["check-ref-format", &branch])
+                    .context("invalid Git branch name")?;
                 branch
             };
-            ensure!(path.is_dir(), "configured local repository is unavailable");
             git_text(
                 &path,
                 [
@@ -56,6 +53,44 @@ impl Repository {
             commit,
         })
     }
+
+    /// Resolve a repository declaration on the local filesystem.
+    pub fn local_context(path: PathBuf, requested: String) -> Result<Self> {
+        ensure!(
+            path.is_absolute(),
+            "expected an absolute local repository path"
+        );
+        let root = path
+            .canonicalize()
+            .context("local repository is unavailable")?;
+        let bare = git_text(&root, ["rev-parse", "--is-bare-repository"])? == "true";
+        let root_option = if bare {
+            "--absolute-git-dir"
+        } else {
+            "--show-toplevel"
+        };
+        let reported = git_text(&root, ["rev-parse", root_option])?;
+        ensure!(
+            Path::new(&reported) == root,
+            "expected a local Git repository root"
+        );
+        let mut repository = Self::local(root.clone(), requested)?;
+        if is_object_id(&repository.revision) {
+            ensure!(
+                git_text(&root, ["cat-file", "-t", &repository.commit])? == "commit",
+                "local repository object is not a commit"
+            );
+        }
+        // Keep the declared source for offline provenance and executor checkout.
+        repository.path = path;
+        Ok(repository)
+    }
+
+    pub fn valid_frozen_commit(&self) -> bool {
+        is_object_id(&self.commit)
+            && !self.commit.bytes().any(|byte| byte.is_ascii_uppercase())
+            && (!is_object_id(&self.revision) || self.commit.eq_ignore_ascii_case(&self.revision))
+    }
 }
 
 fn is_object_id(value: &str) -> bool {
@@ -75,13 +110,18 @@ fn display_revision(value: &str) -> &str {
 }
 
 pub struct Checkout {
-    directory: TempDir,
+    _directory: TempDir,
+    checkout: PathBuf,
     pub revision: String,
 }
 
 impl Checkout {
     /// The configured commit must be available from a normal, fresh clone.
     pub fn create(repository: &Repository) -> Result<Self> {
+        Self::at(repository, None)
+    }
+
+    pub fn at(repository: &Repository, checkout_dir: Option<&str>) -> Result<Self> {
         ensure!(
             repository.path.is_absolute(),
             "expected an absolute local repository path"
@@ -92,17 +132,26 @@ impl Checkout {
             "configured local repository is unavailable"
         );
         let directory = tempfile::tempdir().context("create executor workspace")?;
+        let checkout_path = match checkout_dir {
+            Some(relative) => {
+                crate::context::validate_workspace_path(relative).map_err(anyhow::Error::msg)?;
+                let path = directory.path().join(relative);
+                std::fs::create_dir_all(&path).context("create declared checkout directory")?;
+                path
+            }
+            None => directory.path().to_path_buf(),
+        };
         let clone = git()
             .args(["clone", "--no-local", "--no-checkout", "--quiet", "--"])
             .arg(&repository.path)
-            .arg(directory.path())
+            .arg(&checkout_path)
             .status()?;
         ensure!(
             clone.success(),
             "cannot clone configured local Git repository"
         );
         let checkout = git()
-            .current_dir(directory.path())
+            .current_dir(&checkout_path)
             .args(["checkout", "--quiet", "--detach", &repository.commit, "--"])
             .status()?;
         if !checkout.success() {
@@ -112,19 +161,20 @@ impl Checkout {
                 display_revision(&repository.revision)
             );
         }
-        let revision = git_text(directory.path(), ["rev-parse", "--verify", "HEAD"])?;
+        let revision = git_text(&checkout_path, ["rev-parse", "--verify", "HEAD"])?;
         ensure!(
             revision == repository.commit,
             "Git checkout differs from frozen commit"
         );
         Ok(Self {
-            directory,
+            _directory: directory,
+            checkout: checkout_path,
             revision,
         })
     }
 
     pub fn path(&self) -> &Path {
-        self.directory.path()
+        &self.checkout
     }
 }
 
@@ -138,6 +188,7 @@ fn git() -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args(["-c", "core.hooksPath=/dev/null"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -146,11 +197,28 @@ fn git() -> Command {
 }
 
 fn git_text<const N: usize>(dir: &Path, args: [&str; N]) -> Result<String> {
-    let result = git()
+    let mut output = tempfile::tempfile().context("capture Git lookup")?;
+    let mut child = git()
         .current_dir(dir)
         .args(args)
-        .stdout(Stdio::piped())
-        .output()?;
-    ensure!(result.status.success(), "Git revision lookup failed");
-    Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+        .stdout(output.try_clone()?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "Git revision lookup failed");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            bail!("Git revision lookup timed out");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    output.rewind()?;
+    let mut text = String::new();
+    output.take(8193).read_to_string(&mut text)?;
+    ensure!(text.len() <= 8192, "Git lookup output exceeded its limit");
+    Ok(text.trim().to_owned())
 }

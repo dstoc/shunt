@@ -90,6 +90,270 @@ fn finish(url: &str, run: &str, key: &str, execution: Uuid, revision: &str) {
 }
 
 #[test]
+fn declared_local_repository_runs_at_frozen_commit_and_survives_held_restore() {
+    use super::blockers::run_executor;
+    use super::declarations::agent_history;
+    use super::restore::restore_copy;
+
+    let mut fixture = Fixture::new();
+    let declared = Fixture::new();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&declared.repo)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let commit_marker = |marker: &str| {
+        fs::write(declared.repo.join("fixture"), marker).unwrap();
+        git(&["add", "fixture"]);
+        git(&["commit", "-m", marker]);
+        git(&["rev-parse", "HEAD"])
+    };
+    let commit = commit_marker("declared repository");
+    let (server, url) = fixture.server("");
+    install_agent_policy(&url);
+    new_issue(&url, "exercise declared repository checkout");
+    let (stream, offer) = launch_fixture(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+    let item = Uuid::new_v4().to_string();
+    let route = format!("{url}{ITEMS}/{item}");
+    let repository = |source: &str, reference: &str, name: &str| {
+        json!({"scope":{"scope":"project","project_id":"default"},"position":0,"name":name,
+               "payload":{"kind":"repository","source":source,"reference":reference,"checkout_dir":"work/repo"}})
+    };
+    let source = declared.repo.to_str().unwrap();
+    let alternate = format!("{url}{ITEMS}/{}", Uuid::new_v4());
+    let refused = || {
+        let response = http()
+            .post(format!("{url}/v1/runs/{run}/start"))
+            .bearer_auth(key)
+            .json(&json!({"execution_id":Uuid::new_v4()}))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 409);
+        assert!(agent_history(&url, run)["admitted_at"].is_null());
+    };
+    ok(put(
+        &route,
+        USER,
+        0,
+        &repository("https://example.invalid/repo", "main", "main"),
+    ));
+    refused();
+    ok(put(&route, USER, 1, &repository(source, "missing", "main")));
+    refused();
+    let receipt = ok(put(&route, USER, 2, &repository(source, "main", "main")));
+    let mut other = repository(source, "main", "second");
+    other["payload"]["checkout_dir"] = json!("second");
+    ok(put(&alternate, USER, 0, &other));
+    refused();
+    delete(&alternate, USER, 1).error_for_status().unwrap();
+
+    let ready = fixture.root.path().join("checkout-ready");
+    let release = fixture.root.path().join("checkout-release");
+    let mut executor = run_executor(
+        &url,
+        &offer,
+        r#"
+        cat >/dev/null
+        case "$PWD" in */work/repo) ;; *) exit 2 ;; esac
+        test "$(cat fixture)" = "declared repository"
+        touch "$1"
+        for n in $(seq 1 1000); do
+            if test -f "$2"; then echo scoped-checkout-ok; exit 0; fi
+            sleep .01
+        done
+        exit 3
+        "#,
+        &[&ready, &release],
+    );
+    let execution = executor.execution_id().parse().unwrap();
+    wait_until(|| ready.exists());
+    let frozen = launch(&url, run, key, execution);
+    assert_eq!(frozen["launch"]["repository"]["path"], source);
+    assert_eq!(frozen["launch"]["repository"]["revision"], "main");
+    assert_eq!(frozen["launch"]["repository"]["commit"], commit);
+    assert_eq!(
+        frozen["launch"]["repository_context"]["checkout_dir"],
+        "work/repo"
+    );
+    assert_eq!(
+        frozen["launch"]["repository_context"]["source"]["item_id"],
+        item
+    );
+    assert_eq!(
+        frozen["launch"]["repository_context"]["source"]["revision"],
+        receipt["revision"]
+    );
+
+    let later_commit = commit_marker("later branch tip");
+    assert_ne!(later_commit, commit);
+    let later = ok(put(
+        &route,
+        USER,
+        3,
+        &repository(source, &later_commit, "main"),
+    ));
+    delete(&route, USER, 4).error_for_status().unwrap();
+    start(&url, run, key, execution);
+    assert_eq!(launch(&url, run, key, execution), frozen);
+
+    let report = |process: Value| json!({"execution_id":execution,"report":{"process":process,"usage":null}});
+    let send_finish = |body: &Value| {
+        http()
+            .post(format!("{url}/v1/runs/{run}/finish"))
+            .bearer_auth(key)
+            .json(body)
+            .send()
+            .unwrap()
+    };
+    let wrong_checkout = report(json!({"status":"exited","code":0,"revision":later_commit}));
+    assert_eq!(send_finish(&wrong_checkout).status(), 422);
+    assert!(agent_history(&url, run)["settlement"].is_null());
+    fs::write(release, "").unwrap();
+    assert!(executor.wait_for_exit().success());
+    let history = agent_history(&url, run);
+    assert_eq!(history["settlement"]["process"]["code"], 0);
+    assert_eq!(history["settlement"]["process"]["revision"], commit);
+    assert_eq!(history["logs"][0]["text"], "scoped-checkout-ok\n");
+    let exact_finish = report(history["settlement"]["process"].clone());
+    assert_eq!(ok(send_finish(&exact_finish)), history["settlement"]);
+    assert_eq!(send_finish(&wrong_checkout).status(), 403);
+    stop(&url, run, &execution.to_string());
+    assert_eq!(
+        fs::read_to_string(declared.repo.join("fixture")).unwrap(),
+        "later branch tip"
+    );
+    drop(stream);
+    let recovery_item = format!("{url}{ITEMS}/{}", Uuid::new_v4());
+    ok(put(
+        &recovery_item,
+        USER,
+        0,
+        &repository(source, &later_commit, "main"),
+    ));
+    let (second_stream, second) = launch_fixture(&url);
+    let second_run = second["run_id"].as_str().unwrap();
+    let second_key = second["run_key"].as_str().unwrap();
+    let second_execution = Uuid::new_v4();
+    start(&url, second_run, second_key, second_execution);
+    let setup_failure = json!({"execution_id":second_execution,"report":{
+        "process":{"status":"launch_failed","error":"synthetic checkout failure","revision":null},"usage":null
+    }});
+    let report_failure = || {
+        ok(http()
+            .post(format!("{url}/v1/runs/{second_run}/finish"))
+            .bearer_auth(second_key)
+            .json(&setup_failure)
+            .send()
+            .unwrap())
+    };
+    let failure_receipt = report_failure();
+    assert_eq!(failure_receipt["outcome"], "launch_failed");
+    assert_eq!(report_failure(), failure_receipt);
+    stop(&url, second_run, &second_execution.to_string());
+    drop(second_stream);
+    fs::rename(&declared.repo, declared.root.path().join("unavailable")).unwrap();
+
+    fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    let restored = agent_history(&url, run);
+    assert_eq!(restored["repository"], frozen["launch"]["repository"]);
+    assert_eq!(
+        restored["repository_context"],
+        frozen["launch"]["repository_context"]
+    );
+    assert_eq!(restored["launch_context"], frozen["context"]);
+    assert!(ok(get(&format!("{url}/v1/restore"), USER).send().unwrap())["restore_id"].is_string());
+
+    let bundle = fixture.root.path().join("bundle");
+    let image = bundle.join("shunt.sqlite");
+    let original = fs::read(&image).unwrap();
+    let manifest = bundle.join("manifest.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let mut future = frozen["launch"].clone();
+    future["repository"]["revision"] = json!(later_commit);
+    future["repository"]["commit"] = json!(later_commit);
+    future["repository_context"]["source"]["revision"] = later["revision"].clone();
+    future["repository_context"]["source"]["activity_sequence"] =
+        later["activity_sequence"].clone();
+    for (sql, argument, error) in [
+        (
+            "UPDATE runs SET launch=json_remove(launch,'$.repository_context') WHERE id=?1 AND ?2 IS NULL",
+            rusqlite::types::Value::Null,
+            "inconsistent frozen repository context",
+        ),
+        (
+            "UPDATE runs SET launch=?2,agent_activity_cutoff=(
+                SELECT activity_sequence FROM context_item_versions
+                WHERE item_id=json_extract(?2,'$.repository_context.source.item_id')
+                  AND revision=json_extract(?2,'$.repository_context.source.revision')
+             ), finish=json_set(finish,'$.process.revision',json_extract(?2,'$.repository.commit')),
+                receipt=json_set(receipt,'$.process.revision',json_extract(?2,'$.repository.commit'))
+             WHERE id=?1",
+            rusqlite::types::Value::Text(future.to_string()),
+            "inconsistent frozen repository activity cutoff",
+        ),
+        (
+            "UPDATE runs SET finish=json_set(finish,'$.process.revision',?2),
+                 receipt=json_set(receipt,'$.process.revision',?2) WHERE id=?1",
+            rusqlite::types::Value::Text(later_commit.clone()),
+            "reported checkout revision differs from frozen commit",
+        ),
+    ] {
+        fs::write(&image, &original).unwrap();
+        let db = Connection::open(&image).unwrap();
+        assert_eq!(
+            db.execute(sql, rusqlite::params![run, argument]).unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM issue_comments", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(db);
+        let bytes = fs::read(&image).unwrap();
+        metadata["bytes"] = json!(bytes.len());
+        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &bytes
+        )));
+        fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let rejected = fixture.root.path().join("invalid-repository-restore");
+        for (action, paths) in [
+            ("verify", vec![&bundle]),
+            ("restore", vec![&bundle, &rejected]),
+        ] {
+            let result = command()
+                .args(["backup", action])
+                .args(paths)
+                .output()
+                .unwrap();
+            assert!(!result.status.success(), "{action} accepted {sql}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(stderr.contains(error), "{stderr}");
+        }
+        assert!(!rejected.exists());
+    }
+}
+
+#[test]
 fn owner_context_cli_controls_future_launches_and_preserves_history_under_restore_hold() {
     let mut f = Fixture::new();
     let (server, url) = f.server("baseline");

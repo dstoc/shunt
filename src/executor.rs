@@ -78,7 +78,14 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
 
     let mut revision = None;
     let execution = (|| -> Result<_> {
-        let checkout = Checkout::create(&launch.launch.repository)?;
+        let checkout = Checkout::at(
+            &launch.launch.repository,
+            launch
+                .launch
+                .repository_context
+                .as_ref()
+                .map(|scope| scope.checkout_dir.as_str()),
+        )?;
         revision = Some(checkout.revision.clone());
         run_command(&config, &checkout, &launch, &harness_env)
     })();
