@@ -71,15 +71,21 @@ fn exact_revocation_keeps_the_agent_and_other_claim_live() {
     owner_command(&url, &["issue", "revoke", "1", "--claim", &first_claim]);
     assert_eq!(revoke(&url, &first, &first_claim, USER), 204);
     let current = cli(&url, &["show", &first]);
+    let old_version = before["version"].as_i64().unwrap();
+    let new_version = old_version + 1;
+    assert_eq!(current["version"], new_version);
     assert!(current["claim"].is_null());
-    for field in [
-        "version",
-        "strikes",
-        "state_entry_version",
-        "workflow_state",
-    ] {
+    for field in ["strikes", "state_entry_version", "workflow_state", "task"] {
         assert_eq!(current[field], before[field]);
     }
+    let stale_edit = http()
+        .patch(format!("{url}/v1/issues/{first}"))
+        .bearer_auth(USER)
+        .json(&json!({"base_version":old_version,"task":"stale owner edit"}))
+        .send()
+        .unwrap();
+    assert_eq!(stale_edit.status(), 409);
+    assert!(stale_edit.text().unwrap().contains("stale issue version"));
     assert_eq!(cli(&url, &["show", &second])["claim"]["id"], second_claim);
     let events = issue_activity(&url, &first, 0);
     let event: Vec<_> = events
@@ -89,6 +95,7 @@ fn exact_revocation_keeps_the_agent_and_other_claim_live() {
     assert_eq!(event.len(), 1);
     assert_eq!(event[0]["actor"], "user");
     assert_eq!(event[0]["claim_id"], first_claim);
+    assert_eq!(event[0]["issue_version"], new_version);
     let act = |claim: &str| {
         post(
             &format!("{url}/v1/agents/{run}/claims/{claim}/action"),
@@ -102,17 +109,38 @@ fn exact_revocation_keeps_the_agent_and_other_claim_live() {
     let renewed = claim_fixture(&url, run, key, execution);
     assert_ne!(renewed, first_claim);
     assert_eq!(revoke(&url, &first, &first_claim, USER), 204);
-    assert_eq!(cli(&url, &["show", &first])["claim"]["id"], renewed);
+    let reclaimed = cli(&url, &["show", &first]);
+    assert_eq!(reclaimed["claim"]["id"], renewed);
+    assert_eq!(reclaimed["version"], new_version);
+    assert_eq!(
+        reclaimed["state_entry_version"],
+        before["state_entry_version"]
+    );
+    assert_eq!(reclaimed["task"], before["task"]);
     let events = issue_activity(&url, &first, 0);
     let acquisitions: Vec<_> = events
         .iter()
         .filter(|event| event["kind"] == "issue_claimed")
-        .map(|event| event["claim_id"].as_str().unwrap())
+        .map(|event| {
+            (
+                event["claim_id"].as_str().unwrap(),
+                event["issue_version"].as_i64().unwrap(),
+            )
+        })
         .collect();
-    assert_eq!(acquisitions, [&first_claim, &renewed]);
     assert_eq!(
-        cli(&url, &["show", &first])["state_entry_version"],
-        before["state_entry_version"]
+        acquisitions,
+        [
+            (first_claim.as_str(), old_version),
+            (renewed.as_str(), new_version)
+        ]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "claim_revoked")
+            .count(),
+        1
     );
 
     let peer = new_issue(&url, "peer relation projection");

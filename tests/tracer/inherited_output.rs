@@ -3,11 +3,12 @@ use super::*;
 
 const PICK: &str = r#"
     if test -e "$1"; then index=-1; else index=0; fi
-    candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --argjson index "$index" '.[$index]')
-    claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+    candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --argjson index "$index" '.[$index]')
+    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    issue=$(printf '%s' "$candidate" | jq -er .issue)
     version=$(printf '%s' "$candidate" | jq -er .version)
     complete() {
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision 2 >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
     }
     if ! test -e "$1.$index"; then
         printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"

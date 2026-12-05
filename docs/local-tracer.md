@@ -88,13 +88,13 @@ id=$(issue create --task 'Verify the fixture checkout' | jq -er .issue_id)
 SHUNT_API_KEY="$runner_key" "$bin" --server "$url" runner -- /bin/sh -ec '
     cat >/dev/null
     test "$(cat fixture.txt)" = shunt-fixture
-    candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
-    claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er .)
-    observation=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+    candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
+    "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+    observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
     test "$(printf "%s" "$observation" | jq -er .task)" = "Verify the fixture checkout"
     version=$(printf "%s" "$observation" | jq -er .version)
     revision=$(printf "%s" "$observation" | jq -er .workflow_revision)
-    "$SHUNT_AGENT_CLI" agent take "$claim" complete \
+    "$SHUNT_AGENT_CLI" issue transition "$1" complete \
         --base-version "$version" --workflow-revision "$revision" >/dev/null
     printf "{\"scope\":\"fixture\"}\n" > "$SHUNT_USAGE_FILE"
     echo checkout-ok
@@ -226,26 +226,25 @@ original receipt. The HTTP equivalent is
 
 ## Take a workflow action
 
-Inside the executor, run `"$SHUNT_AGENT_CLI" agent inspect "$claim"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/claims/{claim}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
+Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
 
-Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version`, `workflow_revision`, and the ordered `evidence_versions` array for gated actions. Both `agent take` and `run take` require `--base-version` and `--workflow-revision`. Repeat `--evidence-version UUID` for each satisfied gate shown by `agent inspect`, in definition order. An action that changes the state ends that claim. An exact replay with the original revision returns the committed result while the same execution remains authorized.
+Post to `/v1/agents/{id}/issues/{issue}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version`, `workflow_revision`, and the ordered `evidence_versions` array for gated actions. `issue transition ISSUE ACTION` requires `--base-version` and `--workflow-revision`. Repeat `--evidence-version UUID` for each satisfied gate shown by `issue actions`, in definition order. An action that changes the state ends that claim. An exact replay with the original revision returns the committed result while the same execution remains authorized.
 
 A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication can be a file or folder and must match the configured kind when specified. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
 
 External workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
 
-For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
+For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `workflow inspect "$id"` and pass the observed issue version and workflow revision to `issue transition`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
 ```bash
 actor() { SHUNT_API_KEY="$external_key" "$bin" --server "$url" workflow "$@"; }
 observation=$(actor inspect "$id")
-actor take "$id" "$action" \
+SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue transition "$id" "$action" \
     --base-version "$(jq -er .version <<< "$observation")" \
-    --workflow-revision "$(jq -er .workflow_revision <<< "$observation")" \
-    --route-decision "$(jq -er .route_decision <<< "$observation")"
+    --workflow-revision "$(jq -er .workflow_revision <<< "$observation")"
 ```
 
-The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
+The HTTP form uses the same observations with `POST /v1/integration/issues/{id}/transition/{action}`. The server checks that the current route targets the configured integration when it applies the action. On HTTP 409, inspect again before deciding whether to retry.
 
 Backlog and terminal issues stay outside normal route queues. Use the direct user key and a configured owner action to activate a backlog entry. Use a project-qualified issue reference for a sibling project.
 
@@ -390,7 +389,7 @@ Use `shunt runner --enable-agent PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND`
 1. Each availability frame contains `generation`, `project_id`, `workflow`, and `state`. Explicit tuples can offer work in sibling projects. With an omitted tuple list, offers remain in the configured project. An offer reserves no issue.
 2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration reserves the single runner slot and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
 3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
-4. The admitted command reads `agent queue`, chooses a candidate, and sends the complete candidate to `agent claim --candidate`. The server checks the current issue, entry, and route. Use the same request ID and candidate to retry a claim after a lost response. A stale candidate requires a fresh queue read. An agent can hold multiple claims on the one runner slot.
+4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim --candidate`. The server checks the current issue, entry, and route. Use the same request ID and candidate to retry a claim after a lost response. A stale candidate requires a fresh queue read. An agent can hold multiple claims on the one runner slot.
 
 The trusted command receives the launch JSON on stdin and a run-scoped credential in its environment. Keep that credential out of logs and any untrusted subprocess.
 
@@ -451,12 +450,12 @@ Changing a duplicate can remove an issue or a dependent from an agent queue. An 
 
 ## Propose work, review it and confirm a handoff
 
-The trusted executor-side client uses a run key in `SHUNT_API_KEY`. It needs the run ID, admitted execution ID, and current claim ID. Keep this credential within the trusted command and its Shunt client. In the guide's shell, with `run_id`, `execution_id`, `claim_id`, and a fresh UUID in `request_id`, an admitted client can propose a prerequisite and inspect the parent.
+The trusted executor-side client uses a run key in `SHUNT_API_KEY`. It needs the run ID, admitted execution ID, and current claim ID. Keep this credential within the trusted command and its Shunt client. In the guide's shell, with `run_id`, `execution_id`, `claim_id`, a fresh UUID in `request_id`, and the parent UUID in `issue_uuid`, an admitted client can propose a prerequisite and inspect the parent. The client uses the executor’s `SHUNT_AGENT_RUN` and `SHUNT_AGENT_EXECUTION` for `issue actions`.
 
 ```bash
 "$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
     --request-id "$request_id" --task 'Review this proposed prerequisite' --blocks-parent
-"$bin" --server "$url" run inspect "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
+"$bin" --server "$url" issue actions "$issue_uuid"
 ```
 
 Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. Use `--requested-state` with a state UUID from the parent issue’s workflow. The default is that workflow’s initial state. An exact retry returns the original child while the same execution and claim still authorize the request.
@@ -471,7 +470,7 @@ For a selected project, use `PROJECT/NUMBER` as the child reference. The HTTP fo
 
 Approval enters the requested state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field continues to describe the canonical workflow. Review records the local direct owner as `user`. The tracer operates in one never-shared instance. Review does not change execution consent.
 
-To hand work off, inspect the current parent version through `run inspect`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish.
+To hand work off, inspect the current parent version through `issue actions "$issue_uuid"`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish.
 
 ```bash
 "$bin" --server "$url" issue handoff "$issue_uuid" --base-version "$parent_version"

@@ -208,7 +208,7 @@ fn installed_command_acceptance() {
                 .env("SHUNT_API_KEY", key)
                 .env("SHUNT_AGENT_RUN", run)
                 .env("SHUNT_AGENT_EXECUTION", &execution)
-                .args(["--server", &url, "agent"])
+                .args(["--server", &url, "issue"])
                 .args(args)
                 .output()
                 .unwrap(),
@@ -219,11 +219,11 @@ fn installed_command_acceptance() {
     assert_eq!(candidate["issue"], id);
     let claim = agent(&["claim", "--candidate", &candidate.to_string()]);
     let claim = claim.as_str().unwrap();
-    let observation = agent(&["inspect", claim]);
+    let observation = agent(&["actions", id]);
     assert_eq!(observation["issue_id"], id);
     agent(&[
-        "take",
-        claim,
+        "transition",
+        id,
         "submit",
         "--base-version",
         &observation["version"].to_string(),
@@ -285,7 +285,7 @@ fn installed_command_acceptance() {
     let observed = read_json(call(&url, EXTERNAL, &["workflow", "inspect", id]));
     assert_eq!(observed["version"], uploaded_version);
     let revision = observed["workflow_revision"].to_string();
-    let route = observed["route_decision"].as_str().unwrap();
+    assert!(observed["route_decision"].is_string());
 
     let (accept_watch, accept_events) = actor_queue(&url, &["--snapshot", "--state", CHECK]);
     let snapshot = queue_frame(&accept_events);
@@ -299,16 +299,14 @@ fn installed_command_acceptance() {
         &url,
         EXTERNAL,
         &[
-            "workflow",
-            "take",
+            "issue",
+            "transition",
             id,
             "accept",
             "--base-version",
             &uploaded_version.to_string(),
             "--workflow-revision",
             &revision,
-            "--route-decision",
-            route,
             "--evidence-version",
             proof,
         ],
@@ -457,7 +455,7 @@ fn installed_command_acceptance() {
     let mut executor = run_executor(
         &url,
         &resumed,
-        r#"cat >/dev/null; test -f fixture; candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]'); "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null; echo resumed-fixture"#,
+        r#"cat >/dev/null; test -f fixture; candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]'); "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null; echo resumed-fixture"#,
         &[],
     );
     let resumed_owner = executor.execution_id();
@@ -522,12 +520,12 @@ fn installed_command_acceptance() {
         r#"
         cat >/dev/null
         test "$(cat fixture)" = "$2"
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
-        observation=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
         version=$(printf '%s' "$observation" | jq -er .version)
         revision=$(printf '%s' "$observation" | jq -er .workflow_revision)
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$version" --workflow-revision "$revision" >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$1" complete --base-version "$version" --workflow-revision "$revision" >/dev/null
         echo restored-checkout-ok
         "#,
         &[Path::new(&witness), Path::new(&expected)],

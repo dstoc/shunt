@@ -29,7 +29,8 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
         .mut_subcommands(|sub| {
             let visible = match sub.get_name() {
                 "backup" | "config" | "help" => true,
-                "agent" | "issue" => matches!(kind, Owner | Run),
+                "agent" => kind == Owner,
+                "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" => matches!(kind, Owner | Integration),
                 "run" => kind == Run,
                 "runner" => kind == Runner,
@@ -38,10 +39,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
             sub.hide(!visible)
         })
         .mut_subcommand("agent", |sub| {
-            sub.mut_subcommands(|verb| {
-                let owner = matches!(verb.get_name(), "history" | "cancel");
-                verb.hide(if owner { kind != Owner } else { kind != Run })
-            })
+            sub.mut_subcommands(|verb| verb.hide(kind != Owner))
         })
         .mut_subcommand("workflow", |sub| {
             sub.mut_subcommands(|verb| {
@@ -57,7 +55,8 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
             sub.mut_subcommands(|verb| {
                 let visible = match verb.get_name() {
                     "show" | "comment" | "block" | "unblock" => matches!(kind, Owner | Run),
-                    "handoff" => kind == Run,
+                    "handoff" | "queue" | "claim" | "actions" => kind == Run,
+                    "transition" => matches!(kind, Run | Integration),
                     _ => kind == Owner,
                 };
                 verb.hide(!visible)

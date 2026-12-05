@@ -868,11 +868,11 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
             403
         );
     }
-    let endpoint = format!("{url}/v1/issues/{issue}/workflow/reopen");
+    let endpoint = format!("{url}/v1/integration/issues/{issue}/transition/reopen");
     assert_eq!(
         post(&endpoint, EXTERNAL, json!({
             "base_version":terminal["version"],"workflow_revision":terminal["workflow_revision"],
-            "route_decision":Uuid::new_v4(),"evidence_versions":[proof]
+            "evidence_versions":[proof]
         })).status(),
         409
     );
@@ -1833,12 +1833,12 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         jq -e '.context.project_id == "ops"' >/dev/null
         test "${PWD##*/}" = ops
         test "$(cat fixture)" = "committed fixture"
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
-        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er .)
-        observed=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        observed=$("$SHUNT_AGENT_CLI" issue actions "$1")
         base=$(printf '%s' "$observed" | jq -er .version)
         revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
-        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
+        "$SHUNT_AGENT_CLI" issue transition "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
         printf '%s' '{"output_tokens":0,"scope":"restored-ops-fixture"}' > "$SHUNT_USAGE_FILE"
         "#,
         &[Path::new(id)],

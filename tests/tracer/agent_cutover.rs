@@ -63,10 +63,10 @@ def wait(name):
         assert time.monotonic() < end
         time.sleep(.02)
 def agent(*args):
-    return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "agent", *args], timeout=5))
-def denied_inspection(claim, **env):
+    return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", *args], timeout=5))
+def denied_inspection(issue, **env):
     result = subprocess.run(
-        [os.environ["SHUNT_AGENT_CLI"], "agent", "inspect", claim],
+        [os.environ["SHUNT_AGENT_CLI"], "issue", "actions", issue],
         env=dict(os.environ, **env), capture_output=True, timeout=5,
     )
     assert result.returncode and b"HTTP 403" in result.stderr and not result.stdout
@@ -77,31 +77,38 @@ assert len(queue) == 2 and all("task" not in candidate for candidate in queue)
 stale = queue[1]
 signal("old-route", stale["decision"])
 wait("refresh")
-rejected = subprocess.run([os.environ["SHUNT_AGENT_CLI"], "agent", "claim", "--candidate", json.dumps(stale)], capture_output=True, timeout=5)
+rejected = subprocess.run([os.environ["SHUNT_AGENT_CLI"], "issue", "claim", "--candidate", json.dumps(stale)], capture_output=True, timeout=5)
 assert rejected.returncode and b"HTTP 409" in rejected.stderr
 c = agent("queue")[1]
 assert c["decision"] != stale["decision"]
 args = ("claim", "--candidate", json.dumps(c), "--request-id", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
 claim = agent(*args)
 assert claim == agent(*args)
-before = agent("inspect", claim)
+before = agent("actions", c["issue"])
 assert before["issue_id"] == c["issue"] and before["version"] == c["version"]
 assert before["state_entry_version"] == c["entry"]
 denied_inspection(queue[0]["issue"])
-denied_inspection(claim, SHUNT_AGENT_EXECUTION=str(uuid.uuid4()))
+denied_inspection(c["issue"], SHUNT_AGENT_EXECUTION=str(uuid.uuid4()))
+env = dict(os.environ)
+del env["SHUNT_AGENT_EXECUTION"]
+partial = subprocess.run(
+    [os.environ["SHUNT_AGENT_CLI"], "issue", "actions", c["issue"]],
+    env=env, capture_output=True, timeout=5,
+)
+assert partial.returncode and b"configure SHUNT_AGENT_EXECUTION" in partial.stderr and not partial.stdout
 signal("agent-claim", claim)
 wait("transition")
-observation = agent("inspect", claim)
+observation = agent("actions", c["issue"])
 assert observation["issue_id"] == before["issue_id"]
 assert observation["state_entry_version"] == before["state_entry_version"]
 assert observation["version"] == before["version"] + 1
 instruction = json.loads(observation["task"])
 assert instruction["action"] in observation["available_actions"]
-args = ("take", claim, instruction["action"], "--base-version", str(observation["version"]),
+args = ("transition", c["issue"], instruction["action"], "--base-version", str(observation["version"]),
         "--workflow-revision", str(observation["workflow_revision"]))
 receipt = agent(*args)
 assert receipt == agent(*args)
-denied_inspection(claim)
+denied_inspection(c["issue"])
 print(instruction["message"])
 "#;
     let runner = Process(
@@ -289,16 +296,41 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     };
     let take = |key: &str, view: &Value, revision: &Value| {
         http()
-            .post(format!("{workflow}/complete"))
+            .post(format!(
+                "{url}/v1/integration/issues/{issue}/transition/complete"
+            ))
             .bearer_auth(key)
-            .json(
-                &json!({"base_version":view["version"],"workflow_revision":revision,
-                "route_decision":view["route_decision"]}),
-            )
+            .json(&json!({"base_version":view["version"],"workflow_revision":revision}))
             .send()
             .unwrap()
             .status()
             .as_u16()
+    };
+    let transition = |key: &str, observed: &Value| {
+        command()
+            .env("SHUNT_API_KEY", key)
+            .args([
+                "--server",
+                &url,
+                "issue",
+                "transition",
+                &issue,
+                "complete",
+                "--base-version",
+                &observed["version"].to_string(),
+                "--workflow-revision",
+                &observed["workflow_revision"].to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let denied = |output: std::process::Output, message: &str| {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
     };
     policy(1, "tracer");
     wait_until(|| inspect()["route_decision"].is_string());
@@ -318,6 +350,7 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     assert_eq!(inspect()["version"], before["version"]);
     assert!(inspect()["route_decision"].is_null());
     assert_eq!(take(EXTERNAL, &before, &before["workflow_revision"]), 409);
+    denied(transition(EXTERNAL, &before), "HTTP 409");
     policy(3, "tracer");
     let entered = event(&mut queue);
     assert_eq!(entered["membership"], "entered");
@@ -325,33 +358,51 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     let current = inspect();
     assert_eq!(current["version"], before["version"]);
     assert_ne!(current["route_decision"], before["route_decision"]);
-    assert_eq!(take(EXTERNAL, &before, &before["workflow_revision"]), 409);
     assert_eq!(take(EXTERNAL, &current, &json!(3)), 409);
     assert_eq!(take(USER, &current, &current["workflow_revision"]), 403);
-    let output = command()
-        .env("SHUNT_API_KEY", EXTERNAL)
-        .args([
-            "--server",
-            &url,
-            "workflow",
-            "take",
-            &issue,
-            "complete",
-            "--base-version",
-            &current["version"].to_string(),
-            "--workflow-revision",
-            &current["workflow_revision"].to_string(),
-            "--route-decision",
-            current["route_decision"].as_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let owner_url = format!("{workflow}/complete");
+    let body = json!({
+        "base_version": current["version"],
+        "workflow_revision": current["workflow_revision"],
+    });
+    assert_eq!(
+        quarantine::post(&owner_url, EXTERNAL, body.clone()).status(),
+        403
+    );
+    let mut retired_body = body;
+    retired_body["route_decision"] = current["route_decision"].clone();
+    assert_eq!(
+        quarantine::post(&owner_url, EXTERNAL, retired_body.clone()).status(),
+        422
+    );
+    assert_eq!(
+        quarantine::post(
+            &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
+            EXTERNAL,
+            retired_body,
+        )
+        .status(),
+        422
+    );
+    assert_eq!(inspect(), current);
+    denied(transition("sk-she-unconfigured", &current), "HTTP 403");
+    let mut stale_workflow = current.clone();
+    stale_workflow["workflow_revision"] = json!(3);
+    denied(transition(EXTERNAL, &stale_workflow), "HTTP 409");
+    let output = transition(EXTERNAL, &before);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(inspect()["workflow_state"], WorkflowStateId::DONE.as_str());
+    let accepted = inspect();
+    assert_eq!(accepted["workflow_state"], WorkflowStateId::DONE.as_str());
+    assert_eq!(
+        accepted["version"],
+        current["version"].as_i64().unwrap() + 1
+    );
+    denied(transition(EXTERNAL, &before), "HTTP 409");
+    assert_eq!(inspect(), accepted);
     assert_eq!(event(&mut queue)["membership"], "exited");
 }
 
@@ -382,10 +433,10 @@ fn harness_exit_settles_three_live_claims_once() {
         &offer,
         r#"
         cat >/dev/null
-        queue=$("$SHUNT_AGENT_CLI" agent queue)
+        queue=$("$SHUNT_AGENT_CLI" issue queue)
         test "$(printf '%s' "$queue" | jq 'length')" = 3
         for candidate in $(printf '%s' "$queue" | jq -c '.[]'); do
-            "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
+            "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         done
         touch "$1"
         for attempt in $(seq 1 200); do
@@ -494,10 +545,10 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
             &offer,
             r#"
             cat >/dev/null
-            queue=$("$SHUNT_AGENT_CLI" agent queue)
+            queue=$("$SHUNT_AGENT_CLI" issue queue)
             test "$(printf '%s' "$queue" | jq 'length')" = "$3"
             for candidate in $(printf '%s' "$queue" | jq -c '.[]'); do
-                "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
+                "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
             done
             printf '%s' "$queue" > "$1.tmp"
             mv "$1.tmp" "$1"

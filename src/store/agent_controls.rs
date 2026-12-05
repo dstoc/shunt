@@ -50,17 +50,18 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = claim.to_string();
-        let (outcome, current, revoked_by_owner): (Option<String>, bool, bool) = tx
+        let issue = issue.to_string();
+        let (outcome, current, revoked_by_owner, version): (Option<String>, bool, bool, i64) = tx
             .query_row(
                 "SELECT c.outcome,c.state_entry IS i.state_entry_version,
                     EXISTS(SELECT 1 FROM activity a WHERE a.claim_id=c.id
                            AND a.issue_id=c.issue_id AND a.run_id=c.run_id
-                           AND a.kind='claim_revoked' AND a.actor='user')
+                           AND a.kind='claim_revoked' AND a.actor='user'),i.version
                  FROM claims c JOIN issues i ON i.id=c.issue_id
                  JOIN runs r ON r.id=c.run_id AND r.agent_project=i.project_id
                  WHERE c.id=? AND i.id=? AND i.project_id=?",
-                params![id, issue.to_string(), agent_work::PROJECT],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                params![id, issue, agent_work::PROJECT],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
             .ok_or(Error::Missing)?;
@@ -74,6 +75,13 @@ impl Store {
         if outcome.is_some() || !current {
             return Err(Error::Conflict("claim is no longer current"));
         }
+        let next = version
+            .checked_add(1)
+            .ok_or(Error::Conflict("issue version exhausted"))?;
+        tx.execute(
+            "UPDATE issues SET version=? WHERE id=?",
+            params![next, issue],
+        )?;
         revoke(&tx, &id)?;
         tx.commit()?;
         Ok(())

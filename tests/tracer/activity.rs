@@ -68,8 +68,7 @@ pub(super) fn install_policy(url: &str, source: &str) {
 }
 
 fn action_body(view: &Value) -> Value {
-    json!({"base_version":view["version"],"workflow_revision":view["workflow_revision"],
-        "route_decision":view["route_decision"]})
+    json!({"base_version":view["version"],"workflow_revision":view["workflow_revision"]})
 }
 
 fn workflow_view(url: &str, issue: &str) -> Value {
@@ -88,16 +87,14 @@ pub(super) fn take(url: &str, issue: &str, action: &str) {
         .args([
             "--server",
             url,
-            "workflow",
-            "take",
+            "issue",
+            "transition",
             issue,
             action,
             "--base-version",
             &view["version"].to_string(),
             "--workflow-revision",
             &view["workflow_revision"].to_string(),
-            "--route-decision",
-            view["route_decision"].as_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -555,7 +552,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
     assert_eq!(current["version"], receipt["issue_version"]);
     assert_eq!(
         write(
-            &format!("{url}/v1/issues/{issue}/workflow/complete"),
+            &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
             EXTERNAL,
             action_body(&before)
         )
@@ -618,7 +615,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
 
     let fresh = workflow_view(&url, &issue);
     assert_ne!(fresh["route_decision"], current["route_decision"]);
-    let action = format!("{url}/v1/issues/{issue}/workflow/complete");
+    let action = format!("{url}/v1/integration/issues/{issue}/transition/complete");
     assert_eq!(
         write(&action, EXTERNAL, action_body(&current)).status(),
         409
@@ -654,7 +651,7 @@ fn actor_queue_replays_route_withdrawal_at_the_same_issue_version() {
     assert_eq!(workflow_view(&url, &issue)["version"], view["version"]);
     assert_eq!(
         write(
-            &format!("{url}/v1/issues/{issue}/workflow/complete"),
+            &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
             EXTERNAL,
             action_body(&view)
         )

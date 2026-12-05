@@ -22,8 +22,8 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
     let marker = fixture.root.path().join("claimed");
     let script = r#"
         cat >/dev/null
-        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce '.[0]')
-        "$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" >/dev/null
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         sleep 60 &
         printf '%s %s %s
 ' "$SHUNT_AGENT_RUN" "$$" "$!" > "$1.tmp"

@@ -255,10 +255,25 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/agents/{id}/issues/{issue}/handoff",
             post(confirm_handoff),
         )
+        .route(
+            "/v1/agents/{id}/issues/{issue}/workflow",
+            get(agent_issue_workflow),
+        )
+        .route(
+            "/v1/agents/{id}/issues/{issue}/action",
+            post(agent_issue_action),
+        )
         .route("/v1/activity", get(activity::subscribe_actor))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
-        .route("/v1/issues/{id}/workflow/{action}", post(external_action))
+        .route(
+            "/v1/issues/{id}/workflow/{action}",
+            post(owner_lifecycle_action),
+        )
+        .route(
+            "/v1/integration/issues/{id}/transition/{action}",
+            post(integration_transition),
+        )
         .route(
             "/v1/agents/{id}/claims/{claim}/workflow",
             get(claim_workflow),
@@ -1113,6 +1128,34 @@ async fn agent_action(
     ))
 }
 
+async fn agent_issue_workflow(
+    State(app): State<App>,
+    Path((run, issue)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Query(execution): Query<AgentExecution>,
+) -> Result<Json<ClaimWorkflow>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.issue_claim_workflow(run, &key, execution.execution_id, issue))
+            .await?,
+    ))
+}
+
+async fn agent_issue_action(
+    State(app): State<App>,
+    Path((run, issue)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Act>,
+) -> Result<Json<ActionReceipt>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| {
+            db.issue_claim_action(run, &key, body.execution_id, issue, &body.action, body.body)
+        })
+        .await?,
+    ))
+}
+
 async fn cancel_agent(
     State(app): State<App>,
     Path(id): Path<Uuid>,
@@ -1240,27 +1283,30 @@ async fn external_workflow(
     Ok(Json(app.db(move |db| db.actor_workflow(id, &key)).await?))
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum IssueAction {
-    Routed(ExternalAction),
-    Lifecycle(LifecycleAction),
-}
-
-async fn external_action(
+async fn owner_lifecycle_action(
     State(app): State<App>,
     Path((id, action)): Path<(Uuid, String)>,
-    h: HeaderMap,
-    Json(body): Json<IssueAction>,
+    headers: HeaderMap,
+    Json(body): Json<LifecycleAction>,
 ) -> Result<Json<WorkflowView>, ApiError> {
-    let key = bearer(&h)?;
-    let view = app
-        .change(move |db| match body {
-            IssueAction::Routed(body) => db.actor_action(id, &key, &action, body),
-            IssueAction::Lifecycle(body) => db.lifecycle_action(id, &key, &action, body),
-        })
-        .await?;
-    Ok(Json(view))
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.lifecycle_action(id, &key, &action, body))
+            .await?,
+    ))
+}
+
+async fn integration_transition(
+    State(app): State<App>,
+    Path((id, action)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+    Json(body): Json<shunt::protocol::TakeClaimAction>,
+) -> Result<Json<WorkflowView>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.actor_action(id, &key, &action, body))
+            .await?,
+    ))
 }
 
 async fn claim_workflow(
