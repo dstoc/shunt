@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -75,6 +75,17 @@ struct LookupIssue {
     issue_id: Uuid,
 }
 
+pub(crate) fn select_project_id<'a>(
+    selector: &str,
+    projects: &[(&'a str, &str)],
+) -> Option<&'a str> {
+    projects
+        .iter()
+        .find(|(id, _)| *id == selector)
+        .or_else(|| projects.iter().find(|(_, name)| *name == selector))
+        .map(|(id, _)| *id)
+}
+
 impl ConfiguredProject<'_> {
     pub(crate) fn collection_path(&self, selector: Option<&str>) -> Result<String> {
         let Some(selector) = selector else {
@@ -87,12 +98,11 @@ impl ConfiguredProject<'_> {
         .context("read the configured project")?;
         let project: ProjectIdentity =
             serde_json::from_slice(&response).context("invalid project metadata")?;
-        if selector != project.project_id {
-            ensure!(selector == project.name, "unknown project {selector:?}");
-        }
-        shunt::context::validate_id(&project.project_id, "invalid project ID in metadata")
+        let id = select_project_id(selector, &[(&project.project_id, &project.name)])
+            .with_context(|| format!("unknown project {selector:?}"))?;
+        shunt::context::validate_id(id, "invalid project ID in metadata")
             .map_err(anyhow::Error::msg)?;
-        Ok(format!("/v1/projects/{}/issues", project.project_id))
+        Ok(format!("/v1/projects/{id}/issues"))
     }
 
     pub(crate) fn resolve(&self, reference: &IssueReference) -> Result<Uuid> {
