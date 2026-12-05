@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.2](https://github.com/dstoc/shunt/compare/v0.2.1...v0.2.2) (2026-12-05)
+
+
+### Features
+
+* **cli:** use typed API keys for contextual help ([26558da](https://github.com/dstoc/shunt/commit/26558da756ef6ff7d7eeea09c2c589d2e5f38747))
+
+
+### Bug Fixes
+
+* **cli:** describe commands missing help summaries ([3eb9d5b](https://github.com/dstoc/shunt/commit/3eb9d5b776ed6d7dd4fda21d6351463380fd1f87))
+
 ## [0.2.1](https://github.com/dstoc/shunt/compare/v0.2.0...v0.2.1) (2026-12-05)
 
 
