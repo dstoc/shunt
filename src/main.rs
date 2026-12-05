@@ -304,6 +304,7 @@ enum Issue {
     Activate {
         /// Issue UUID, project/number, or number in the configured project.
         id: IssueReference,
+        /// Exact action slug from issue workflow (lowercase ASCII letters, digits, _ or -).
         action: String,
         #[arg(long)]
         base_version: i64,

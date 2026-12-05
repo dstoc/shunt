@@ -252,7 +252,7 @@ shunt issue workflow 'Ops / Night/1'
 shunt issue activate 'Ops / Night/1' activate-open --base-version "$version" --workflow-revision "$revision"
 ```
 
-Use the observed version, revision, and action name. For a gated action, pass one `--evidence-version UUID` per gate in definition order. Artifact publication still uses the configured project, so a sibling activation that lacks required evidence remains blocked.
+Use the observed version and revision. Copy the exact action slug from `available_actions`. Slugs use lowercase ASCII letters, digits, underscores, and hyphens. For a gated action, pass one `--evidence-version UUID` per gate in definition order. Artifact publication still uses the configured project, so a sibling activation that lacks required evidence remains blocked.
 
 The owner activation API reads `GET /v1/issues/{id}/activation` or `GET /v1/projects/{project}/issues/{id}/activation`. Post to the same path with `/{action}` appended and supply `base_version`, `workflow_revision`, and optional `evidence_versions`. The qualified path uses a stable project ID.
 

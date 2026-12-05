@@ -3,7 +3,7 @@ use super::declarations::{claim_fixture, install_agent_policy, launch_fixture};
 use super::quarantine::{post, stop};
 use super::*;
 
-fn lifecycle_definition() -> (Value, Uuid, Uuid, Uuid) {
+fn lifecycle_definition(open_action: &str) -> (Value, Uuid, Uuid, Uuid) {
     let backlog = Uuid::new_v4();
     let active = Uuid::new_v4();
     let terminal = Uuid::new_v4();
@@ -23,7 +23,7 @@ fn lifecycle_definition() -> (Value, Uuid, Uuid, Uuid) {
             {"id":terminal,"name":"Done","position":2,"category":"terminal"}],
         "transitions":[
             edge("activate",backlog,active,user.clone(),gate.clone()),
-            edge("activate-open",backlog,active,Value::Null,json!([])),
+            edge(open_action,backlog,active,Value::Null,json!([])),
             edge("activate-external",backlog,active,external.clone(),json!([])),
             edge("complete",active,terminal,Value::Null,json!([])),
             edge("reopen",terminal,active,user,gate),
@@ -36,7 +36,7 @@ fn lifecycle_definition() -> (Value, Uuid, Uuid, Uuid) {
 fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     let mut fixture = Fixture::new();
     let definition = fixture.root.path().join("lifecycle.json");
-    let (graph, backlog, active, terminal) = lifecycle_definition();
+    let (graph, backlog, active, terminal) = lifecycle_definition("activate-open");
     fs::write(&definition, graph.to_string()).unwrap();
 
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
@@ -269,7 +269,8 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
 fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     let mut fixture = Fixture::new();
     let definition = fixture.root.path().join("sibling-lifecycle.json");
-    let (mut graph, backlog, active, _) = lifecycle_definition();
+    let slug = "activate-ops_2";
+    let (mut graph, backlog, active, _) = lifecycle_definition(slug);
     fs::write(&definition, graph.to_string()).unwrap();
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_agent_policy(&url);
@@ -342,10 +343,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     assert_eq!(unblocked["status"], "backlog");
     assert_eq!(unblocked["blockers"][0]["complete"], true);
     assert_eq!(current["workflow_state"], backlog.to_string());
-    assert_eq!(
-        current["available_actions"],
-        json!(["activate", "activate-open"])
-    );
+    assert_eq!(current["available_actions"], json!(["activate", slug]));
     assert!(current.get("route_decision").is_none());
     let path = format!("/v1/projects/ops/issues/{issue}/activation");
     let request = |url: &str, path: &str, key: &str, action: &str, view: &Value| {
@@ -355,10 +353,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
             json!({"base_version":view["version"],"workflow_revision":view["workflow_revision"]}),
         )
     };
-    assert_eq!(
-        request(&url, &path, EXTERNAL, "activate-open", &current).status(),
-        403
-    );
+    assert_eq!(request(&url, &path, EXTERNAL, slug, &current).status(), 403);
     assert_eq!(
         http()
             .get(format!("{url}{path}"))
@@ -370,7 +365,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     );
     let wrong_project = format!("/v1/projects/default/issues/{issue}/activation");
     assert_eq!(
-        request(&url, &wrong_project, USER, "activate-open", &current).status(),
+        request(&url, &wrong_project, USER, slug, &current).status(),
         404
     );
     assert_eq!(
@@ -384,10 +379,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     );
     let mut stale = current.clone();
     stale["version"] = json!(current["version"].as_i64().unwrap() - 1);
-    assert_eq!(
-        request(&url, &path, USER, "activate-open", &stale).status(),
-        409
-    );
+    assert_eq!(request(&url, &path, USER, slug, &stale).status(), 409);
     let gated = request(&url, &path, USER, "activate", &current);
     assert_eq!(gated.status(), 409);
     assert_eq!(
@@ -415,7 +407,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     let edited = inspect(&url);
     assert_eq!(edited["version"], current["version"]);
     assert_ne!(edited["workflow_revision"], current["workflow_revision"]);
-    let rejected = request(&url, &path, USER, "activate-open", &current);
+    let rejected = request(&url, &path, USER, slug, &current);
     assert_eq!(rejected.status(), 409);
     assert!(rejected.text().unwrap().contains("stale workflow_revision"));
 
@@ -423,7 +415,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     project(&url, "archive", json!({"base_revision":1,"archived":true}));
     let archived = inspect(&url);
     assert_eq!(archived["available_actions"], json!([]));
-    let rejected = request(&url, &path, USER, "activate-open", &archived);
+    let rejected = request(&url, &path, USER, slug, &archived);
     assert_eq!(rejected.status(), 409);
     assert!(rejected.text().unwrap().contains("project is archived"));
     project(&url, "archive", json!({"base_revision":2,"archived":false}));
@@ -436,7 +428,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     let (server, url) = fixture.server("");
     let held = inspect(&url);
     assert_eq!(held["available_actions"], json!([]));
-    let rejected = request(&url, &path, USER, "activate-open", &held);
+    let rejected = request(&url, &path, USER, slug, &held);
     assert_eq!(rejected.status(), 409);
     assert!(
         rejected
@@ -453,12 +445,14 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     .error_for_status()
     .unwrap();
     let observed = inspect(&url);
+    let observed_slug = observed["available_actions"][1].as_str().unwrap();
+    assert_eq!(observed_slug, slug);
     let response = cli(
         &url,
         &[
             "activate",
             reference,
-            "activate-open",
+            observed_slug,
             "--base-version",
             &observed["version"].to_string(),
             "--workflow-revision",
@@ -482,5 +476,5 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
         "SELECT count(*),actor,action FROM activity WHERE kind='issue_transitioned' AND issue_id=?",
         [issue], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).unwrap();
-    assert_eq!(event, (1, "user".into(), "activate-open".into()));
+    assert_eq!(event, (1, "user".into(), slug.into()));
 }
