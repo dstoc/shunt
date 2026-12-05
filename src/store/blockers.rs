@@ -713,13 +713,6 @@ fn edit_duplicate(
             record_settlement(tx, &run, sequence)?;
         }
     }
-    if author.is_some() {
-        // A reservation's terminal event names its own run, independently of the editor.
-        record_blocked_reservation(tx, &alias, "server")?;
-        for peer in changes.keys() {
-            record_blocked_reservation(tx, peer, "server")?;
-        }
-    }
     Ok(expired)
 }
 

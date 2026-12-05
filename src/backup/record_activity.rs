@@ -136,8 +136,78 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent claim activity");
+    verify_duplicate_claims(db)?;
     crate::store::agents::verify_handoff_selectors(db)?;
     verify_handoff_blockers(db)
+}
+
+fn verify_duplicate_claims(db: &Connection) -> Result<()> {
+    // The edit records one representative claim. When it belongs to a
+    // direct target, every recorded direct target needed a live claim.
+    // Peer projections identify those targets; they cannot prove completeness.
+    // Group lifecycle rows once, then seek each endpoint's neighboring state
+    // entries using the existing issue/version index.
+    let consistent: bool = db.query_row(
+        "WITH edits AS MATERIALIZED (
+             SELECT a.sequence,a.run_id,a.issue_id,a.issue_version,c.id AS claim_id,c.issue_id AS witness
+             FROM activity a JOIN claims c ON c.id=a.claim_id
+             WHERE a.kind='duplicate_changed'
+         ), required AS (
+             SELECT sequence,run_id,issue_id,issue_version,claim_id FROM edits WHERE witness=issue_id
+             UNION ALL
+             SELECT e.sequence,e.run_id,p.issue_id,p.issue_version,
+                    CASE WHEN p.issue_id=e.witness THEN e.claim_id END
+             FROM edits e JOIN activity_related p ON p.sequence=e.sequence
+             WHERE e.witness<>e.issue_id AND p.kind='duplicate_changed'
+         ), lifetimes AS MATERIALIZED (
+             SELECT a.claim_id,
+                    count(*) FILTER (WHERE a.kind='issue_claimed') AS starts,
+                    min(a.sequence) FILTER (WHERE a.kind='issue_claimed'
+                        AND a.actor=c.run_id AND a.issue_version=c.observed_version) AS opened,
+                    count(*) FILTER (WHERE a.kind<>'issue_claimed') AS ends,
+                    min(a.sequence) FILTER (WHERE a.kind=CASE c.outcome
+                        WHEN 'transitioned' THEN 'issue_transitioned'
+                        WHEN 'handed_off' THEN 'claim_handoff_confirmed'
+                        WHEN 'revoked' THEN 'claim_revoked'
+                        WHEN 'expired' THEN 'claim_expired'
+                        WHEN 'stalled' THEN 'claim_stalled' END) AS closed
+             FROM activity a JOIN claims c ON c.id=a.claim_id
+             WHERE a.kind IN ('issue_claimed','issue_transitioned','claim_handoff_confirmed',
+                              'claim_revoked','claim_expired','claim_stalled')
+               AND a.run_id=c.run_id AND a.issue_id=c.issue_id
+             GROUP BY a.claim_id
+         )
+         SELECT NOT EXISTS (
+             SELECT 1 FROM required e WHERE NOT EXISTS (
+                 SELECT 1 FROM claims c JOIN lifetimes l ON l.claim_id=c.id
+                 JOIN runs r ON r.id=c.run_id
+                 WHERE c.run_id=e.run_id AND c.issue_id=e.issue_id
+                   AND (e.claim_id IS NULL OR c.id=e.claim_id)
+                   AND c.observed_version<e.issue_version AND l.starts=1 AND l.opened<e.sequence
+                   AND l.opened>(
+                       SELECT CASE WHEN kind='agent_started' AND run_id=r.id AND actor=r.id
+                                        AND issue_id IS NULL AND claim_id IS NULL THEN sequence END
+                       FROM activity WHERE sequence>r.agent_activity_cutoff
+                       ORDER BY sequence LIMIT 1)
+                   AND (r.settlement_sequence IS NULL OR e.sequence<r.settlement_sequence)
+                   AND ((c.outcome IS NULL AND l.ends=0) OR (l.ends=1 AND l.closed>e.sequence))
+                   AND c.state_entry=(
+                       SELECT CASE WHEN sequence<e.sequence THEN issue_version END FROM activity
+                       WHERE issue_id=e.issue_id AND issue_version<e.issue_version
+                         AND kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+                       ORDER BY issue_version DESC LIMIT 1)
+                   AND coalesce((
+                       SELECT sequence>e.sequence FROM activity
+                       WHERE issue_id=e.issue_id AND issue_version>=e.issue_version
+                         AND kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+                       ORDER BY issue_version LIMIT 1), true)
+             )
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent duplicate claim lifetime");
+    Ok(())
 }
 
 fn verify_handoff_blockers(db: &Connection) -> Result<()> {

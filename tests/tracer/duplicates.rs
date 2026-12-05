@@ -679,7 +679,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     assert_eq!(view(&url, &alias), before);
     assert_eq!(last_sequence(&url, &alias), sequence);
 
-    agent.claim(&url, &new);
+    let new_claim = agent.claim(&url, &new);
     let other_before = view(&url, &other_alias);
     let other_sequence = last_sequence(&url, &other_alias);
     run_cli(&["move", &other_alias, &unclaimed, &new], Some(403));
@@ -702,6 +702,23 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
 
     duplicate_cli(&url, &["remove", &other_alias, &unclaimed]);
     assert!(view(&url, &other_alias)["duplicate_of"].is_null());
+
+    // The old target can be claimed again by the same run in the same entry.
+    let revoke = |issue: &str, claim: &str| {
+        let output = command()
+            .env("SHUNT_API_KEY", USER)
+            .args(["--server", &url, "issue", "revoke", issue, "--claim", claim])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    revoke(&old, &old_claim);
+    revoke(&new, &new_claim);
+    let replacement_claim = agent.claim(&url, &old);
+    assert_ne!(replacement_claim, old_claim);
+    run_cli(&["add", &alias, &old], None);
+    let replacement_event = duplicate_event(&alias);
+    revoke(&old, &replacement_claim);
     super::activity::stop_activity_server(server);
     let bundle = fixture.root.path().join("duplicate-backup");
     let backup = |action, paths: &[&Path]| {
@@ -716,20 +733,50 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     let output = backup("verify", &[&bundle]);
     assert!(output.status.success(), "{output:?}");
 
-    // A different claim on the same run cannot stand in for the actual editor.
-    let db = rusqlite::Connection::open(&fixture.db).unwrap();
-    assert_eq!(
-        db.execute(
-            "UPDATE activity SET claim_id=? WHERE sequence=? AND claim_id=?",
-            rusqlite::params![alias_claim, alias_event["sequence"].as_i64(), old_claim],
-        )
-        .unwrap(),
-        1
+    let restored = fixture.root.path().join("restored-duplicate-backup");
+    let output = backup("restore", &[&bundle, &restored]);
+    assert!(output.status.success(), "{output:?}");
+
+    let rejected = |name, sql, parameters: &[&dyn rusqlite::ToSql], error: &str| {
+        let source = fixture.root.path().join(format!("{name}.sqlite"));
+        fs::copy(&fixture.db, &source).unwrap();
+        let db = rusqlite::Connection::open(&source).unwrap();
+        assert_eq!(db.execute(sql, parameters).unwrap(), 1);
+        drop(db);
+        let invalid = fixture.root.path().join(format!("{name}-backup"));
+        let output = backup("create", &[&source, &invalid]);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{output:?}"
+        );
+        assert!(!invalid.exists());
+    };
+    let original_sequence = alias_event["sequence"].as_i64().unwrap();
+    let replacement_sequence = replacement_event["sequence"].as_i64().unwrap();
+    let replace_witness = "UPDATE activity SET claim_id=? WHERE sequence=?";
+    rejected(
+        "wrong-issue",
+        replace_witness,
+        &[&alias_claim, &original_sequence],
+        "inconsistent claim activity",
     );
-    drop(db);
-    let invalid = fixture.root.path().join("invalid-duplicate-backup");
-    let output = backup("create", &[&fixture.db, &invalid]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("inconsistent claim activity"));
-    assert!(!invalid.exists());
+    rejected(
+        "missing-second-authorization",
+        "DELETE FROM activity WHERE kind='issue_claimed' AND claim_id=?",
+        &[&new_claim],
+        "inconsistent duplicate claim lifetime",
+    );
+    rejected(
+        "future-witness",
+        replace_witness,
+        &[&replacement_claim, &original_sequence],
+        "inconsistent duplicate claim lifetime",
+    );
+    rejected(
+        "ended-witness",
+        replace_witness,
+        &[&old_claim, &replacement_sequence],
+        "inconsistent duplicate claim lifetime",
+    );
 }
