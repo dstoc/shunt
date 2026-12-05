@@ -530,14 +530,17 @@ Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version rece
 
 A failed upload leaves the prior folder version current. Replaying a matching request returns its original version receipt even after replacement. Offline backup verifies the manifest hash and member lengths in addition to the referenced file digests.
 
-Use the direct user key to inspect folder metadata. Both commands accept an issue UUID or its number in the configured project.
+Use the direct user key to inspect or download a folder. These commands accept an issue UUID or its number in the configured project.
 
 ```bash
 "$bin" --server "$url" artifact folder current "$id" proof
 "$bin" --server "$url" artifact folder show "$id" "$version_id" --json
+"$bin" --server "$url" artifact folder download "$id" "$version_id" --out ./saved-proof
 ```
 
 `current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.
+
+The download requires an exact version UUID and a fresh destination under an existing parent directory you control. It validates the manifest, checks every member's length and SHA-256, and publishes the complete directory only after every member passes. An existing destination, including a symlink, stays intact.
 
 ## Create and list projects
 

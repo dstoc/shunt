@@ -178,7 +178,7 @@ pub enum Command {
         version: Uuid,
         file: PathBuf,
     },
-    /// Inspect folder snapshot metadata.
+    /// Inspect or download folder snapshots.
     Folder {
         #[command(subcommand)]
         command: folder::Command,
