@@ -543,13 +543,21 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     };
     let review = observed(&url, &issue);
     assert_eq!(review["version"], new_entry);
-    assert_eq!(merge(&review, &fresh).status(), 409);
+    let refused = merge(&review, &fresh);
+    assert_eq!(refused.status(), 409);
+    let refused: Value = refused.json().unwrap();
+    let gates = refused["artifact_gates"].as_array().unwrap();
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0]["requirement"]["name"], "proof");
+    assert_eq!(gates[0]["status"], "stale");
+    assert_eq!(refused["artifact_gates"], review["artifact_gates"]["merge"]);
     let unchanged = show(&url, &issue);
     assert_eq!(unchanged["workflow_state"], CHECK);
     assert_eq!(unchanged["version"], new_entry);
     assert_eq!(unchanged["transition_evidence"], pin);
 
     let proof = publish(&url, &issue);
+    assert_ne!(proof, fresh);
     let review = observed(&url, &issue);
     assert_eq!(review["version"], new_entry + 1);
     merge(&review, &proof).error_for_status().unwrap();
@@ -1157,6 +1165,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
 
     let mut definition: Value = serde_json::from_str(DEFINITION).unwrap();
     definition["states"][1]["name"] = json!("Review");
+    definition["transitions"][0]["requirements"] = json!([{"kind":"file","name":"proof"}]);
     let workflow = definition["id"].as_str().unwrap();
     let updated: Value = http()
         .put(format!("{url}/v1/workflows/{workflow}"))
@@ -1175,12 +1184,49 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     assert_eq!(request(&url, &issue, USER, CHECK, base + 2, 13), 409);
     assert_eq!(show(&url, &issue), after_edit);
 
+    let proof = publish(&url, &issue);
+    let submitted: Value = post(
+        &format!("{url}/v1/agents/{}/claims/{new_claim}/action", agent.id),
+        &agent.key,
+        json!({"execution_id":agent.execution,"action":"submit","body":{
+            "base_version":version(&url,&issue),"workflow_revision":new_revision,
+            "evidence_versions":[proof]
+        }}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let review_version = submitted["version"].as_i64().unwrap();
+    let review = show(&url, &issue);
+    assert_eq!(review["workflow_state"], CHECK);
+    let pin = &review["transition_evidence"];
+    assert_eq!(pin["artifacts"][0]["version_id"], proof);
+    assert_eq!(
+        request(&url, &issue, USER, BUILD, review_version, new_revision),
+        204
+    );
+    let moved_version = review_version + 1;
+    let moved = show(&url, &issue);
+    assert_eq!(moved["workflow_state"], BUILD);
+    assert_eq!(moved["version"], moved_version);
+    assert_eq!(&moved["transition_evidence"], pin);
+    let download = http()
+        .get(format!("{url}/v1/issues/{issue}/artifacts/{proof}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(download.bytes().unwrap().as_ref(), b"evidence");
+
     drop(stream);
     f.db = super::restore::restore_copy(&f, process).join("shunt.sqlite");
     let (_server, restored) = f.server("");
     let restored_view = show(&restored, &issue);
+    assert_eq!(&restored_view["transition_evidence"], pin);
     assert_eq!(
-        request(&restored, &issue, USER, CHECK, base + 2, new_revision),
+        request(&restored, &issue, USER, CHECK, moved_version, new_revision),
         409
     );
     assert_eq!(show(&restored, &issue), restored_view);
@@ -1189,10 +1235,12 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
         .into_iter()
         .filter(|row| row["kind"] == "issue_directly_moved")
         .collect();
-    assert_eq!(moves.len(), 2);
+    assert_eq!(moves.len(), 3);
     assert_eq!(moves[0]["from_state"], BUILD);
     assert_eq!(moves[1]["from_state"], CHECK);
     assert_eq!(moves[1]["workflow_state"], BUILD);
+    assert_eq!(moves[2]["from_state"], CHECK);
+    assert_eq!(moves[2]["workflow_state"], BUILD);
 }
 
 #[test]
