@@ -6,16 +6,18 @@ use crate::api_key::Kind;
 pub(crate) fn matches(command: Command) -> clap::ArgMatches {
     match command.clone().try_get_matches() {
         Ok(matches) => matches,
-        Err(error) if error.kind() == ErrorKind::DisplayHelp => {
-            if let Some(kind) = Kind::from_env()
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) && let Some(kind) = Kind::from_env()
                 && let Err(contextual) = for_kind(command, kind).try_get_matches()
-                && contextual.kind() == ErrorKind::DisplayHelp
+                && contextual.kind() == error.kind()
             {
                 contextual.exit();
             }
             error.exit();
         }
-        Err(error) => error.exit(),
     }
 }
 

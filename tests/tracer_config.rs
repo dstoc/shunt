@@ -641,6 +641,77 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
 }
 
 #[tokio::test]
+async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    for (key, args, visible, hidden) in [
+        (
+            "sk-shr-synthetic-run",
+            &[][..],
+            &["agent", "run", "issue"][..],
+            &["runner", "project", "workflow"][..],
+        ),
+        (
+            "sk-shn-synthetic-runner",
+            &[],
+            &["runner", "backup", "config"],
+            &["agent", "run", "issue", "workflow", "serve"],
+        ),
+        (
+            "sk-shr-synthetic-run",
+            &["agent"],
+            &["queue", "claim", "inspect", "take"],
+            &["history", "cancel"],
+        ),
+        (
+            "sk-shn-synthetic-runner",
+            &["backup"],
+            &["create", "verify", "restore"],
+            &[],
+        ),
+    ] {
+        let mut command = cli();
+        command.env("SHUNT_API_KEY", key).args(args);
+        let output = bounded_output(command).await;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_no_marker(&output);
+
+        let page = String::from_utf8(output.stderr).unwrap();
+        let (_, commands) = page.split_once("Commands:").unwrap();
+        let entry = |name| {
+            commands
+                .lines()
+                .take_while(|line| *line != "Options:")
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(visible.iter().copied().all(entry), "{page}");
+        assert!(!hidden.iter().copied().any(entry), "{page}");
+    }
+    let no_subcommand = |key| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        command.args(["--server", &origin]);
+        command
+    };
+    let plain = bounded_output(no_subcommand(None)).await;
+    let typed = bounded_output(no_subcommand(Some("sk-shr-synthetic-run"))).await;
+    assert_eq!(plain.status.code(), Some(2));
+    assert_eq!(typed.status, plain.status);
+    assert_eq!(typed.stdout, plain.stdout);
+    assert_eq!(typed.stderr, plain.stderr);
+    assert_no_marker(&typed);
+
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
 async fn typed_placeholders_are_forwarded_verbatim() {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
