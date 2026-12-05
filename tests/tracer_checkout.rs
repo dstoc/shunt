@@ -32,6 +32,16 @@ fn fresh_checkout_contains_only_committed_inputs() {
 
     let local = |rev: &str| Repository::local(repo.path().to_owned(), rev.to_owned());
     let pinned = local("main").unwrap();
+    let child = repo.path().join("child");
+    fs::create_dir(&child).unwrap();
+    assert!(Repository::local_context(child, "main".into()).is_err());
+    assert!(Repository::local_context(repo.path().to_owned(), "0".repeat(40)).is_err());
+    let scoped = Repository::local_context(repo.path().to_owned(), head.clone()).unwrap();
+    let nested = Checkout::at(&scoped, Some("work/repo")).unwrap();
+    assert!(nested.path().ends_with("work/repo"));
+    assert_eq!(nested.revision, head);
+    assert!(Checkout::at(&scoped, Some("../escape")).is_err());
+
     let first = Checkout::create(&pinned).unwrap();
     assert_eq!(first.revision, head);
     fs::write(first.path().join("fixture"), "left by first run").unwrap();

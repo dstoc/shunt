@@ -530,11 +530,11 @@ Additional projects support owner issue creation, list, detail, and task edits. 
 
 ## Change the project default workflow
 
-Use the direct owner key. Run `shunt project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
+Use the direct owner key. Run `shunt --project NAME project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt --project NAME project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. The selector accepts the exact project name or ID. Omit it to change the configured project. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
 
 The default applies to new owner-created issues that omit `--workflow-revision`. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID and original task, links, and workflow selector. If the original used the default, leave the selector omitted on retry.
 
-The HTTP update uses `PUT /v1/project/default-workflow` with `base_revision` and `workflow_id`.
+The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base_revision` and `workflow_id`. Use `PUT /v1/project/default-workflow` for the configured project.
 
 ## Pause project pickup
 
