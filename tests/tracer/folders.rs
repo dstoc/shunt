@@ -184,6 +184,105 @@ fn download(
 }
 
 #[test]
+fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    fs::create_dir_all(source.join("out"))?;
+    let member = source.join("out/page.html");
+    let original = b"<html>fixture</html>\0\xff";
+    fs::write(&member, original)?;
+    fs::write(source.join("empty"), b"")?;
+
+    let db = root.path().join("fixture.sqlite");
+    let (server, url) = start_server(&db, root.path())?;
+    let id = issue(&url, "upload a directory")?;
+    let first = Uuid::new_v4().to_string();
+    let second = Uuid::new_v4().to_string();
+    let upload = |key, issue, directory: &Path, base, request| {
+        cli()
+            .env("SHUNT_USER_KEY", key)
+            .args([
+                "--server", &url, "artifact", "folder", "upload", issue, "proof",
+            ])
+            .arg(directory)
+            .args(["--base-version", base, "--request-id", request])
+            .output()
+    };
+    let accepted = |output: std::process::Output| -> Result<Value> {
+        assert!(output.status.success(), "{output:?}");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let a = accepted(upload(USER, "1", &source, "1", &first)?)?;
+    let a_id = a["version_id"].as_str().unwrap();
+    assert_eq!(a["issue_version"], 2);
+
+    fs::write(&member, b"replacement")?;
+    for (key, base, error) in [(USER, "1", "HTTP 409"), (RUNNER, "2", "HTTP 403")] {
+        let refused = upload(key, &id, &source, base, &second)?;
+        assert!(!refused.status.success() && refused.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(error));
+    }
+
+    let reject_source = |path: &Path, error: &str| -> Result<()> {
+        let refused = upload(USER, &id, path, "2", &second)?;
+        assert!(!refused.status.success() && refused.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(error), "{stderr}");
+        Ok(())
+    };
+    let link = source.join("link");
+    std::os::unix::fs::symlink(&member, &link)?;
+    reject_source(&source, "no symlinks")?;
+    fs::remove_file(link)?;
+    let linked_root = root.path().join("linked-root");
+    std::os::unix::fs::symlink(&source, &linked_root)?;
+    reject_source(&linked_root.join("out"), "without following symlinks")?;
+
+    let empty = source.join("empty-dir");
+    fs::create_dir(&empty)?;
+    reject_source(&source, "empty source directory")?;
+    fs::remove_dir(empty)?;
+    let socket = source.join("socket");
+    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    reject_source(&source, "must be a regular file or directory")?;
+    drop(listener);
+    fs::remove_file(socket)?;
+    let oversized = source.join("oversized");
+    fs::File::create(&oversized)?.set_len(64 * 1024 + 1)?;
+    reject_source(&source, "exceeds folder byte limits")?;
+    fs::remove_file(oversized)?;
+    let current = cli()
+        .env("SHUNT_USER_KEY", USER)
+        .args([
+            "--server", &url, "artifact", "folder", "current", &id, "proof",
+        ])
+        .output()?;
+    assert_eq!(accepted(current)?, a);
+
+    let b = accepted(upload(USER, &id, &source, "2", &second)?)?;
+    assert_eq!(b["issue_version"], 3);
+    assert_ne!(a["version_id"], b["version_id"]);
+    fs::write(&member, original)?;
+    assert_eq!(accepted(upload(USER, &id, &source, "1", &first)?)?, a);
+    let out = root.path().join("download");
+    accepted_download(&url, &id, a_id, &out)?;
+    assert_eq!(fs::read(out.join("out/page.html"))?, original);
+    assert!(fs::read(out.join("empty"))?.is_empty());
+    let out = root.path().join("updated");
+    accepted_download(&url, &id, b["version_id"].as_str().unwrap(), &out)?;
+    assert_eq!(fs::read(out.join("out/page.html"))?, b"replacement");
+    server.stop()?;
+    assert_eq!(snapshot(&db, &id)?, (3, 2, 4, 3, 2));
+    Ok(())
+}
+
+fn accepted_download(url: &str, issue: &str, version: &str, out: &Path) -> Result<()> {
+    let result = download(url, USER, issue, version, out)?;
+    assert!(result.status.success(), "{result:?}");
+    Ok(())
+}
+
+#[test]
 fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Result<()> {
     let root = tempfile::tempdir()?;
     let source = root.path().join("source.sqlite");

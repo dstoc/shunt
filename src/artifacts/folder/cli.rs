@@ -13,7 +13,7 @@ use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use super::{Entry, validate_manifest};
+use super::{Entry, Publish, source, validate_manifest};
 use crate::artifacts::Receipt;
 use crate::client;
 use crate::issue_reference::{ConfiguredProject, IssueReference};
@@ -23,6 +23,19 @@ const MAX_METADATA_BYTES: u64 = 8 * 1024;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
+    /// Publish an immutable snapshot of a local directory.
+    Upload {
+        issue: IssueReference,
+        name: String,
+        /// A stable directory containing 1 to 16 regular files.
+        directory: PathBuf,
+        /// The observed issue version.
+        #[arg(long)]
+        base_version: i64,
+        /// Supply and retain a UUID to retry the same upload across invocations.
+        #[arg(long, default_value_t = Uuid::new_v4())]
+        request_id: Uuid,
+    },
     /// Print the current version receipt for an exact folder name.
     Current { issue: IssueReference, name: String },
     /// Show the manifest of an exact folder version.
@@ -46,6 +59,34 @@ pub(crate) enum Command {
 impl Command {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>) -> Result<()> {
         match self {
+            Self::Upload {
+                issue,
+                name,
+                directory,
+                base_version,
+                request_id,
+            } => {
+                let publish = Publish {
+                    name,
+                    request_id,
+                    base_version,
+                };
+                publish.validate()?;
+                let issue = project.resolve(&issue)?;
+                let body = source::encode(&directory)
+                    .with_context(|| format!("read source directory {directory:?}"))?;
+                let request = project
+                    .api
+                    .request(
+                        reqwest::Method::POST,
+                        &format!("/v1/issues/{issue}/folders"),
+                        project.owner_key,
+                    )
+                    .query(&publish)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body);
+                crate::print_json(&client::request_bounded(request, MAX_METADATA_BYTES)?)
+            }
             Self::Current { issue, name } => {
                 let issue = project.resolve(&issue)?;
                 let request = project
