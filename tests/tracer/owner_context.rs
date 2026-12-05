@@ -40,7 +40,8 @@ fn delete(route: &str, key: &str, base: i64) -> Response {
 fn context_cli(url: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "context"])
+        .env("SHUNT_SERVER", url)
+        .args(["context"])
         .args(args)
         .output()
         .unwrap();

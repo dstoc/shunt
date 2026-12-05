@@ -1,5 +1,4 @@
 use anyhow::{Result, anyhow};
-use clap::parser::ValueSource;
 use serde::Serialize;
 
 #[derive(clap::Args)]
@@ -30,12 +29,7 @@ struct KeySetting {
 }
 
 impl Options {
-    pub(crate) fn run(self, endpoint: &str, source: Option<ValueSource>) -> Result<()> {
-        let source = match source {
-            Some(ValueSource::CommandLine) => "--server",
-            Some(ValueSource::EnvVariable) => "SHUNT_SERVER",
-            _ => "default",
-        };
+    pub(crate) fn run(self, endpoint: &str, source: &'static str) -> Result<()> {
         let origin = crate::client::canonical_origin(endpoint).map_err(|_| {
             anyhow!("invalid API origin from {source}. Expected a loopback HTTP origin.")
         })?;

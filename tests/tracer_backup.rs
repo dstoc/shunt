@@ -256,7 +256,8 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
     let (server, url) = start_server(&database, root.path())?;
     let task = "preserve issue through offline backup";
     let output = cli()
-        .args(["--server", &url, "issue", "create", "--task", task])
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "create", "--task", task])
         .env("SHUNT_API_KEY", "sk-shu-synthetic-test-user")
         .output()?;
     ensure!(
@@ -301,7 +302,7 @@ fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
         ["project", "resume", "--base-revision", "2"],
     ] {
         let output = cli()
-            .args(["--server", &url])
+            .env("SHUNT_SERVER", &url)
             .args(args)
             .env("SHUNT_API_KEY", "sk-shu-synthetic-test-user")
             .output()?;
@@ -370,7 +371,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
     let owner = |args: &[&str]| {
         cli()
             .env("SHUNT_API_KEY", "sk-shu-synthetic-test-user")
-            .args(["--server", &url])
+            .env("SHUNT_SERVER", &url)
             .args(args)
             .output()
     };

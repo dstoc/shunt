@@ -37,7 +37,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         .mut_subcommand("config", |config| {
             typed_help::<ConfigReport>(
                 config,
-                "JSON Output (--json)\nKey information includes presence and recognized kind.",
+                "JSON Output (--json)\nSHUNT_SERVER overrides the default API origin. This command works offline.\nKey information includes presence and recognized kind.",
                 None,
             )
         })

@@ -35,7 +35,8 @@ fn record(response: Response) -> Value {
 fn context_command(url: &str, selector: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "--project", selector, "context"])
+        .env("SHUNT_SERVER", url)
+        .args(["--project", selector, "context"])
         .args(args)
         .output()
         .unwrap();

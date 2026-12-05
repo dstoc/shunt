@@ -310,7 +310,8 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
         let output = command()
             .env("SHUNT_API_KEY", USER)
             .env_remove("SHUNT_EXTERNAL_KEY")
-            .args(["--server", &url, "workflow", "definition"])
+            .env("SHUNT_SERVER", &url)
+            .args(["workflow", "definition"])
             .args(args)
             .output()
             .unwrap();
@@ -717,9 +718,8 @@ fn owner_retires_unused_definition_and_reads_it_under_held_restore() {
     let retirement_cli = |key: &str| {
         command()
             .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "workflow",
                 "definition",
                 "retire",
@@ -819,7 +819,8 @@ fn owner_creates_shared_workflow_and_replays_original_after_edit_and_restore() {
     let create = || {
         let output = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "workflow", "definition", "create"])
+            .env("SHUNT_SERVER", &url)
+            .args(["workflow", "definition", "create"])
             .arg(&file)
             .output()
             .unwrap();
@@ -1013,7 +1014,8 @@ fn near_limit_workflow_round_trips_cli_and_api() {
     let call = |args: &[&str]| {
         let output = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "workflow", "definition"])
+            .env("SHUNT_SERVER", &url)
+            .args(["workflow", "definition"])
             .args(args)
             .output()
             .unwrap();

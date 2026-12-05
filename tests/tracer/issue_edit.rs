@@ -104,9 +104,8 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     let from_cli = || {
         command()
             .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "issue",
                 "edit",
                 &issue,

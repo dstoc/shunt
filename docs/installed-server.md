@@ -29,15 +29,15 @@ export SHUNT_TRACER_BIN="$prefix/bin/shunt"
 
 The tracer creates a disposable repository and fresh database, installs a destination policy, and starts the runner. The command claims one issue, verifies its Git checkout, and takes the configured action. The tracer checks the run’s settlement and verified stop, then reads the same agent history after a server restart. The stopped database remains at `$work/shunt.db`.
 
-For a server you start in the foreground, use its printed URL as `--server` for client commands. HTTP 200 from `/readyz` confirms a read from the live store at that instant. Press Ctrl-C and wait for the server to exit before backing up its database. Keep the repository available to the runner and retain the owner key, runner key, and server seed privately across restarts.
+For a server you start in the foreground, set `SHUNT_SERVER` to its printed URL for client commands, including `runner` and `execute`. HTTP 200 from `/readyz` confirms a read from the live store at that instant. Press Ctrl-C and wait for the server to exit before backing up its database. Keep the repository available to the runner and retain the owner key, runner key, and server seed privately across restarts.
 
 If your database uses an older schema, start this checkpoint with a fresh database. Keep the matching earlier binary for older databases and backups. Before 1.0, Shunt does not provide schema migrations.
 
 ## Inspect client settings
 
-Run `shunt config` to see the API origin the CLI will use. `--server` takes precedence over `SHUNT_SERVER`, which takes precedence over the default. The command also reports whether the client has `SHUNT_API_KEY` set. Use `shunt config --json` to include its recognized kind. Both forms omit the bearer value.
+Set `SHUNT_SERVER` to override the default API origin, `http://127.0.0.1:3000`. The server bind address is set separately with `shunt serve --listen`.
 
-The report shows which client key variables are set. It prints only key names and presence. An invalid origin produces an error without printing the supplied value. This command reads local settings and makes no server request.
+Run `shunt config` to report the effective origin and whether `SHUNT_API_KEY` is set. Use `shunt config --json` to include the recognized key kind. Both forms read local settings without connecting and omit the bearer value. An invalid origin produces an error without printing the supplied value.
 
 ## Back up the stopped server
 

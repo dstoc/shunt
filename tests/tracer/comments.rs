@@ -20,7 +20,8 @@ fn checked(request_id: Uuid, base: i64, text: &str) -> Value {
 fn comment_command(url: &str, id: &str) -> Command {
     let mut cmd = command();
     cmd.env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "issue", "comment", id]);
+        .env("SHUNT_SERVER", url)
+        .args(["issue", "comment", id]);
     cmd
 }
 
@@ -379,9 +380,8 @@ fn comment_bounds_and_pagination_use_issue_version_order() {
     for args in [&[][..], &["--base-version", "1", "--blind"]] {
         let output = command()
             .env("SHUNT_API_KEY", USER)
-            .args([
-                "--server", &url, "issue", "comment", &id, "--body", "fixture",
-            ])
+            .env("SHUNT_SERVER", &url)
+            .args(["issue", "comment", &id, "--body", "fixture"])
             .args(args)
             .output()
             .unwrap();
@@ -610,7 +610,8 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         let mut cmd = command();
         cmd.env("SHUNT_API_KEY", USER)
             .envs(env.iter().copied())
-            .args(["--server", &url, "issue"])
+            .env("SHUNT_SERVER", &url)
+            .args(["issue"])
             .args(args);
         cmd
     };

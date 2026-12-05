@@ -13,7 +13,8 @@ const RUNNER: &str = "sk-shn-synthetic-test-runner";
 fn issue(url: &str, task: &str) -> Result<String> {
     let response = cli()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "issue", "create", "--task", task])
+        .env("SHUNT_SERVER", url)
+        .args(["issue", "create", "--task", task])
         .output()?;
     ensure!(response.status.success(), "create failed");
     let value: Value = serde_json::from_slice(&response.stdout)?;
@@ -90,7 +91,8 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
     let invoke = |key: &str, args: &[&str]| -> Result<std::process::Output> {
         let output = cli()
             .env("SHUNT_API_KEY", key)
-            .args(["--server", &url, "artifact", "folder"])
+            .env("SHUNT_SERVER", &url)
+            .args(["artifact", "folder"])
             .args(args)
             .output()?;
         for bytes in [&output.stdout, &output.stderr] {
@@ -181,9 +183,8 @@ fn download(
 ) -> Result<std::process::Output> {
     Ok(cli()
         .env("SHUNT_API_KEY", key)
-        .args([
-            "--server", url, "artifact", "folder", "download", issue, version, "--out",
-        ])
+        .env("SHUNT_SERVER", url)
+        .args(["artifact", "folder", "download", issue, version, "--out"])
         .arg(out)
         .output()?)
 }
@@ -206,9 +207,8 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     let upload = |key, issue, directory: &Path, base, request| {
         cli()
             .env("SHUNT_API_KEY", key)
-            .args([
-                "--server", &url, "artifact", "folder", "upload", issue, "proof",
-            ])
+            .env("SHUNT_SERVER", &url)
+            .args(["artifact", "folder", "upload", issue, "proof"])
             .arg(directory)
             .args(["--base-version", base, "--request-id", request])
             .output()
@@ -258,9 +258,8 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     fs::remove_file(oversized)?;
     let current = cli()
         .env("SHUNT_API_KEY", USER)
-        .args([
-            "--server", &url, "artifact", "folder", "current", &id, "proof",
-        ])
+        .env("SHUNT_SERVER", &url)
+        .args(["artifact", "folder", "current", &id, "proof"])
         .output()?;
     assert_eq!(accepted(current)?, a);
 

@@ -46,7 +46,8 @@ fn actor_observation(url: &str, issue: &str) -> Value {
     wait_until(|| {
         let output = command()
             .env("SHUNT_API_KEY", EXTERNAL)
-            .args(["--server", url, "issue", "actions", issue])
+            .env("SHUNT_SERVER", url)
+            .args(["issue", "actions", issue])
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -76,7 +77,8 @@ fn actor_take(
     args.extend_from_slice(extra);
     command()
         .env("SHUNT_API_KEY", EXTERNAL)
-        .args(["--server", url, "issue"])
+        .env("SHUNT_SERVER", url)
+        .args(["issue"])
         .args(&args)
         .output()
         .unwrap()
@@ -589,7 +591,8 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
         .env("SHUNT_API_KEY", key)
         .env("SHUNT_AGENT_RUN", run)
         .env("SHUNT_AGENT_EXECUTION", &owner)
-        .args(["--server", &url, "issue", "actions", &parent])
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "actions", &parent])
         .output()
         .unwrap();
     assert!(
@@ -602,15 +605,8 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let ver = cli(&url, &["show", child])["version"].to_string();
     let reject = command()
         .env("SHUNT_API_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "issue",
-            "reject",
-            child,
-            "--base-version",
-            &ver,
-        ])
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "reject", child, "--base-version", &ver])
         .output()
         .unwrap();
     assert!(reject.status.success());
@@ -705,14 +701,8 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     assert!(
         command()
             .env("SHUNT_API_KEY", USER)
-            .args([
-                "--server",
-                &url,
-                "restore",
-                "activate",
-                restore_id,
-                "--original-fenced"
-            ])
+            .env("SHUNT_SERVER", &url)
+            .args(["restore", "activate", restore_id, "--original-fenced"])
             .status()
             .unwrap()
             .success()
@@ -1201,7 +1191,8 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         assert_eq!(restored["transition_evidence"], expected);
         let hold = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "restore", "status"])
+            .env("SHUNT_SERVER", &url)
+            .args(["restore", "status"])
             .output()
             .unwrap();
         assert!(serde_json::from_slice::<Value>(&hold.stdout).unwrap()["restore_id"].is_string());
@@ -1294,9 +1285,8 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         .env("SHUNT_API_KEY", key)
         .env("SHUNT_AGENT_RUN", run)
         .env("SHUNT_AGENT_EXECUTION", execution.to_string())
+        .env("SHUNT_SERVER", &url)
         .args([
-            "--server",
-            &url,
             "issue",
             "transition",
             &issue,

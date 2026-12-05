@@ -6,7 +6,8 @@ use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 fn issue_command(url: &str, args: &[&str]) -> std::process::Output {
     command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "issue"])
+        .env("SHUNT_SERVER", url)
+        .args(["issue"])
         .args(args)
         .output()
         .unwrap()
@@ -144,7 +145,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         let help = issue_command(&url, &[verb, "--help"]);
         assert!(help.status.success());
         let help = String::from_utf8_lossy(&help.stdout);
-        assert!(help.contains(&format!("shunt issue {verb} [OPTIONS] <BLOCKER> <BLOCKED>")));
+        assert!(help.contains(&format!("shunt issue {verb} <BLOCKER> <BLOCKED>")));
         assert!(help.contains("Prerequisite issue") && help.contains("Dependent issue"));
     }
     let removed = issue_command(&url, &["unblock", "1", "3"]);
@@ -200,9 +201,8 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     for reference in ["3", "default/3"] {
         let run_scoped = command()
             .env("SHUNT_API_KEY", "sk-shr-synthetic-run-credential")
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "issue",
                 "block",
                 &prerequisite,
@@ -247,7 +247,8 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
     }
     let agent = command()
         .env("SHUNT_API_KEY", "sk-shr-synthetic-run-credential")
-        .args(["--server", &url, "issue", "show", "default/1"])
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "show", "default/1"])
         .output()
         .unwrap();
     assert!(!agent.status.success() && agent.stdout.is_empty());
@@ -277,7 +278,8 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
     let artifact = |args: &[&str]| {
         let output = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "artifact"])
+            .env("SHUNT_SERVER", &url)
+            .args(["artifact"])
             .args(args)
             .output()
             .unwrap();
@@ -308,7 +310,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let command_at = |url: &str, args: &[&str]| {
         command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", url])
+            .env("SHUNT_SERVER", url)
             .args(args)
             .output()
             .unwrap()
@@ -763,9 +765,8 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
     let create = |project: &str| {
         command()
             .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "--project",
                 project,
                 "issue",
@@ -1015,15 +1016,8 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     let page = cli(&url, &["list", "--json"]);
     let selected = command()
         .env("SHUNT_API_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "--project",
-            "default",
-            "issue",
-            "list",
-            "--json",
-        ])
+        .env("SHUNT_SERVER", &url)
+        .args(["--project", "default", "issue", "list", "--json"])
         .output()
         .unwrap();
     assert!(selected.status.success(), "{selected:?}");
@@ -1048,7 +1042,8 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     assert!(help.contains("--cursor") && help.contains("using the same filters"));
     let wrong = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", &url, "--project", "other", "issue", "list"])
+        .env("SHUNT_SERVER", &url)
+        .args(["--project", "other", "issue", "list"])
         .output()
         .unwrap();
     assert!(!wrong.status.success());

@@ -100,15 +100,8 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
             .env("SHUNT_AGENT_EXECUTION", &execution_text)
             .env("SHUNT_API_KEY", key)
             .env_remove(missing)
-            .args([
-                "--server",
-                &url,
-                "issue",
-                "handoff",
-                &first,
-                "--base-version",
-                &first_version,
-            ])
+            .env("SHUNT_SERVER", &url)
+            .args(["issue", "handoff", &first, "--base-version", &first_version])
             .output()
             .unwrap();
         assert!(!output.status.success() && output.stdout.is_empty());
@@ -249,9 +242,8 @@ fn admitted_agent_advances_one_live_claim_and_hands_off_the_other() {
         .env("SHUNT_API_KEY", key)
         .env("SHUNT_AGENT_RUN", run)
         .env("SHUNT_AGENT_EXECUTION", &execution_text)
+        .env("SHUNT_SERVER", &url)
         .args([
-            "--server",
-            &url,
             "issue",
             "transition",
             &first,

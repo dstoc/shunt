@@ -84,9 +84,8 @@ pub(super) fn take(url: &str, issue: &str, action: &str) {
     let view = workflow_view(url, issue);
     let result = command()
         .env("SHUNT_API_KEY", EXTERNAL)
+        .env("SHUNT_SERVER", url)
         .args([
-            "--server",
-            url,
             "issue",
             "transition",
             issue,
@@ -253,9 +252,8 @@ fn bounded_replay_checkpoints_filtered_pages_and_keeps_time_bounds_out_of_tail()
     assert!(
         command()
             .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "issue",
                 "edit",
                 &a,
@@ -300,7 +298,8 @@ fn watch_command(url: &str, id: &str, key: &str) -> Command {
     let mut command = command();
     command
         .env("SHUNT_API_KEY", key)
-        .args(["--server", url, "workflow", "watch", id])
+        .env("SHUNT_SERVER", url)
+        .args(["workflow", "watch", id])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -634,9 +633,8 @@ destination := {"kind":"external_actor","actor":"other"} if {
     let edit_task = |task: &str, base: i64| {
         let output = command()
             .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "issue",
                 "edit",
                 &issue,

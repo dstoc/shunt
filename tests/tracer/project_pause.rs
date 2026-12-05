@@ -20,7 +20,8 @@ fn set(url: &str, key: &str, base: i64, paused: bool) -> reqwest::blocking::Resp
 fn project(url: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_API_KEY", USER)
-        .args(["--server", url, "project"])
+        .env("SHUNT_SERVER", url)
+        .args(["project"])
         .args(args)
         .output()
         .unwrap();
@@ -69,7 +70,8 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     let owner = |url: &str, selector: &str, command_args: &[&str]| {
         command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", url, "--project", selector])
+            .env("SHUNT_SERVER", url)
+            .args(["--project", selector])
             .args(command_args)
             .output()
             .unwrap()
@@ -451,7 +453,8 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
     let scoped = |url: &str, selector: &str, args: &[&str]| -> Value {
         let output = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", url, "--project", selector])
+            .env("SHUNT_SERVER", url)
+            .args(["--project", selector])
             .args(args)
             .output()
             .unwrap();
@@ -675,9 +678,8 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     assert!(
         command()
             .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
             .args([
-                "--server",
-                &url,
                 "issue",
                 "edit",
                 issue,
@@ -804,14 +806,8 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
     refuse("project is awaiting verified stop");
     let refused = command()
         .env("SHUNT_API_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "project",
-            "archive",
-            "--base-revision",
-            "1",
-        ])
+        .env("SHUNT_SERVER", &url)
+        .args(["project", "archive", "--base-revision", "1"])
         .output()
         .unwrap();
     assert!(!refused.status.success());
@@ -835,7 +831,8 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
     let scoped = |args: &[&str]| {
         let out = command()
             .env("SHUNT_API_KEY", USER)
-            .args(["--server", &url, "--project", "Operations"])
+            .env("SHUNT_SERVER", &url)
+            .args(["--project", "Operations"])
             .args(args)
             .output()
             .unwrap();
@@ -1008,7 +1005,7 @@ fn project_agent_pairs_cli_reads_replaces_and_clears_an_exact_project_setting() 
     );
     let invoke = |key: &str, selector: Option<&str>, args: &[&str]| {
         let mut command = command();
-        command.env("SHUNT_API_KEY", key).args(["--server", &url]);
+        command.env("SHUNT_API_KEY", key).env("SHUNT_SERVER", &url);
         if let Some(selector) = selector {
             command.args(["--project", selector]);
         }
