@@ -311,6 +311,10 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let definition = f.root.path().join("gated-submit.json");
     let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
     spec["transitions"][0]["requirements"] = json!([{"kind":"file","name":"proof"}]);
+    spec["states"][1]["name"] = json!("Review");
+    spec["states"][2]["name"] = json!("Merged");
+    spec["transitions"][2]["action"] = json!("merge");
+    spec["transitions"][2]["requirements"] = json!([{"kind":"file","name":"proof"}]);
     fs::write(&definition, spec.to_string()).unwrap();
     let (process, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     allow_fixed_pair(&url, "default", BUILD);
@@ -525,24 +529,52 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     );
     let pin = show(&url, &issue)["transition_evidence"].clone();
     assert_eq!(pin["artifacts"][0]["version_id"], fresh);
-    post(
-        &format!("{url}/v1/issues/{issue}/move"),
-        USER,
-        json!({"state":BUILD,"base_version":new_entry,"workflow_revision":13}),
-    )
-    .error_for_status()
-    .unwrap();
-    let moved = show(&url, &issue);
-    assert_eq!(moved["workflow_state"], BUILD);
-    assert_eq!(moved["transition_evidence"], pin);
-    let download = http()
-        .get(format!("{url}/v1/issues/{issue}/artifacts/{fresh}"))
-        .bearer_auth(USER)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    assert_eq!(download.bytes().unwrap().as_ref(), b"evidence");
+
+    // This configured action records a workflow transition.
+    let merge = |view: &Value, proof: &str| {
+        actor_write(
+            &url,
+            &issue,
+            "merge",
+            EXTERNAL,
+            view,
+            json!({"base_version":view["version"],"evidence_versions":[proof]}),
+        )
+    };
+    let review = observed(&url, &issue);
+    assert_eq!(review["version"], new_entry);
+    assert_eq!(merge(&review, &fresh).status(), 409);
+    let unchanged = show(&url, &issue);
+    assert_eq!(unchanged["workflow_state"], CHECK);
+    assert_eq!(unchanged["version"], new_entry);
+    assert_eq!(unchanged["transition_evidence"], pin);
+
+    let proof = publish(&url, &issue);
+    let review = observed(&url, &issue);
+    assert_eq!(review["version"], new_entry + 1);
+    merge(&review, &proof).error_for_status().unwrap();
+    let merged = show(&url, &issue);
+    assert_eq!(merged["workflow_state"], DONE);
+    assert_eq!(merged["version"], new_entry + 2);
+    assert_eq!(merged["transition_evidence"]["actor"], "external:tracer");
+    assert_eq!(
+        merged["transition_evidence"]["from_entry_version"],
+        new_entry
+    );
+    assert_eq!(
+        merged["transition_evidence"]["artifacts"][0]["version_id"],
+        proof
+    );
+    for version in [fresh, proof] {
+        let download = http()
+            .get(format!("{url}/v1/issues/{issue}/artifacts/{version}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(download.bytes().unwrap().as_ref(), b"evidence");
+    }
 }
 
 #[test]
