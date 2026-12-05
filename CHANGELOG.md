@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.3](https://github.com/dstoc/shunt/compare/v0.2.2...v0.2.3) (2026-12-05)
+
+
+### Features
+
+* **agents:** simplify queue and claim candidates ([#192](https://github.com/dstoc/shunt/issues/192)) ([eb6d145](https://github.com/dstoc/shunt/commit/eb6d1453fe1cd4f5ed507f923cea84d6ba2326fc))
+* **artifacts:** allow live claims to publish file evidence ([#205](https://github.com/dstoc/shunt/issues/205)) ([89dcef2](https://github.com/dstoc/shunt/commit/89dcef24d2790d2026e0ae0a2470114879f35ee3))
+* **cli:** create quarantined issues from agent claims ([279abd6](https://github.com/dstoc/shunt/commit/279abd644f40eec5fbb82efae52833c33436f958))
+* **cli:** expose project-scoped issue reads to runs ([e506926](https://github.com/dstoc/shunt/commit/e50692615c75d6bc78e90d7a6f6cf7d2be57063e))
+* **cli:** share issue actions across credentials ([2f44047](https://github.com/dstoc/shunt/commit/2f44047fe1b8ba49a2fd5cabbf52f079bfac3393))
+* **cli:** unify issue commands for agents and integrations ([fbd80a4](https://github.com/dstoc/shunt/commit/fbd80a46a580dd1953baddd70ff3e57592a503e7))
+* **issues:** allow claim-scoped duplicate edits ([6d64ace](https://github.com/dstoc/shunt/commit/6d64acea00ab115e8c03c74b386728af0e9aa485))
+
 ## [0.2.2](https://github.com/dstoc/shunt/compare/v0.2.1...v0.2.2) (2026-12-05)
 
 
