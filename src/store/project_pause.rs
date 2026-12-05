@@ -190,3 +190,105 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     anyhow::ensure!(consistent, "inconsistent project default workflow history");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_history_can_reference_a_sibling_but_pickup_and_work_events_cannot()
+    -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow_id = Uuid::new_v4();
+        let state_id = Uuid::new_v4();
+        let workflow = store.create_workflow(
+            "test-user",
+            &serde_json::to_vec(&json!({
+                "id": workflow_id, "name": "Sibling workflow", "initial_state_id": state_id,
+                "states": [{"id": state_id, "name": "Work", "category": "active", "position": 0}],
+                "transitions": []
+            }))?,
+        )?;
+        let issue = recovery_tests::issue(&mut store);
+        let db = &store.db;
+        db.execute_batch(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM projects WHERE id='default';
+             INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
+             SELECT kind,actor,'sibling',project_default_workflow_revision,definition_revision
+             FROM activity WHERE kind='project_created' AND project_id='default';",
+        )?;
+        db.execute(
+            "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
+             VALUES('project_default_workflow_changed','user','sibling',2,?)",
+            [workflow.revision],
+        )?;
+        db.execute(
+            "UPDATE projects SET default_workflow_id=?,default_workflow_revision=2 WHERE id='sibling'",
+            [workflow_id.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline)
+             VALUES('fixture-run',?,'runner','synthetic-seed','{}',10)",
+            [issue.to_string()],
+        )?;
+
+        let history = db
+            .prepare(
+                "SELECT kind,project_default_workflow_revision,definition_revision
+                 FROM activity WHERE project_id='sibling' ORDER BY sequence",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            history,
+            [
+                ("project_created".into(), 1, WORKFLOW_REVISION),
+                (
+                    "project_default_workflow_changed".into(),
+                    2,
+                    workflow.revision
+                ),
+            ]
+        );
+        for (kind, revision) in [("project_pickup_paused", 2), ("project_pickup_resumed", 3)] {
+            let result = db.execute(
+                "INSERT INTO activity(kind,actor,project_id,project_pickup_revision)
+                 VALUES(?,'user','sibling',?)",
+                params![kind, revision],
+            );
+            assert!(
+                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
+            );
+        }
+        assert!(
+            db.execute("INSERT INTO configured_project(id) VALUES('sibling')", [])
+                .is_err()
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO activity(kind,actor,project_id,issue_id,issue_version)
+             VALUES('issue_created','user','sibling',?,1)",
+                [issue.to_string()],
+            )
+            .is_err()
+        );
+        assert!(
+            db.execute(
+                "INSERT INTO activity(kind,actor,project_id,run_id)
+             VALUES('agent_registered','runner','sibling','fixture-run')",
+                [],
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}

@@ -251,8 +251,12 @@ CREATE TABLE activity (
     route_actor TEXT, workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
-    project_id TEXT REFERENCES configured_project(id),
+    project_id TEXT REFERENCES projects(id),
     project_pickup_revision INTEGER,
+    -- Pickup events still belong to the configured adapter.
+    pickup_project_id TEXT GENERATED ALWAYS AS (
+        CASE WHEN project_pickup_revision IS NOT NULL THEN project_id END
+    ) VIRTUAL REFERENCES configured_project(id),
     project_default_workflow_revision INTEGER,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE

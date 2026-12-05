@@ -330,6 +330,29 @@ fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
 }
 
 #[test]
+fn startup_and_offline_restore_still_require_the_configured_singleton() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, _) = start_server(&database, root.path())?;
+    server.stop()?;
+
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[(
+            "INSERT INTO projects(id,default_workflow_id)
+             SELECT 'sibling',default_workflow_id FROM projects WHERE id='default'",
+            "expected only the configured default project",
+        )],
+    )?;
+    let sibling_image = root.path().join("bundle/shunt.sqlite");
+    let before = std::fs::read(&sibling_image)?;
+    assert!(start_server(&sibling_image, root.path()).is_err());
+    assert_eq!(std::fs::read(&sibling_image)?, before);
+    Ok(())
+}
+
+#[test]
 fn offline_commands_require_creation_to_pin_the_bootstrap_starter_revision() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("source.sqlite");
