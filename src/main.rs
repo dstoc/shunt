@@ -185,14 +185,14 @@ impl WorkflowDefinitionCommand {
                 }
             }
             Self::Retire { id, base_revision } => {
-                client::request_bounded(
+                client::request_workflow_retirement(
                     api.request(
                         reqwest::Method::DELETE,
                         &format!("/v1/workflows/{id}"),
                         &key,
                     )
                     .query(&[("base_revision", base_revision)]),
-                    MAX_WORKFLOW_EDIT_BYTES as u64,
+                    id,
                 )?;
                 return Ok(());
             }

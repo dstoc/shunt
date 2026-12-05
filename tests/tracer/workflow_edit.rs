@@ -710,20 +710,50 @@ fn owner_retires_unused_definition_and_reads_it_under_held_restore() {
     assert_eq!(retire(RUNNER, revision).status(), 403);
     assert_eq!(retire(USER, revision + 1).status(), 409);
 
-    let result = command()
-        .env("SHUNT_USER_KEY", USER)
-        .args([
-            "--server",
-            &url,
-            "workflow",
-            "definition",
-            "retire",
-            &id.to_string(),
-            "--base-revision",
-            &revision.to_string(),
-        ])
-        .output()
+    quarantine::post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Operations","workflow_id":id,"workflow_revision":revision}),
+    )
+    .error_for_status()
+    .unwrap();
+    let retirement_cli = |key: &str| {
+        command()
+            .env("SHUNT_USER_KEY", key)
+            .args([
+                "--server",
+                &url,
+                "workflow",
+                "definition",
+                "retire",
+                &id.to_string(),
+                "--base-revision",
+                &revision.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let denied = retirement_cli(RUNNER);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    let stderr = String::from_utf8(denied.stderr).unwrap();
+    assert!(stderr.contains("HTTP 403") && !stderr.contains("referenced by"));
+    let refused = retirement_cli(USER);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        stderr.contains("HTTP 409") && stderr.contains("referenced by project default ops"),
+        "{stderr}"
+    );
+    assert_eq!(head(&url, &id.to_string()), published);
+    http()
+        .put(format!("{url}/v1/projects/ops/default-workflow"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"workflow_id":STARTER}))
+        .send()
+        .unwrap()
+        .error_for_status()
         .unwrap();
+    let result = retirement_cli(USER);
     assert!(result.status.success(), "{result:?}");
     let check_history = |url: &str| {
         assert_eq!(read(url, &id.to_string(), None, USER).status(), 404);

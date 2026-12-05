@@ -726,7 +726,8 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
          ) AND NOT EXISTS (
              SELECT 1 FROM activity a JOIN workflow_definitions d ON d.revision=a.definition_revision
              JOIN workflow_heads h ON h.id=d.workflow_id
-             WHERE a.project_default_workflow_revision IS NOT NULL AND a.sequence>=h.retired_sequence
+             WHERE (a.project_default_workflow_revision IS NOT NULL OR a.kind='project_agent_pairs_changed')
+                 AND a.sequence>=h.retired_sequence
          )", [], |row| row.get(0),
     )?;
     anyhow::ensure!(retirement_valid, "inconsistent workflow retirement history");
@@ -749,6 +750,34 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
     if let Some((kind, reference)) = missing {
         anyhow::bail!("missing current workflow state for {kind} {reference}");
     }
+    verify_retired_run_history(db)
+}
+
+fn verify_retired_run_history(db: &Connection) -> anyhow::Result<()> {
+    use super::agents::{INVALID_LIFECYCLE, LIFECYCLE_EVIDENCE};
+
+    // Retirement requires settlement. The supervising runner may prove stop later.
+    let consistent: bool = db.query_row(
+        &format!(
+            "WITH lifecycle_runs AS MATERIALIZED (
+            SELECT r.id,r.runner,r.execution_id,r.agent_activity_cutoff,r.settlement_sequence,
+                   r.settlement_timestamp,r.stop_pending,r.finish IS NOT NULL AS finished,
+                   r.recovery,h.retired_sequence
+            FROM workflow_heads h JOIN runs r ON r.agent_workflow=h.id
+            WHERE h.retired_sequence IS NOT NULL AND r.issue_id IS NULL
+        ), evidence AS ({LIFECYCLE_EVIDENCE})
+        SELECT NOT EXISTS (
+            SELECT 1 FROM lifecycle_runs r LEFT JOIN evidence e ON e.run_id=r.id
+            LEFT JOIN activity terminal ON terminal.sequence=r.settlement_sequence
+            WHERE ({INVALID_LIFECYCLE})
+               OR e.registered>=r.retired_sequence OR e.started>=r.retired_sequence
+               OR r.settlement_sequence IS NULL OR r.settlement_sequence>=r.retired_sequence
+        )"
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, "inconsistent retired workflow run lifecycle");
     Ok(())
 }
 
@@ -927,6 +956,40 @@ mod tests {
         )?;
         blocked(retire(&mut store), "runner declaration for project", "ops");
         assert!(store.stream_closed(generation));
+        store.set_agent_pairs(
+            USER,
+            "default",
+            state,
+            super::super::agent_settings::SetPairs {
+                base_revision: 0,
+                pairs: vec![],
+            },
+        )?;
+        let run = store.register_agent(
+            RUNNER,
+            Uuid::new_v4(),
+            ("default", &workflow.to_string(), &state.to_string()),
+            "local",
+            |_| Ok(()),
+        )?;
+        blocked(retire(&mut store), "unsettled run", &run.to_string());
+        let key = store.keys.issue(run);
+        let execution = Uuid::new_v4();
+        store.admit_agent(run, &key, execution, |_| Ok(()))?;
+        blocked(retire(&mut store), "unsettled run", &run.to_string());
+        store.finish(
+            run,
+            &key,
+            execution,
+            Finish {
+                process: ProcessResult::Exited {
+                    code: 0,
+                    revision: "test".into(),
+                },
+                usage: None,
+            },
+        )?;
+        assert_eq!(store.agent_history(USER, run)?["stop_pending"], true);
         assert_eq!(store.owner_workflow(USER, workflow, None)?, published);
         retire(&mut store)?;
 
@@ -996,7 +1059,95 @@ mod tests {
                 .restore
                 .is_some()
         );
-        check_retired(&mut fixture.open_path(&restored.join("shunt.sqlite")))?;
+        let restored_db = restored.join("shunt.sqlite");
+        let mut restored_store = fixture.open_path(&restored_db);
+        check_retired(&mut restored_store)?;
+        assert_eq!(
+            restored_store.agent_history(USER, run)?["stop_pending"],
+            true
+        );
+        restored_store.ownership(
+            run,
+            RUNNER,
+            OwnershipReport {
+                execution_id: execution,
+                observation: Ownership::Stopped,
+            },
+        )?;
+        assert_eq!(
+            restored_store.agent_history(USER, run)?["stop_pending"],
+            false
+        );
+        drop(restored_store);
+        let stopped = scratch.path().join("stopped");
+        crate::backup::backup(&restored_db, &stopped, &reference)?;
+        crate::backup::verify(&stopped, &reference)?;
+
+        let rehash = |bundle: &std::path::Path| -> anyhow::Result<()> {
+            let bytes = std::fs::read(bundle.join("shunt.sqlite"))?;
+            let manifest = bundle.join("manifest.json");
+            let mut metadata: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+            metadata["bytes"] = json!(bytes.len());
+            metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &bytes
+            )));
+            std::fs::write(manifest, serde_json::to_vec(&metadata)?)?;
+            Ok(())
+        };
+        let refuse = |bundle: &std::path::Path, reason: &str| {
+            let refused = scratch.path().join("refused");
+            for result in [
+                crate::backup::verify(bundle, &reference),
+                crate::backup::restore(bundle, &refused, &reference),
+            ] {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(reason), "{error:#}");
+            }
+            assert!(!refused.exists());
+        };
+        let old_image = std::fs::read(bundle.join("shunt.sqlite"))?;
+        let old_manifest = std::fs::read(bundle.join("manifest.json"))?;
+        let corrupt = scratch.path().join("corrupt");
+        std::fs::create_dir(&corrupt)?;
+        for (kind, reason) in [
+            (
+                "run_finished",
+                "inconsistent retired workflow run lifecycle",
+            ),
+            (
+                "project_agent_pairs_changed",
+                "inconsistent workflow retirement history",
+            ),
+        ] {
+            let image = corrupt.join("shunt.sqlite");
+            std::fs::write(&image, &old_image)?;
+            std::fs::write(corrupt.join("manifest.json"), &old_manifest)?;
+            let db = Connection::open(&image)?;
+            let later: i64 =
+                db.query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE activity SET sequence=? WHERE kind=?",
+                    params![later, kind]
+                )?,
+                1
+            );
+            if kind == "run_finished" {
+                assert_eq!(
+                    db.execute(
+                        "UPDATE runs SET settlement_sequence=? WHERE id=?",
+                        params![later, run.to_string()]
+                    )?,
+                    1
+                );
+            }
+            drop(db);
+            rehash(&corrupt)?;
+            refuse(&corrupt, reason);
+        }
+        assert_eq!(std::fs::read(bundle.join("shunt.sqlite"))?, old_image);
+        assert_eq!(std::fs::read(bundle.join("manifest.json"))?, old_manifest);
 
         let image = bundle.join("shunt.sqlite");
         let db = Connection::open(&image)?;
@@ -1005,28 +1156,11 @@ mod tests {
             [workflow.to_string()],
         )?;
         drop(db);
-        let bytes = std::fs::read(&image)?;
-        let manifest = bundle.join("manifest.json");
-        let mut metadata: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        metadata["bytes"] = json!(bytes.len());
-        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
-            &ring::digest::SHA256,
-            &bytes
-        )));
-        std::fs::write(manifest, serde_json::to_vec(&metadata)?)?;
-        let refused = scratch.path().join("refused");
-        for result in [
-            crate::backup::verify(&bundle, &reference),
-            crate::backup::restore(&bundle, &refused, &reference),
-        ] {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("current issue or project default references an inactive workflow")
-            );
-        }
-        assert!(!refused.exists());
+        rehash(&bundle)?;
+        refuse(
+            &bundle,
+            "current issue or project default references an inactive workflow",
+        );
         Ok(())
     }
 
