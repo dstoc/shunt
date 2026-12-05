@@ -358,7 +358,7 @@ impl Store {
                 RouteView::Routed {
                     destination: Destination::Agent,
                     ..
-                } if project_pause::paused(&tx)? => Some("project_pickup_paused"),
+                } if project_pause::paused(&tx, PROJECT)? => Some("project_pickup_paused"),
                 RouteView::Routed { .. } | RouteView::Ineligible => None,
             },
         )
@@ -370,7 +370,7 @@ impl Store {
         }
         let tx = self.db.unchecked_transaction()?;
         if restore::identity(&tx)?.is_some()
-            || project_pause::paused(&tx)?
+            || project_pause::paused(&tx, PROJECT)?
             || self.repository.is_err()
             || self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
         {
@@ -418,10 +418,10 @@ impl Store {
         let run = self.register_agent(
             key,
             body.request,
-            (PROJECT, &workflow, &state),
+            (&project_id, &workflow, &state),
             &group,
             |(tx, project)| {
-                project_pause::allow_pickup(tx)?;
+                project_pause::allow_pickup(tx, project)?;
                 if !connection
                     .declaration()
                     .is_some_and(|d| d.permits_agent(project, &workflow, &state))
@@ -449,15 +449,15 @@ impl Store {
         let connection = self.connection.clone();
         let id = plan.run.to_string();
         self.finish_agent_admission(plan, key, repository, Some(PROJECT), |tx| {
-            project_pause::allow_pickup(tx)?;
-            if !dispatch::pending_can_start(tx, &connection, &id)? {
-                return Err(Error::CapabilityUnavailable);
-            }
             let (project, workflow, state): (String, String, String) = tx.query_row(
                 "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
                 [&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            project_pause::allow_pickup(tx, &project)?;
+            if !dispatch::pending_can_start(tx, &connection, &id)? {
+                return Err(Error::CapabilityUnavailable);
+            }
             if !connection
                 .declaration()
                 .is_some_and(|d| d.permits_agent(&project, &workflow, &state))
@@ -489,14 +489,14 @@ impl Store {
     ) -> Result<Vec<Candidate>> {
         let connection = self.connection.clone();
         self.with_agent_launch(run, key, execution, |tx, _, _| {
-            if project_pause::paused(tx)? {
-                return Ok(Vec::new());
-            }
             let (project, workflow, state): (String, String, String) = tx.query_row(
                 "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
                 [run.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            if project_pause::paused(tx, &project)? {
+                return Ok(Vec::new());
+            }
             // A disconnect did not previously hide the queue. A declared
             // withdrawal still must hide it while the declaration is active.
             if connection
@@ -530,7 +530,7 @@ impl Store {
                 version: c.version,
             },
             |tx, stamp| {
-                project_pause::allow_pickup(tx)?;
+                project_pause::allow_pickup(tx, stamp.project)?;
                 if !supported || !connection.declaration().is_some_and(|d| d.permits_agent(stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
@@ -846,19 +846,52 @@ mod tests {
             Err(Error::Unauthorized)
         ));
         assert_eq!(before(&store)?, admitted);
-        let candidates =
-            store.agent_candidates(&assignment.run_key, assignment.run_id, execution)?;
+        let set_pause = |store: &mut Store, project, base_revision, paused| {
+            store.set_project_pickup(
+                "test-user",
+                Some(project),
+                crate::project_pause::SetPickup {
+                    base_revision,
+                    paused,
+                },
+            )
+        };
+        let queue = |store: &mut Store| {
+            store.agent_candidates(&assignment.run_key, assignment.run_id, execution)
+        };
+        let claim_request = Uuid::new_v4();
+        let pickup = |store: &mut Store, candidate| {
+            store.take_published_claim(
+                &assignment.run_key,
+                assignment.run_id,
+                Claim {
+                    execution_id: execution,
+                    request: claim_request,
+                    candidate,
+                },
+            )
+        };
+
+        let candidates = queue(&mut store)?;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].issue, issue);
-        let claim = store.take_published_claim(
-            &assignment.run_key,
-            assignment.run_id,
-            Claim {
-                execution_id: execution,
-                request: Uuid::new_v4(),
-                candidate: candidates.into_iter().next().unwrap(),
-            },
-        )?;
+        let candidate = candidates.into_iter().next().unwrap();
+        let decision = candidate.decision;
+        set_pause(&mut store, "sibling", 1, true)?;
+        assert!(!project_pause::paused(&store.db, PROJECT)?);
+        assert!(queue(&mut store)?.is_empty());
+        assert!(matches!(
+            pickup(&mut store, candidate),
+            Err(Error::Conflict("project agent pickup is paused"))
+        ));
+
+        set_pause(&mut store, PROJECT, 1, true)?;
+        set_pause(&mut store, "sibling", 2, false)?;
+        assert!(project_pause::paused(&store.db, PROJECT)?);
+        let candidates = queue(&mut store)?;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].decision, decision);
+        let claim = pickup(&mut store, candidates.into_iter().next().unwrap())?;
         let owned: bool = store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE id=? AND run_id=? AND issue_id=? AND outcome IS NULL)",
             params![claim.to_string(), run, issue.to_string()],
