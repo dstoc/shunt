@@ -14,6 +14,40 @@ pub struct Declaration {
     sequence: u64,
     total_slots: u16,
     groups: Vec<Group>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enabled_agents: Option<Vec<EnabledAgent>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnabledAgent {
+    pub project_id: String,
+    pub workflow: String,
+    pub state: String,
+}
+
+impl EnabledAgent {
+    fn valid(&self) -> bool {
+        crate::context::validate_id(&self.project_id, "invalid project ID").is_ok()
+            && crate::context::parse_canonical_uuid(&self.workflow).is_some()
+            && crate::context::parse_canonical_uuid(&self.state).is_some()
+    }
+}
+
+impl std::str::FromStr for EnabledAgent {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = "expected PROJECT_ID/WORKFLOW_UUID/STATE_UUID using canonical IDs";
+        let (project_id, rest) = value.split_once('/').ok_or(invalid)?;
+        let (workflow, state) = rest.split_once('/').ok_or(invalid)?;
+        let scope = Self {
+            project_id: project_id.into(),
+            workflow: workflow.into(),
+            state: state.into(),
+        };
+        scope.valid().then_some(scope).ok_or(invalid)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -63,6 +97,7 @@ pub enum Rejected {
     DuplicatePair,
     ChargedGroupChanged,
     StaleGeneration,
+    InvalidEnabledAgents,
 }
 
 impl Declaration {
@@ -72,6 +107,7 @@ impl Declaration {
             version: 1,
             sequence: 1,
             total_slots: 1,
+            enabled_agents: None,
             groups: vec![Group {
                 id: "local".into(),
                 slots: 1,
@@ -84,6 +120,24 @@ impl Declaration {
     }
     pub fn total_slots(&self) -> u16 {
         self.total_slots
+    }
+    pub fn with_enabled_agents(mut self, scopes: Vec<EnabledAgent>) -> Self {
+        if !scopes.is_empty() {
+            self.enabled_agents = Some(scopes);
+        }
+        self
+    }
+
+    pub fn enabled_agents(&self) -> Option<&[EnabledAgent]> {
+        self.enabled_agents.as_deref()
+    }
+
+    pub fn permits_agent(&self, project: &str, workflow: &str, state: &str) -> bool {
+        self.enabled_agents().is_none_or(|scopes| {
+            scopes.iter().any(|scope| {
+                scope.project_id == project && scope.workflow == workflow && scope.state == state
+            })
+        })
     }
     pub fn capabilities(&self) -> impl Iterator<Item = ModelEffort<'_>> {
         self.groups
@@ -102,6 +156,15 @@ impl Declaration {
         }
         if self.sequence == 0 {
             return Err(Rejected::InvalidSequence);
+        }
+        if let Some(scopes) = self.enabled_agents() {
+            let mut unique = BTreeSet::new();
+            if scopes
+                .iter()
+                .any(|scope| !scope.valid() || !unique.insert(scope))
+            {
+                return Err(Rejected::InvalidEnabledAgents);
+            }
         }
         let mut groups = BTreeSet::new();
         let mut pairs = BTreeMap::new();

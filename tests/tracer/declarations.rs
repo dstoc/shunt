@@ -313,6 +313,124 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     assert_eq!((runs, registrations, same_scope), (1, 1, true));
 }
 
+#[test]
+fn withdrawing_an_enabled_agent_fences_new_work_and_preserves_replay() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    install_agent_policy(&url);
+    let first = blockers::new_issue(&url, "first claim");
+    let second = blockers::new_issue(&url, "second claim");
+    let mut stream = availability_stream(&url, WAIT);
+    let offer = frame(&mut stream);
+    let generation = generation(stream.get_ref());
+    let request = Uuid::new_v4();
+    let mut declaration = declaration(1, "local", &[("local-command", "fixed")]);
+    let enabled = json!([{"project_id":offer["project_id"],"workflow":offer["workflow"],
+        "state":offer["state"]}]);
+    let mut sibling = declaration.clone();
+    sibling["sequence"] = json!(2);
+    sibling["enabled_agents"] = enabled.clone();
+    sibling["enabled_agents"][0]["project_id"] = json!("sibling");
+    assert_eq!(replace(&url, RUNNER, generation, &sibling), 422);
+    let mut invalid = sibling;
+    invalid["enabled_agents"] = json!([enabled[0], enabled[0]]);
+    assert_eq!(replace(&url, RUNNER, generation, &invalid), 422);
+    invalid["enabled_agents"] = enabled.clone();
+    invalid["enabled_agents"][0]["state"] = json!(Uuid::nil());
+    assert_eq!(replace(&url, RUNNER, generation, &invalid), 422);
+    let update = |body: &mut Value, sequence, scopes| {
+        body["sequence"] = json!(sequence);
+        body["enabled_agents"] = scopes;
+        replace(&url, RUNNER, generation, body)
+    };
+    assert_eq!(update(&mut declaration, 2, json!([])), 204);
+    assert_eq!(register(&url, request, &offer).status(), 409);
+    assert_eq!(update(&mut declaration, 2, enabled.clone()), 409);
+    assert_eq!(register(&url, request, &offer).status(), 409);
+    assert_eq!(update(&mut declaration, 3, enabled.clone()), 204);
+    let assignment: Value = register(&url, request, &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run = assignment["run_id"].as_str().unwrap();
+    let key = assignment["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let post = |path: &str, body| quarantine::post(&format!("{url}/v1/{path}"), key, body);
+    let start = || {
+        post(
+            &format!("runs/{run}/start"),
+            json!({"execution_id":execution}),
+        )
+    };
+    let register_again = || {
+        register(&url, request, &offer)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    assert_eq!(update(&mut declaration, 4, json!([])), 204);
+    assert_eq!(register_again(), assignment);
+    assert_eq!(start().status(), 503);
+    assert_eq!(agent_history(&url, run)["stop_pending"], false);
+    assert_eq!(update(&mut declaration, 5, enabled), 204);
+    assert_eq!(start().status(), 204);
+    let queue = || {
+        http()
+            .get(format!("{url}/v1/agents/{run}/queue"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<Value>>()
+            .unwrap()
+    };
+    let candidate = |issue: &str| {
+        queue()
+            .into_iter()
+            .find(|row| row["issue"] == issue)
+            .unwrap()
+    };
+    let claim_body = |issue| {
+        json!({"execution_id":execution,"request":Uuid::new_v4(),
+        "candidate":candidate(issue)})
+    };
+    wait_until(|| queue().iter().any(|row| row["issue"] == second));
+    let first_request = claim_body(&first);
+    let second_request = claim_body(&second);
+    let claim = |body: Value| post(&format!("agents/{run}/claims"), body);
+    let receipt: Uuid = claim(first_request.clone())
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(update(&mut declaration, 6, json!([])), 204);
+    assert!(queue().is_empty());
+    assert_eq!(claim(second_request).status(), 503);
+    assert_eq!(claim(first_request).json::<Uuid>().unwrap(), receipt);
+    assert_eq!(register_again(), assignment);
+    assert_eq!(start().status(), 204);
+    post(&format!("agents/{run}/claims/{receipt}/action"), json!({"execution_id":execution,
+        "action":"complete","body":{"base_version":1,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}))
+        .error_for_status().unwrap();
+    let finish = || {
+        post(
+            &format!("runs/{run}/finish"),
+            json!({"execution_id":execution,
+        "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+        )
+    };
+    let settlement: Value = finish().error_for_status().unwrap().json().unwrap();
+    assert_eq!(settlement["outcome"], "progress");
+    assert_eq!(finish().json::<Value>().unwrap(), settlement);
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
+    quarantine::stop(&url, run, &execution.to_string());
+    assert_eq!(agent_history(&url, run)["stop_pending"], false);
+}
+
 // Accept the first candidate, then release it through the ordinary CLI.
 pub(super) const COMPLETE_FIRST: &str = r#"
     cat >/dev/null
@@ -332,6 +450,21 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     install_agent_policy(&url);
+    let project: Value = http()
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let scope = format!(
+        "{}/{}/{}",
+        project["project_id"].as_str().unwrap(),
+        project["default_workflow_id"].as_str().unwrap(),
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
     let binary = f.root.path().join("runner");
     let calls = f.root.path().join("calls");
     fs::copy(BIN, &binary).unwrap();
@@ -345,6 +478,8 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
                 "--server",
                 &url,
                 "runner",
+                "--enable-agent",
+                &scope,
                 "--",
                 "/bin/sh",
                 "-ec",

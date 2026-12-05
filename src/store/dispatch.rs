@@ -297,6 +297,15 @@ impl Store {
         if d.total_slots() > 1 {
             return Err(Error::Invalid("this runner supports one slot"));
         }
+        if d.enabled_agents().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|scope| scope.project_id != super::agent_work::PROJECT)
+        }) {
+            return Err(Error::Invalid(
+                "only the configured project can declare enabled agents",
+            ));
+        }
         let reservation = Reservation::read(&self.db)?;
         let charge = reservation.as_ref().map(Reservation::charge);
         match generation {
