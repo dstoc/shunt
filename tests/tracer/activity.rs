@@ -346,29 +346,17 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
             .recv_timeout(WAIT)
             .expect("workflow watch JSON frame")
     };
-    for wrong in [USER, RUNNER] {
-        let mut denied = Process(watch_command(&url, &issue, wrong).spawn().unwrap());
+    let assert_refused = |mut command: Command, status, key: &str| {
+        let mut denied = Process(command.spawn().unwrap());
         assert!(!denied.wait_for_exit().success());
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        use std::io::Read;
-        denied
-            .0
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
-        denied
-            .0
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
-        assert!(stdout.is_empty());
-        assert!(stderr.contains("HTTP 403"));
-        assert!(!stderr.contains(wrong));
+        let stdout = std::io::read_to_string(denied.0.stdout.take().unwrap()).unwrap();
+        let stderr = std::io::read_to_string(denied.0.stderr.take().unwrap()).unwrap();
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains(&format!("HTTP {status}")), "{stderr}");
+        assert!(!stderr.contains(key));
+    };
+    for wrong in [USER, RUNNER] {
+        assert_refused(watch_command(&url, &issue, wrong), 403, wrong);
     }
 
     wait_until(|| {
@@ -463,7 +451,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     assert_eq!(through, frame(&mut sse));
     drop(sse);
 
-    let (_client, frames) = watch(
+    let (resumed, frames) = watch(
         &url,
         &issue,
         &[
@@ -483,6 +471,52 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     );
     assert_eq!(next(&frames), checkpoint("replay", exit_sequence));
     assert_eq!(next(&frames), checkpoint("replay", exit_sequence + 1));
+    drop(resumed);
+
+    let high_water = exit_sequence + 1;
+    let ahead = (high_water + 1).to_string();
+    let response = read(
+        &format!("{url}/v1/issues/{issue}/activity?snapshot=true&after={ahead}"),
+        EXTERNAL,
+    );
+    assert_eq!(response.status(), 409);
+    assert_eq!(
+        response.text().unwrap(),
+        "activity cursor ahead of log; request a fresh snapshot"
+    );
+    let mut rejected = watch_command(&url, &issue, EXTERNAL);
+    rejected.args(["--after", &ahead, "--snapshot"]);
+    assert_refused(rejected, 409, EXTERNAL);
+
+    let (_client, frames) = watch(&url, &issue, &["--snapshot"]);
+    let snapshot = next(&frames);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["high_water"], high_water);
+    assert_eq!(snapshot["issue"]["issue_id"], issue);
+    let receipt = cli(
+        &url,
+        &[
+            "comment",
+            &issue,
+            "--body",
+            "resynchronized watch",
+            "--base-version",
+            &snapshot["issue"]["version"].to_string(),
+        ],
+    );
+    let update = next(&frames);
+    assert_eq!(update["type"], "tail");
+    assert_eq!(update["event"]["sequence"], receipt["sequence"]);
+    assert_eq!(update["event"]["issue_id"], issue);
+    assert_eq!(update["event"]["kind"], "comment_added");
+    assert_eq!(update["event"]["issue_version"], receipt["issue_version"]);
+    assert_eq!(update["event"]["membership"], "updated");
+    let through = receipt["sequence"].as_i64().unwrap();
+    assert_eq!(next(&frames), checkpoint("tail", through));
+
+    // A later unrelated change must advance the checkpoint without repeating the update.
+    create(&url, "after resuming");
+    assert_eq!(next(&frames), checkpoint("tail", through + 1));
 }
 
 pub(super) fn actor_queue(url: &str, options: &[&str]) -> (Process, mpsc::Receiver<Value>) {
