@@ -41,6 +41,7 @@ temp.write_text(json.dumps({
     "run": os.environ["SHUNT_AGENT_RUN"], "claim": claim,
     "execution": os.environ["SHUNT_AGENT_EXECUTION"], "project": project,
     "issue": observed["issue_id"], "commit": inputs["launch"]["repository"]["commit"],
+    "workflow_revision": observed["workflow_revision"], "actions": observed["available_actions"],
 }))
 temp.rename(record)
 if task == "ops-restart":
@@ -49,7 +50,8 @@ if task == "ops-restart":
         assert time.monotonic() < deadline, "restart gate deadline"
         time.sleep(.02)
     assert agent("inspect", claim)["issue_id"] == observed["issue_id"]
-agent("take", claim, "complete", "--base-version", str(observed["version"]),
+assert "deliver" in observed["available_actions"] and "complete" not in observed["available_actions"]
+agent("take", claim, "deliver", "--base-version", str(observed["version"]),
       "--workflow-revision", str(observed["workflow_revision"]))
 print(project + ":" + expected[project])
 "#;
@@ -141,6 +143,36 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
     );
     allow_sibling_fixed_pair(&url);
     let state = WorkflowStateId::IMPLEMENT.as_str();
+    let primary_context = Uuid::new_v4();
+    http().put(format!("{url}/v1/projects/default/context/items/{primary_context}"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"default"},"position":0,"name":"primary-repo",
+            "payload":{"kind":"repository","source":fixture.repo,"reference":"main","checkout_dir":"primary"}
+        }})).send().unwrap().error_for_status().unwrap();
+    assert_eq!(
+        owner(&url, &["project", "agent-pairs", state]),
+        json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]})
+    );
+    let workflow_path = format!("{url}/v1/workflows/{workflow}");
+    let mut graph = owner(&url, &["workflow", "definition", "show", workflow]);
+    graph["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|edge| edge["action"] == "complete")
+        .unwrap()["action"] = json!("deliver");
+    let edited: Value = http()
+        .put(&workflow_path)
+        .bearer_auth(USER)
+        .json(&graph)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(edited["revision"], graph["revision"]);
     let default_scope = format!("default/{workflow}/{state}");
     let sibling_scope = format!("ops/{workflow}/{state}");
     let declaration = serde_json::to_value(
@@ -348,6 +380,14 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
             .as_bool()
             .unwrap()
     );
+    for stamp in [&default_stamp, &sibling_stamp] {
+        assert_eq!(stamp["workflow_revision"], edited["revision"]);
+        assert_eq!(stamp["actions"], json!(["deliver"]));
+    }
+    assert_eq!(
+        agent_history(&url, &default_run)["repository_context"]["source"]["item_id"],
+        primary_context.to_string()
+    );
     let active = agent_history(&url, &sibling_run);
     assert_eq!(active["claims"][0]["id"], sibling_stamp["claim"]);
     assert!(active["claims"][0]["outcome"].is_null());
@@ -359,6 +399,28 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         active["repository_context"]["source"]["revision"],
         repo["revision"]
     );
+    let control = |url, project, action, revision| {
+        owner(
+            url,
+            &[
+                "--project",
+                project,
+                "project",
+                action,
+                "--base-revision",
+                revision,
+            ],
+        )
+    };
+    assert_eq!(control(&url, "ops", "pause", "1")["paused"], true);
+    let refused = http()
+        .put(format!("{url}/v1/projects/ops/archive"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"archived":true}))
+        .send()
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert!(refused.text().unwrap().contains("live claim"));
     stop_activity_server(server);
     let (server, url) = fixture.server_at("", &socket);
     assert_eq!(agent_history(&url, &sibling_run), active);
@@ -373,10 +435,25 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(default_later_stamp["issue"], default_later);
     wait_until(|| agent_history(&url, &default_later_run)["stop_pending"] == false);
     drop(runner);
+    let archived = control(&url, "ops", "archive", "1");
+    assert_eq!(archived["archived"], true);
+    assert_eq!(cli(&url, &["show", "ops/1"])["issue_id"], sibling);
+    let denied = post(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({"task":"archived write","request_id":Uuid::new_v4()}),
+    );
+    assert_eq!(denied.status(), 409);
+    assert!(denied.text().unwrap().contains("project is archived"));
+    let opened = control(&url, "ops", "unarchive", "2");
+    assert_eq!(opened["paused"], true);
+    assert_eq!(opened["archived"], false);
 
     // Run a real executor with the same runner identity, then deliberately
     // retain its stop acknowledgement until the restored server is online.
     let barrier_issue = create(&url, "ops", "ops-barrier");
+    explicit_no_work(&url);
+    control(&url, "ops", "resume", "2");
     let mut stream = connect(&url);
     let offer = frame(&mut stream);
     assert_eq!(offer["project_id"], "ops");
@@ -417,6 +494,11 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     );
     assert_no_available_work(&url);
     drop(stream);
+    let pause = owner(&url, &["project", "pause", "--base-revision", "3"]);
+    assert_eq!(pause["revision"], 4);
+    let archived_primary = owner(&url, &["project", "archive", "--base-revision", "1"]);
+    assert_eq!(archived_primary["archived"], true);
+    assert_eq!(agent_history(&url, barrier_run), barrier_history);
     let restored = restore_copy(&fixture, server);
     assert!(
         command()
@@ -476,6 +558,22 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(fs::read(image).unwrap(), image_bytes);
     fixture.db = restored.join("shunt.sqlite");
     let (server, url) = fixture.server("");
+    assert_eq!(owner(&url, &["project", "show"]), archived_primary);
+    assert_eq!(
+        owner(&url, &["--project", "ops", "project", "show"])["archived"],
+        false
+    );
+    assert_eq!(
+        cli(&url, &["show", &next_default])["issue_id"],
+        next_default
+    );
+    let unrelated = http()
+        .get(format!("{url}/v1/issues/{sibling}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap();
+    assert_eq!(unrelated.status(), 404);
+    assert_eq!(cli(&url, &["show", "ops/1"])["issue_id"], sibling);
     let pair_path = format!("{url}/v1/projects/ops/states/{state}/agent-pairs");
     let restored_setting: Value = http()
         .get(&pair_path)
@@ -519,12 +617,31 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     )
     .error_for_status()
     .unwrap();
+    explicit_no_work(&url);
+    let restored_opened = owner(&url, &["project", "unarchive", "--base-revision", "2"]);
+    assert_eq!(restored_opened["paused"], true);
+    assert_eq!(restored_opened["revision"], 4);
+    explicit_no_work(&url);
+    owner(&url, &["project", "resume", "--base-revision", "4"]);
     let mut stream = connect(&url);
     assert_eq!(frame(&mut stream)["project_id"], "default");
     drop(stream);
     stop_activity_server(server);
 
     let db = Connection::open(&fixture.db).unwrap();
+    let default_result: (String, String) = db
+        .query_row(
+            "SELECT a.action,c.outcome FROM claims c JOIN activity a ON a.claim_id=c.id
+         WHERE c.id=?1 AND c.run_id=?2 AND c.issue_id=?3 AND a.kind='issue_transitioned'",
+            rusqlite::params![
+                default_stamp["claim"].as_str().unwrap(),
+                default_run,
+                default
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(default_result, ("deliver".into(), "transitioned".into()));
     let lifecycle = |run: &str| {
         db.prepare("SELECT kind FROM activity WHERE run_id=? AND kind IN
             ('agent_registered','agent_started','issue_claimed','run_finished','local_stop_verified','agent_cancelled')
