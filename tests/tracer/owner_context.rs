@@ -90,6 +90,133 @@ fn finish(url: &str, run: &str, key: &str, execution: Uuid, revision: &str) {
 }
 
 #[test]
+fn repository_admission_rechecks_the_winner_and_does_not_hold_the_store() {
+    use super::declarations::agent_history;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let declared = Fixture::new();
+    let gate = fixture.root.path();
+    let git = gate.join("git");
+    fs::write(gate.join("repository"), declared.repo.to_str().unwrap()).unwrap();
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+root=${0%/*}
+if [ "$PWD" = "$(cat "$root/repository")" ] &&
+   [ "$3" = rev-parse ] && [ "$4" = --is-bare-repository ]; then
+    for gate in first second; do
+        if mkdir "$root/$gate" 2>/dev/null; then
+            tries=0
+            while [ ! -e "$root/$gate/release" ]; do
+                tries=$((tries + 1))
+                [ "$tries" -lt 200 ] || exit 1
+                sleep 0.01
+            done
+            [ ! -e "$root/$gate/fail" ] || exit 1
+            break
+        fi
+    done
+fi
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut server_cmd = command();
+    server_cmd.env("PATH", format!("{}:/usr/bin:/bin", gate.display()));
+    let (server, url) = fixture.server_with_command(server_cmd, "", "127.0.0.1:0", None);
+    install_agent_policy(&url);
+    new_issue(&url, "run with a blocked local lookup");
+    let (stream, offer) = launch_fixture(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let item = Uuid::new_v4();
+    let context = format!("{url}{ITEMS}/{item}");
+    let declaration = |directory| {
+        json!({
+            "scope":{"scope":"project","project_id":"default"},"position":0,"name":"repository",
+            "payload":{"kind":"repository","source":declared.repo,"reference":"main","checkout_dir":directory}
+        })
+    };
+    ok(put(&context, USER, 0, &declaration("first")));
+    let start = move |url: &str, key: &str, execution: Uuid| {
+        http()
+            .post(format!("{url}/v1/runs/{run}/start"))
+            .bearer_auth(key)
+            .json(&json!({"execution_id":execution}))
+            .send()
+            .unwrap()
+            .status()
+    };
+    let start_background = || {
+        let (url, run, key) = (url.clone(), run.to_owned(), key.to_owned());
+        thread::spawn(move || {
+            http()
+                .post(format!("{url}/v1/runs/{run}/start"))
+                .bearer_auth(key)
+                .json(&json!({"execution_id":execution}))
+                .send()
+                .unwrap()
+                .status()
+        })
+    };
+    let delayed = start_background();
+    wait_until(|| gate.join("first").is_dir());
+    let owner_read = get(&format!("{url}/v1/project/pickup"), USER)
+        .timeout(Duration::from_secs(1))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(owner_read.json::<Value>().unwrap()["project_id"], "default");
+    let updated = ok(put(&context, USER, 1, &declaration("second")));
+    fs::write(gate.join("first/release"), "").unwrap();
+    assert_eq!(delayed.join().unwrap(), 409);
+    assert!(agent_history(&url, run)["admitted_at"].is_null());
+
+    fs::remove_dir_all(gate.join("first")).unwrap();
+    let delayed = start_background();
+    wait_until(|| gate.join("first").is_dir());
+    let other = start_background();
+    wait_until(|| gate.join("second").is_dir());
+    let unrelated = ok(put(
+        &format!("{url}{ITEMS}/{}", Uuid::new_v4()),
+        USER,
+        0,
+        &prompt(json!({"scope":"global"}), "updated while Git is pending"),
+    ));
+    fs::write(gate.join("second/release"), "").unwrap();
+    assert_eq!(other.join().unwrap(), 204);
+    // The first lookup fails after the other request has already committed.
+    fs::write(gate.join("first/fail"), "").unwrap();
+    fs::write(gate.join("first/release"), "").unwrap();
+    assert_eq!(delayed.join().unwrap(), 204);
+    assert_eq!(start(&url, key, Uuid::new_v4()), 403);
+    let history = agent_history(&url, run);
+    assert_eq!(history["repository_context"]["checkout_dir"], "second");
+    assert_eq!(
+        history["repository_context"]["source"]["revision"],
+        updated["revision"]
+    );
+    assert_eq!(history["activity_cutoff"], unrelated["activity_sequence"]);
+    assert_eq!(history["repository"]["commit"], declared.revision);
+
+    drop(stream);
+    activity::stop_activity_server(server);
+    let starts: i64 = Connection::open(&fixture.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM activity WHERE kind='agent_started' AND run_id=?",
+            [run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(starts, 1);
+}
+
+#[test]
 fn declared_local_repository_runs_at_frozen_commit_and_survives_held_restore() {
     use super::blockers::run_executor;
     use super::declarations::agent_history;

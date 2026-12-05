@@ -33,11 +33,11 @@ use serde_json::{Value, json};
 use shunt::protocol::*;
 use shunt::runner_declaration::Declaration;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::store::agent_work::{Act, Claim, Register};
-use crate::store::agents::ActionReceipt;
+use crate::store::agents::{ActionReceipt, Admission};
 use crate::{
     auth::Keys,
     store::{Error, Store},
@@ -120,6 +120,8 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     )?;
     let app = App {
         store: Arc::new(Mutex::new(store)),
+        // Retries can overlap while a pending run is resolving its checkout.
+        repository_lookups: Arc::new(Semaphore::new(4)),
         stopped: Stopped(stopped),
         wake: watch::channel(()).0,
         delivery: watch::channel(Delivery::Ready).0,
@@ -310,6 +312,7 @@ impl Stopped {
 #[derive(Clone)]
 struct App {
     store: Arc<Mutex<Store>>,
+    repository_lookups: Arc<Semaphore>,
     stopped: Stopped,
     wake: watch::Sender<()>,
     delivery: watch::Sender<Delivery>,
@@ -949,8 +952,28 @@ async fn start(
     Json(body): Json<Start>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&h)?;
-    app.db(move |db| db.admit_registered(id, &key, body.execution_id))
+    let plan_key = key.clone();
+    let admission = app
+        .db(move |db| db.plan_agent_admission(id, &plan_key, body.execution_id))
         .await?;
+    if let Admission::Pending(plan) = admission {
+        let (plan, repository) = if plan.needs_lookup() {
+            match app.repository_lookups.clone().try_acquire_owned() {
+                Ok(permit) => tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let repository = plan.resolve_repository();
+                    (plan, repository)
+                })
+                .await
+                .map_err(|_| ApiError::Internal)?,
+                Err(_) => (plan, Err(Error::CapabilityUnavailable)),
+            }
+        } else {
+            (plan, Ok(None))
+        };
+        app.db(move |db| db.finish_registered_admission(*plan, &key, repository))
+            .await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 async fn launch(

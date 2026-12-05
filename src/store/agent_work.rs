@@ -26,6 +26,7 @@ pub(crate) struct Candidate {
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Availability {
     pub generation: Uuid,
+    pub project_id: String,
     pub workflow: String,
     pub state: String,
 }
@@ -270,13 +271,14 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(tx.query_row(
-            "SELECT workflow_id, workflow_state FROM issues WHERE id=?",
+            "SELECT project_id, workflow_id, workflow_state FROM issues WHERE id=?",
             [next.issue.to_string()],
             |row| {
                 Ok(Availability {
                     generation,
-                    workflow: row.get(0)?,
-                    state: row.get(1)?,
+                    project_id: row.get(0)?,
+                    workflow: row.get(1)?,
+                    state: row.get(2)?,
                 })
             },
         )?))
@@ -286,11 +288,19 @@ impl Store {
         self.runner(key)?;
         let Availability {
             generation,
+            project_id,
             workflow,
             state,
         } = body.available;
         if !self.active_generation(generation) {
             return Err(Error::CapabilityUnavailable);
+        }
+        // The registration transaction uses this same configured project for
+        // both fresh work and the comparison with an existing run.
+        if project_id != PROJECT {
+            return Err(Error::Conflict(
+                "offer project is not configured for dispatch",
+            ));
         }
         let group = self
             .connection
@@ -319,16 +329,22 @@ impl Store {
         })
     }
 
-    pub(crate) fn admit_registered(&mut self, id: Uuid, key: &str, execution: Uuid) -> Result<()> {
+    pub(crate) fn finish_registered_admission(
+        &mut self,
+        plan: agents::AdmissionPlan,
+        key: &str,
+        repository: Result<Option<Repository>>,
+    ) -> Result<()> {
         let connection = self.connection.clone();
-        self.admit_agent(id, key, execution, |tx| {
+        let id = plan.run.to_string();
+        self.finish_agent_admission(plan, key, repository, |tx| {
             project_pause::allow_pickup(tx)?;
-            if !dispatch::pending_can_start(tx, &connection, &id.to_string())? {
+            if !dispatch::pending_can_start(tx, &connection, &id)? {
                 return Err(Error::CapabilityUnavailable);
             }
             let (project, workflow, state): (String, String, String) = tx.query_row(
                 "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
-                [id.to_string()],
+                [&id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             if candidates(tx, &project, Some(&workflow), Some(&state))?.is_empty() {
@@ -336,6 +352,15 @@ impl Store {
             }
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_registered(&mut self, id: Uuid, key: &str, execution: Uuid) -> Result<()> {
+        if let agents::Admission::Pending(plan) = self.plan_agent_admission(id, key, execution)? {
+            let repository = plan.resolve_repository();
+            self.finish_registered_admission(*plan, key, repository)?;
+        }
         Ok(())
     }
 
