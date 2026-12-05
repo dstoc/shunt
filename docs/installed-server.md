@@ -31,7 +31,7 @@ The tracer creates a disposable repository and fresh database, installs a destin
 
 For a server you start in the foreground, use its printed URL as `--server` for client commands. HTTP 200 from `/readyz` confirms a read from the live store at that instant. Press Ctrl-C and wait for the server to exit before backing up its database. Keep the repository available to the runner and retain the owner key, runner key, and server seed privately across restarts.
 
-This checkpoint requires a fresh database. Keep the matching v0.2.0 binary for existing v0.2.0 databases and backups. The checkpoint has no migration from that format.
+If your database uses an older schema, start this checkpoint with a fresh database. Keep the matching earlier binary for older databases and backups. Before 1.0, Shunt does not provide schema migrations.
 
 ## Inspect client settings
 
