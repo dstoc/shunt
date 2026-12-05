@@ -40,8 +40,9 @@ enum Feed {
     Actor(crate::store::actor_activity::ActorActivity),
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[ts(rename = "WatchFrame")]
 pub(crate) enum Frame<'a> {
     Opened {
         high_water: i64,
@@ -63,21 +64,21 @@ pub(crate) enum Frame<'a> {
     },
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(untagged)]
 pub(crate) enum Snapshot<'a> {
     Issue { issue: &'a Option<WorkflowView> },
     Queue { issues: &'a [ActorIssue] },
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 #[serde(untagged)]
 pub(crate) enum WatchEvent {
     Issue(IssueActivity),
     Queue(ActorEvent),
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Phase {
     Replay,

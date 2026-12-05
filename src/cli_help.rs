@@ -2,7 +2,7 @@ use std::{any::TypeId, collections::HashSet};
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
-use shunt::protocol::{AgentHandoff, Created};
+use shunt::protocol::{AgentHandoff, ClaimWorkflow, Created, ExternalWorkflow, WorkflowView};
 use shunt::workflow_graph::WorkflowDefinition;
 use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
@@ -15,7 +15,7 @@ use crate::{
     issue_list::IssuePage,
     owner_context::Item,
     project_pause::{ProjectPage, ProjectRecord, ProjectView},
-    server::AgentCommentPage,
+    server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
         IssueUsage,
         agent_settings::Setting,
@@ -45,9 +45,23 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         })
         .mut_subcommand("artifact", artifact_help)
         .mut_subcommand("workflow", |workflow| {
-            workflow.mut_subcommand("definition", |definition| {
-                definition.mut_subcommands(workflow_help)
-            })
+            workflow
+                .mut_subcommand("definition", |definition| {
+                    definition.mut_subcommands(workflow_help)
+                })
+                .mut_subcommand("watch", |watch| {
+                    typed_help::<WatchFrame<'static>>(
+                        watch,
+                        concat!(
+                            "NDJSON Output\nSet SHUNT_API_KEY to the configured integration key.\n",
+                            "Each stdout line is one frame.\n",
+                            "ISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\n",
+                            "--queue emits ActorEvent events for the configured project. With --snapshot, issues is a list.\n",
+                            "Save the checkpoint's through value for --after."
+                        ),
+                        None,
+                    )
+                })
         })
         .mut_subcommand("serve", |serve| {
             with_json_help(
@@ -360,26 +374,30 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nPass next_after to --after when it is not null.",
             None,
         ),
-        ("actions", Owner) => with_json_help(
+        ("actions", Owner) => typed_help::<ExternalWorkflow>(
             command,
-            "JSON Output\nroute_decision is null with an owner key.".into(),
+            "JSON Output\nroute_decision is null with an owner key.",
+            None,
         ),
-        ("actions", Integration) => with_json_help(
+        ("actions", Integration) => typed_help::<ExternalWorkflow>(
             command,
-            "JSON Output\nroute_decision is the current actor route UUID, or null when unavailable.".into(),
+            "JSON Output\nroute_decision is the current actor route UUID, or null when unavailable.",
+            None,
         ),
-        ("actions", Run) => with_json_help(
+        ("actions", Run) => typed_help::<ClaimWorkflow>(
             command,
-            "JSON Output\nRun-key responses omit route_decision.".into(),
+            "JSON Output\nRun-key responses omit route_decision.",
+            None,
         ),
         // Transition already has Clap long help and its short-help hint.
         ("transition", Run) => command.after_long_help(format!(
             "JSON Output\n\n{}",
             json_types::<ActionReceipt>(None),
         )),
-        ("transition", Integration) => command.after_long_help(
-            "JSON Output\nThe transition response omits route_decision. Read it with issue actions.",
-        ),
+        ("transition", Integration) => command.after_long_help(format!(
+            "JSON Output\nThe transition response omits route_decision. Read it with issue actions.\n\n{}",
+            json_types::<WorkflowView>(None),
+        )),
         ("handoff", Run) => typed_help::<AgentHandoff>(
             command,
             "JSON Output\nhas_hidden_blocker appears when a blocker or its canonical issue\nis outside the run's project.",

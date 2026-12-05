@@ -158,30 +158,59 @@ pub struct LifecycleAction {
     pub evidence_versions: Vec<Uuid>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct ExternalWorkflow {
     #[serde(flatten)]
     pub view: WorkflowView,
     pub route_decision: Option<Uuid>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct WorkflowView {
     pub issue_id: Uuid,
     pub version: i64,
     pub workflow_revision: u32,
     #[serde(flatten)]
-    pub entry: Option<StateEntry>,
+    pub entry: WorkflowEntry,
     pub available_actions: Vec<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional = nullable)]
     pub artifact_gates: std::collections::BTreeMap<String, Vec<crate::artifact_gate::GateCheck>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
     pub effective_blockers: Vec<HandoffBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub status: Option<String>,
 }
 
-#[derive(Serialize)]
+/// Flatten the real entry when present, or omit the entire pair.
+#[derive(Serialize, ts_rs::TS)]
+#[serde(untagged)]
+pub enum WorkflowEntry {
+    Present(StateEntry),
+    // Use StateEntry's wire names to exclude either field from the absent shape.
+    #[ts(type = "{ [K in keyof StateEntry]?: never }")]
+    Absent {},
+}
+
+impl WorkflowEntry {
+    pub fn as_ref(&self) -> Option<&StateEntry> {
+        match self {
+            Self::Present(entry) => Some(entry),
+            Self::Absent {} => None,
+        }
+    }
+
+    pub fn into_option(self) -> Option<StateEntry> {
+        match self {
+            Self::Present(entry) => Some(entry),
+            Self::Absent {} => None,
+        }
+    }
+}
+
+#[derive(Serialize, ts_rs::TS)]
 pub struct ClaimWorkflow {
     #[serde(flatten)]
     pub view: WorkflowView,
@@ -366,7 +395,7 @@ pub enum Directive {
 }
 
 /// Metadata recorded by the instance for one change to the requested issue.
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct IssueActivity {
     pub sequence: i64,
     pub timestamp: i64,
@@ -376,6 +405,7 @@ pub struct IssueActivity {
     pub actor: String,
     pub run_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub claim_id: Option<Uuid>,
     pub workflow_state: Option<WorkflowStateId>,
     pub issue_version: Option<i64>,

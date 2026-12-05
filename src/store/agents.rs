@@ -801,7 +801,7 @@ fn take_claim_action(
             evidence_versions: body.evidence_versions,
         },
     )?;
-    let entry = view.entry.ok_or(Error::InvalidActivity)?;
+    let entry = view.entry.into_option().ok_or(Error::InvalidActivity)?;
     let receipt = ActionReceipt {
         state: entry.state.as_str().into(),
         version: view.version,

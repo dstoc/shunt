@@ -1,4 +1,4 @@
-mod activity;
+pub(crate) mod activity;
 mod artifacts;
 mod comments;
 pub(crate) use comments::AgentCommentPage;

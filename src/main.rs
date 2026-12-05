@@ -151,7 +151,7 @@ enum Workflow {
         #[command(subcommand)]
         command: WorkflowDefinitionCommand,
     },
-    /// Follow one issue as newline-delimited JSON.
+    /// Follow an issue or the configured actor queue as newline-delimited JSON.
     Watch(workflow_watch::Watch),
 }
 
