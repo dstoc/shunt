@@ -1008,14 +1008,6 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         assert_eq!(
             take(
                 &url,
-                EXTERNAL,
-                json!({"base_version":2,"evidence_versions":[old]})
-            ),
-            409
-        );
-        assert_eq!(
-            take(
-                &url,
                 USER,
                 json!({"base_version":5,"evidence_versions":[old]})
             ),
@@ -1027,6 +1019,16 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         let before = cli(&url, &["show", &issue]);
         assert_eq!(before["workflow_state"], INTAKE);
         assert_eq!(before["version"], 6);
+        // Reject the stale issue observation even with the current evidence.
+        assert_eq!(
+            take(
+                &url,
+                EXTERNAL,
+                json!({"base_version":5,"evidence_versions":[selected]})
+            ),
+            409
+        );
+        assert_eq!(cli(&url, &["show", &issue]), before);
         assert_eq!(
             take(
                 &url,
