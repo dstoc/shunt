@@ -171,8 +171,8 @@ mod tests {
         let local = issue(&mut store);
         let sibling = Uuid::new_v4();
         store.db.execute(
-            "INSERT INTO projects(id,default_workflow_id)
-             SELECT 'sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT 'sibling','sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
             [],
         )?;
         store.db.execute(

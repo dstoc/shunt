@@ -340,8 +340,8 @@ fn startup_and_offline_restore_still_require_the_configured_singleton() -> Resul
         root.path(),
         &database,
         &[(
-            "INSERT INTO projects(id,default_workflow_id)
-             SELECT 'sibling',default_workflow_id FROM projects WHERE id='default'",
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default'",
             "expected only the configured default project",
         )],
     )?;

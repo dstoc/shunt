@@ -199,7 +199,7 @@ mod tests {
         let store = fixture.open();
         let default = agent_work::PROJECT;
         store.db.execute(
-            "INSERT INTO projects(id,default_workflow_id) SELECT 'sibling',default_workflow_id FROM projects WHERE id=?",
+            "INSERT INTO projects(id,name,default_workflow_id) SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id=?",
             [default],
         ).unwrap();
         let insert = |project, offset, size| {
@@ -310,7 +310,7 @@ mod tests {
         )
         .unwrap();
         db.execute_batch(
-            "INSERT INTO projects(id,default_workflow_id) SELECT 'sibling',default_workflow_id FROM projects;
+            "INSERT INTO projects(id,name,default_workflow_id) SELECT 'sibling','sibling',default_workflow_id FROM projects;
              INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,agent_project,runner,seed_id,launch,
                  assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
              SELECT id||'-sibling',agent_launch_request||'-sibling',agent_workflow,agent_state,'sibling',runner,seed_id,launch,

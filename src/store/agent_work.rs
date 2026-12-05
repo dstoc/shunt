@@ -436,8 +436,8 @@ mod tests {
         // Only the internal fixture can seed a sibling project. The public adapter
         // continues to authenticate and register for the configured default.
         store.db.execute(
-            "INSERT INTO projects(id,default_workflow_id)
-             SELECT 'sibling',default_workflow_id FROM projects WHERE id=?",
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id=?",
             [PROJECT],
         )?;
         store.db.execute(
@@ -509,8 +509,8 @@ mod tests {
         store
             .db
             .execute_batch(
-                "INSERT INTO projects(id,default_workflow_id)
-                 SELECT 'sibling',default_workflow_id FROM projects WHERE id='default';
+                "INSERT INTO projects(id,name,default_workflow_id)
+                 SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default';
                  INSERT INTO issues(project_id,number,id,task)
                  VALUES('sibling',1,'00000000-0000-0000-0000-000000000001','other project');
                  WITH RECURSIVE numbers(n) AS (

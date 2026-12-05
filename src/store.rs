@@ -20,6 +20,7 @@ mod issues;
 pub(crate) mod journals;
 mod pending_cancel;
 pub(crate) mod project_pause;
+mod project_registry;
 mod proposals;
 pub(crate) mod restore;
 mod transitions;
@@ -67,7 +68,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 42;
+pub(crate) const SCHEMA_VERSION: u32 = 43;
 
 #[cfg(test)]
 enum RunAccess {
@@ -96,28 +97,26 @@ pub struct Store {
 pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
     let mut db = Connection::open_in_memory()?;
     db.pragma_update(None, "foreign_keys", true)?;
-    let tx = db.transaction()?;
-    bootstrap_schema(&tx)?;
+    let mut tx = db.transaction()?;
+    bootstrap_schema(&mut tx)?;
     tx.commit()?;
     Ok(db)
 }
 
-fn bootstrap_schema(tx: &Transaction<'_>) -> anyhow::Result<()> {
+fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
     let starter = definitions::starter();
     definitions::install(tx, &starter)?;
-    tx.execute(
-        "INSERT INTO projects(id,default_workflow_id) VALUES (?,?)",
-        params![agent_work::PROJECT, starter.id.to_string()],
+    project_registry::create(
+        tx,
+        agent_work::PROJECT,
+        agent_work::PROJECT,
+        starter.id,
+        starter.revision,
     )?;
     tx.execute(
         "INSERT INTO configured_project(id) VALUES (?)",
         [agent_work::PROJECT],
-    )?;
-    tx.execute(
-        "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
-         VALUES('project_created','server',?,1,?)",
-        params![agent_work::PROJECT, starter.revision],
     )?;
     tx.execute_batch(include_str!("store/claim_handoffs.sql"))?;
     tx.execute_batch(include_str!("store/agent_routes.sql"))?;
@@ -180,9 +179,9 @@ impl Store {
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
         )?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
+        let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
         if fresh {
-            bootstrap_schema(&tx)?;
+            bootstrap_schema(&mut tx)?;
         } else {
             require_current_schema(&tx)?;
         }

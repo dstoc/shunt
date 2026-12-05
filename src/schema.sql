@@ -55,6 +55,7 @@ CREATE TABLE workflow_edge_gates (
 
 CREATE TABLE projects (
     id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 64 AND id NOT GLOB '*[^a-z0-9_-]*'),
+    name TEXT NOT NULL UNIQUE CHECK(name <> ''),
     default_workflow_id TEXT NOT NULL REFERENCES workflow_heads(id),
     default_workflow_revision INTEGER NOT NULL DEFAULT 1 CHECK(default_workflow_revision>=1)
 ) STRICT;
