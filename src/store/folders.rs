@@ -117,15 +117,18 @@ impl Store {
         let issue = issue.to_string();
         issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
         let version = id.to_string();
-        let exists: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM artifact_folders WHERE id=? AND issue=?)",
-            params![version, issue],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(Error::MissingArtifact);
-        }
-        Ok(entries(&self.db, &version)?)
+        let expected: Vec<u8> = self
+            .db
+            .query_row(
+                "SELECT manifest_sha256 FROM artifact_folders WHERE id=? AND issue=?",
+                params![version, issue],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::MissingArtifact)?;
+        let entries = entries(&self.db, &version)?;
+        verify_manifest(&entries, &expected).map_err(|_| Error::InvalidFolderManifest)?;
+        Ok(entries)
     }
 
     pub fn folder_member(&self, key: &str, issue: Uuid, id: Uuid, path: String) -> Result<Vec<u8>> {
@@ -163,6 +166,14 @@ fn entries(db: &Connection, folder: &str) -> rusqlite::Result<Vec<Entry>> {
     .collect()
 }
 
+fn verify_manifest(entries: &[Entry], expected: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        manifest_digest(entries.iter())? == expected,
+        "folder manifest SHA-256 mismatch"
+    );
+    Ok(())
+}
+
 /// Foreign keys and the blob verifier already cover content existence and SHA-256.
 /// Check each manifest's shape and digest, and each member's declared length.
 pub(crate) fn verify_manifests(db: &Connection) -> anyhow::Result<()> {
@@ -171,11 +182,7 @@ pub(crate) fn verify_manifests(db: &Connection) -> anyhow::Result<()> {
     while let Some(row) = rows.next()? {
         let version: String = row.get(0)?;
         let expected: Vec<u8> = row.get(1)?;
-        let entries = entries(db, &version)?;
-        anyhow::ensure!(
-            manifest_digest(entries.iter())? == expected.as_slice(),
-            "folder manifest SHA-256 mismatch"
-        );
+        verify_manifest(&entries(db, &version)?, &expected)?;
     }
     let lengths_ok: bool = db.query_row(
         "SELECT NOT EXISTS(

@@ -540,7 +540,7 @@ Use the direct user key to inspect or download a folder. These commands accept a
 
 `current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.
 
-The download requires an exact version UUID and a fresh destination under an existing parent directory you control. It validates the manifest, checks every member's length and SHA-256, and publishes the complete directory only after every member passes. An existing destination, including a symlink, stays intact.
+The download requires an exact version UUID, Linux with procfs mounted at `/proc`, and a fresh destination on a case-sensitive filesystem that supports no-replace rename. Use an existing, stable parent hierarchy you control. Shunt verifies the manifest against the version's stored digest and checks every member's length and SHA-256 before publishing the complete directory. An existing destination, including a symlink, stays intact.
 
 ## Create and list projects
 

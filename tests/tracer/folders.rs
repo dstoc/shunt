@@ -205,9 +205,14 @@ fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Re
     let target = parent.join("proof");
     for (label, change, reason) in [
         (
+            "incomplete",
+            "DELETE FROM artifact_folder_members WHERE folder=? AND path='second'",
+            "Shunt request did not receive a complete acknowledgement",
+        ),
+        (
             "path",
             "UPDATE artifact_folder_members SET path='../escaped' WHERE folder=? AND path='second'",
-            "invalid folder member path",
+            "Shunt request did not receive a complete acknowledgement",
         ),
         (
             "hash",
@@ -238,6 +243,14 @@ fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Re
             assert_eq!(db.execute(change, [version])?, 1);
         }
         let (server, url) = start_server(&image, root.path())?;
+        let invalid_manifest = matches!(label, "path" | "incomplete");
+        if invalid_manifest {
+            let manifest = reqwest::blocking::Client::new()
+                .get(format!("{url}/v1/issues/{id}/folders/{version}"))
+                .bearer_auth(USER)
+                .send()?;
+            assert_eq!(manifest.status(), 500, "{label}");
+        }
         let failed = download(&url, USER, &id, version, &target)?;
         assert!(
             !failed.status.success() && failed.stdout.is_empty(),
@@ -245,7 +258,7 @@ fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Re
         );
         let stderr = String::from_utf8_lossy(&failed.stderr);
         assert!(stderr.contains(reason), "{label}: {stderr}");
-        if label != "path" {
+        if !invalid_manifest {
             assert!(stderr.contains("folder member \"second\""), "{stderr}");
         }
         assert!(!target.exists());

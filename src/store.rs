@@ -81,6 +81,8 @@ pub enum Error {
     CapabilityUnavailable,
     #[error("invalid stored activity")]
     InvalidActivity,
+    #[error("invalid stored folder manifest")]
+    InvalidFolderManifest,
     #[error("database operation failed")]
     Database(#[from] rusqlite::Error),
     #[error("invalid stored record")]
