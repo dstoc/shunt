@@ -238,7 +238,7 @@ Require the instance owner's direct-user key to install, replace, or remove the 
 
 Check the current route in the same transaction as an agent claim or a normal actor action. A valid route identifies which queue may act. The caller still needs the workflow and key permissions for the action. Recheck the observed route when an actor acts, including when a program edit changes the destination without changing the issue. An existing claim keeps its authority until it is released, revoked, or expired. Members can revoke a claim directly. A member or an external actor explicitly authorized for direct issue moves can use a separate audited action to change an issue's workflow or state.
 
-Blocked, parked, quarantined, backlog, and terminal issues stay out of normal pickup queues. Explicit authorized actions such as approval, backlog activation, resume, and reopening can make an issue ready again. Model and effort belong to the agent run and are chosen at launch.
+Blocked, parked, quarantined, backlog, and terminal issues stay out of normal pickup queues. Issues in archived projects stay out of both agent and actor work queues. In a paused, unarchived project, authorized actor work remains available. Explicit authorized actions such as approval, backlog activation, resume, and reopening can make an issue ready again. Model and effort belong to the agent run and are chosen at launch.
 
 #### Rego example
 
