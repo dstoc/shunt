@@ -255,6 +255,44 @@ fn first_availability(
         .optional()?)
 }
 
+fn next_project_offer(
+    db: &Connection,
+    generation: Uuid,
+    mut projects: Vec<String>,
+    scopes: Option<&[EnabledAgent]>,
+    configured_repository_available: bool,
+) -> Result<Option<Availability>> {
+    if projects.len() > 1 {
+        // A reservation consumes the slot even if it never starts. The newest
+        // agent reservation is the rotation anchor, independent of wall time.
+        let previous: Option<String> = db
+            .query_row(
+                "SELECT agent_project FROM runs WHERE runner=? AND issue_id IS NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [RUNNER_ID],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous
+            && let Some(index) = projects.iter().position(|project| project == &previous)
+        {
+            let next = (index + 1) % projects.len();
+            projects.rotate_left(next);
+        }
+    }
+    for project in projects {
+        if (project == PROJECT && !configured_repository_available)
+            || project_pause::paused(db, &project)?
+        {
+            continue;
+        }
+        if let Some(offer) = first_availability(db, generation, &project, scopes)? {
+            return Ok(Some(offer));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) const ACTOR_NAME: &str = "tracer";
 
 pub(super) fn actor_route(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Uuid>> {
@@ -396,25 +434,63 @@ impl Store {
         self.destination_policy(key)
     }
 
-    pub(crate) fn route_hold(&self, issue: &str) -> Result<Option<&'static str>> {
+    pub(super) fn project_supports_pickup(&self, project: &str) -> bool {
+        project == PROJECT
+            || self
+                .connection
+                .declaration()
+                .and_then(|d| d.enabled_agents())
+                .is_some_and(|scopes| scopes.iter().any(|scope| scope.project_id == project))
+    }
+
+    pub(super) fn route_hold(
+        &self,
+        issue: &str,
+        project: &str,
+        workflow: &str,
+        state: &str,
+    ) -> Result<Option<&'static str>> {
         let tx = self.db.unchecked_transaction()?;
         let issue = parse_id(issue)?;
-        Ok(
-            match agent_routes::inspect(&tx, issue, PROJECT, route_status(&tx, issue)?)? {
-                RouteView::Held(Hold::MissingPolicy) => Some("missing_policy"),
-                RouteView::Held(Hold::Pending) => Some("route_pending"),
-                RouteView::Held(Hold::Undefined) => Some("route_undefined"),
-                RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
-                RouteView::Held(Hold::Invalid) => Some("route_invalid"),
-                RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
-                RouteView::Held(Hold::ActorPickupUnsupported) => Some("actor_pickup_unsupported"),
-                RouteView::Routed {
-                    destination: Destination::Agent,
-                    ..
-                } if project_pause::paused(&tx, PROJECT)? => Some("project_pickup_paused"),
-                RouteView::Routed { .. } | RouteView::Ineligible => None,
-            },
-        )
+        let route = agent_routes::inspect(&tx, issue, project, route_status(&tx, issue)?)?;
+        let agent = matches!(
+            route,
+            RouteView::Routed {
+                destination: Destination::Agent,
+                ..
+            }
+        );
+        if agent
+            || (project != PROJECT
+                && matches!(route, RouteView::Held(Hold::Pending | Hold::MissingPolicy)))
+        {
+            if project_pause::paused(&tx, project)? {
+                return Ok(Some("project_pickup_paused"));
+            }
+            if project != PROJECT {
+                if self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
+                    || !self
+                        .connection
+                        .declaration()
+                        .is_some_and(|d| permits_agent(d, project, workflow, state))
+                {
+                    return Ok(Some("runner_unavailable"));
+                }
+                if agent {
+                    return self.sibling_repository_hold(&tx, project, state);
+                }
+            }
+        }
+        Ok(match route {
+            RouteView::Held(Hold::MissingPolicy) => Some("missing_policy"),
+            RouteView::Held(Hold::Pending) => Some("route_pending"),
+            RouteView::Held(Hold::Undefined) => Some("route_undefined"),
+            RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
+            RouteView::Held(Hold::Invalid) => Some("route_invalid"),
+            RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
+            RouteView::Held(Hold::ActorPickupUnsupported) => Some("actor_pickup_unsupported"),
+            RouteView::Routed { .. } | RouteView::Ineligible => None,
+        })
     }
 
     pub(crate) fn availability(&self, generation: Uuid) -> Result<Option<Availability>> {
@@ -439,17 +515,13 @@ impl Store {
             .connection
             .declaration()
             .and_then(|d| d.enabled_agents());
-        for project in self.dispatch_projects() {
-            if (project == PROJECT && self.repository.is_err())
-                || project_pause::paused(&tx, &project)?
-            {
-                continue;
-            }
-            if let Some(offer) = first_availability(&tx, generation, &project, scopes)? {
-                return Ok(Some(offer));
-            }
-        }
-        Ok(None)
+        next_project_offer(
+            &tx,
+            generation,
+            self.dispatch_projects(),
+            scopes,
+            self.repository.is_ok(),
+        )
     }
 
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
@@ -469,6 +541,8 @@ impl Store {
             .ok_or(Error::CapabilityUnavailable)?
             .to_owned();
         let connection = self.connection.clone();
+        let projects = self.dispatch_projects();
+        let configured_repository_available = self.repository.is_ok();
         let run = self.register_agent(
             key,
             body.request,
@@ -480,6 +554,18 @@ impl Store {
                     .is_some_and(|d| permits_agent(d, project, &workflow, &state))
                 {
                     return Err(Error::Conflict("work is no longer available"));
+                }
+                if projects.len() > 1
+                    && next_project_offer(
+                        tx,
+                        generation,
+                        projects,
+                        connection.declaration().and_then(|d| d.enabled_agents()),
+                        configured_repository_available,
+                    )?
+                    .is_some_and(|offer| offer.project_id != project)
+                {
+                    return Err(Error::OfferProjectChanged);
                 }
                 project_pause::allow_pickup(tx, project)?;
                 if candidates(tx, project, Some(&workflow), Some(&state))?.is_empty() {

@@ -430,7 +430,9 @@ impl IntoResponse for ApiError {
                     Error::Missing | Error::MissingArtifact | Error::MissingWorkflow => {
                         StatusCode::NOT_FOUND
                     }
-                    Error::Conflict(_) | Error::ArtifactGates(_) => StatusCode::CONFLICT,
+                    Error::Conflict(_) | Error::ArtifactGates(_) | Error::OfferProjectChanged => {
+                        StatusCode::CONFLICT
+                    }
                     Error::Unauthorized => StatusCode::FORBIDDEN,
                     Error::CapabilityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
                     Error::Database(_) | Error::Json(_) | Error::InvalidActivity => {
@@ -872,12 +874,19 @@ async fn register_agent(
 ) -> Result<Json<Assignment>, ApiError> {
     let key = bearer(&headers)?;
     let stopped = app.stopped.clone();
+    let delivery = app.delivery.clone();
     Ok(Json(
         app.change(move |db| {
             if stopped.is_stopped() {
                 return Err(Error::Conflict("server is stopping"));
             }
-            db.register_available(&key, body)
+            let result = db.register_available(&key, body);
+            if matches!(result, Err(Error::OfferProjectChanged)) {
+                // The runner may have buffered the previous offer while its
+                // slot was busy. Republish the current choice.
+                delivery.send_replace(Delivery::Ready);
+            }
+            result
         })
         .await?,
     ))

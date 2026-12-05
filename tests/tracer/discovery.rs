@@ -399,7 +399,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(before["number"], 1);
     assert_eq!(before["issue_id"], sibling_id);
     assert_eq!(before["workflow_state"], QUEUE_INITIAL);
-    assert_eq!(before["hold_reason"], "project_pickup_unsupported");
+    assert_eq!(before["hold_reason"], "runner_unavailable");
     assert!(before["claim"].is_null());
 
     for selector in ["unknown", "ops / Night Shift"] {
@@ -575,7 +575,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let actor_id = actor["issue_id"].as_str().unwrap();
     let actor_issue = cli(&url, &["show", "ops-7/5"]);
     assert_eq!(actor_issue["workflow_state"], QUEUE_INITIAL);
-    assert_eq!(actor_issue["hold_reason"], "project_pickup_unsupported");
+    assert_eq!(actor_issue["hold_reason"], "runner_unavailable");
 
     let actor_snapshot = |url: &str| {
         let mut stream = activity::stream(&format!("{url}/v1/activity?snapshot=true"));

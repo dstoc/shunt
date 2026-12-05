@@ -31,7 +31,7 @@ assert pathlib.Path("fixture").read_text().strip() == expected[project]
 def agent(*args):
     return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "agent", *args], timeout=5))
 queue = agent("queue")
-assert len(queue) == 1
+assert queue and [item["number"] for item in queue] == sorted(item["number"] for item in queue)
 claim = agent("claim", "--candidate", json.dumps(queue[0]))
 observed = agent("inspect", claim)
 task = observed["task"]
@@ -154,23 +154,32 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     let pending_run = pending["run_id"].as_str().unwrap();
     let pending_key = pending["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
-    let refused = || {
-        assert_eq!(
-            post(
-                &format!("{url}/v1/runs/{pending_run}/start"),
-                pending_key,
-                json!({"execution_id": execution}),
-            )
-            .status(),
-            409
+    assert_eq!(
+        owner(&url, &["--project", "ops", "project", "show"])["agent_pickup_supported"],
+        true
+    );
+    let refused = |message: &str, hold_reason: &str| {
+        let rejected = post(
+            &format!("{url}/v1/runs/{pending_run}/start"),
+            pending_key,
+            json!({"execution_id": execution}),
         );
+        assert_eq!(rejected.status(), 409);
+        assert_eq!(rejected.text().unwrap(), message);
+        let issue = cli(&url, &["show", "ops/1"]);
+        assert_eq!(issue["status"], "repository_unavailable");
+        assert_eq!(issue["hold_reason"], hold_reason);
         let record = agent_history(&url, pending_run);
         assert_eq!(record["project_id"], "ops");
+        assert_eq!(record["phase"], "assigned");
         for key in ["admitted_at", "repository", "repository_context"] {
             assert!(record[key].is_null(), "{key}");
         }
     };
-    refused();
+    refused(
+        "launch requires one project-scoped local repository with an explicit reference",
+        "repository_declaration_required",
+    );
     let item = Uuid::new_v4();
     let set_repo = |base, reference| {
         let response = http().put(format!("{url}/v1/projects/ops/context/items/{item}"))
@@ -184,8 +193,12 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         serde_json::from_str::<Value>(&body).unwrap()
     };
     set_repo(0, "unresolvable-fixture-ref");
-    refused();
+    refused(
+        "declared local repository or reference is unavailable",
+        "repository_unavailable",
+    );
     let repo = set_repo(1, "ops-work");
+    assert!(cli(&url, &["show", "ops/1"])["hold_reason"].is_null());
     post(
         &format!("{url}/v1/agents/{pending_run}/cancel"),
         USER,
@@ -204,7 +217,26 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(register(&url, Uuid::new_v4(), &forged).status(), 409);
     drop(implicit);
     let default = create(&url, "default", "default-complete");
-    wait_until(|| cli(&url, &["show", &default])["hold_reason"].is_null());
+    let default_later = create(&url, "default", "default-fifo");
+    wait_until(|| {
+        [&default, &default_later]
+            .into_iter()
+            .all(|issue| cli(&url, &["show", issue])["hold_reason"].is_null())
+    });
+    // Reuse the old sibling tuple under the current generation after its
+    // canceled reservation has rotated priority back to default.
+    let mut probe = connect(&url);
+    let offer = frame(&mut probe);
+    assert_eq!(offer["project_id"], "default");
+    forged["generation"] = offer["generation"].clone();
+    let stale = register(&url, Uuid::new_v4(), &forged);
+    assert_eq!(stale.status(), 409);
+    assert_eq!(
+        stale.text().unwrap(),
+        "another project now has the next pickup offer"
+    );
+    assert_eq!(frame(&mut probe)["project_id"], "default");
+    drop(probe);
     let runner = Process(
         runner_command(&url)
             .args([
@@ -228,6 +260,10 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     let read_run = |value: &Value| value["run"].as_str().unwrap().to_owned();
     let default_stamp = stamp("default-complete");
     let sibling_stamp = stamp("ops-restart");
+    assert!(
+        !fixture.root.path().join("default-fifo").exists(),
+        "sibling was bypassed by default backlog"
+    );
     assert_eq!(default_stamp["issue"], default);
     assert_eq!(default_stamp["project"], "default");
     assert_eq!(default_stamp["commit"], fixture.revision);
@@ -261,6 +297,10 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(settled["claims"][0]["id"], sibling_stamp["claim"]);
     assert_eq!(settled["claims"][0]["outcome"], "transitioned");
     assert_eq!(settled["settlement"]["process"]["revision"], ops_commit);
+    let default_later_stamp = stamp("default-fifo");
+    let default_later_run = read_run(&default_later_stamp);
+    assert_eq!(default_later_stamp["issue"], default_later);
+    wait_until(|| agent_history(&url, &default_later_run)["stop_pending"] == false);
     drop(runner);
 
     // Run a real executor with the same runner identity, then deliberately
@@ -348,7 +388,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
             ORDER BY sequence").unwrap().query_map([run], |row| row.get::<_,String>(0))
             .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
     };
-    for run in [&default_run, &sibling_run, barrier_run] {
+    for run in [&default_run, &sibling_run, &default_later_run, barrier_run] {
         assert_eq!(
             lifecycle(run),
             [
@@ -388,4 +428,12 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         |row| row.get(0),
     ).unwrap();
     assert!(default_stopped_before_sibling);
+    let sibling_stopped_before_next_default: bool = db.query_row(
+        "SELECT stopped.sequence < registered.sequence FROM activity stopped, activity registered
+         WHERE stopped.kind='local_stop_verified' AND stopped.run_id=?1
+           AND registered.kind='agent_registered' AND registered.run_id=?2",
+        [&sibling_run, &default_later_run],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(sibling_stopped_before_next_default);
 }

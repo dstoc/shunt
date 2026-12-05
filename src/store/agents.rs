@@ -56,6 +56,8 @@ impl AgentLaunch {
     }
 }
 
+const REPOSITORY_LOOKUP_FAILED: &str = "declared local repository or reference is unavailable";
+
 pub(crate) enum Admission {
     Replay(i64),
     Pending(Box<AdmissionPlan>),
@@ -84,7 +86,7 @@ impl AdmissionPlan {
             .ok_or(Error::InvalidActivity)?;
         Repository::local_context((&entry.repository.source).into(), reference.clone())
             .map(Some)
-            .map_err(|_| Error::Conflict("declared local repository or reference is unavailable"))
+            .map_err(|_| Error::Conflict(REPOSITORY_LOOKUP_FAILED))
     }
 }
 
@@ -225,19 +227,31 @@ fn resolve_inputs(
     cutoff: i64,
 ) -> Result<ResolvedLaunchContext> {
     let (project_id, state_id) = agent_scope(db, run)?;
-    let query = context::LaunchContextQuery {
-        project_id,
-        state_id,
-        activity_sequence: cutoff,
-        base_instructions: launch.guidance.clone(),
-        bounds: LaunchBounds::default(),
-    };
-    match context::resolve_launch_context(db, &query)? {
+    match resolve_context_at(db, project_id, state_id, cutoff, launch.guidance.clone())? {
         LaunchContextOutcome::Held(_) => Err(Error::Conflict(
             "required launch context exceeds its supported bounds",
         )),
         LaunchContextOutcome::Resolved(resolved) => Ok(resolved),
     }
+}
+
+fn resolve_context_at(
+    db: &Connection,
+    project_id: String,
+    state_id: Uuid,
+    cutoff: i64,
+    base_instructions: String,
+) -> Result<LaunchContextOutcome> {
+    context::resolve_launch_context(
+        db,
+        &context::LaunchContextQuery {
+            project_id,
+            state_id,
+            activity_sequence: cutoff,
+            base_instructions,
+            bounds: LaunchBounds::default(),
+        },
+    )
 }
 
 pub(crate) struct ClaimPickup<'a> {
@@ -265,6 +279,40 @@ pub(crate) struct ActionReceipt {
 }
 
 impl Store {
+    pub(super) fn sibling_repository_hold(
+        &self,
+        db: &Connection,
+        project: &str,
+        state: &str,
+    ) -> Result<Option<&'static str>> {
+        let current = resolve_context_at(
+            db,
+            project.into(),
+            parse_id(state)?,
+            activity::high_water(db)?,
+            self.guidance.clone(),
+        )?;
+        let LaunchContextOutcome::Resolved(context) = current else {
+            return Ok(None);
+        };
+        let Ok(Some(entry)) = local_repository(&context) else {
+            return Ok(Some("repository_declaration_required"));
+        };
+        let Some((id, source)) = &self.repository_lookup_failure else {
+            return Ok(None);
+        };
+        if source != &entry.source {
+            return Ok(None);
+        }
+        let pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND agent_project=? AND agent_state=?
+                AND execution_id IS NULL AND recovery IS NULL AND finish IS NULL)",
+            params![id.to_string(), project, state],
+            |row| row.get(0),
+        )?;
+        Ok(pending.then_some("repository_unavailable"))
+    }
+
     // The caller supplies the landed, transactional pickup check. No transport
     // route may register an agent without it.
     pub(super) fn register_agent(
@@ -452,6 +500,14 @@ impl Store {
             || launch.repository.is_some() != (resolved.project_id == agent_work::PROJECT)
         {
             return Err(Error::InvalidActivity);
+        }
+        if matches!(repository, Err(Error::Conflict(REPOSITORY_LOOKUP_FAILED)))
+            && resolved.project_id != agent_work::PROJECT
+            && let Some(entry) = &plan.repository
+        {
+            // The winner and fresh reservation were rechecked above. Do not
+            // hold a replacement declaration or retain this diagnostic on disk.
+            self.repository_lookup_failure = Some((plan.run, entry.source.clone()));
         }
         match (plan.repository, repository?) {
             (Some(entry), Some(repository)) if matches_repository(&entry, &repository) => {

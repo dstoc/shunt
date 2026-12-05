@@ -183,6 +183,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
     let (before, changed) = project_pause::set_pickup(
         &mut store.db,
         "ops",
+        false,
         SetPickup {
             base_revision: 1,
             paused: true,
@@ -203,6 +204,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
     let (resumed, changed) = project_pause::set_pickup(
         &mut store.db,
         "ops",
+        false,
         SetPickup {
             base_revision: 2,
             paused: false,
@@ -213,6 +215,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
     let (_, changed) = project_pause::set_pickup(
         &mut store.db,
         "ops",
+        false,
         SetPickup {
             base_revision: 2,
             paused: false,

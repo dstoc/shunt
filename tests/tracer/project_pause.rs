@@ -134,7 +134,7 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     let created = scoped(&url, name, &["issue", "create", "--task", "sibling work"]);
     let sibling = cli(&url, &["show", "ops-7/1"]);
     assert_eq!(sibling["issue_id"], created["issue_id"]);
-    assert_eq!(sibling["hold_reason"], "project_pickup_unsupported");
+    assert_eq!(sibling["hold_reason"], "project_pickup_paused");
     install_agent_policy(&url);
     assert_no_available_work(&url);
 
@@ -166,7 +166,7 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     assert_no_available_work(&url);
     assert_eq!(
         cli(&url, &["show", "ops-7/1"])["hold_reason"],
-        "project_pickup_unsupported"
+        "runner_unavailable"
     );
 
     let restored = restore::restore_copy(&fixture, server);

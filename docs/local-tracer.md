@@ -352,7 +352,7 @@ The daemon uses its runner key to open `POST /v1/work-availability` with a full 
 
 The response header `Shunt-Runner-Generation` identifies the active connection. A new connection supersedes it. Use the runner key and `PUT /v1/runner/declarations/{generation}` to replace the declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. A group with a reservation must retain its ID even if its pairs are withdrawn.
 
-Use `shunt runner --enable-agent PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND` to limit this daemon to an exact tuple. Repeat the flag to enable more tuples. Use canonical IDs and the configured project. Without this flag, the runner accepts eligible work in any active state of that project. The flag sends an `enabled_agents` list of objects with `project_id`, `workflow`, and `state`. A declaration replacement with an empty list withdraws all tuples. Withdrawing a tuple holds new launches and claims for it. Existing claims can finish, and the runner slot remains reserved until the existing recovery or verified-stop path releases it.
+Use `shunt runner --enable-agent PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND` to limit this daemon to an exact tuple. Repeat the flag to enable more tuples. Use canonical IDs. Without this flag, the runner accepts eligible work only in the configured project. With explicit tuples, the next offer starts after the last project that reserved the slot and skips projects without eligible work. Within each project, lower issue numbers still come first. The flag sends an `enabled_agents` list of objects with `project_id`, `workflow`, and `state`. A declaration replacement with an empty list withdraws all tuples. Withdrawing a tuple holds new launches and claims for it. Existing claims can finish, and the runner slot remains reserved until the existing recovery or verified-stop path releases it.
 
 1. Each availability frame contains `generation`, `project_id`, `workflow`, and `state`. Only the configured project offers work. No issue is reserved at this point.
 2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration reserves the single runner slot and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
@@ -528,7 +528,7 @@ shunt project create ops --name 'Ops / Night Shift' --workflow-id "$workflow_id"
 shunt --project 'Ops / Night Shift' issue list
 ```
 
-Additional projects support owner issue creation, list, detail, and task edits. Runner pickup and external actor queues remain scoped to the configured project. An active sibling issue can show the `project_pickup_unsupported` hold. Backup and held restore retain all project records and their issue histories.
+Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. External actor queues remain scoped to the configured project. Backup and held restore retain all project records and their issue histories.
 
 ## Change the project default workflow
 
@@ -544,6 +544,8 @@ Use the direct owner key. Run `shunt --project NAME project show` to read the sa
 
 The API uses GET and PUT at `/v1/projects/{project_id}/pickup` and `/v1/project/pickup` for the configured-project shorthand. PUT accepts `base_revision` and `paused`.
 
-`agent_pickup_supported` reports whether the server supports agent pickup for that project. It is true only for the configured project. You can change a sibling project’s saved setting. Resuming that setting does not enable runner pickup or external actor routing.
+`agent_pickup_supported` is true for the configured project and for sibling projects named by the connected runner. The saved `paused` setting is separate. Issue detail shows `runner_unavailable` for a sibling issue without a matching tuple and `project_pickup_paused` when the project is paused.
+
+Sibling agent work needs a project-scoped local repository declaration with an explicit ref. If there is no valid declaration, issue detail shows `repository_declaration_required`. If the launch lookup fails, it shows `repository_unavailable` while that reservation and declaration remain current on the server. Correct the declaration and cancel an abandoned pending run as the owner, or let it expire. A failed lookup does not release the slot by itself.
 
 A pause holds new agent work. Existing claims can finish, and authorized actor actions remain available. Resume rechecks the current route and capacity. A restore hold still requires separate fenced activation.
