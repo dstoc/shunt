@@ -10,6 +10,7 @@ const EXTERNAL_ACTOR: &str = "external:tracer";
 pub(super) enum ActionAuthor<'a> {
     Agent(&'a str),
     External,
+    QualifiedExternal { project: &'a str, grant_id: Uuid },
     User,
 }
 
@@ -132,6 +133,62 @@ impl Store {
             &tx,
             &issue,
             ActionAuthor::External,
+            None,
+            action,
+            TakeAction {
+                base_version: body.base_version,
+                evidence_versions: body.evidence_versions,
+            },
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn qualified_actor_action(
+        &mut self,
+        project: &str,
+        id: Uuid,
+        key: &str,
+        action: &str,
+        body: TakeClaimAction,
+    ) -> Result<WorkflowView> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = agent_work::ACTOR_NAME;
+        let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
+            .filter(|_| project != agent_work::PROJECT)
+            .ok_or(Error::Unauthorized)?;
+        let grant_id = scope.grant.grant_id;
+        let issue = id.to_string();
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM actor_route_projection route
+                 JOIN issues i ON i.id=route.issue_id
+                 WHERE route.issue_id=?1 AND route.project_id=?2 AND route.route_actor=?3
+                   AND route.grant_id=?4 AND i.strikes<?5
+             )",
+            params![
+                issue,
+                project,
+                actor,
+                grant_id.to_string(),
+                STALL_LIMIT.get()
+            ],
+            |row| row.get(0),
+        )?;
+        if !eligible {
+            return Err(Error::Conflict(
+                "issue is not currently routed to this integration",
+            ));
+        }
+        issues::require_project_issue(&tx, project, &issue)?;
+        let current = workflow(&tx, &issue, Actor::External)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
+        let result = change_state(
+            &tx,
+            &issue,
+            ActionAuthor::QualifiedExternal { project, grant_id },
             None,
             action,
             TakeAction {
@@ -397,7 +454,9 @@ pub(super) fn change_state(
 ) -> Result<WorkflowView> {
     let (role, actor, author_run) = match author {
         ActionAuthor::Agent(run) => (Actor::Run, run, Some(run)),
-        ActionAuthor::External => (Actor::External, EXTERNAL_ACTOR, None),
+        ActionAuthor::External | ActionAuthor::QualifiedExternal { .. } => {
+            (Actor::External, EXTERNAL_ACTOR, None)
+        }
         ActionAuthor::User => (Actor::User, "user", None),
     };
     let current = workflow(tx, issue, role)?;
@@ -465,10 +524,18 @@ pub(super) fn change_state(
         body.base_version,
         current.workflow_revision,
     )?;
+    let (route_actor, route_project, route_grant) = match author {
+        ActionAuthor::QualifiedExternal { project, grant_id } => (
+            Some(agent_work::ACTOR_NAME),
+            Some(project),
+            Some(grant_id.to_string()),
+        ),
+        _ => (None, None, None),
+    };
     tx.execute(
         "INSERT INTO activity(kind,issue_id,actor,run_id,claim_id,workflow_state,issue_version,
-            action,from_state,from_entry_version,workflow_revision)
-        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?,?)",
+            action,from_state,from_entry_version,workflow_revision,route_actor,route_project_id,route_grant_id)
+        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             issue,
             actor,
@@ -479,7 +546,10 @@ pub(super) fn change_state(
             action,
             entry.state.as_str(),
             entry.entry_version,
-            current.workflow_revision
+            current.workflow_revision,
+            route_actor,
+            route_project,
+            route_grant,
         ],
     )?;
     let sequence = tx.last_insert_rowid();
@@ -540,6 +610,92 @@ fn write_entry(
 mod tests {
     use super::super::recovery_tests::{Fixture, issue};
     use super::*;
+
+    #[test]
+    fn denied_qualified_transition_leaves_due_work_and_parked_issue_unchanged() -> anyhow::Result<()>
+    {
+        const USER: &str = "test-user";
+        const EXTERNAL: &str = "sk-she-test";
+
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        let workflow = definitions::STARTER_WORKFLOW;
+        let run = store.register_agent(
+            "test-runner",
+            Uuid::new_v4(),
+            (
+                agent_work::PROJECT,
+                &workflow.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str(),
+            ),
+            "local",
+            |_| Ok(()),
+        )?;
+        store.owner_create_project(
+            USER,
+            crate::project_pause::CreateProject {
+                id: "ops".into(),
+                name: "Operations".into(),
+                workflow_id: workflow,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        let issue = store
+            .create_in_project(
+                "ops",
+                CreateIssue {
+                    task: "parked sibling".into(),
+                    request_id: Uuid::new_v4(),
+                    workflow_revision: None,
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )?
+            .issue_id;
+        store.set_external_project_grant(USER, 0, external_project_grants::GrantRequest::All)?;
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}"#
+                    .into(),
+            },
+        )?;
+        let work = store.next_destination("ops")?.unwrap().evaluate().unwrap();
+        store.publish_destination("ops", work)?;
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE id=?",
+            params![STALL_LIMIT.get(), issue.to_string()],
+        )?;
+        fixture.at(recovery::GRACE + 1);
+        let before = activity::high_water(&store.db)?;
+        assert!(matches!(
+            store.qualified_actor_action(
+                "ops",
+                issue,
+                EXTERNAL,
+                "complete",
+                TakeClaimAction {
+                    base_version: 1,
+                    workflow_revision: WORKFLOW_REVISION,
+                    evidence_versions: Vec::new(),
+                }
+            ),
+            Err(Error::Conflict(
+                "issue is not currently routed to this integration"
+            ))
+        ));
+        assert_eq!(activity::high_water(&store.db)?, before);
+        let pending: bool = store.db.query_row(
+            "SELECT recovery IS NULL FROM runs WHERE id=?",
+            [run.to_string()],
+            |row| row.get(0),
+        )?;
+        assert!(pending);
+        Ok(())
+    }
 
     #[test]
     fn integration_action_without_route_observation_uses_current_recipient() -> anyhow::Result<()> {

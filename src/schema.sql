@@ -261,7 +261,10 @@ CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
     kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
     run_id TEXT REFERENCES runs(id), claim_id TEXT REFERENCES claims(id),
-    route_actor TEXT, workflow_state TEXT, issue_version INTEGER, action TEXT,
+    route_actor TEXT,
+    route_project_id TEXT REFERENCES projects(id),
+    route_grant_id TEXT REFERENCES external_project_grants(grant_id),
+    workflow_state TEXT, issue_version INTEGER, action TEXT,
     from_state TEXT, from_entry_version INTEGER, workflow_revision INTEGER,
     definition_revision INTEGER REFERENCES workflow_definitions(revision),
     project_id TEXT REFERENCES projects(id),
@@ -311,6 +314,12 @@ CREATE TABLE activity (
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN kind IN ('external_project_granted','external_project_revoked') THEN
+            (actor='user' OR (actor='server' AND kind='external_project_revoked'))
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND definition_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
+            AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
+            AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
             THEN issue_id IS NULL AND run_id IS NULL
         WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
@@ -327,6 +336,9 @@ CREATE TABLE activity (
                           'project_archived','project_unarchived','workflow_definition_retired'))
          OR valid_subject
     ),
+    CHECK ((route_project_id IS NULL AND route_grant_id IS NULL)
+        OR (route_project_id IS NOT NULL AND route_project_id<>'default'
+            AND route_grant_id IS NOT NULL AND route_actor IS 'tracer' AND issue_id IS NOT NULL)),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
 ) STRICT;
 
@@ -336,6 +348,20 @@ WHEN NOT NEW.valid_subject
 BEGIN
     SELECT RAISE(ABORT,'invalid activity subject');
 END;
+
+CREATE TABLE external_project_grants (
+    generation INTEGER PRIMARY KEY CHECK(generation>0),
+    grant_id TEXT NOT NULL UNIQUE,
+    sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    key_audit_id TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked'))
+) STRICT;
+
+CREATE TABLE external_project_grant_members (
+    generation INTEGER NOT NULL REFERENCES external_project_grants(generation),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    PRIMARY KEY(generation,project_id)
+) STRICT;
 
 CREATE UNIQUE INDEX project_archive_activity ON activity(project_id,project_archive_revision)
     WHERE project_archive_revision IS NOT NULL;

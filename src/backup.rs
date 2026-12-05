@@ -110,6 +110,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::project_pause::verify_default_workflow_history(db)?;
     crate::store::project_pause::verify_pickup_history(db)?;
     crate::store::project_archive::verify(db)?;
+    crate::store::external_project_grants::verify(db)?;
     Ok(Report {
         restore: None,
         schema,
@@ -481,6 +482,7 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
         let mut db = Connection::open(&image)?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction()?;
+        crate::store::external_project_grants::reconcile_credential(&tx, None)?;
         ensure!(
             tx.execute(
                 "UPDATE restore_control SET restore_id=? WHERE singleton=1",

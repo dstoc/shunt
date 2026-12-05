@@ -224,6 +224,14 @@ original receipt. The HTTP equivalent is
 `POST /v1/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
 `source_version`, `base_version`, and `request_id`.
 
+## Follow qualified project activity
+
+An integration with a current explicit grant can open `GET /v1/projects/{project}/activity` for a sibling project. Send its integration bearer on every connection. A fresh connection sends one complete snapshot frame. Apply the whole frame before saving its SSE event ID. Reconnect with that ID in `Last-Event-ID` to receive later scoped pages. The ID is opaque, and this endpoint takes no query parameters.
+
+The server accepts up to four qualified streams at once, including snapshot preparation. Snapshot reads examine up to 8,192 routed candidates and return up to 1,024 issues in a frame capped at 256 KiB. Replay frames contain up to 64 events and are capped at 16 KiB. A snapshot that exceeds a bound is refused before streaming. Idle polls send no progress checkpoint. The configured-project activity endpoint retains its existing format.
+
+The server checks the grant on each read and again before yielding a prepared frame. Withdrawal or a restore hold closes the stream at the next check. A frame already handed to HTTP delivery can still arrive. Resume IDs have no clock expiry. They depend on the current credential, grant, server seed, and retained position. A fresh grant after withdrawal or restore requires a new snapshot.
+
 ## Take a workflow action
 
 Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
@@ -322,7 +330,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 53 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 54 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 

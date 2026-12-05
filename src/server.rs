@@ -10,6 +10,8 @@ mod issues;
 mod journals;
 mod owner_activation;
 mod owner_projects;
+mod qualified_activity;
+mod qualified_transition;
 mod usage_export;
 
 use shunt::workflow_graph::{MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
@@ -270,6 +272,8 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             post(agent_issue_action),
         )
         .route("/v1/activity", get(activity::subscribe_actor))
+        .merge(qualified_activity::routes())
+        .merge(qualified_transition::routes())
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
         .route(
@@ -366,6 +370,12 @@ struct App {
     delivery: watch::Sender<Delivery>,
 }
 
+#[derive(Default)]
+struct DispatchScan {
+    actor: crate::store::agent_work::ActorRouteScan,
+    rescan: bool,
+}
+
 impl App {
     async fn sweep(&self) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -386,7 +396,7 @@ impl App {
     async fn schedule(self) {
         let mut wake = self.wake.subscribe();
         loop {
-            if let Err(error) = self.dispatch_ready().await {
+            if let Err(error) = self.dispatch_ready(&mut wake).await {
                 if !matches!(error, ApiError::Busy) {
                     self.delivery.send_replace(Delivery::Failed);
                     eprintln!("dispatch failed; retrying");
@@ -400,12 +410,17 @@ impl App {
         }
     }
 
-    async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        while self.dispatch_round().await? {}
+    async fn dispatch_ready(&self, wake: &mut watch::Receiver<()>) -> Result<(), ApiError> {
+        let mut scan = DispatchScan::default();
+        while self.dispatch_round(&mut scan, wake).await? {}
         Ok(())
     }
 
-    async fn dispatch_round(&self) -> Result<bool, ApiError> {
+    async fn dispatch_round(
+        &self,
+        scan: &mut DispatchScan,
+        wake: &mut watch::Receiver<()>,
+    ) -> Result<bool, ApiError> {
         let mut worked = false;
         for project in self.db(|db| Ok(db.dispatch_projects())).await? {
             if self.stopped.is_stopped() {
@@ -417,24 +432,61 @@ impl App {
             else {
                 continue;
             };
-            let result = tokio::task::spawn_blocking(move || work.evaluate())
-                .await
-                .map_err(|_| ApiError::Internal)?
-                .ok_or(ApiError::Busy)?;
-            let stopped = self.stopped.clone();
-            self.db(move |db| {
-                if stopped.is_stopped() {
-                    return Ok(());
-                }
-                db.publish_destination(&project, result)
+            self.evaluate_destination(project, work).await?;
+            worked = true;
+        }
+        if self.stopped.is_stopped() {
+            return Ok(false);
+        }
+        let mut actor = std::mem::take(&mut scan.actor);
+        let (actor, turn) = self
+            .db(move |db| {
+                let turn = db.next_actor_destination(&mut actor)?;
+                Ok((actor, turn))
             })
             .await?;
-            worked = true;
+        scan.actor = actor;
+        // Consume wakes between turns without rewinding unfinished pages.
+        if wake.has_changed().unwrap_or(false) {
+            wake.borrow_and_update();
+            scan.rescan = true;
+        }
+        use crate::store::agent_work::ActorRouteTurn;
+        match turn {
+            ActorRouteTurn::Done if std::mem::take(&mut scan.rescan) => {
+                scan.actor = Default::default();
+                worked = true;
+            }
+            ActorRouteTurn::Done => (),
+            ActorRouteTurn::Continue => worked = true,
+            ActorRouteTurn::Evaluate(project, work) => {
+                self.evaluate_destination(project, *work).await?;
+                worked = true;
+            }
         }
         // Coalesce progress once per round. A declared sibling gets a turn
         // even while the configured project keeps producing new work.
         self.delivery.send_replace(Delivery::Ready);
         Ok(worked)
+    }
+
+    async fn evaluate_destination(
+        &self,
+        project: String,
+        work: crate::store::agent_routes::Evaluation,
+    ) -> Result<(), ApiError> {
+        let result = tokio::task::spawn_blocking(move || work.evaluate())
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or(ApiError::Busy)?;
+        let stopped = self.stopped.clone();
+        self.db(move |db| {
+            if stopped.is_stopped() {
+                return Ok(());
+            }
+            db.publish_destination(&project, result)
+        })
+        .await
     }
 
     // A request may disappear after SQLite commits. Wake from the same
@@ -1301,6 +1353,178 @@ mod tests {
     use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 
     #[tokio::test]
+    async fn routing_round_evaluates_granted_sibling_without_runner() -> anyhow::Result<()> {
+        const OWNER: &str = "test-user";
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("shunt.sqlite");
+        let mut store = Store::open(
+            &db,
+            crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("sk-she-test"))?,
+            Err("fixture has no runner repository".into()),
+            String::new(),
+            None,
+        )?;
+        let workflow = Uuid::parse_str(&store.project_pickup(OWNER, None)?.default_workflow_id)?;
+        use crate::store::external_project_grants::GrantRequest;
+        let grant = store
+            .set_external_project_grant(OWNER, 0, GrantRequest::All)?
+            .unwrap();
+        store.owner_create_project(
+            OWNER,
+            crate::project_pause::CreateProject {
+                id: "ops".into(),
+                name: "Operations".into(),
+                workflow_id: workflow,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        store.create_in_project(
+            "ops",
+            CreateIssue {
+                task: "new sibling".into(),
+                request_id: Uuid::new_v4(),
+                workflow_revision: None,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?;
+        store.install_destination(
+            OWNER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        let (_shutdown, stopped) = watch::channel(());
+        let (delivery, _) = watch::channel(Delivery::Ready);
+        let (wake, _) = watch::channel(());
+        let app = App {
+            store: Arc::new(Mutex::new(store)),
+            repository_lookups: Arc::new(Semaphore::new(1)),
+            stopped: Stopped(stopped),
+            wake,
+            delivery,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.dispatch_ready(&mut app.wake.subscribe()),
+        )
+        .await?
+        .map_err(|_| anyhow::anyhow!("dispatch rejected the grant"))?;
+        assert_eq!(app.store.lock().unwrap().dispatch_projects(), ["default"]);
+        drop(app);
+        let route: (String, String, String) = rusqlite::Connection::open(db)?.query_row(
+            "SELECT project_id,target,grant_id FROM agent_routes",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(
+            route,
+            ("ops".into(), "tracer".into(), grant.grant_id.to_string())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wake_rescans_exhausted_actor_project_while_runner_work_continues() -> anyhow::Result<()>
+    {
+        const OWNER: &str = "test-user";
+        let mut store = Store::open(
+            std::path::Path::new(":memory:"),
+            crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("sk-she-test"))?,
+            Err("fixture has no runner repository".into()),
+            String::new(),
+            None,
+        )?;
+        let workflow = Uuid::parse_str(&store.project_pickup(OWNER, None)?.default_workflow_id)?;
+        store.owner_create_project(
+            OWNER,
+            crate::project_pause::CreateProject {
+                id: "ops".into(),
+                name: "Operations".into(),
+                workflow_id: workflow,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        use crate::store::external_project_grants::GrantRequest;
+        store.set_external_project_grant(OWNER, 0, GrantRequest::Selected(&["ops".into()]))?;
+        let issue = || CreateIssue {
+            task: "routing fixture".into(),
+            request_id: Uuid::new_v4(),
+            workflow_revision: None,
+            blocked_by: Default::default(),
+            blocks: Default::default(),
+            duplicate_of: None,
+        };
+        for _ in 0..8 {
+            store.create_in_project("default", issue())?;
+        }
+        store.install_destination(
+            OWNER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"agent"} if input.project.id == "default"
+destination := {"kind":"external_actor","actor":"tracer"} if input.project.id == "ops"
+"#
+                .into(),
+            },
+        )?;
+        let (_shutdown, stopped) = watch::channel(());
+        let (delivery, _) = watch::channel(Delivery::Ready);
+        let (wake, mut changes) = watch::channel(());
+        let app = App {
+            store: Arc::new(Mutex::new(store)),
+            repository_lookups: Arc::new(Semaphore::new(1)),
+            stopped: Stopped(stopped),
+            wake,
+            delivery,
+        };
+        let mut scan = DispatchScan::default();
+        assert!(
+            app.dispatch_round(&mut scan, &mut changes)
+                .await
+                .ok()
+                .unwrap()
+        );
+
+        // The first round exhausted the empty sibling. Every following
+        // round still has unrelated default work and the same grant UUID.
+        let new_issue = issue();
+        assert!(
+            app.change(move |db| db.create_in_project("ops", new_issue))
+                .await
+                .is_ok()
+        );
+        app.wake.send_replace(());
+        assert!(changes.has_changed()?);
+        assert!(
+            app.dispatch_round(&mut scan, &mut changes)
+                .await
+                .ok()
+                .unwrap()
+        );
+        assert!(app.store.lock().unwrap().next_destination("ops")?.is_some());
+        assert!(
+            app.dispatch_round(&mut scan, &mut changes)
+                .await
+                .ok()
+                .unwrap()
+        );
+        let mut store = app.store.lock().unwrap();
+        assert!(store.next_destination("default")?.is_some());
+        assert!(
+            store.next_destination("ops")?.is_none(),
+            "wake did not restart the exhausted actor scan"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn routing_round_publishes_sibling_readiness_before_default_backlog_drains() {
         const OWNER: &str = "test-user";
         const RUNNER: &str = "test-runner";
@@ -1407,7 +1631,12 @@ destination := {"kind":"agent"}
             wake,
             delivery,
         };
-        assert!(app.dispatch_round().await.ok().unwrap());
+        assert!(
+            app.dispatch_round(&mut Default::default(), &mut app.wake.subscribe())
+                .await
+                .ok()
+                .unwrap()
+        );
         assert!(ready.has_changed().unwrap());
         {
             let mut store = app.store.lock().unwrap();
@@ -1461,7 +1690,10 @@ destination := {"kind":"agent"}
 
         // Drive the real SSE body without a background scheduler so only the
         // withdrawn registration can emit the final replacement frame.
-        app.dispatch_ready().await.ok().unwrap();
+        app.dispatch_ready(&mut app.wake.subscribe())
+            .await
+            .ok()
+            .unwrap();
         let mut runner = HeaderMap::new();
         runner.insert(
             header::AUTHORIZATION,
@@ -1526,7 +1758,10 @@ destination := {"kind":"agent"}
             .await
             .is_ok()
         );
-        app.dispatch_ready().await.ok().unwrap();
+        app.dispatch_ready(&mut app.wake.subscribe())
+            .await
+            .ok()
+            .unwrap();
         let replacement = offer(&mut frames).await;
         assert_eq!(replacement.project_id, "ops");
 
