@@ -298,6 +298,36 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
 }
 
 #[test]
+fn live_owner_catalog_keeps_project_creation_unavailable() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let output = command()
+        .env("SHUNT_USER_KEY", USER)
+        .args(["--server", &url, "project", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let projects: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(projects["items"].as_array().unwrap().len(), 1);
+    assert_eq!(projects["items"][0]["id"], "default");
+    assert_eq!(projects["items"][0]["name"], "default");
+    assert_eq!(
+        http()
+            .post(format!("{url}/v1/projects"))
+            .bearer_auth(USER)
+            .json(&json!({
+                "id":"sibling","name":"Sibling",
+                "workflow_id":projects["items"][0]["default_workflow_id"],
+                "workflow_revision":WORKFLOW_REVISION
+            }))
+            .send()
+            .unwrap()
+            .status(),
+        405
+    );
+}
+
+#[test]
 fn owner_issue_create_shares_receipts_across_collection_paths() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");

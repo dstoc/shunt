@@ -7,6 +7,7 @@ mod guidance;
 mod health;
 mod issues;
 mod journals;
+mod owner_projects;
 mod usage_export;
 
 use shunt::workflow_graph::{MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{
@@ -170,10 +171,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .put(edit_workflow)
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
-        .route(
-            "/v1/projects/{project}/issues",
-            get(issues::list).post(create),
-        )
+        .merge(owner_projects::routes(owner_projects::Scope::Configured))
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))
@@ -461,13 +459,20 @@ fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
 async fn create(
     State(app): State<App>,
     project: Option<Path<String>>,
+    scope: Option<Extension<owner_projects::Scope>>,
     h: HeaderMap,
     Json(req): Json<CreateIssue>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
     let project = project.map(|Path(project)| project);
     let result = app
-        .change(move |db| db.create(&key, project.as_deref(), req))
+        .change(move |db| match (scope, project) {
+            (Some(Extension(scope)), Some(project)) => {
+                let project = scope.select(db, &key, &project)?;
+                db.create_in_project(project, req)
+            }
+            (_, project) => db.create(&key, project.as_deref(), req),
+        })
         .await?;
     Ok(Json(result))
 }
