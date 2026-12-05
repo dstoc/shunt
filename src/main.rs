@@ -636,13 +636,14 @@ fn main() -> Result<()> {
                     )?
                 }
                 Issue::Edit { id, edit } => {
-                    let id = project.resolve(&id)?;
-                    client::request(
-                        api.request(reqwest::Method::PATCH, &format!("/v1/issues/{id}"), &key)
-                            .json(&edit),
-                    )
-                    .with_context(|| {
-                        format!("edit failed. Inspect with `shunt issue show {id}`")
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.request(reqwest::Method::PATCH, &path, &key).json(&edit))
+                        .with_context(|| match path.strip_prefix("/v1/issues/") {
+                        Some(id) => format!("edit failed. Inspect with `shunt issue show {id}`"),
+                        None => {
+                            "edit failed. Inspect the same project-qualified issue before retrying"
+                                .into()
+                        }
                     })?;
                     return Ok(());
                 }
@@ -717,7 +718,7 @@ fn main() -> Result<()> {
                     blocks,
                     duplicate_of,
                 } => {
-                    let path = project.collection_path(cli.project.as_deref())?;
+                    let path = project.owner_collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
                         task,
                         workflow_revision,
@@ -803,10 +804,9 @@ fn main() -> Result<()> {
                     client::request(api.get(&format!("/v1/issues/{id}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
-                    let id = project.resolve(&id)?;
                     let path = match run {
-                        Some(run) => format!("/v1/issues/{id}/runs/{run}"),
-                        None => format!("/v1/issues/{id}"),
+                        Some(run) => format!("/v1/issues/{}/runs/{run}", project.resolve(&id)?),
+                        None => project.owner_issue_path(&id)?,
                     };
                     client::request(api.get(&path, &key))?
                 }

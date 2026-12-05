@@ -299,7 +299,7 @@ impl Store {
         self.create_in_project(project, request)
     }
 
-    pub(super) fn create_in_project(
+    pub(crate) fn create_in_project(
         &mut self,
         project: &str,
         request: CreateIssue,

@@ -567,7 +567,7 @@ impl Store {
         self.show_in_project(project, id)
     }
 
-    fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
+    pub(crate) fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
         let issue = id.to_string();
         let (number, task, version, strikes, state, entry, duplicate, revision, kind, state_name) = self
             .db
@@ -684,7 +684,10 @@ impl Store {
             };
             view = self.run_view(&run)?;
         }
-        if work && let Some(reason) = self.route_hold(&issue)? {
+        if work && project != agent_work::PROJECT {
+            status = "ready";
+            hold = Some("project_pickup_unsupported".into());
+        } else if work && let Some(reason) = self.route_hold(&issue)? {
             status = "ready";
             if hold.is_none() {
                 hold = Some(reason.into());
