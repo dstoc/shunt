@@ -13,21 +13,44 @@ pub(super) enum ActionAuthor<'a> {
     User,
 }
 
+#[derive(Clone, Copy)]
+enum OwnerLifecycle<'a> {
+    Configured,
+    Backlog(Option<&'a str>),
+}
+
+impl<'a> OwnerLifecycle<'a> {
+    fn project(self, store: &Store, key: &str) -> Result<&'a str> {
+        match self {
+            Self::Configured => store.owner_issue_project(key, None),
+            Self::Backlog(project) => {
+                store.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))
+            }
+        }
+    }
+
+    fn permits_entry(self, db: &Connection, view: &WorkflowView) -> Result<bool> {
+        if matches!(self, Self::Configured) {
+            return Ok(true);
+        }
+        let Some(entry) = &view.entry else {
+            return Ok(false);
+        };
+        Ok(db.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind='backlog'
+             )",
+            params![view.workflow_revision, entry.state.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+}
+
 impl Store {
     pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
         if self.keys.user(key) {
-            let tx = self.db.transaction()?;
-            let issue = id.to_string();
-            issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
-            let mut view = workflow(&tx, &issue, Actor::User)?;
-            if project_archive::archived(&tx, agent_work::PROJECT)? {
-                view.available_actions.clear();
-            } else {
-                gates::preflight(&tx, &issue, &mut view)?;
-            }
-            tx.commit()?;
             return Ok(ExternalWorkflow {
-                view,
+                view: self.owner_workflow_view(id, key, OwnerLifecycle::Configured)?,
                 route_decision: None,
             });
         }
@@ -49,6 +72,38 @@ impl Store {
             view,
             route_decision,
         })
+    }
+
+    pub(crate) fn activation_workflow(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        project: Option<&str>,
+    ) -> Result<WorkflowView> {
+        self.owner_workflow_view(id, key, OwnerLifecycle::Backlog(project))
+    }
+
+    fn owner_workflow_view(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        scope: OwnerLifecycle<'_>,
+    ) -> Result<WorkflowView> {
+        let project = scope.project(self, key)?;
+        let tx = self.db.transaction()?;
+        let issue = id.to_string();
+        issues::require_project_issue(&tx, project, &issue)?;
+        let mut view = workflow(&tx, &issue, Actor::User)?;
+        if project_archive::archived(&tx, project)?
+            || !scope.permits_entry(&tx, &view)?
+            || (matches!(scope, OwnerLifecycle::Backlog(_)) && restore::identity(&tx)?.is_some())
+        {
+            view.available_actions.clear();
+        } else {
+            gates::preflight(&tx, &issue, &mut view)?;
+        }
+        tx.commit()?;
+        Ok(view)
     }
 
     pub(crate) fn actor_action(
@@ -166,17 +221,40 @@ impl Store {
         action: &str,
         body: LifecycleAction,
     ) -> Result<WorkflowView> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.owner_lifecycle_action(id, key, OwnerLifecycle::Configured, action, body)
+    }
+
+    pub(crate) fn activate_backlog(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        project: Option<&str>,
+        action: &str,
+        body: LifecycleAction,
+    ) -> Result<WorkflowView> {
+        self.owner_lifecycle_action(id, key, OwnerLifecycle::Backlog(project), action, body)
+    }
+
+    fn owner_lifecycle_action(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        scope: OwnerLifecycle<'_>,
+        action: &str,
+        body: LifecycleAction,
+    ) -> Result<WorkflowView> {
+        let project = scope.project(self, key)?;
         self.sweep_at((self.clock)())?;
         let tx = self.db.transaction()?;
         let issue = id.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&tx, project, &issue)?;
         restore::allow_work(&tx)?;
-        project_archive::allow_write(&tx, agent_work::PROJECT)?;
+        project_archive::allow_write(&tx, project)?;
         let current = workflow(&tx, &issue, Actor::User)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
+        if !scope.permits_entry(&tx, &current)? {
+            return Err(Error::Conflict("activation requires a backlog entry"));
+        }
         let view = change_state(
             &tx,
             &issue,

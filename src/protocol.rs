@@ -157,7 +157,7 @@ pub struct ExternalAction {
     pub evidence_versions: Vec<Uuid>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleAction {
     pub base_version: i64,

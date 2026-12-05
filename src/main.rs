@@ -25,8 +25,8 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
-    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, ExternalAction, ProposeChild, Review,
-    ReviewDecision, TakeClaimAction,
+    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, ExternalAction, LifecycleAction,
+    ProposeChild, Review, ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
 
@@ -294,6 +294,24 @@ enum Issue {
         id: IssueReference,
         #[command(flatten)]
         edit: issue_edit::EditIssue,
+    },
+    /// Inspect configured backlog actions with the direct owner key.
+    Workflow {
+        /// Issue UUID, project/number, or number in the configured project.
+        id: IssueReference,
+    },
+    /// Take a configured backlog-to-active action as the direct owner.
+    Activate {
+        /// Issue UUID, project/number, or number in the configured project.
+        id: IssueReference,
+        action: String,
+        #[arg(long)]
+        base_version: i64,
+        #[arg(long)]
+        workflow_revision: u32,
+        /// Current artifact version for one gate. Repeat in definition order.
+        #[arg(long = "evidence-version")]
+        evidence_versions: Vec<Uuid>,
     },
     /// Move an issue to another active state of its workflow as the direct owner.
     Move {
@@ -687,6 +705,35 @@ fn main() -> Result<()> {
                         }
                     })?;
                     return Ok(());
+                }
+                Issue::Workflow { id } => {
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.get(&format!("{path}/activation"), &key))?
+                }
+                Issue::Activate {
+                    id,
+                    action,
+                    base_version,
+                    workflow_revision,
+                    evidence_versions,
+                } => {
+                    anyhow::ensure!(
+                        shunt::workflow::valid_id(&action),
+                        "invalid workflow action ID"
+                    );
+                    let path = project.owner_issue_path(&id)?;
+                    client::request_action(api.post(
+                        &format!("{path}/activation/{action}"),
+                        &key,
+                        &LifecycleAction {
+                            base_version,
+                            workflow_revision,
+                            evidence_versions,
+                        },
+                    ))
+                    .context(
+                        "activation failed; inspect the same issue with shunt issue workflow",
+                    )?
                 }
                 Issue::Move {
                     id,
