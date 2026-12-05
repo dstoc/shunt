@@ -2,6 +2,7 @@ name: checks
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
@@ -12,6 +13,17 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
+      - name: Check pull request title
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^[[:alpha:]][[:alnum:]_-]*(\([^():[:space:][:cntrl:]]+\))?!?: [^[:space:][:cntrl:]][^[:cntrl:]]*$'
+          if [[ ! $PR_TITLE =~ $pattern ]]; then
+            echo '::error::Use a Conventional Commit PR title, such as fix(api): handle empty input or feat(api)!: change the response.'
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
