@@ -51,10 +51,6 @@ impl Store {
         comment_page(&self.db, &issue, after)
     }
 
-    #[allow(
-        dead_code,
-        reason = "run-key comment history transport is added in the next slice"
-    )]
     pub(crate) fn list_comments_for_agent(
         &mut self,
         key: &str,

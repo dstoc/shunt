@@ -155,10 +155,6 @@ impl Store {
         Ok(configured)
     }
 
-    #[allow(
-        dead_code,
-        reason = "run-key list transport is added in the next slice"
-    )]
     pub(crate) fn list_issues_for_agent(
         &mut self,
         key: &str,
