@@ -1695,8 +1695,8 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         1
     );
     assert_eq!(
-        store.restore_status("test-user").unwrap()["restore_id"],
-        hold.to_string()
+        store.restore_status("test-user").unwrap().restore_id,
+        Some(hold.to_string())
     );
     assert_eq!(
         json!(store.agent_history("test-user", run).unwrap())["stop_pending"],

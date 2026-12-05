@@ -108,7 +108,7 @@ pub struct AgentHandoff {
     pub has_hidden_blocker: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub run_id: Uuid,

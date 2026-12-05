@@ -9,19 +9,19 @@ pub(crate) struct Options {
     json: bool,
 }
 
-#[derive(Serialize)]
-struct Report {
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct ConfigReport {
     server: Server,
     key: KeySetting,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 struct Server {
     origin: String,
     source: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 struct KeySetting {
     name: &'static str,
     present: bool,
@@ -39,7 +39,7 @@ impl Options {
         let origin = crate::client::canonical_origin(endpoint).map_err(|_| {
             anyhow!("invalid API origin from {source}. Expected a loopback HTTP origin.")
         })?;
-        let report = Report {
+        let report = ConfigReport {
             server: Server { origin, source },
             key: {
                 let name = crate::api_key::ENV;

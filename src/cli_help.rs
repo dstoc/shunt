@@ -2,7 +2,9 @@ use std::{any::TypeId, collections::HashSet};
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
-use shunt::protocol::{AgentHandoff, ClaimWorkflow, Created, ExternalWorkflow, WorkflowView};
+use shunt::protocol::{
+    AgentHandoff, Assignment, ClaimWorkflow, Created, ExternalWorkflow, WorkflowView,
+};
 use shunt::workflow_graph::WorkflowDefinition;
 use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
@@ -11,6 +13,7 @@ use crate::{
     api_key::Kind,
     artifacts::{NamePage, Receipt, VersionPage, folder::Entry},
     backup::Report,
+    cli_config::ConfigReport,
     issue_comments::{CommentPage, CommentReceipt},
     issue_list::IssuePage,
     owner_context::Item,
@@ -24,11 +27,51 @@ use crate::{
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
         issues::AgentIssueView,
         journals::{JournalVersionRecord, JournalWriteReceipt, LiveJournal, owner::JournalPage},
+        restore::RestoreStatus,
+        usage_export::UsagePage,
     },
 };
 
 pub(crate) fn matches(command: Command) -> clap::ArgMatches {
     let command = command
+        .mut_subcommand("config", |config| {
+            typed_help::<ConfigReport>(
+                config,
+                "JSON Output (--json)\nKey information includes presence and recognized kind.",
+                None,
+            )
+        })
+        .mut_subcommand("restore", |restore| {
+            restore.mut_subcommands(|sub| match sub.get_name() {
+                "status" => typed_help::<RestoreStatus>(
+                    sub,
+                    "JSON Output\nA null restore_id means dispatch is not held after restore.",
+                    None,
+                ),
+                "activate" => typed_help::<RestoreStatus>(
+                    sub,
+                    "JSON Output\nAfter fencing the original deployment, pass the ID from restore status.\nA successful activation returns a null restore_id.",
+                    None,
+                ),
+                _ => sub,
+            })
+        })
+        .mut_subcommand("usage", |usage| {
+            usage.mut_subcommand("export", |export| {
+                typed_help::<UsagePage>(
+                    export,
+                    "JSON Output\nPass next_cursor back with the same project and time window.\nRecorded usage includes the raw reporter payload.",
+                    None,
+                )
+            })
+        })
+        .mut_subcommand("execute", |execute| {
+            typed_help::<Assignment>(
+                execute,
+                "JSON Input (stdin)\nPass one runner assignment and close stdin. Treat run_key as a credential.\nThe execution UUID is printed on stdout as plain text.",
+                None,
+            )
+        })
         .mut_subcommand("issue", |issue| {
             issue
                 .mut_subcommand("list", |list| with_json_help(list, list_json_help()))
