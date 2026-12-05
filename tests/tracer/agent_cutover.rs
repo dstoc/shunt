@@ -74,6 +74,9 @@ signal("agent-run", json.dumps([os.environ["SHUNT_AGENT_RUN"], launch["activity_
 wait("select")
 queue = agent("queue")
 assert len(queue) == 2 and all(set(c) == {"issue", "number", "version"} for c in queue)
+queue_help = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "queue", "--help"], text=True, timeout=5)
+assert "type IssueQueue = Array<Candidate>;" in queue_help
+assert all(f"\n  {field}:" in queue_help for field in queue[0])
 c = queue[1]
 signal("candidate-read", c["issue"])
 wait("rerouted")

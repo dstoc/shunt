@@ -68,7 +68,7 @@ pub(crate) struct Reaffirm {
     pub request_id: Uuid,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub struct Receipt {
     pub version_id: String,
     pub issue_version: i64,
@@ -111,7 +111,7 @@ pub(crate) struct FileName {
     pub current: Receipt,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct VersionPage {
     pub name: String,
     pub current: Receipt,

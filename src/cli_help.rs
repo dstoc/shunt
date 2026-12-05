@@ -1,20 +1,58 @@
+use std::{any::TypeId, collections::HashSet};
+
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
-use ts_rs::{Config, TS};
+use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
 
 use crate::{
-    api_key::Kind,
-    issue_list::{IssuePage, IssueSummary},
+    api_key::Kind, artifacts::VersionPage, backup::Report, issue_list::IssuePage,
     store::agent_work::Candidate,
 };
 
 pub(crate) fn matches(command: Command) -> clap::ArgMatches {
-    let command = command.mut_subcommand("issue", |issue| {
-        issue
-            .mut_subcommand("list", |list| with_json_help(list, list_json_help()))
-            .mut_subcommand("claim", |claim| with_json_help(claim, claim_json_help()))
-    });
+    let command = command
+        .mut_subcommand("issue", |issue| {
+            issue
+                .mut_subcommand("list", |list| with_json_help(list, list_json_help()))
+                .mut_subcommand("claim", |claim| with_json_help(claim, claim_json_help()))
+                .mut_subcommand("queue", |queue| {
+                    with_json_help(
+                        queue,
+                        format!(
+                            "JSON Output\nUse a run key. Pass one candidate to issue claim --candidate.\n\n{}",
+                            json_types::<Vec<Candidate>>(Some("IssueQueue")),
+                        ),
+                    )
+                })
+        })
+        .mut_subcommand("artifact", |artifact| {
+            artifact.mut_subcommand("show", |show| {
+                with_json_help(
+                    show,
+                    format!(
+                        "JSON Output (--json)\nThe default output is a table.\nA null next_before means there are no older versions.\n\n{}",
+                        json_types::<VersionPage>(None),
+                    ),
+                )
+            })
+        })
+        .mut_subcommand("backup", |backup| {
+            backup.mut_subcommands(|sub| {
+                if !matches!(sub.get_name(), "create" | "verify" | "restore") {
+                    return sub;
+                }
+                let hint = if sub.get_name() == "restore" {
+                    "A successful restore includes restore information."
+                } else {
+                    "This command omits the restore field."
+                };
+                with_json_help(
+                    sub,
+                    format!("JSON Output\n{hint}\n\n{}", json_types::<Report>(None)),
+                )
+            })
+        });
     match command.clone().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -36,6 +74,7 @@ fn with_json_help(command: Command, help: String) -> Command {
     // Adding long help would otherwise change Clap's existing short-help hint.
     command
         .disable_help_flag(true)
+        .next_display_order(None)
         .arg(
             Arg::new("help")
                 .short('h')
@@ -51,29 +90,85 @@ fn json_config() -> Config {
     Config::new().with_large_int("number")
 }
 
-fn list_json_help() -> String {
+fn json_types<T: TS + 'static>(alias: Option<&str>) -> String {
+    struct Definitions<'a> {
+        config: &'a Config,
+        seen: HashSet<TypeId>,
+        declarations: Vec<String>,
+    }
+
+    impl TypeVisitor for Definitions<'_> {
+        fn visit<T: TS + 'static + ?Sized>(&mut self) {
+            if T::output_path().is_some() && self.seen.insert(TypeId::of::<T>()) {
+                self.declarations.push(format_record(T::decl(self.config)));
+                T::visit_dependencies(self);
+            }
+        }
+    }
+
     let config = json_config();
+    let mut types = Definitions {
+        config: &config,
+        seen: HashSet::new(),
+        declarations: Vec::new(),
+    };
+    if let Some(alias) = alias {
+        types
+            .declarations
+            .push(format!("type {alias} = {};", T::name(&config)));
+        T::visit_generics(&mut types);
+        T::visit_dependencies(&mut types);
+    } else {
+        types.visit::<T>();
+    }
+    types.declarations.join("\n\n")
+}
+
+fn format_record(declaration: String) -> String {
+    // Split only simple records whose fields cannot contain a comma. Keep
+    // generated syntax intact for unions, quoted names, and richer field types.
+    let Some((head, body)) = declaration.split_once(" = { ") else {
+        return declaration;
+    };
+    let Some(body) = body.strip_suffix(", };") else {
+        return declaration;
+    };
+    let fields: Vec<_> = body.split(", ").collect();
+    if !fields.iter().all(|field| {
+        field.split_once(": ").is_some_and(|(name, ty)| {
+            name.trim_end_matches('?')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && ty
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_<>[] |&".contains(&b))
+        })
+    }) {
+        return declaration;
+    }
+    format!("{head} = {{\n  {},\n}};", fields.join(",\n  "))
+}
+
+fn list_json_help() -> String {
     format!(
         "JSON Output (--json)\n\
          The default output is a table. Owner and run keys use the same JSON shape.\n\
          Pass next_cursor to --cursor with the same filters. null means no next page.\n\n\
-         {}\n{}",
-        IssuePage::decl(&config),
-        IssueSummary::decl(&config),
+         {}",
+        json_types::<IssuePage>(None),
     )
 }
 
 fn claim_json_help() -> String {
-    let config = json_config();
     format!(
         "JSON Input (--candidate)\n\
-         Pass one JSON object returned by issue queue for this execution.\n\n\
+         Pass one item from issue queue unchanged.\n\n\
          {}\n\n\
          JSON Output\n\
          The claim UUID is a JSON string.\n\n\
-         type ClaimId = {};",
-        Candidate::decl(&config),
-        Uuid::inline(&config),
+         {}",
+        json_types::<Candidate>(None),
+        json_types::<Uuid>(Some("ClaimId")),
     )
 }
 
@@ -156,6 +251,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::issue_list::IssueSummary;
     use serde_json::{Value, json};
 
     fn check_fields(wire: Value, declaration: &str) {

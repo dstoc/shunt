@@ -581,8 +581,27 @@ fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
         assert!(!render(key, "list", "-h").contains("JSON Output"));
     }
     let key = "sk-shr-synthetic-run";
+    for (key, sees_queue) in [(key, true), ("sk-shu-synthetic-owner", false)] {
+        let output = cli()
+            .env("SHUNT_API_KEY", key)
+            .args(["issue", "--help"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with("queue ")),
+            sees_queue
+        );
+    }
+    assert!(render(key, "queue", "--help").contains("type IssueQueue = Array<Candidate>;"));
+    let short = render(key, "queue", "-h");
+    assert!(!short.contains("JSON Output"));
+    assert!(short.find("--server").unwrap() < short.find("--help").unwrap());
     let long = render(key, "claim", "--help");
     assert!(long.contains("JSON Input (--candidate)"), "{long}");
+    assert!(long.contains("Pass one item from issue queue unchanged."));
     assert!(long.contains("type ClaimId = string;"), "{long}");
     let short = render(key, "claim", "-h");
     assert!(short.contains("--candidate <CANDIDATE>"), "{short}");

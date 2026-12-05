@@ -209,6 +209,14 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
     );
     assert_eq!(report, maintenance("verify", &[&bundle])?);
     let restored_report = maintenance("restore", &[&bundle, &destination])?;
+    for (verb, wire) in [("verify", &report), ("restore", &restored_report)] {
+        let help = cli().args(["backup", verb, "--help"]).output()?;
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout)?;
+        assert!(help.contains("\n  live_claims: number,\n  stop_holds: number,\n"));
+        assert!(help.contains("\n  restore?: RestoreInfo,\n"));
+        assert_eq!(wire.get("restore").is_some(), verb == "restore");
+    }
     assert_eq!(
         restored_report,
         serde_json::from_slice::<Value>(&std::fs::read(
