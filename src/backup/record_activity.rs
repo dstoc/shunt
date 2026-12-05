@@ -240,7 +240,7 @@ fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
     // same run. Only verified stop after settlement clears an admitted hold.
     let consistent: bool = db.query_row(
         "WITH sibling AS MATERIALIZED (
-            SELECT r.id,r.runner,r.execution_id,r.settlement_sequence,r.stop_pending,
+            SELECT r.id,r.runner,r.execution_id,r.agent_state,r.settlement_sequence,r.stop_pending,
                    r.finish IS NOT NULL AS finished,r.recovery,p.id IS NOT NULL AS known_project
             FROM runs r LEFT JOIN projects p ON p.id=r.agent_project
             WHERE r.issue_id IS NULL AND NOT EXISTS (
@@ -260,6 +260,17 @@ fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
             FROM activity a JOIN sibling r ON r.id=a.run_id
             WHERE a.kind IN ('agent_registered','agent_started','local_stop_verified')
             GROUP BY a.run_id
+        ), claimed AS (
+            SELECT c.id,count(*) AS events,
+                   count(*) FILTER (WHERE a.actor=r.id AND a.run_id=r.id
+                       AND a.issue_id=c.issue_id AND a.workflow_state=r.agent_state
+                       AND a.issue_version=c.observed_version
+                       AND a.sequence>e.started
+                       AND (r.settlement_sequence IS NULL OR a.sequence<r.settlement_sequence)) AS exact
+            FROM activity a JOIN claims c ON c.id=a.claim_id
+            JOIN sibling r ON r.id=c.run_id JOIN evidence e ON e.run_id=r.id
+            WHERE a.kind='issue_claimed'
+            GROUP BY c.id
         )
         SELECT NOT EXISTS (
             SELECT 1 FROM sibling r LEFT JOIN evidence e ON e.run_id=r.id
@@ -278,6 +289,10 @@ fn verify_sibling_lifecycle(db: &Connection) -> Result<()> {
                OR (CASE WHEN r.execution_id IS NOT NULL AND NOT r.stop_pending
                         THEN e.stops=1 AND e.verified_stops=1
                         ELSE coalesce(e.stops,0)=0 END) IS NOT TRUE
+        ) AND NOT EXISTS (
+            SELECT 1 FROM sibling r JOIN claims c ON c.run_id=r.id
+            LEFT JOIN claimed a ON a.id=c.id
+            WHERE a.events IS NOT 1 OR a.exact IS NOT 1
         )",
         [],
         |row| row.get(0),

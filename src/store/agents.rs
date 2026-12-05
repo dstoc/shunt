@@ -56,6 +56,10 @@ impl AgentLaunch {
     }
 }
 
+pub(crate) const REPOSITORY_DECLARATION_REQUIRED: &str =
+    "launch requires one project-scoped local repository with an explicit reference";
+const REPOSITORY_LOOKUP_FAILED: &str = "declared local repository or reference is unavailable";
+
 pub(crate) enum Admission {
     Replay(i64),
     Pending(Box<AdmissionPlan>),
@@ -84,7 +88,7 @@ impl AdmissionPlan {
             .ok_or(Error::InvalidActivity)?;
         Repository::local_context((&entry.repository.source).into(), reference.clone())
             .map(Some)
-            .map_err(|_| Error::Conflict("declared local repository or reference is unavailable"))
+            .map_err(|_| Error::Conflict(REPOSITORY_LOOKUP_FAILED))
     }
 }
 
@@ -93,14 +97,12 @@ fn pending_admission(
     id: &str,
     seed: &str,
     execution: Uuid,
-    required_project: Option<&str>,
 ) -> Result<(Option<i64>, String)> {
     let (old, cutoff, stored): (Option<String>, Option<i64>, String) = db
         .query_row(
             "SELECT execution_id,agent_activity_cutoff,launch FROM runs
-         WHERE id=?1 AND issue_id IS NULL AND seed_id=?2 AND recovery IS NULL AND finish IS NULL
-           AND (?3 IS NULL OR agent_project=?3)",
-            params![id, seed, required_project],
+         WHERE id=? AND issue_id IS NULL AND seed_id=? AND recovery IS NULL AND finish IS NULL",
+            params![id, seed],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
@@ -124,10 +126,24 @@ fn local_repository(context: &ResolvedLaunchContext) -> Result<Option<&ResolvedR
         {
             Ok(Some(entry))
         }
-        _ => Err(Error::Conflict(
-            "launch requires one project-scoped local repository with an explicit reference",
-        )),
+        _ => Err(Error::Conflict(REPOSITORY_DECLARATION_REQUIRED)),
     }
+}
+
+// Reuse launch precedence and repository validation without decoding other
+// context kinds or probing Git during offer selection.
+pub(super) fn sibling_repository_declaration(
+    db: &Connection,
+    project: &str,
+    state: &str,
+    cutoff: i64,
+) -> Result<Option<ResolvedRepository>> {
+    let LaunchContextOutcome::Resolved(resolved) =
+        context::resolve_repository_context(db, project, parse_id(state)?, cutoff)?
+    else {
+        return Ok(None);
+    };
+    Ok(local_repository(&resolved).ok().flatten().cloned())
 }
 
 fn matches_repository(entry: &ResolvedRepository, repository: &Repository) -> bool {
@@ -180,22 +196,22 @@ pub(crate) struct AgentInputs {
     pub context: ResolvedLaunchContext,
 }
 
-pub(crate) fn verify_configured_project_runs(db: &Connection) -> anyhow::Result<()> {
-    let consistent: bool = db.query_row(
-        "SELECT NOT EXISTS (
+fn has_sibling_runs(db: &Connection) -> anyhow::Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (
              SELECT 1 FROM runs r WHERE r.issue_id IS NULL AND NOT EXISTS (
                  SELECT 1 FROM configured_project p WHERE p.id=r.agent_project
              )
          )",
         [],
         |row| row.get(0),
-    )?;
-    anyhow::ensure!(consistent, "agent run belongs to an unsupported project");
-    Ok(())
+    )?)
 }
 
 pub(super) fn verify_startup_project_scope(db: &Connection) -> anyhow::Result<()> {
-    verify_configured_project_runs(db)?;
+    if has_sibling_runs(db)? {
+        crate::backup::verify_persisted_runs(db)?;
+    }
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (
              SELECT 1 FROM claims c
@@ -227,19 +243,31 @@ fn resolve_inputs(
     cutoff: i64,
 ) -> Result<ResolvedLaunchContext> {
     let (project_id, state_id) = agent_scope(db, run)?;
-    let query = context::LaunchContextQuery {
-        project_id,
-        state_id,
-        activity_sequence: cutoff,
-        base_instructions: launch.guidance.clone(),
-        bounds: LaunchBounds::default(),
-    };
-    match context::resolve_launch_context(db, &query)? {
+    match resolve_context_at(db, project_id, state_id, cutoff, launch.guidance.clone())? {
         LaunchContextOutcome::Held(_) => Err(Error::Conflict(
             "required launch context exceeds its supported bounds",
         )),
         LaunchContextOutcome::Resolved(resolved) => Ok(resolved),
     }
+}
+
+fn resolve_context_at(
+    db: &Connection,
+    project_id: String,
+    state_id: Uuid,
+    cutoff: i64,
+    base_instructions: String,
+) -> Result<LaunchContextOutcome> {
+    context::resolve_launch_context(
+        db,
+        &context::LaunchContextQuery {
+            project_id,
+            state_id,
+            activity_sequence: cutoff,
+            base_instructions,
+            bounds: LaunchBounds::default(),
+        },
+    )
 }
 
 pub(crate) struct ClaimPickup<'a> {
@@ -267,6 +295,32 @@ pub(crate) struct ActionReceipt {
 }
 
 impl Store {
+    pub(super) fn sibling_repository_hold(
+        &self,
+        db: &Connection,
+        project: &str,
+        state: &str,
+    ) -> Result<Option<&'static str>> {
+        let Some(entry) =
+            sibling_repository_declaration(db, project, state, activity::high_water(db)?)?
+        else {
+            return Ok(Some("repository_declaration_required"));
+        };
+        let Some((id, source)) = &self.repository_lookup_failure else {
+            return Ok(None);
+        };
+        if source != &entry.source {
+            return Ok(None);
+        }
+        let pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND agent_project=? AND agent_state=?
+                AND execution_id IS NULL AND recovery IS NULL AND finish IS NULL)",
+            params![id.to_string(), project, state],
+            |row| row.get(0),
+        )?;
+        Ok(pending.then_some("repository_unavailable"))
+    }
+
     // The caller supplies the landed, transactional pickup check. No transport
     // route may register an agent without it.
     pub(super) fn register_agent(
@@ -371,7 +425,10 @@ impl Store {
         key: &str,
         execution: Uuid,
     ) -> Result<Admission> {
-        self.plan_agent_admission(run, key, execution, Some(agent_work::PROJECT))
+        let connection = self.connection.clone();
+        self.plan_agent_admission(run, key, execution, |db, id| {
+            agent_work::allow_declared_scope(db, &connection, id)
+        })
     }
 
     fn plan_agent_admission(
@@ -379,24 +436,20 @@ impl Store {
         run: Uuid,
         key: &str,
         execution: Uuid,
-        required_project: Option<&str>,
+        check_fresh: impl FnOnce(&Connection, &str) -> Result<()>,
     ) -> Result<Admission> {
         if !self.keys.valid_run(run, key) {
             return Err(Error::Unauthorized);
         }
         self.sweep_at((self.clock)())?;
         let id = run.to_string();
-        let (cutoff, stored) = pending_admission(
-            &self.db,
-            &id,
-            self.keys.fingerprint(),
-            execution,
-            required_project,
-        )?;
+        let (cutoff, stored) =
+            pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
         if let Some(cutoff) = cutoff {
             return Ok(Admission::Replay(cutoff));
         }
         restore::allow_work(&self.db)?;
+        check_fresh(&self.db, &id)?;
         let launch = serde_json::from_str(&stored)?;
         let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
         Ok(Admission::Pending(Box::new(AdmissionPlan {
@@ -411,7 +464,6 @@ impl Store {
         plan: AdmissionPlan,
         key: &str,
         repository: Result<Option<Repository>>,
-        required_project: Option<&str>,
         check: impl FnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<i64> {
         if !self.keys.valid_run(plan.run, key) {
@@ -425,7 +477,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Return a concurrent exact admission before interpreting its rival lookup.
-        let (cutoff, stored) = pending_admission(&tx, &id, seed, plan.execution, required_project)?;
+        let (cutoff, stored) = pending_admission(&tx, &id, seed, plan.execution)?;
         if let Some(cutoff) = cutoff {
             return Ok(cutoff);
         }
@@ -456,6 +508,14 @@ impl Store {
             || launch.repository.is_some() != (resolved.project_id == agent_work::PROJECT)
         {
             return Err(Error::InvalidActivity);
+        }
+        if matches!(repository, Err(Error::Conflict(REPOSITORY_LOOKUP_FAILED)))
+            && resolved.project_id != agent_work::PROJECT
+            && let Some(entry) = &plan.repository
+        {
+            // The winner and fresh reservation were rechecked above. Do not
+            // hold a replacement declaration or retain this diagnostic on disk.
+            self.repository_lookup_failure = Some((plan.run, entry.source.clone()));
         }
         match (plan.repository, repository?) {
             (Some(entry), Some(repository)) if matches_repository(&entry, &repository) => {
@@ -490,11 +550,11 @@ impl Store {
         execution: Uuid,
         check: impl FnOnce(&Transaction<'_>) -> Result<()>,
     ) -> Result<i64> {
-        match self.plan_agent_admission(run, key, execution, None)? {
+        match self.plan_agent_admission(run, key, execution, |_, _| Ok(()))? {
             Admission::Replay(cutoff) => Ok(cutoff),
             Admission::Pending(plan) => {
                 let repository = plan.resolve_repository();
-                self.finish_agent_admission(*plan, key, repository, None, check)
+                self.finish_agent_admission(*plan, key, repository, check)
             }
         }
     }
@@ -1136,13 +1196,14 @@ mod tests {
         assert!(launch.repository_context.is_none());
         verify_repository_context(&store.db, &run.to_string(), &launch, None, None)?;
         assert!(!pending.contains(configured.to_str().unwrap()));
-        assert!(verify_startup_project_scope(&store.db).is_err());
+        verify_startup_project_scope(&store.db)?;
         assert!(matches!(
             store.agent_inputs(run, &key, execution),
             Err(Error::Unauthorized)
         ));
 
-        let plan = |store: &mut Store| store.plan_agent_admission(run, &key, execution, None);
+        let plan =
+            |store: &mut Store| store.plan_agent_admission(run, &key, execution, |_, _| Ok(()));
         let expect_pending = |store: &mut Store| -> anyhow::Result<AdmissionPlan> {
             match plan(store)? {
                 Admission::Pending(plan) => Ok(*plan),
@@ -1184,7 +1245,7 @@ mod tests {
         let unresolved = missing.resolve_repository();
         assert!(matches!(unresolved, Err(Error::Conflict(_))));
         assert!(matches!(
-            store.finish_agent_admission(missing, &key, unresolved, None, |_| Ok(())),
+            store.finish_agent_admission(missing, &key, unresolved, |_| Ok(())),
             Err(Error::Conflict(_))
         ));
         assert_pending(&store)?;
@@ -1194,7 +1255,7 @@ mod tests {
         let previous_lookup = stale.resolve_repository();
         let winner = update(&mut store, &mut edit, 3, "HEAD")?;
         assert!(matches!(
-            store.finish_agent_admission(stale, &key, previous_lookup, None, |_| Ok(())),
+            store.finish_agent_admission(stale, &key, previous_lookup, |_| Ok(())),
             Err(Error::Conflict(
                 "repository context changed during admission"
             ))
@@ -1204,20 +1265,16 @@ mod tests {
         let mismatched = expect_pending(&mut store)?;
         let configured_checkout = Repository::local(configured.clone(), "HEAD".into())?;
         assert!(matches!(
-            store.finish_agent_admission(
-                mismatched,
-                &key,
-                Ok(Some(configured_checkout)),
-                None,
-                |_| { Ok(()) }
-            ),
+            store.finish_agent_admission(mismatched, &key, Ok(Some(configured_checkout)), |_| {
+                Ok(())
+            }),
             Err(Error::InvalidActivity)
         ));
         assert_pending(&store)?;
 
         let current = expect_pending(&mut store)?;
         let repository = current.resolve_repository();
-        let cutoff = store.finish_agent_admission(current, &key, repository, None, |_| Ok(()))?;
+        let cutoff = store.finish_agent_admission(current, &key, repository, |_| Ok(()))?;
         let inputs = store.agent_inputs(run, &key, execution)?;
         let commit = Repository::local(declared.clone(), "main".into())?.commit;
         assert_eq!(inputs.activity_cutoff, cutoff);
@@ -1236,7 +1293,7 @@ mod tests {
         assert_eq!(provenance.checkout_dir, "workspace");
         assert!(matches!(plan(&mut store)?, Admission::Replay(replay) if replay == cutoff));
         assert!(matches!(
-            store.plan_agent_admission(run, &key, Uuid::new_v4(), None),
+            store.plan_agent_admission(run, &key, Uuid::new_v4(), |_, _| Ok(())),
             Err(Error::Unauthorized)
         ));
         let frozen = serde_json::from_str(&stored(&store)?)?;
@@ -1247,7 +1304,7 @@ mod tests {
             Some(cutoff),
             Some(cutoff),
         )?;
-        assert!(verify_configured_project_runs(&store.db).is_err());
+        verify_startup_project_scope(&store.db)?;
         Ok(())
     }
 }

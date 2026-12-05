@@ -297,14 +297,15 @@ impl Store {
         if d.total_slots() > 1 {
             return Err(Error::Invalid("this runner supports one slot"));
         }
-        if d.enabled_agents().is_some_and(|scopes| {
-            scopes
-                .iter()
-                .any(|scope| scope.project_id != super::agent_work::PROJECT)
-        }) {
-            return Err(Error::Invalid(
-                "only the configured project can declare enabled agents",
-            ));
+        if let Some(scopes) = d.enabled_agents() {
+            let mut known = self
+                .db
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")?;
+            for scope in scopes {
+                if !known.query_row([&scope.project_id], |row| row.get::<_, bool>(0))? {
+                    return Err(Error::Invalid("enabled agent project is unknown"));
+                }
+            }
         }
         let reservation = Reservation::read(&self.db)?;
         let charge = reservation.as_ref().map(Reservation::charge);

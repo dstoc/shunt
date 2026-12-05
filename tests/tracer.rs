@@ -52,6 +52,8 @@ mod restore;
 mod shutdown;
 #[path = "tracer/transitions.rs"]
 mod transitions;
+#[path = "tracer/two_project_pickup.rs"]
+mod two_project_pickup;
 #[path = "tracer/usage.rs"]
 mod usage;
 #[path = "tracer/usage_export.rs"]

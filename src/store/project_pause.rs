@@ -3,7 +3,7 @@ use super::*;
 use crate::project_pause::{ProjectView, SetDefaultWorkflow, SetPickup};
 use rusqlite::TransactionBehavior;
 
-fn read(db: &Connection, project: &str) -> Result<ProjectView> {
+fn read(db: &Connection, project: &str, pickup_supported: bool) -> Result<ProjectView> {
     Ok(db.query_row(
         "SELECT id,default_workflow_id,pickup_paused,pickup_revision,default_workflow_revision,name
          FROM projects WHERE id=?",
@@ -14,7 +14,7 @@ fn read(db: &Connection, project: &str) -> Result<ProjectView> {
                 project_id: row.get(0)?,
                 default_workflow_id: row.get(1)?,
                 default_workflow_revision: row.get(4)?,
-                agent_pickup_supported: project == agent_work::PROJECT,
+                agent_pickup_supported: pickup_supported,
                 paused: row.get(2)?,
                 revision: row.get(3)?,
             })
@@ -40,7 +40,7 @@ pub(super) fn allow_pickup(db: &Connection, project: &str) -> Result<()> {
 impl Store {
     pub(crate) fn project_pickup(&self, key: &str, project: Option<&str>) -> Result<ProjectView> {
         let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
-        read(&self.db, project)
+        read(&self.db, project, self.project_supports_pickup(project))
     }
 
     pub(crate) fn set_project_default_workflow(
@@ -55,10 +55,11 @@ impl Store {
                 "expected a positive default workflow revision",
             ));
         }
+        let pickup_supported = self.project_supports_pickup(project);
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut control = read(&tx, project)?;
+        let mut control = read(&tx, project, pickup_supported)?;
         let workflow = body.workflow_id.to_string();
         let current = control.default_workflow_revision;
         let next = body.base_revision.checked_add(1);
@@ -97,20 +98,22 @@ impl Store {
         body: SetPickup,
     ) -> Result<(ProjectView, bool)> {
         let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
-        set_pickup(&mut self.db, project, body)
+        let pickup_supported = self.project_supports_pickup(project);
+        set_pickup(&mut self.db, project, pickup_supported, body)
     }
 }
 
 pub(super) fn set_pickup(
     db: &mut Connection,
     project: &str,
+    pickup_supported: bool,
     body: SetPickup,
 ) -> Result<(ProjectView, bool)> {
     if body.base_revision < 1 {
         return Err(Error::Invalid("expected a positive pickup revision"));
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut control = read(&tx, project)?;
+    let mut control = read(&tx, project, pickup_supported)?;
     let next = body.base_revision.checked_add(1);
     // The revision only advances when the flag flips. Its immediate
     // successor with the requested value is the exact achieved change.

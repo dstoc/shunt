@@ -89,8 +89,7 @@ fn add_sibling_project(store: &Store) {
 }
 
 #[test]
-fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() -> anyhow::Result<()>
-{
+fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> {
     use crate::backup::{backup, verify_persisted_runs};
     const LIFECYCLE: &str = "inconsistent sibling run lifecycle";
 
@@ -177,6 +176,16 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
         rejected(&store.db, sql, expected)?;
     }
 
+    for sql in [
+        "DELETE FROM activity WHERE kind='issue_claimed' AND run_id=?",
+        "UPDATE activity SET actor='user' WHERE kind='issue_claimed' AND run_id=?",
+        "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
+         SELECT kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
+         FROM activity WHERE kind='issue_claimed' AND run_id=?",
+    ] {
+        rejected(&store.db, sql, LIFECYCLE)?;
+    }
+
     let late_registration = "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
          WHERE kind='agent_registered' AND run_id=?";
     rejected(&store.db, late_registration, LIFECYCLE)?;
@@ -194,6 +203,12 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
         },
     )?;
     verify_persisted_runs(&store.db)?;
+    rejected(
+        &store.db,
+        "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+         WHERE kind='issue_claimed' AND run_id=?",
+        LIFECYCLE,
+    )?;
     for (sql, expected) in [
         (
             "UPDATE runs SET settlement_sequence=NULL,settlement_timestamp=NULL WHERE id=?",
@@ -274,6 +289,12 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
         "inconsistent run settlement activity",
     )?;
 
+    // The composed prototype permits verified sibling records. This
+    // inconsistent image must still fail before recovery or publication.
+    store.db.execute(
+        "DELETE FROM activity WHERE kind='agent_registered' AND run_id=?",
+        [&cancelled.to_string()],
+    )?;
     drop(store);
     let path = fixture.path();
     let before = std::fs::read(&path)?;
@@ -287,18 +308,10 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
     let Err(error) = startup else {
         anyhow::bail!("startup accepted a sibling run");
     };
-    assert!(
-        error
-            .to_string()
-            .contains("agent run belongs to an unsupported project")
-    );
+    assert!(error.to_string().contains(LIFECYCLE));
     let bundle = path.with_file_name("bundle");
     let error = backup(&path, &bundle, &schema_reference()?).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("agent run belongs to an unsupported project")
-    );
+    assert!(error.to_string().contains(LIFECYCLE));
     assert!(!bundle.exists());
     assert_eq!(std::fs::read(&path)?, before);
     Ok(())

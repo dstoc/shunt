@@ -1,11 +1,44 @@
-//! Store adapter for the one-project state-agent cutover.
+//! Store adapter for state-agent pickup.
 use super::agent_routes::{self, Evaluated, Evaluation, Hold, Published, RouteView};
 use super::*;
 use shunt::claim_lifecycle::{IssueStatus, STALL_LIMIT};
-use shunt::runner_declaration::EnabledAgent;
+use shunt::runner_declaration::{Declaration, EnabledAgent};
 use shunt_policy::Destination;
 
 pub(crate) const PROJECT: &str = "default";
+
+fn permits_agent(declaration: &Declaration, project: &str, workflow: &str, state: &str) -> bool {
+    if declaration.enabled_agents().is_none() {
+        return project == PROJECT;
+    }
+    declaration.permits_agent(project, workflow, state)
+}
+
+pub(super) fn registered_scope(db: &Connection, run: &str) -> Result<(String, String, String)> {
+    Ok(db.query_row(
+        "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
+        [run],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?)
+}
+
+pub(super) fn allow_declared_scope(
+    db: &Connection,
+    connection: &shunt::runner_declaration::RunnerConnection,
+    run: &str,
+) -> Result<()> {
+    let (project, workflow, state) = registered_scope(db, run)?;
+    // Retain the existing default lookup/recheck ordering.
+    if project != PROJECT
+        && !connection
+            .declaration()
+            .is_some_and(|d| permits_agent(d, &project, &workflow, &state))
+    {
+        return Err(Error::CapabilityUnavailable);
+    }
+    Ok(())
+}
+
 // Agent pickup, actor route validity and retry resume share these gates.
 pub(super) const ACTIVE_UNHELD: &str = "s.kind='active' AND i.duplicate_of IS NULL
     AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
@@ -181,12 +214,13 @@ fn availability_default_sql() -> String {
 fn first_availability(
     db: &Connection,
     generation: Uuid,
+    project: &str,
     scopes: Option<&[EnabledAgent]>,
 ) -> Result<Option<Availability>> {
     let read_offer = |row: &rusqlite::Row<'_>| {
         Ok(Availability {
             generation,
-            project_id: PROJECT.into(),
+            project_id: project.into(),
             workflow: row.get(0)?,
             state: row.get(1)?,
         })
@@ -194,7 +228,7 @@ fn first_availability(
     let Some(scopes) = scopes else {
         return Ok(db
             .prepare_cached(&availability_default_sql())?
-            .query_row([PROJECT], read_offer)
+            .query_row([project], read_offer)
             .optional()?);
     };
     if scopes.is_empty() {
@@ -202,7 +236,7 @@ fn first_availability(
     }
     let enabled = serde_json::to_string(scopes)?;
     let (offer, tail) = db.prepare_cached(&availability_prefix_sql())?.query_row(
-        params![PROJECT, enabled],
+        params![project, enabled],
         |row| {
             let offer = if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) {
                 Some(read_offer(row)?)
@@ -217,8 +251,64 @@ fn first_availability(
     };
     Ok(db
         .prepare_cached(&availability_seek_sql())?
-        .query_row(params![PROJECT, enabled, tail], read_offer)
+        .query_row(params![project, enabled, tail], read_offer)
         .optional()?)
+}
+
+fn next_project_offer(
+    db: &Connection,
+    generation: Uuid,
+    mut projects: Vec<String>,
+    scopes: Option<&[EnabledAgent]>,
+    configured_repository_available: bool,
+) -> Result<Option<Availability>> {
+    if projects.len() > 1 {
+        // A reservation consumes the slot even if it never starts. The newest
+        // agent reservation is the rotation anchor, independent of wall time.
+        let previous: Option<String> = db
+            .query_row(
+                "SELECT agent_project FROM runs WHERE runner=? AND issue_id IS NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [RUNNER_ID],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous
+            && let Some(index) = projects.iter().position(|project| project == &previous)
+        {
+            let next = (index + 1) % projects.len();
+            projects.rotate_left(next);
+        }
+    }
+    for project in projects {
+        if (project == PROJECT && !configured_repository_available)
+            || project_pause::paused(db, &project)?
+        {
+            continue;
+        }
+        let mut sibling_scopes = Vec::new();
+        let eligible_scopes = if project == PROJECT {
+            scopes
+        } else {
+            let cutoff = activity::high_water(db)?;
+            for scope in scopes
+                .into_iter()
+                .flatten()
+                .filter(|scope| scope.project_id == project)
+            {
+                if agents::sibling_repository_declaration(db, &project, &scope.state, cutoff)?
+                    .is_some()
+                {
+                    sibling_scopes.push(scope.clone());
+                }
+            }
+            Some(sibling_scopes.as_slice())
+        };
+        if let Some(offer) = first_availability(db, generation, &project, eligible_scopes)? {
+            return Ok(Some(offer));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) const ACTOR_NAME: &str = "tracer";
@@ -263,6 +353,25 @@ impl Store {
         self.connection
             .revision()
             .is_some_and(|(id, _)| id == generation)
+    }
+
+    pub(crate) fn dispatch_projects(&self) -> Vec<String> {
+        let mut projects = vec![PROJECT.to_owned()];
+        if let Some(scopes) = self
+            .connection
+            .declaration()
+            .and_then(|d| d.enabled_agents())
+        {
+            projects.extend(
+                scopes
+                    .iter()
+                    .filter(|scope| scope.project_id != PROJECT)
+                    .map(|scope| scope.project_id.clone()),
+            );
+            projects[1..].sort_unstable();
+            projects.dedup();
+        }
+        projects
     }
 
     pub(crate) fn next_destination(&mut self, project: &str) -> Result<Option<Evaluation>> {
@@ -343,25 +452,63 @@ impl Store {
         self.destination_policy(key)
     }
 
-    pub(crate) fn route_hold(&self, issue: &str) -> Result<Option<&'static str>> {
+    pub(super) fn project_supports_pickup(&self, project: &str) -> bool {
+        project == PROJECT
+            || self
+                .connection
+                .declaration()
+                .and_then(|d| d.enabled_agents())
+                .is_some_and(|scopes| scopes.iter().any(|scope| scope.project_id == project))
+    }
+
+    pub(super) fn route_hold(
+        &self,
+        issue: &str,
+        project: &str,
+        workflow: &str,
+        state: &str,
+    ) -> Result<Option<&'static str>> {
         let tx = self.db.unchecked_transaction()?;
         let issue = parse_id(issue)?;
-        Ok(
-            match agent_routes::inspect(&tx, issue, PROJECT, route_status(&tx, issue)?)? {
-                RouteView::Held(Hold::MissingPolicy) => Some("missing_policy"),
-                RouteView::Held(Hold::Pending) => Some("route_pending"),
-                RouteView::Held(Hold::Undefined) => Some("route_undefined"),
-                RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
-                RouteView::Held(Hold::Invalid) => Some("route_invalid"),
-                RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
-                RouteView::Held(Hold::ActorPickupUnsupported) => Some("actor_pickup_unsupported"),
-                RouteView::Routed {
-                    destination: Destination::Agent,
-                    ..
-                } if project_pause::paused(&tx, PROJECT)? => Some("project_pickup_paused"),
-                RouteView::Routed { .. } | RouteView::Ineligible => None,
-            },
-        )
+        let route = agent_routes::inspect(&tx, issue, project, route_status(&tx, issue)?)?;
+        let agent = matches!(
+            route,
+            RouteView::Routed {
+                destination: Destination::Agent,
+                ..
+            }
+        );
+        if agent
+            || (project != PROJECT
+                && matches!(route, RouteView::Held(Hold::Pending | Hold::MissingPolicy)))
+        {
+            if project_pause::paused(&tx, project)? {
+                return Ok(Some("project_pickup_paused"));
+            }
+            if project != PROJECT {
+                if self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
+                    || !self
+                        .connection
+                        .declaration()
+                        .is_some_and(|d| permits_agent(d, project, workflow, state))
+                {
+                    return Ok(Some("runner_unavailable"));
+                }
+                if agent {
+                    return self.sibling_repository_hold(&tx, project, state);
+                }
+            }
+        }
+        Ok(match route {
+            RouteView::Held(Hold::MissingPolicy) => Some("missing_policy"),
+            RouteView::Held(Hold::Pending) => Some("route_pending"),
+            RouteView::Held(Hold::Undefined) => Some("route_undefined"),
+            RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
+            RouteView::Held(Hold::Invalid) => Some("route_invalid"),
+            RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
+            RouteView::Held(Hold::ActorPickupUnsupported) => Some("actor_pickup_unsupported"),
+            RouteView::Routed { .. } | RouteView::Ineligible => None,
+        })
     }
 
     pub(crate) fn availability(&self, generation: Uuid) -> Result<Option<Availability>> {
@@ -370,8 +517,6 @@ impl Store {
         }
         let tx = self.db.unchecked_transaction()?;
         if restore::identity(&tx)?.is_some()
-            || project_pause::paused(&tx, PROJECT)?
-            || self.repository.is_err()
             || self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
         {
             return Ok(None);
@@ -388,7 +533,13 @@ impl Store {
             .connection
             .declaration()
             .and_then(|d| d.enabled_agents());
-        first_availability(&tx, generation, scopes)
+        next_project_offer(
+            &tx,
+            generation,
+            self.dispatch_projects(),
+            scopes,
+            self.repository.is_ok(),
+        )
     }
 
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
@@ -402,31 +553,51 @@ impl Store {
         if !self.active_generation(generation) {
             return Err(Error::CapabilityUnavailable);
         }
-        // The registration transaction uses this same configured project for
-        // both fresh work and the comparison with an existing run.
-        if project_id != PROJECT {
-            return Err(Error::Conflict(
-                "offer project is not configured for dispatch",
-            ));
-        }
         let group = self
             .connection
             .claim_group(FIXED_CHOICE, &[])
             .ok_or(Error::CapabilityUnavailable)?
             .to_owned();
         let connection = self.connection.clone();
+        let projects = self.dispatch_projects();
+        let configured_repository_available = self.repository.is_ok();
         let run = self.register_agent(
             key,
             body.request,
             (&project_id, &workflow, &state),
             &group,
             |(tx, project)| {
-                project_pause::allow_pickup(tx, project)?;
                 if !connection
                     .declaration()
-                    .is_some_and(|d| d.permits_agent(project, &workflow, &state))
-                    || candidates(tx, project, Some(&workflow), Some(&state))?.is_empty()
+                    .is_some_and(|d| permits_agent(d, project, &workflow, &state))
                 {
+                    return Err(Error::Conflict("work is no longer available"));
+                }
+                if project != PROJECT
+                    && agents::sibling_repository_declaration(
+                        tx,
+                        project,
+                        &state,
+                        activity::high_water(tx)?,
+                    )?
+                    .is_none()
+                {
+                    return Err(Error::Conflict(agents::REPOSITORY_DECLARATION_REQUIRED));
+                }
+                if projects.len() > 1
+                    && next_project_offer(
+                        tx,
+                        generation,
+                        projects,
+                        connection.declaration().and_then(|d| d.enabled_agents()),
+                        configured_repository_available,
+                    )?
+                    .is_some_and(|offer| offer.project_id != project)
+                {
+                    return Err(Error::OfferProjectChanged);
+                }
+                project_pause::allow_pickup(tx, project)?;
+                if candidates(tx, project, Some(&workflow), Some(&state))?.is_empty() {
                     return Err(Error::Conflict("work is no longer available"));
                 }
                 Ok(())
@@ -448,19 +619,15 @@ impl Store {
     ) -> Result<()> {
         let connection = self.connection.clone();
         let id = plan.run.to_string();
-        self.finish_agent_admission(plan, key, repository, Some(PROJECT), |tx| {
-            let (project, workflow, state): (String, String, String) = tx.query_row(
-                "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
-                [&id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
+        self.finish_agent_admission(plan, key, repository, |tx| {
+            let (project, workflow, state): (String, String, String) = registered_scope(tx, &id)?;
             project_pause::allow_pickup(tx, &project)?;
             if !dispatch::pending_can_start(tx, &connection, &id)? {
                 return Err(Error::CapabilityUnavailable);
             }
             if !connection
                 .declaration()
-                .is_some_and(|d| d.permits_agent(&project, &workflow, &state))
+                .is_some_and(|d| permits_agent(d, &project, &workflow, &state))
                 || candidates(tx, &project, Some(&workflow), Some(&state))?.is_empty()
             {
                 return Err(Error::CapabilityUnavailable);
@@ -489,11 +656,8 @@ impl Store {
     ) -> Result<Vec<Candidate>> {
         let connection = self.connection.clone();
         self.with_agent_launch(run, key, execution, |tx, _, _| {
-            let (project, workflow, state): (String, String, String) = tx.query_row(
-                "SELECT agent_project,agent_workflow,agent_state FROM runs WHERE id=?",
-                [run.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
+            let (project, workflow, state): (String, String, String) =
+                registered_scope(tx, &run.to_string())?;
             if project_pause::paused(tx, &project)? {
                 return Ok(Vec::new());
             }
@@ -501,7 +665,7 @@ impl Store {
             // withdrawal still must hide it while the declaration is active.
             if connection
                 .declaration()
-                .is_some_and(|d| !d.permits_agent(&project, &workflow, &state))
+                .is_some_and(|d| !permits_agent(d, &project, &workflow, &state))
             {
                 return Ok(Vec::new());
             }
@@ -531,7 +695,7 @@ impl Store {
             },
             |tx, stamp| {
                 project_pause::allow_pickup(tx, stamp.project)?;
-                if !supported || !connection.declaration().is_some_and(|d| d.permits_agent(stamp.project, stamp.workflow, stamp.state)) {
+                if !supported || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
                 let work: bool = tx.query_row(
@@ -741,6 +905,62 @@ mod tests {
     }
 
     #[test]
+    fn sibling_offers_skip_an_earlier_tuple_without_repository_metadata() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        let first_state = WorkflowStateId::IMPLEMENT.as_str();
+        let later_state = Uuid::from_u128(73);
+        store.db.execute(
+            "INSERT INTO projects(id,name,default_workflow_id) VALUES('ops','Ops',?)",
+            [&workflow],
+        )?;
+        store.db.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,?,'active','Second state',2 FROM workflow_heads WHERE id=?",
+            params![later_state.to_string(), workflow],
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task,workflow_state)
+             VALUES('ops',1,?1,'invalid tuple',?2),('ops',2,?3,'eligible tuple',?4)",
+            params![
+                Uuid::from_u128(1).to_string(),
+                first_state,
+                Uuid::from_u128(2).to_string(),
+                later_state.to_string()
+            ],
+        )?;
+        let mut repo = recovery_tests::repository_fixture_item(
+            "ops",
+            Path::new("/synthetic-repository"),
+            Some("main"),
+        );
+        repo.scope = shunt::context::ContextScope::ProjectState {
+            project_id: "ops".into(),
+            state_id: later_state,
+        };
+        store.owner_context_put("test-user", Some("ops"), repo)?;
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+            },
+        )?;
+        while let Some(work) = store.next_destination("ops")? {
+            store.publish_destination("ops", work.evaluate().unwrap())?;
+        }
+        let declaration = Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{first_state}").parse().unwrap(),
+            format!("ops/{workflow}/{later_state}").parse().unwrap(),
+        ]));
+        let generation = store.declare("test-runner", None, declaration)?;
+        let offer = store.availability(generation)?.unwrap();
+        assert_eq!(offer.state, later_state.to_string());
+        Ok(())
+    }
+
+    #[test]
     fn registration_replay_and_claim_route_bind_the_run_project() -> anyhow::Result<()> {
         use shunt::runner_declaration::Declaration;
         const RUNNER: &str = "test-runner";
@@ -820,10 +1040,13 @@ mod tests {
         ));
         assert_eq!(before(&store)?, registered);
 
-        assert!(matches!(public_plan(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(
+            public_plan(&mut store),
+            Err(Error::CapabilityUnavailable)
+        ));
         assert!(matches!(
             store.finish_registered_admission(*before_change, &assignment.run_key, Ok(None)),
-            Err(Error::Unauthorized)
+            Err(Error::CapabilityUnavailable)
         ));
         assert_eq!(before(&store)?, registered);
         let path = recovery_tests::local_git_fixture(&fixture);
@@ -832,19 +1055,35 @@ mod tests {
             Some("sibling"),
             recovery_tests::repository_fixture_item("sibling", &path, Some("main")),
         )?;
-        assert!(matches!(public_plan(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(
+            public_plan(&mut store),
+            Err(Error::CapabilityUnavailable)
+        ));
         store.admit_agent(
             assignment.run_id,
             &assignment.run_key,
             execution,
             |_| Ok(()),
         )?;
+        store.declare(
+            RUNNER,
+            None,
+            Declaration::local_command().with_enabled_agents(Some(vec![
+                format!(
+                    "sibling/{}/{}",
+                    definitions::STARTER_WORKFLOW,
+                    WorkflowStateId::IMPLEMENT.as_str()
+                )
+                .parse()
+                .unwrap(),
+            ])),
+        )?;
         let admitted = before(&store)?;
-        assert!(matches!(public_plan(&mut store), Err(Error::Unauthorized)));
         assert!(matches!(
-            store.finish_registered_admission(*losing_start, &assignment.run_key, Ok(None)),
-            Err(Error::Unauthorized)
+            public_plan(&mut store)?,
+            agents::Admission::Replay(_)
         ));
+        store.finish_registered_admission(*losing_start, &assignment.run_key, Ok(None))?;
         assert_eq!(before(&store)?, admitted);
         let set_pause = |store: &mut Store, project, base_revision, paused| {
             store.set_project_pickup(

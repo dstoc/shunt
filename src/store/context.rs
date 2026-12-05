@@ -372,6 +372,7 @@ fn get_context_item_scoped(
 fn resolve_launch_context_inner(
     db: &Connection,
     query: &LaunchContextQuery,
+    kind: Option<ContextKind>,
 ) -> Result<(LaunchContextOutcome, usize)> {
     validate_id(&query.project_id, "invalid project ID").map_err(Error::Invalid)?;
     validate_state_id(query.state_id).map_err(Error::Invalid)?;
@@ -399,6 +400,7 @@ fn resolve_launch_context_inner(
               WHERE r.item_id = i.id AND r.activity_sequence <= ?1
           )
          WHERE v.payload IS NOT NULL
+           AND (?5 IS NULL OR i.kind = ?5)
            AND (v.project_id IS NULL OR v.project_id = ?2)
            AND (v.state_id IS NULL OR v.state_id = ?3)
          ORDER BY
@@ -418,6 +420,7 @@ fn resolve_launch_context_inner(
         query.project_id,
         state_str,
         candidate_limit,
+        kind.map(ContextKind::as_str),
     ])?;
     let mut candidates = Vec::new();
     while let Some(row) = rows.next()? {
@@ -523,7 +526,24 @@ pub(crate) fn resolve_launch_context(
     db: &Connection,
     query: &LaunchContextQuery,
 ) -> Result<LaunchContextOutcome> {
-    resolve_launch_context_inner(db, query).map(|(outcome, _)| outcome)
+    resolve_launch_context_inner(db, query, None).map(|(outcome, _)| outcome)
+}
+
+pub(super) fn resolve_repository_context(
+    db: &Connection,
+    project: &str,
+    state: Uuid,
+    cutoff: i64,
+) -> Result<LaunchContextOutcome> {
+    let query = LaunchContextQuery {
+        project_id: project.into(),
+        state_id: state,
+        activity_sequence: cutoff,
+        base_instructions: String::new(),
+        bounds: LaunchBounds::default(),
+    };
+    resolve_launch_context_inner(db, &query, Some(ContextKind::Repository))
+        .map(|(outcome, _)| outcome)
 }
 
 #[allow(dead_code)]
@@ -699,7 +719,7 @@ impl Store {
         &self,
         query: &LaunchContextQuery,
     ) -> Result<(LaunchContextOutcome, usize)> {
-        resolve_launch_context_inner(&self.db, query)
+        resolve_launch_context_inner(&self.db, query, None)
     }
 
     #[allow(dead_code)]

@@ -59,6 +59,8 @@ pub enum Error {
     Invalid(&'static str),
     #[error("artifact evidence does not satisfy this action")]
     ArtifactGates(Vec<shunt::artifact_gate::GateCheck>),
+    #[error("another project now has the next pickup offer")]
+    OfferProjectChanged,
     #[error("frozen runner capability is currently unavailable")]
     CapabilityUnavailable,
     #[error("invalid stored activity")]
@@ -93,6 +95,7 @@ pub struct Store {
     connection: RunnerConnection,
     keys: Keys,
     repository: std::result::Result<Repository, String>,
+    repository_lookup_failure: Option<(Uuid, shunt::context::ContextSource)>,
     guidance: String,
 }
 
@@ -224,6 +227,7 @@ impl Store {
             db,
             keys,
             repository,
+            repository_lookup_failure: None,
             guidance,
         })
     }
@@ -572,11 +576,23 @@ impl Store {
 
     pub(crate) fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
         let issue = id.to_string();
-        let (number, task, version, strikes, state, entry, duplicate, revision, kind, state_name) = self
+        let (
+            number,
+            task,
+            version,
+            strikes,
+            state,
+            entry,
+            duplicate,
+            revision,
+            kind,
+            state_name,
+            workflow,
+        ) = self
             .db
             .query_row(
                 "SELECT i.number,i.task,i.version,i.strikes,i.workflow_state,i.state_entry_version,
-                        i.duplicate_of,h.revision,s.kind,s.name
+                        i.duplicate_of,h.revision,s.kind,s.name,i.workflow_id
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=? AND i.project_id=?",
@@ -593,6 +609,7 @@ impl Store {
                         r.get::<_, u32>(7)?,
                         r.get::<_, Option<String>>(8)?,
                         r.get::<_, Option<String>>(9)?,
+                        r.get::<_, String>(10)?,
                     ))
                 },
             )
@@ -620,7 +637,7 @@ impl Store {
             .repository
             .as_ref()
             .err()
-            .filter(|_| work && (run.is_none() || retryable))
+            .filter(|_| project == agent_work::PROJECT && work && (run.is_none() || retryable))
             .cloned();
         let held_run = self.db.query_row(
             "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
@@ -687,11 +704,20 @@ impl Store {
             };
             view = self.run_view(&run)?;
         }
-        if work && project != agent_work::PROJECT {
-            status = "ready";
-            hold = Some("project_pickup_unsupported".into());
-        } else if work && let Some(reason) = self.route_hold(&issue)? {
-            status = "ready";
+        if work
+            && let Some(reason) = self.route_hold(
+                &issue,
+                project,
+                &workflow,
+                state.as_deref().ok_or(Error::InvalidActivity)?,
+            )?
+        {
+            status = match reason {
+                "repository_declaration_required" | "repository_unavailable" => {
+                    "repository_unavailable"
+                }
+                _ => "ready",
+            };
             if hold.is_none() {
                 hold = Some(reason.into());
             }
