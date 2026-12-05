@@ -93,7 +93,6 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     graph["states"][0]["category"] = json!("backlog");
     assert_eq!(edit(&url, USER, &graph).status(), 422);
     graph["states"] = json!([original["states"][0]]);
-    graph["transitions"] = json!([]);
     assert_eq!(edit(&url, USER, &graph).status(), 422);
 
     let barrier = std::sync::Barrier::new(2);
@@ -608,6 +607,11 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
             "state ID belongs to another workflow",
         ),
         (
+            "UPDATE workflow_states SET kind='backlog' WHERE revision=2 AND id=?",
+            Some(WorkflowStateId::DONE.as_str()),
+            "state ID must retain its historical category",
+        ),
+        (
             "DELETE FROM activity WHERE kind='workflow_definition_published' AND definition_revision=14",
             None,
             "inconsistent workflow publication history",
@@ -966,4 +970,395 @@ fn near_limit_workflow_round_trips_cli_and_api() {
     let fresh = raw(serde_json::to_vec(&saved).unwrap());
     assert_eq!(fresh.status(), 200);
     assert_eq!(fresh.json::<Value>().unwrap()["revision"], 11);
+}
+
+fn without_starter_done(mut graph: Value) -> Value {
+    let done = WorkflowStateId::DONE.as_str();
+    graph["states"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|state| state["id"] != done);
+    graph["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|edge| edge["source_state_id"] != done && edge["destination_state_id"] != done);
+    graph
+}
+
+#[test]
+fn state_removal_checks_current_issues_in_a_sibling_project() {
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    let original = head(&url, STARTER);
+    quarantine::post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Ops","workflow_id":STARTER,"workflow_revision":original["revision"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    let sibling: Value = quarantine::post(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({"task":"Sibling issue","request_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let issue = sibling["issue_id"].as_str().unwrap();
+    stop_activity_server(server);
+    // Seed the current entry of this real sibling issue without launching
+    // another runner. The edit and owner read both use the running server.
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .execute(
+                "UPDATE issues SET workflow_state=?,version=2,state_entry_version=2 WHERE id=?",
+                [WorkflowStateId::DONE.as_str(), issue],
+            )
+            .unwrap(),
+        1
+    );
+    let (_server, url) = f.server("");
+    let before = cli(&url, &["show", "Ops/1"]);
+    assert_eq!(before["issue_id"], issue);
+    assert_eq!(before["workflow_state"], WorkflowStateId::DONE.as_str());
+    let result = edit(&url, USER, &without_starter_done(original.clone()));
+    assert_eq!(result.status(), 409);
+    assert_eq!(
+        result.text().unwrap(),
+        format!(
+            "cannot remove state {}: referenced by issue {issue}",
+            WorkflowStateId::DONE.as_str()
+        )
+    );
+    assert_eq!(head(&url, STARTER), original);
+    assert_eq!(cli(&url, &["show", "Ops/1"]), before);
+}
+
+#[test]
+fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restore() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let target = Uuid::new_v4().to_string();
+    let mut graph = head(&url, STARTER);
+    graph["states"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":target,"name":"Removable work","category":"active","position":2}));
+    let original: Value = edit(&url, USER, &graph)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    declarations::install_agent_policy(&url);
+    let parent = blockers::new_issue(&url, "Parent");
+    let agent = blockers::Agent::start(&url);
+    let claim = agent.claim(&url, &parent);
+    let issue: Value = quarantine::post(
+        &format!("{url}/v1/agents/{}/claims/{claim}/proposals", agent.id()),
+        agent.key(),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
+            "task":"Pending destination","requested_state":target}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let issue = issue["issue_id"].as_str().unwrap();
+    let pending = cli(&url, &["show", issue]);
+    assert!(pending["workflow_state"].is_null());
+    assert_eq!(pending["proposal"]["requested_state"], target);
+    let mut removal = original.clone();
+    removal["states"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|state| state["id"] != target);
+    let refused = |kind: &str, reference: &str| {
+        let response = edit(&url, USER, &removal);
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.text().unwrap(),
+            format!("cannot remove state {target}: referenced by {kind} {reference}")
+        );
+        assert_eq!(head(&url, STARTER), original);
+    };
+    refused("pending proposal", issue);
+    assert_eq!(cli(&url, &["show", issue]), pending);
+    quarantine::post(
+        &format!("{url}/v1/issues/{issue}/review"),
+        USER,
+        json!({"base_version":pending["version"],"decision":"reject"}),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let item = Uuid::new_v4().to_string();
+    let context = format!("{url}/v1/context/items/{item}");
+    http()
+        .put(&context)
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"global_state","state_id":target},"position":0,"name":"Fixture prompt",
+            "payload":{"kind":"prompt","body":"Archived context"}
+        }}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    refused("context item", &item);
+    http()
+        .delete(&context)
+        .bearer_auth(USER)
+        .query(&[("base_revision", 1)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let move_parent = |state: &str| {
+        let observed = cli(&url, &["show", &parent]);
+        quarantine::post(
+            &format!("{url}/v1/issues/{parent}/move"),
+            USER,
+            json!({
+                "state":state, "base_version":observed["version"],
+                "workflow_revision":observed["workflow_revision"]
+            }),
+        )
+        .error_for_status()
+        .unwrap();
+    };
+    move_parent(&target);
+    agent.finish(&url, &f.revision, 0);
+    agent.stop(&url);
+    drop(agent);
+
+    let agent = blockers::Agent::start(&url);
+    assert_eq!(agent.history(&url)["state"], target);
+    move_parent(WorkflowStateId::IMPLEMENT.as_str());
+    refused("unsettled run", agent.id());
+    agent.finish(&url, &f.revision, 0);
+    let settled = agent.history(&url);
+    assert_eq!(settled["stop_pending"], true);
+    let execution = agent.execution.to_string();
+    let run = agent.id().to_owned();
+    drop(agent);
+
+    let declaration = |sequence: u64, scopes: Value| {
+        let mut declaration =
+            declarations::declaration(sequence, "local", &[("local-command", "fixed")]);
+        declaration["enabled_agents"] = scopes;
+        declaration
+    };
+    let target_scope = json!([{"project_id":"default","workflow":STARTER,"state":target}]);
+    let stream =
+        declarations::connect_work(&url, RUNNER, &declaration(1, target_scope.clone()), WAIT);
+    assert_eq!(stream.status(), 200);
+    let generation = declarations::generation(&stream);
+    refused("runner declaration for project", "default");
+    assert_eq!(
+        declarations::replace(&url, RUNNER, generation, &declaration(2, json!([]))),
+        204
+    );
+    let current: Value = edit(&url, USER, &removal)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(current["states"], removal["states"]);
+    assert_eq!(current["transitions"], removal["transitions"]);
+    assert_ne!(current["revision"], original["revision"]);
+    assert_eq!(declarations::agent_history(&url, &run), settled);
+    let rejected = cli(&url, &["show", issue]);
+    assert_eq!(rejected["proposal"]["decision"], "rejected");
+    assert_eq!(rejected["proposal"]["requested_state"], target);
+    drop(stream);
+
+    let restored = restore::restore_copy(&f, server);
+    f.db = restored.join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    assert_eq!(head(&url, STARTER), current);
+    assert_eq!(
+        read(
+            &url,
+            STARTER,
+            Some(original["revision"].as_u64().unwrap() as u32),
+            USER
+        )
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap(),
+        original
+    );
+    assert_eq!(cli(&url, &["show", issue]), rejected);
+    assert_eq!(declarations::agent_history(&url, &run), settled);
+    let context_history: Value = http()
+        .get(format!("{url}/v1/context/items/{item}"))
+        .bearer_auth(USER)
+        .query(&[("revision", 1)])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(context_history["payload"]["body"], "Archived context");
+    let held = edit(&url, USER, &current);
+    assert_eq!(held.status(), 409);
+    assert_eq!(held.text().unwrap(), "dispatch held after restore");
+
+    quarantine::stop(&url, &run, &execution);
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
+    quarantine::post(
+        &format!("{url}/v1/restore"),
+        USER,
+        json!({
+            "restore_id":manifest["restore"]["restore_id"], "original_fenced":true
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let stream = declarations::connect_work(
+        &url,
+        RUNNER,
+        &declaration(1, target_scope),
+        Duration::from_millis(500),
+    );
+    assert_eq!(stream.status(), 200);
+    let offered = json!({
+        "generation":declarations::generation(&stream),
+        "project_id":"default","workflow":STARTER,"state":target
+    });
+    let denied = declarations::register(&url, Uuid::new_v4(), &offered);
+    assert_eq!(denied.status(), 409);
+    assert_eq!(
+        denied.text().unwrap(),
+        "agent requires an active workflow state"
+    );
+    blockers::assert_no_offer(BufReader::new(stream));
+
+    let agent = blockers::Agent::start(&url);
+    let claim = agent.claim(&url, &parent);
+    let denied = quarantine::post(
+        &format!("{url}/v1/agents/{}/claims/{claim}/proposals", agent.id()),
+        agent.key(),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
+            "task":"Removed destination","requested_state":target}),
+    );
+    assert_eq!(denied.status(), 422);
+    assert_eq!(denied.text().unwrap(), "unknown requested workflow state");
+    let denied = http()
+        .put(format!("{url}/v1/context/items/{}", Uuid::new_v4()))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"global_state","state_id":target},"position":0,"name":"Fixture prompt",
+            "payload":{"kind":"prompt","body":"Stale state"}
+        }}))
+        .send()
+        .unwrap();
+    assert_eq!(denied.status(), 422);
+    assert_eq!(denied.text().unwrap(), "unknown current workflow state");
+    let denied = quarantine::post(
+        &format!("{url}/v1/journals/by-state/{target}"),
+        USER,
+        json!({"request_id":Uuid::new_v4(),"entry":"Stale state"}),
+    );
+    assert_eq!(denied.status(), 422);
+    assert_eq!(denied.text().unwrap(), "unknown current workflow state");
+
+    // Rehash the bundle after removing the tombstone and its event. The old
+    // context revision then becomes a live head pointing at the removed state.
+    let bundle = f.root.path().join("bundle");
+    let image = bundle.join("shunt.sqlite");
+    {
+        let db = Connection::open(&image).unwrap();
+        let sequence: i64 = db.query_row(
+            "DELETE FROM context_item_versions WHERE item_id=? AND revision=2 AND payload IS NULL
+             RETURNING activity_sequence", [&item], |row| row.get(0)
+        ).unwrap();
+        db.execute("DELETE FROM activity WHERE sequence=?", [sequence])
+            .unwrap();
+    }
+    let manifest = bundle.join("manifest.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let bytes = fs::read(&image).unwrap();
+    metadata["bytes"] = json!(bytes.len());
+    metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &bytes
+    )));
+    fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let missing = format!("missing current workflow state for context item {item}");
+    let rejected_restore = f.root.path().join("rejected-live-context");
+    for (action, paths) in [
+        ("verify", vec![&bundle]),
+        ("restore", vec![&bundle, &rejected_restore]),
+    ] {
+        let output = command()
+            .args(["backup", action])
+            .args(paths)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&missing), "{stderr}");
+    }
+    assert!(!rejected_restore.exists());
+    assert!(rejected_startup(&f, &image, None).contains(&missing));
+}
+
+#[test]
+fn readding_a_removed_state_keeps_its_historical_category() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let original = head(&url, STARTER);
+    let removed: Value = edit(&url, USER, &without_starter_done(original.clone()))
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let mut readded = original.clone();
+    readded["revision"] = removed["revision"].clone();
+    let mut changed = readded.clone();
+    let target = WorkflowStateId::DONE.as_str();
+    let state = changed["states"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|state| state["id"] == target)
+        .unwrap();
+    state["category"] = json!("active");
+    let refused = edit(&url, USER, &changed);
+    assert_eq!(refused.status(), 422);
+    assert_eq!(
+        refused.text().unwrap(),
+        "state ID must retain its historical category"
+    );
+    assert_eq!(head(&url, STARTER), removed);
+    let current: Value = edit(&url, USER, &readded)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(current["revision"], removed["revision"]);
+    assert_eq!(current["states"], original["states"]);
+    assert_eq!(current["transitions"], original["transitions"]);
+    assert_eq!(
+        read(
+            &url,
+            STARTER,
+            Some(shunt::workflow::WORKFLOW_REVISION),
+            USER
+        )
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap(),
+        original
+    );
 }

@@ -55,6 +55,12 @@ pub enum Error {
     MissingArtifact,
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("cannot remove state {state}: referenced by {kind} {reference}")]
+    WorkflowStateInUse {
+        state: Uuid,
+        kind: String,
+        reference: String,
+    },
     #[error("{0}")]
     Invalid(&'static str),
     #[error("artifact evidence does not satisfy this action")]

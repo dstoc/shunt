@@ -6,6 +6,7 @@ use shunt::workflow_graph::{
 
 pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
 const STATE_OWNERSHIP: &str = "state ID belongs to another workflow";
+const STATE_CATEGORY: &str = "state ID must retain its historical category";
 const TRANSITION_OWNERSHIP: &str = "transition ID belongs to another workflow";
 
 pub(super) fn starter() -> WorkflowDefinition {
@@ -144,24 +145,8 @@ fn validate_install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> Re
     definitions.push(definition.clone());
     validate_instance_definitions(&definitions)
         .map_err(|_| Error::Invalid("workflow conflicts with another current definition"))?;
-    if !owns_graph_ids(
-        tx,
-        definition.id,
-        definition.states.iter().map(|state| state.id),
-        "SELECT d.workflow_id FROM workflow_states s
-         JOIN workflow_definitions d USING(revision)
-         WHERE s.id=? ORDER BY s.revision LIMIT 1",
-    )? {
-        return Err(Error::Invalid(STATE_OWNERSHIP));
-    }
-    if !owns_graph_ids(
-        tx,
-        definition.id,
-        definition.transitions.iter().map(|edge| edge.id),
-        "SELECT d.workflow_id FROM workflow_edges e
-         JOIN workflow_definitions d USING(revision)
-         WHERE e.id=? ORDER BY e.revision LIMIT 1",
-    )? {
+    validate_state_history(tx, definition)?;
+    if !owns_transitions(tx, definition)? {
         return Err(Error::Invalid(TRANSITION_OWNERSHIP));
     }
     Ok(())
@@ -250,19 +235,43 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
     Ok(())
 }
 
-fn owns_graph_ids(
+fn validate_state_history(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> Result<()> {
+    let workflow = definition.id.to_string();
+    // Verification establishes a single owner and category across all revisions.
+    let mut history = tx.prepare(
+        "SELECT d.workflow_id,s.kind FROM workflow_states s
+         JOIN workflow_definitions d USING(revision)
+         WHERE s.id=? ORDER BY s.revision LIMIT 1",
+    )?;
+    for state in &definition.states {
+        let previous: Option<(String, String)> = history
+            .query_row([state.id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((owner, category)) = previous {
+            if owner != workflow {
+                return Err(Error::Invalid(STATE_OWNERSHIP));
+            }
+            if category != category_name(state.category) {
+                return Err(Error::Invalid(STATE_CATEGORY));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn owns_transitions(
     tx: &Transaction<'_>,
-    workflow: Uuid,
-    ids: impl Iterator<Item = Uuid>,
-    query: &str,
+    definition: &WorkflowDefinition,
 ) -> rusqlite::Result<bool> {
-    let workflow = workflow.to_string();
-    // Verification establishes one historical owner per ID. Writers only
-    // need the first indexed occurrence to preserve that invariant.
-    let mut owner = tx.prepare(query)?;
-    for id in ids {
+    let workflow = definition.id.to_string();
+    let mut owner = tx.prepare(
+        "SELECT d.workflow_id FROM workflow_edges e
+         JOIN workflow_definitions d USING(revision)
+         WHERE e.id=? ORDER BY e.revision LIMIT 1",
+    )?;
+    for edge in &definition.transitions {
         let previous: Option<String> = owner
-            .query_row([id.to_string()], |row| row.get(0))
+            .query_row([edge.id.to_string()], |row| row.get(0))
             .optional()?;
         if previous.is_some_and(|id| id != workflow) {
             return Ok(false);
@@ -370,17 +379,18 @@ impl Store {
         let current = read(&tx, base)
             .map_err(|_| Error::InvalidActivity)?
             .ok_or(Error::InvalidActivity)?;
-        if definition.initial_state_id != current.initial_state_id
-            || current.states.iter().any(|old| {
-                !definition
-                    .states
-                    .iter()
-                    .any(|state| state.id == old.id && state.category == old.category)
-            })
-        {
-            return Err(Error::Invalid(
-                "edits must preserve existing state IDs, categories, and the initial state",
-            ));
+        if definition.initial_state_id != current.initial_state_id {
+            return Err(Error::Invalid("edits must preserve the initial state"));
+        }
+        let mut removed = current
+            .states
+            .iter()
+            .filter(|old| !definition.states.iter().any(|state| state.id == old.id));
+        if let Some(state) = removed.next() {
+            if removed.next().is_some() {
+                return Err(Error::Invalid("remove at most one state per edit"));
+            }
+            require_unused_state(&tx, &self.connection, id, state.id)?;
         }
         validate_install(&tx, &definition)?;
         check_response_bound(&mut definition)?;
@@ -402,6 +412,74 @@ impl Store {
         tx.commit()?;
         Ok(published)
     }
+}
+
+// NULL workflow IDs mark scopes addressed by an instance-wide state UUID.
+const LIVE_STATE_REFERENCES: &str = "
+    SELECT i.workflow_id,i.workflow_state AS state,'issue' AS kind,i.id AS reference
+    FROM issues i WHERE i.workflow_state IS NOT NULL
+    UNION ALL
+    SELECT i.workflow_id,p.requested_state,'pending proposal',i.id
+    FROM issues i JOIN proposals p ON p.child=i.id WHERE p.decision IS NULL
+    UNION ALL
+    SELECT r.agent_workflow,r.agent_state,'unsettled run',r.id
+    FROM runs r WHERE r.issue_id IS NULL AND r.finish IS NULL AND r.recovery IS NULL
+    UNION ALL
+    SELECT i.workflow_id,json_extract(r.launch,'$.workflow_state'),'unsettled run',r.id
+    FROM runs r JOIN issues i ON i.id=r.issue_id WHERE r.finish IS NULL AND r.recovery IS NULL
+    UNION ALL
+    SELECT NULL,v.state_id,'context item',v.item_id FROM context_item_versions v
+    WHERE v.state_id IS NOT NULL AND v.payload IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM context_item_versions newer
+        WHERE newer.item_id=v.item_id AND newer.revision>v.revision)
+    UNION ALL
+    SELECT v.workflow_id,v.state,'prompt',v.item FROM prompt_versions v
+    WHERE v.state IS NOT NULL AND v.body IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM prompt_versions newer WHERE newer.item=v.item AND newer.revision>v.revision)
+    UNION ALL
+    SELECT NULL,j.state_id,'journal in project',j.project_id FROM journals j
+    UNION ALL
+    SELECT j.workflow_id,j.state,'legacy journal for workflow',j.workflow_id FROM journal_entries j
+";
+
+fn require_unused_state(
+    tx: &Transaction<'_>,
+    runner: &RunnerConnection,
+    workflow: Uuid,
+    state: Uuid,
+) -> Result<()> {
+    let workflow = workflow.to_string();
+    let id = state.to_string();
+    let reference: Option<(String, String)> = tx
+        .query_row(
+            &format!(
+                "SELECT kind,reference FROM ({LIVE_STATE_REFERENCES}) AS refs
+                      WHERE state=?2 AND (workflow_id=?1 OR workflow_id IS NULL) LIMIT 1"
+            ),
+            params![workflow, id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((kind, reference)) = reference {
+        return Err(Error::WorkflowStateInUse {
+            state,
+            kind,
+            reference,
+        });
+    }
+    if let Some(scope) = runner.declaration().and_then(|declaration| {
+        declaration
+            .enabled_agents()?
+            .iter()
+            .find(|scope| scope.workflow == workflow && scope.state == id)
+    }) {
+        return Err(Error::WorkflowStateInUse {
+            state,
+            kind: "runner declaration for project".into(),
+            reference: scope.project_id.clone(),
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn workflow_head(db: &Connection, id: Uuid) -> Result<u32> {
@@ -516,18 +594,22 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             .validate()?;
     }
     validate_instance_definitions(&current_definitions(db)?)?;
-    let (states_owned, transitions_owned): (bool, bool) = db.query_row(
-        "SELECT NOT EXISTS(
-            SELECT 1 FROM workflow_states s JOIN workflow_definitions d USING(revision)
-            GROUP BY s.id HAVING min(d.workflow_id) <> max(d.workflow_id)
-         ), NOT EXISTS(
+    let (states_owned, categories_stable, transitions_owned): (bool, bool, bool) = db.query_row(
+        "WITH state_history AS (
+            SELECT min(d.workflow_id) <> max(d.workflow_id) AS multiple_owners,
+                   min(s.kind) <> max(s.kind) AS changed_category
+            FROM workflow_states s JOIN workflow_definitions d USING(revision)
+            GROUP BY s.id
+         )
+         SELECT coalesce(max(multiple_owners),0)=0, coalesce(max(changed_category),0)=0, NOT EXISTS(
             SELECT 1 FROM workflow_edges e JOIN workflow_definitions d USING(revision)
             GROUP BY e.id HAVING min(d.workflow_id) <> max(d.workflow_id)
-         )",
+         ) FROM state_history",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     anyhow::ensure!(states_owned, STATE_OWNERSHIP);
+    anyhow::ensure!(categories_stable, STATE_CATEGORY);
     anyhow::ensure!(transitions_owned, TRANSITION_OWNERSHIP);
     Ok(())
 }
@@ -553,27 +635,93 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
              WHERE d.revision IS NULL
          )
          AND NOT EXISTS(
-             SELECT 1 FROM issues i
-             LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
-             WHERE i.workflow_state IS NOT NULL AND s.id IS NULL
-         ) AND NOT EXISTS(
-             SELECT 1 FROM proposals p JOIN issues i ON i.id=p.child
-             LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,p.requested_state)
-             WHERE p.decision IS NULL AND s.id IS NULL
-         ) AND NOT EXISTS(
              SELECT 1 FROM prompt_versions p WHERE p.workflow_id IS NOT NULL AND NOT EXISTS(
                  SELECT 1 FROM workflow_definitions d JOIN workflow_states s ON s.revision=d.revision
                  WHERE d.workflow_id=p.workflow_id AND s.id=p.state
-             )
-         ) AND NOT EXISTS(
-             SELECT 1 FROM journal_entries j WHERE NOT EXISTS(
-                 SELECT 1 FROM workflow_definitions d JOIN workflow_states s ON s.revision=d.revision
-                 WHERE d.workflow_id=j.workflow_id AND s.id=j.state
              )
          )",
         [],
         |row| row.get(0),
     )?;
     anyhow::ensure!(valid, "missing workflow head or scoped state");
+    let missing: Option<(String, String)> = prepare_missing_live_state_reference(db)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    if let Some((kind, reference)) = missing {
+        anyhow::bail!("missing current workflow state for {kind} {reference}");
+    }
     Ok(())
+}
+
+fn prepare_missing_live_state_reference(
+    db: &Connection,
+) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    // A scoped reference seeks the head and then the exact state in that revision.
+    // UUID-only references share a lookup set made from current states once.
+    db.prepare(&format!(
+        "SELECT kind,reference FROM ({LIVE_STATE_REFERENCES}) AS refs
+         WHERE CASE WHEN refs.workflow_id IS NULL THEN
+             refs.state IS NULL OR refs.state NOT IN (
+                 SELECT s.id FROM workflow_heads h
+                 CROSS JOIN workflow_states s ON s.revision=h.revision
+             )
+         ELSE NOT EXISTS (
+             SELECT 1 FROM workflow_heads h
+             CROSS JOIN workflow_states s ON s.revision=h.revision AND s.id=refs.state
+             WHERE h.id=refs.workflow_id
+         ) END LIMIT 1"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::StatementStatus::VmStep;
+
+    #[test]
+    fn live_reference_verification_work_does_not_grow_with_archived_revisions() -> anyhow::Result<()>
+    {
+        let mut db = crate::store::schema_reference()?;
+        db.execute_batch(
+            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<2000)
+             INSERT INTO issues(number,id,task)
+             SELECT n,printf('00000000-0000-0000-0000-%012d',n),'fixture' FROM numbers;",
+        )?;
+        let grow_history = |db: &mut Connection, start: u32, end: u32| -> anyhow::Result<()> {
+            let tx = db.transaction()?;
+            for revision in start..=end {
+                tx.execute(
+                    "INSERT INTO workflow_states
+                     SELECT ?1,id,kind,name,position FROM workflow_states WHERE revision=?2",
+                    params![revision, WORKFLOW_REVISION],
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_definitions
+                     SELECT ?1,initial,workflow_id,name,description
+                     FROM workflow_definitions WHERE revision=?2",
+                    params![revision, WORKFLOW_REVISION],
+                )?;
+            }
+            tx.execute(
+                "UPDATE workflow_heads SET revision=? WHERE id=?",
+                params![end, STARTER_WORKFLOW.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        };
+        grow_history(&mut db, WORKFLOW_REVISION + 1, 8)?;
+        let measure = |db: &Connection| -> anyhow::Result<i32> {
+            let mut statement = prepare_missing_live_state_reference(db)?;
+            assert!(statement.query([])?.next()?.is_none());
+            Ok(statement.get_status(VmStep))
+        };
+        let small = measure(&db)?;
+        grow_history(&mut db, 9, 800)?;
+        let large = measure(&db)?;
+        assert!(
+            large <= small + 100,
+            "VM steps grew from {small} to {large}"
+        );
+        Ok(())
+    }
 }

@@ -25,7 +25,9 @@ impl Fixture {
             "fixture copy incomplete"
         );
         db.execute_batch("INSERT INTO issues(number,id,request_id,task,create_task) VALUES(1,'i','q','fixture','fixture');
-        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) VALUES('r','i','runner','fingerprint','{}',15);
+        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) SELECT 'r',i.id,'runner','fingerprint',
+               json_object('workflow_state',i.workflow_state,'workflow_revision',h.revision),15
+        FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id='i';
         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
         VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);
         INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
@@ -580,7 +582,7 @@ fn missing_dispatch_control_never_publishes_a_restored_directory() -> Result<()>
 fn backup_and_restore_preserve_context_and_journals_and_reject_corrupted_provenance() -> Result<()>
 {
     let f = Fixture::new()?;
-    let state_id = uuid::Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    let state_id = uuid::Uuid::parse_str(shunt::workflow::WorkflowStateId::IMPLEMENT.as_str())?;
     {
         let mut db = Connection::open(&f.source)?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -708,7 +710,7 @@ fn backup_and_restore_preserve_context_and_journals_and_reject_corrupted_provena
 fn backup_verify_and_restore_reject_invalid_context_payloads_even_with_valid_manifest_digest()
 -> Result<()> {
     let f = Fixture::new()?;
-    let state_id = uuid::Uuid::from_u128(0xAAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000_1111);
+    let state_id = uuid::Uuid::parse_str(shunt::workflow::WorkflowStateId::IMPLEMENT.as_str())?;
     let prompt_id = uuid::Uuid::from_u128(101);
     let skill_id = uuid::Uuid::from_u128(102);
     let repo_id = uuid::Uuid::from_u128(103);
