@@ -1040,9 +1040,9 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
         .status()
     };
     let child: Value = post(
-        &format!("{url}/v1/agents/{}/claims/{old_claim}/proposals", agent.id),
+        &super::quarantine::proposal_path(&url, &agent.id, &issue),
         &agent.key,
-        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"quarantined"}),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"quarantined","parent_base_version":cli(&url, &["show", &issue])["version"]}),
     )
     .error_for_status()
     .unwrap()

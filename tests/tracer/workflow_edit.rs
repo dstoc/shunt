@@ -1159,12 +1159,12 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     declarations::install_agent_policy(&url);
     let parent = blockers::new_issue(&url, "Parent");
     let agent = blockers::Agent::start(&url);
-    let claim = agent.claim(&url, &parent);
+    agent.claim(&url, &parent);
     let issue: Value = quarantine::post(
-        &format!("{url}/v1/agents/{}/claims/{claim}/proposals", agent.id()),
+        &quarantine::proposal_path(&url, agent.id(), &parent),
         agent.key(),
         json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
-            "task":"Pending destination","requested_state":target}),
+            "task":"Pending destination","requested_state":target,"parent_base_version":1}),
     )
     .error_for_status()
     .unwrap()
@@ -1389,12 +1389,13 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     blockers::assert_no_offer(BufReader::new(stream));
 
     let agent = blockers::Agent::start(&url);
-    let claim = agent.claim(&url, &parent);
+    agent.claim(&url, &parent);
     let denied = quarantine::post(
-        &format!("{url}/v1/agents/{}/claims/{claim}/proposals", agent.id()),
+        &quarantine::proposal_path(&url, agent.id(), &parent),
         agent.key(),
         json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
-            "task":"Removed destination","requested_state":target}),
+            "task":"Removed destination","requested_state":target,
+            "parent_base_version":cli(&url, &["show", &parent])["version"]}),
     );
     assert_eq!(denied.status(), 422);
     assert_eq!(denied.text().unwrap(), "unknown requested workflow state");

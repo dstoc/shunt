@@ -820,8 +820,8 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
          UPDATE runs SET stop_pending=1 WHERE id='agent';
          INSERT INTO claim_handoffs(claim_id,base_version,blockers)
          VALUES('h',1,'[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]');
-         INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,blocks_parent)
-         SELECT 'child','agent','c','proposal request','proposal',workflow_state,1 FROM issues WHERE id='claimed';
+         INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,parent_base_version,blocks_parent)
+         SELECT 'child','agent','c','proposal request','proposal',workflow_state,1,1 FROM issues WHERE id='claimed';
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
          VALUES(12,11,'issue_claimed','agent','claimed','agent','c','implement',1),
                (13,12,'issue_claimed','agent','peer','agent','prior','implement',1),
@@ -832,7 +832,10 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
                (18,17,'claim_handoff_confirmed','agent','handed','agent','h','implement',2),
                (19,18,'issue_proposed','agent','child','agent','c',NULL,1),
                (21,30,'agent_cancelled','user',NULL,'agent',NULL,NULL,NULL),
-               (22,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);"#,
+               (22,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);
+         UPDATE issues SET version=2 WHERE id='claimed';
+         INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version,run_id)
+         SELECT 19,id,'blocking_relations_added',workflow_state,version,'agent' FROM issues WHERE id='claimed';"#,
     )?;
     const ERROR: &str = "inconsistent claim activity";
     const BLOCKERS: &str = "invalid claim handoff blockers";
@@ -865,8 +868,13 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
             ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
                SELECT 20,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
                FROM activity WHERE sequence=18", ERROR),
+            ("UPDATE proposals SET parent_base_version=2 WHERE child='child'", ERROR),
+            ("UPDATE activity_related SET issue_version=1 WHERE sequence=19", ERROR),
+            ("UPDATE activity_related SET issue_id='peer' WHERE sequence=19", ERROR),
+            ("UPDATE activity_related SET run_id='other' WHERE sequence=19", ERROR),
+            ("DELETE FROM activity_related WHERE sequence=19", ERROR),
             ("DELETE FROM proposals WHERE child='child'", ERROR),
-            ("DELETE FROM activity WHERE sequence=19", ERROR),
+            ("UPDATE activity SET kind='blocking_relations_added',issue_id='claimed' WHERE sequence=19", ERROR),
             ("UPDATE activity SET issue_id='peer' WHERE sequence=19", ERROR),
             ("UPDATE activity SET run_id='other' WHERE sequence=19", ERROR),
             ("UPDATE activity SET claim_id='prior' WHERE sequence=19", ERROR),

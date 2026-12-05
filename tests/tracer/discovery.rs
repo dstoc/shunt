@@ -1108,11 +1108,16 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     )
     .error_for_status()
     .unwrap();
-    let claim = declarations::claim_fixture(&url, run, key, execution);
+    let parent = cli(&url, &["list", "--json", "--number", "1"])["items"][0]["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    declarations::claim_fixture(&url, run, key, execution);
+    assert!(cli(&url, &["show", &parent])["claim"].is_object());
     let proposed: Value = quarantine::post(
-        &format!("{url}/v1/agents/{run}/claims/{claim}/proposals"),
+        &quarantine::proposal_path(&url, run, &parent),
         key,
-        json!({"task":"proposed issue","execution_id":execution,"request_id":Uuid::new_v4()}),
+        json!({"task":"proposed issue","parent_base_version":1,"execution_id":execution,"request_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap()

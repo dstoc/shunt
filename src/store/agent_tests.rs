@@ -329,12 +329,16 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
         .claim_issue(run, &key, execution, request(parent), |_, _| Ok(()))
         .unwrap();
     let propose = |store: &mut Store, blocks_parent| {
+        let version = store.show("test-user", parent).unwrap()["version"]
+            .as_i64()
+            .unwrap();
         store
             .propose(
                 run,
                 &key,
-                claim,
+                parent,
                 ProposeChild {
+                    parent_base_version: version,
                     execution_id: execution,
                     request_id: Uuid::new_v4(),
                     task: "review fixture".into(),
@@ -1388,23 +1392,17 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     let sibling_claim = store
         .claim_issue(run, &key, execution, request(sibling), |_, _| Ok(()))
         .unwrap();
-    let children = [false, true].map(|blocks_parent| {
-        store
-            .propose(
-                run,
-                &key,
-                claim,
-                ProposeChild {
-                    execution_id: execution,
-                    request_id: Uuid::new_v4(),
-                    task: "review after restore".into(),
-                    requested_state: None,
-                    blocks_parent,
-                },
-            )
-            .unwrap()
-            .issue_id
+    let requests = [false, true].map(|blocks_parent| ProposeChild {
+        execution_id: execution,
+        request_id: Uuid::new_v4(),
+        parent_base_version: 1,
+        task: "review after restore".into(),
+        requested_state: None,
+        blocks_parent,
     });
+    let children = requests
+        .clone()
+        .map(|request| store.propose(run, &key, id, request).unwrap().issue_id);
     let cutoff = store
         .with_agent_launch(run, &key, execution, |_, _, cutoff| Ok(cutoff))
         .unwrap();
@@ -1437,6 +1435,28 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     assert!(matches!(
         store.claim_action(run, &key, execution, claim, "complete", action()),
         Err(Error::Conflict(_))
+    ));
+    for (request, child) in requests.into_iter().zip(children) {
+        assert_eq!(
+            store.propose(run, &key, id, request).unwrap().issue_id,
+            child
+        );
+    }
+    assert!(matches!(
+        store.propose(
+            run,
+            &key,
+            sibling,
+            ProposeChild {
+                execution_id: execution,
+                request_id: Uuid::new_v4(),
+                parent_base_version: 1,
+                task: "held proposal".into(),
+                requested_state: None,
+                blocks_parent: false,
+            }
+        ),
+        Err(Error::Conflict("dispatch held after restore"))
     ));
     for (child, decision, expected) in [
         (children[0], ReviewDecision::Approve, "approved"),

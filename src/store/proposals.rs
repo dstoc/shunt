@@ -76,33 +76,46 @@ impl Store {
         &mut self,
         id: Uuid,
         key: &str,
-        claim: Uuid,
+        parent: Uuid,
         body: ProposeChild,
     ) -> Result<Created> {
         self.agent_transaction(id, key, body.execution_id, |tx, run| {
-            let claim = claim.to_string();
+            let parent = parent.to_string();
             let requested_input = body.requested_state.as_ref().map(WorkflowStateId::as_str);
             // The live agent may replay a committed proposal after claim release.
             // The proposal event binds that receipt to its original claim.
             let request_id = body.request_id.to_string();
             let existing = tx.query_row(
                 "SELECT child,initial_task,requested_state_input,blocks_parent,
-                    p.creator_claim=?3 AND EXISTS(
+                    c.issue_id=?3 AND p.parent_base_version=?4 AND EXISTS(
                         SELECT 1 FROM activity WHERE kind='issue_proposed' AND issue_id=p.child
                             AND run_id=p.creator_run AND claim_id=p.creator_claim)
-                 FROM proposals p WHERE creator_run=?1 AND request_id=?2",
-                params![run, request_id, claim],
+                 FROM proposals p JOIN claims c ON c.id=p.creator_claim
+                 WHERE p.creator_run=?1 AND p.request_id=?2",
+                params![run, request_id, parent, body.parent_base_version],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
             ).optional()?;
-            if let Some((child, task, state, linked, same_claim)) = existing {
-                if !same_claim || task != body.task || state.as_deref() != requested_input || linked != body.blocks_parent {
+            if let Some((child, task, state, linked, same_parent_observation)) = existing {
+                if !same_parent_observation || task != body.task || state.as_deref() != requested_input || linked != body.blocks_parent {
                     return Err(Error::Conflict("request ID already used for a different proposal"));
                 }
                 return Ok(Created { issue_id: parse_id(&child)? });
             }
 
-            let (parent, _) = agents::current_claim(tx, run, &claim)?;
+            let claim = agents::live_claim_for_issue(tx, run, &parent)?;
+            issues::require_agent_issue(tx, run, &parent)?;
+            let (_, version) = agents::current_claim(tx, run, &claim)?;
+            restore::allow_work(tx)?;
+            if body.parent_base_version <= 0 {
+                return Err(Error::Invalid("expected a positive parent issue version"));
+            }
+            if version != body.parent_base_version {
+                return Err(Error::Conflict("stale parent version; inspect the issue again"));
+            }
+            if body.blocks_parent && version == i64::MAX {
+                return Err(Error::Conflict("issue version exhausted"));
+            }
             blockers::validate_task(&body.task)?;
             let (project, workflow, requested): (String, String, String) = tx.query_row(
                 "SELECT i.project_id,h.id,s.id FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
@@ -112,7 +125,6 @@ impl Store {
                 params![requested_input, parent],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?.ok_or(Error::Invalid("unknown requested workflow state"))?;
-            restore::allow_work(tx)?;
             let issue_id = Uuid::new_v4();
             let child = issue_id.to_string();
             let number = issues::next_issue_number(tx, &project)?;
@@ -123,8 +135,8 @@ impl Store {
             )?;
             tx.execute(
                 "INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,
-                    requested_state_input,blocks_parent) VALUES(?,?,?,?,?,?,?,?)",
-                params![child, run, claim, request_id, body.task, requested, requested_input, body.blocks_parent],
+                    requested_state_input,parent_base_version,blocks_parent) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![child, run, claim, request_id, body.task, requested, requested_input, body.parent_base_version, body.blocks_parent],
             )?;
             tx.execute(
                 "INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,issue_version)
