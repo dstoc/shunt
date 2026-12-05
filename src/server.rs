@@ -1,6 +1,7 @@
-mod activity;
+pub(crate) mod activity;
 mod artifacts;
 mod comments;
+pub(crate) use comments::AgentCommentPage;
 mod context;
 mod folders;
 mod guidance;
@@ -41,6 +42,7 @@ use uuid::Uuid;
 
 use crate::store::agent_work::{Act, Claim, Register};
 use crate::store::agents::{ActionReceipt, Admission, REPOSITORY_DECLARATION_REQUIRED};
+use crate::store::restore::RestoreStatus;
 use crate::{
     api_key::Kind,
     auth::Keys,
@@ -252,6 +254,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route(
             "/v1/agents/{id}/issues/{parent}/proposals",
             post(propose_child),
+        )
+        .route(
+            "/v1/agents/{id}/executions/{execution}/issues/{issue}/artifacts",
+            post(artifacts::upload_for_agent).layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
         )
         .route(
             "/v1/agents/{id}/issues/{issue}/handoff",
@@ -732,7 +738,11 @@ async fn show_run(
     h: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(app.db(move |db| db.show_run(&key, issue, run)).await?))
+    // Retain the existing JSON object ordering on the wire.
+    Ok(Json(
+        app.db(move |db| Ok(serde_json::to_value(db.show_run(&key, issue, run)?)?))
+            .await?,
+    ))
 }
 
 async fn agent_pairs(
@@ -849,7 +859,10 @@ async fn set_project_default_workflow(
     ))
 }
 
-async fn restore_status(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn restore_status(
+    State(app): State<App>,
+    h: HeaderMap,
+) -> Result<Json<RestoreStatus>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.restore_status(&key)).await?))
 }
@@ -863,7 +876,7 @@ async fn activate_restore(
     State(app): State<App>,
     h: HeaderMap,
     Json(req): Json<ActivateRestore>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<RestoreStatus>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
         app.change(move |db| db.activate_restored(&key, req.restore_id, req.original_fenced))
@@ -1180,7 +1193,11 @@ async fn agent_history(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&headers)?;
-    Ok(Json(app.db(move |db| db.agent_history(&key, id)).await?))
+    // Retain the existing JSON object ordering on the wire.
+    Ok(Json(
+        app.db(move |db| Ok(serde_json::to_value(db.agent_history(&key, id)?)?))
+            .await?,
+    ))
 }
 
 async fn start(

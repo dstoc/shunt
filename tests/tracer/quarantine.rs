@@ -387,8 +387,16 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
         EXTERNAL,
         WAIT,
     ));
-    assert_eq!(snapshot["issue"]["status"], "rejected");
-    assert!(snapshot["issue"]["workflow_state"].is_null());
+    assert_eq!(
+        snapshot["issue"],
+        json!({
+            "issue_id": child,
+            "version": cli(&url, &["show", &child])["version"],
+            "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
+            "available_actions": [],
+            "status": "rejected",
+        })
+    );
 }
 
 #[test]
@@ -961,6 +969,15 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
             receipt,
             json!({"base_version":version,"blockers":visible,"has_hidden_blocker":true})
         );
+        let help = command()
+            .env("SHUNT_API_KEY", key)
+            .args(["issue", "handoff", "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success(), "{help:?}");
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains("has_hidden_blocker?: true"));
+        assert!(help.contains("blockers: Array<HandoffBlocker>"));
         assert_private(&receipt);
         let released = cli(&url, &["show", issue]);
         assert_eq!(released["status"], "blocked");

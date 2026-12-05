@@ -4,7 +4,7 @@ pub(crate) const ENV: &str = "SHUNT_API_KEY";
 pub(crate) const EXTERNAL_PREFIX: &str = "sk-she-";
 pub(crate) const RUN_PREFIX: &str = "sk-shr-";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     Owner,

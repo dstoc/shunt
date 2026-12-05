@@ -444,7 +444,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
     )?;
     assert!(store.sweep_at(deadline)?);
     assert_eq!(
-        store.agent_history("test-user", unstarted)?["recovery"],
+        json!(store.agent_history("test-user", unstarted)?)["recovery"],
         "launch_timeout"
     );
     verify_persisted_runs(&store.db)?;
@@ -706,8 +706,8 @@ fn claim_action_fences_head_changes_and_replays_the_exact_receipt() {
         .view;
     assert_eq!(after.version, before.version);
     assert_eq!(
-        after.entry.unwrap().entry_version,
-        before.entry.unwrap().entry_version
+        after.entry.into_option().unwrap().entry_version,
+        before.entry.into_option().unwrap().entry_version
     );
     assert_ne!(after.workflow_revision, before.workflow_revision);
     assert!(matches!(
@@ -765,7 +765,7 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
     let observed = store.issue_claim_workflow(run, &key, execution, target)?;
     assert_eq!(observed.view.issue_id, target);
     let old_version = observed.view.version;
-    let entry = observed.view.entry.unwrap();
+    let entry = observed.view.entry.into_option().unwrap();
 
     assert!(matches!(
         store.issue_claim_workflow(run, &key, execution, foreign),
@@ -1107,7 +1107,170 @@ fn expiry_and_stop_are_independent_and_wrong_execution_cannot_release_capacity()
 }
 
 #[test]
+fn artifact_upload_replay_is_bound_to_the_original_live_claim() {
+    use crate::artifacts::Upload;
+    use ring::digest::{SHA256, digest};
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let issue = issue(&mut store);
+    let key_owner = "test-user";
+    let owned = Uuid::new_v4();
+    let requested = Uuid::new_v4();
+    let file = |request_id, base_version, bytes: &'static [u8]| {
+        Upload {
+            name: "proof".into(),
+            request_id,
+            base_version,
+            sha256: hex::encode(digest(&SHA256, bytes)),
+        }
+        .check(bytes.into())
+        .unwrap()
+    };
+    let owner_file = || file(owned, 1, b"owner");
+    let original = || file(requested, 2, b"agent");
+    let (run, key, execution) = launch(&mut store);
+    let state = |store: &Store| {
+        (
+            store.show(key_owner, issue).unwrap()["version"].clone(),
+            count(store, "SELECT count(*) FROM artifact_versions"),
+            count(store, "SELECT count(*) FROM artifact_blobs"),
+            count(
+                store,
+                "SELECT count(*) FROM activity WHERE kind='artifact_published'",
+            ),
+        )
+    };
+    let initial = state(&store);
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, original()),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(state(&store), initial);
+    let claim = store
+        .claim_issue(run, &key, execution, request(issue), |_, _| Ok(None))
+        .unwrap();
+    let owner = store
+        .publish_artifact(key_owner, issue, owner_file())
+        .unwrap();
+    let before = state(&store);
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, owner_file()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, Uuid::new_v4(), issue, original()),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, file(requested, 1, b"stale")),
+        Err(Error::Conflict("stale artifact base version"))
+    ));
+    assert_eq!(state(&store), before);
+    let receipt = store
+        .publish_artifact_for_agent(run, &key, execution, issue, original())
+        .unwrap();
+    assert_eq!(receipt.issue_version, 3);
+    assert_eq!(state(&store), (json!(3), 2, 2, 2));
+    assert_eq!(
+        store
+            .publish_artifact_for_agent(run, &key, execution, issue, original())
+            .unwrap()
+            .version_id,
+        receipt.version_id
+    );
+    assert!(matches!(
+        store.publish_artifact(key_owner, issue, original()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.publish_artifact_for_agent(
+            run,
+            &key,
+            execution,
+            issue,
+            file(requested, 2, b"changed")
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        store
+            .publish_artifact(key_owner, issue, owner_file())
+            .unwrap()
+            .version_id,
+        owner.version_id
+    );
+    assert_eq!(state(&store), (json!(3), 2, 2, 2));
+
+    store
+        .db
+        .execute(
+            "UPDATE restore_control SET restore_id=?",
+            [Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, original()),
+        Err(Error::Conflict("dispatch held after restore"))
+    ));
+    assert_eq!(state(&store), (json!(3), 2, 2, 2));
+    store
+        .db
+        .execute("UPDATE restore_control SET restore_id=NULL", [])
+        .unwrap();
+
+    store.revoke_claim(key_owner, issue, claim).unwrap();
+    let revoked = state(&store);
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, original()),
+        Err(Error::Unauthorized)
+    ));
+    let replacement = store
+        .claim_issue(
+            run,
+            &key,
+            execution,
+            agents::ClaimRequest {
+                version: 4,
+                ..request(issue)
+            },
+            |_, _| Ok(None),
+        )
+        .unwrap();
+    assert_ne!(claim, replacement);
+    for upload in [original(), file(requested, 4, b"agent")] {
+        assert!(matches!(
+            store.publish_artifact_for_agent(run, &key, execution, issue, upload),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert_eq!(state(&store), revoked);
+    assert_eq!(
+        store
+            .publish_artifact_for_agent(
+                run,
+                &key,
+                execution,
+                issue,
+                file(Uuid::new_v4(), 4, b"new claim")
+            )
+            .unwrap()
+            .issue_version,
+        5
+    );
+}
+
+#[test]
 fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
+    owner_revocation_during_grace(None);
+}
+
+#[test]
+fn owner_direct_move_stays_final_through_agent_reconnect_or_grace_expiry() {
+    owner_revocation_during_grace(Some(Uuid::from_u128(0x1234)));
+}
+
+fn owner_revocation_during_grace(destination: Option<Uuid>) {
     const USER: &str = "test-user";
 
     for reconnect in [true, false] {
@@ -1127,7 +1290,35 @@ fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
 
         // The execution sends no ownership renewals while the owner revokes one claim.
         fixture.at(recovery::GRACE / 2);
-        store.revoke_claim(USER, issues[0], claims[0]).unwrap();
+        if let Some(state) = destination {
+            store
+                .db
+                .execute(
+                    "INSERT INTO workflow_states(revision,id,kind,name,position)
+                     VALUES(?1,?2,'active','Move destination',2)",
+                    params![WORKFLOW_REVISION, state.to_string()],
+                )
+                .unwrap();
+            store
+                .move_issue(
+                    USER,
+                    issues[0],
+                    DirectMove {
+                        state,
+                        base_version: 1,
+                        workflow_revision: WORKFLOW_REVISION,
+                    },
+                )
+                .unwrap();
+            let moved = store.show(USER, issues[0]).unwrap();
+            assert_eq!(moved["workflow_state"], state.to_string());
+            assert_eq!(moved["state_entry_version"], 2);
+            assert!(moved["claim"].is_null());
+            assert_eq!(moved["recent_claims"][0]["id"], claims[0].to_string());
+            assert_eq!(moved["recent_claims"][0]["outcome"], "revoked");
+        } else {
+            store.revoke_claim(USER, issues[0], claims[0]).unwrap();
+        }
         fixture.at(recovery::GRACE - 1);
         store.tick().unwrap();
         assert_eq!(
@@ -1157,7 +1348,7 @@ fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
             assert!(reconnect_execution(&mut store) == Directive::Stop);
         }
 
-        let history = store.agent_history(USER, run).unwrap();
+        let history = json!(store.agent_history(USER, run).unwrap());
         assert_eq!(
             history["recovery"],
             json!((!reconnect).then_some("interrupted"))
@@ -1176,7 +1367,20 @@ fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
             };
             assert_eq!(row["issue_id"], issue.to_string());
             assert_eq!(row["outcome"], json!(outcome));
-            assert_eq!(store.show(USER, issue).unwrap()["strikes"], 0);
+            let view = store.show(USER, issue).unwrap();
+            let moved_to = destination.filter(|_| index == 0).map(|id| id.to_string());
+            assert_eq!(
+                view["workflow_state"],
+                moved_to
+                    .as_deref()
+                    .unwrap_or(WorkflowStateId::IMPLEMENT.as_str())
+            );
+            assert_eq!(
+                view["state_entry_version"],
+                if moved_to.is_some() { 2 } else { 1 }
+            );
+            assert_eq!(view["version"], if index == 0 { 2 } else { 1 });
+            assert_eq!(view["strikes"], 0);
             let access = store.claim_workflow(run, &key, execution, claim);
             if outcome.is_none() {
                 assert!(access.is_ok());
@@ -1443,7 +1647,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
     assert!(b > journal);
     actor_activity::verify_provenance(&store.db).unwrap();
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["activity_cutoff"],
+        json!(store.agent_history("test-user", run).unwrap())["activity_cutoff"],
         a
     );
 }
@@ -1525,7 +1729,7 @@ fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
         store.agent_history(RUNNER, run),
         Err(Error::Unauthorized)
     ));
-    let history = store.agent_history("test-user", run).unwrap();
+    let history = json!(store.agent_history("test-user", run).unwrap());
     assert_eq!(history["claims"][0]["outcome"], "stalled");
     assert_eq!(history["stop_pending"], true);
     assert_eq!(count(&store, "SELECT strikes FROM issues"), 1);
@@ -1561,7 +1765,7 @@ fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
         )
         .unwrap();
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["stop_pending"],
+        json!(store.agent_history("test-user", run).unwrap())["stop_pending"],
         false
     );
     launch(&mut store);
@@ -1610,7 +1814,7 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     let path = restored.join("shunt.sqlite");
     let mut store = f.open_path(&path);
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["activity_cutoff"],
+        json!(store.agent_history("test-user", run).unwrap())["activity_cutoff"],
         cutoff
     );
     assert!(matches!(
@@ -1695,11 +1899,11 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         1
     );
     assert_eq!(
-        store.restore_status("test-user").unwrap()["restore_id"],
-        hold.to_string()
+        store.restore_status("test-user").unwrap().restore_id,
+        Some(hold.to_string())
     );
     assert_eq!(
-        store.agent_history("test-user", run).unwrap()["stop_pending"],
+        json!(store.agent_history("test-user", run).unwrap())["stop_pending"],
         true
     );
     assert!(matches!(
@@ -2051,7 +2255,7 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
     assert_eq!(view["workflow_state"], target.to_string());
     assert_eq!(view["strikes"], 0);
     assert!(view["claim"].is_null());
-    let history = store.agent_history("test-user", run).unwrap();
+    let history = json!(store.agent_history("test-user", run).unwrap());
     assert_eq!(history["recovery"], "interrupted");
     assert_eq!(history["stop_pending"], true);
     assert_eq!(history["claims"][0]["id"], claim.to_string());
@@ -2201,7 +2405,7 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
     store.append_comment(owner, first, append(Uuid::new_v4()))?;
     store.set_project_pickup(owner, None, pause(false, 4))?;
     let (later, _, _) = launch(&mut store);
-    let history = store.agent_history(owner, later)?;
+    let history = json!(store.agent_history(owner, later)?);
     assert_eq!(history["phase"], "running");
     assert_eq!(history["stop_pending"], true);
     project_archive::verify(&store.db)?;

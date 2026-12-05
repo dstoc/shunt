@@ -346,6 +346,16 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     assert_eq!(current["available_actions"], json!(["activate", slug]));
     assert!(current.get("route_decision").is_none());
     let path = format!("/v1/projects/ops/issues/{issue}/activation");
+    let http_view: Value = http()
+        .get(format!("{url}{path}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(current, http_view);
     let request = |url: &str, path: &str, key: &str, action: &str, view: &Value| {
         post(
             &format!("{url}{path}/{action}"),
@@ -459,13 +469,19 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
             &observed["workflow_revision"].to_string(),
         ],
     );
-    assert_eq!(response["issue_id"], issue);
-    assert_eq!(response["workflow_state"], active.to_string());
+    let advanced = observed["version"].as_i64().unwrap() + 1;
     assert_eq!(
-        response["state_entry_version"],
-        observed["version"].as_i64().unwrap() + 1
+        response,
+        json!({
+            "issue_id": issue,
+            "version": advanced,
+            "workflow_revision": observed["workflow_revision"],
+            "workflow_state": active.to_string(),
+            "state_entry_version": advanced,
+            "available_actions": [],
+        })
     );
-    assert_eq!(inspect(&url)["available_actions"], json!([]));
+    assert_eq!(inspect(&url), response);
     assert_eq!(
         cli(&url, &["show", "1"])["workflow_state"],
         shunt::workflow::WorkflowStateId::DONE.as_str()
@@ -581,9 +597,30 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     let child = fs::read_to_string(root.join("proposed")).unwrap();
     let child = child.trim();
     let reference = "Ops Team/2";
+    let detail = || {
+        http()
+            .get(format!("{url}/v1/projects/ops/issues/{child}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
     let proposed = cli(&url, &["show", reference]);
     assert_eq!(proposed["issue_id"], child);
     assert_eq!(proposed["status"], "quarantined");
+    assert_eq!(proposed["workflow_state"], Value::Null);
+    assert_eq!(proposed["state_entry_version"], Value::Null);
+    assert_eq!(
+        proposed["proposal"],
+        json!({
+            "creator_run":run,"requested_state":backlog,"decision":"pending","reviewer":null
+        })
+    );
+    assert!(proposed.get("transition_evidence").is_none());
+    assert_eq!(detail(), proposed.to_string());
 
     let owner_command = |args: &[&str]| {
         let output = command()
@@ -658,6 +695,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     stop(&url, run, &execution);
 
     let completed = cli(&url, &["show", reference]);
+    assert_eq!(detail(), completed.to_string());
     assert_eq!(completed["workflow_state"], terminal.to_string());
     let pin = &completed["transition_evidence"];
     assert_eq!(pin["actor"], "user");

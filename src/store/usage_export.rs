@@ -40,13 +40,13 @@ struct Position {
     run_id: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub(crate) struct UsagePage {
     items: Vec<SettledRun>,
     next_cursor: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 struct SettledRun {
     usage_scope: &'static str,
     run_id: String,

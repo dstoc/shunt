@@ -564,7 +564,7 @@ pub fn validate_journal_rewrite_body(body: &str, base_version: i64) -> Result<()
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ContextSource {
     pub item_id: Uuid,
     pub revision: i64,
@@ -619,13 +619,13 @@ impl Default for LaunchBounds {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum OmissionReason {
     InstructionBudgetExceeded,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct OmittedPrompt {
     pub name: String,
     pub source: ContextSource,
@@ -633,7 +633,7 @@ pub struct OmittedPrompt {
     pub reason: OmissionReason,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ResolvedPrompt {
     pub name: String,
     pub source: ContextSource,
@@ -641,28 +641,28 @@ pub struct ResolvedPrompt {
     pub bytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ResolvedSkill {
     pub name: String,
     pub source: ContextSource,
     pub files: Vec<SkillFile>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ResolvedRepository {
     pub name: String,
     pub source: ContextSource,
     pub repository: RepositorySpec,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ResolvedEnv {
     pub name: String,
     pub source: ContextSource,
     pub value: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ResolvedLaunchContext {
     pub project_id: String,
     pub state_id: Uuid,

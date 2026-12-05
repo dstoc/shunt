@@ -609,6 +609,109 @@ fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
     assert!(!short.contains("JSON Output"), "{short}");
 }
 
+fn assert_workflow_declarations(page: &str, root: &str, extra: &[&str]) {
+    let mut names: Vec<_> = page
+        .lines()
+        .filter_map(|line| line.strip_prefix("type "))
+        .map(|line| line.split_once(" = ").unwrap().0)
+        .collect();
+    let mut expected = vec![
+        root,
+        "ArtifactKind",
+        "ArtifactRequirement",
+        "GateCheck",
+        "HandoffBlocker",
+        "StateEntry",
+        "WorkflowStateId",
+    ];
+    expected.extend_from_slice(extra);
+    names.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(names, expected, "{page}");
+}
+
+#[test]
+fn issue_output_help_uses_the_selected_key_kind() {
+    let render = |key, verb| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        let output = command.args(["issue", verb, "--help"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let owner = Some("sk-shu-synthetic-owner");
+    let run = Some("sk-shr-synthetic-run");
+    let integration = Some("sk-she-synthetic-integration");
+    for key in [owner, run] {
+        assert!(render(key, "create").contains("type Created ="));
+        assert!(render(key, "comment").contains("type CommentReceipt ="));
+    }
+    for (key, verb, expected) in [
+        (owner, "comments", "type CommentPage ="),
+        (run, "comments", "type AgentCommentPage ="),
+        (run, "show", "type AgentIssueView ="),
+        (run, "transition", "type ActionReceipt ="),
+        (run, "handoff", "type AgentHandoff ="),
+        (owner, "usage", "usage: JsonValue | null"),
+        (
+            owner,
+            "actions",
+            "route_decision is null with an owner key.",
+        ),
+        (run, "actions", "Run-key responses omit route_decision."),
+        (integration, "actions", "or null when unavailable."),
+        (
+            integration,
+            "transition",
+            "The transition response omits route_decision.",
+        ),
+    ] {
+        let contextual = render(key, verb);
+        assert!(contextual.contains(expected), "{contextual}");
+        assert!(!render(None, verb).contains("JSON Output"));
+    }
+    for (key, verb, root, has_route) in [
+        (owner, "actions", "ExternalWorkflow", true),
+        (integration, "actions", "ExternalWorkflow", true),
+        (run, "actions", "ClaimWorkflow", false),
+        (integration, "transition", "WorkflowView", false),
+        (owner, "workflow", "WorkflowView", false),
+        (owner, "activate", "WorkflowView", false),
+    ] {
+        let page = render(key, verb);
+        assert_workflow_declarations(&page, root, &[]);
+        assert!(page.contains("type StateEntry ="), "{page}");
+        assert!(page.contains("workflow_state: WorkflowStateId"), "{page}");
+        assert!(page.contains("state_entry_version: number"), "{page}");
+        assert!(
+            page.contains("{ [K in keyof StateEntry]?: never }"),
+            "{page}"
+        );
+        assert!(page.contains("artifact_gates?:"), "{page}");
+        assert!(page.contains("effective_blockers?:"), "{page}");
+        assert_eq!(page.contains("route_decision:"), has_route, "{page}");
+        assert_eq!(
+            page.contains("has_effective_blocker: boolean"),
+            key == run,
+            "{page}"
+        );
+    }
+    assert!(render(owner, "workflow").contains("Copy the action ID"));
+    for verb in ["workflow", "activate"] {
+        for key in [None, run, integration] {
+            assert!(!render(key, verb).contains("type WorkflowView ="));
+        }
+    }
+    assert!(!render(owner, "show").contains("type AgentIssueView"));
+    assert_eq!(
+        render(owner, "usage").matches("type JsonValue =").count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn typed_help_is_offline_and_preserves_the_full_parser() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -645,6 +748,9 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         if !hidden.is_empty() {
             assert!(!entry(hidden));
         }
+        if key.is_some_and(|key| key.starts_with("sk-shr-")) {
+            assert!(entry("artifact"));
+        }
         if key.is_some_and(|key| key.starts_with("sk-shn-")) {
             for name in ["issue", "workflow", "agent", "run", "serve", "execute"] {
                 assert!(!entry(name));
@@ -655,6 +761,24 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
 
     let run = Some("sk-shr-synthetic-run");
     let integration = Some("sk-she-synthetic-integration");
+    for mode in ["--help", "-h"] {
+        for (key, owner) in [(run, false), (Some("sk-shu-synthetic-owner"), true)] {
+            let page = help(bounded_output(render(key, &["artifact", mode])).await);
+            let listed = |name| {
+                page.lines()
+                    .any(|line| line.split_whitespace().next() == Some(name))
+            };
+            assert!(listed("upload"));
+            for verb in [
+                "list", "show", "get", "current", "download", "reaffirm", "folder",
+            ] {
+                assert_eq!(listed(verb), owner, "{verb}: {page}");
+            }
+        }
+    }
+    let upload = help(bounded_output(render(run, &["artifact", "upload", "--help"])).await);
+    assert!(upload.contains("Agents pass the issue UUID"));
+    assert!(upload.contains("type Receipt ="));
     let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
     assert!(issue_help.contains("handoff"));
     assert!(
@@ -684,6 +808,43 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(visible.iter().copied().all(entry));
         assert!(!hidden.iter().copied().any(entry));
     }
+    for args in [
+        &["workflow", "watch", "--help"][..],
+        &["workflow", "watch", "--queue", "--help"][..],
+    ] {
+        let watch = help(bounded_output(render(integration, args)).await);
+        for text in [
+            "NDJSON Output",
+            "Each stdout line is one frame.",
+            "ISSUE emits IssueActivity events.",
+            "--queue emits ActorEvent events for the configured project.",
+            "type WatchFrame =",
+            "issue: WorkflowView",
+            "issues: Array<ActorIssue>",
+            "type WatchEvent = IssueActivity | ActorEvent;",
+            r#"{ "membership": "exited", sequence: number, issue_id: string, }"#,
+            r#"{ "type": "checkpoint", phase: Phase, through: number, }"#,
+        ] {
+            assert!(watch.contains(text), "{text} in {watch}");
+        }
+        assert_workflow_declarations(
+            &watch,
+            "WatchFrame",
+            &[
+                "ActorChange",
+                "ActorEvent",
+                "ActorIssue",
+                "IssueActivity",
+                "Membership",
+                "Phase",
+                "WatchEvent",
+                "WorkflowView",
+            ],
+        );
+        assert!(!watch.contains("grant_id") && !watch.contains("route_decision"));
+    }
+    let short = help(bounded_output(render(integration, &["workflow", "watch", "-h"])).await);
+    assert!(!short.contains("NDJSON Output"));
     let work_verbs = ["queue", "claim", "actions", "transition"];
     for key in [
         run,
@@ -1028,4 +1189,142 @@ async fn typed_placeholders_are_forwarded_verbatim() {
         }
     }
     server.abort();
+}
+
+#[test]
+fn owner_history_help_distinguishes_issue_and_run_shapes() {
+    let render = |key: Option<&str>, args: &[&str], flag| {
+        let mut command = cli();
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        let result = command.args(args).arg(flag).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stderr.is_empty(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let owner = Some("sk-shu-synthetic-owner");
+    let show = ["issue", "show"];
+    let history = ["agent", "history"];
+    let detail = render(owner, &show, "--help");
+    assert!(detail.contains("Without --run, returns OwnerIssueDetail."));
+    assert!(detail.contains("With --run, returns IssueRunHistory"));
+    for fragment in [
+        "type OwnerIssueDetail =",
+        "type IssueRunHistory =",
+        "type IssueBoundAttempt =",
+        "transition_evidence?: TransitionEvidence",
+        "claim: IssueClaim | null",
+        "run: IssueBoundAttempt | null",
+        "withdrawn?: true",
+        "prompt_versions?: Array<PromptVersion>",
+        "journal_revision?: number",
+        "policy_revision?: number",
+        "raw: JsonValue",
+    ] {
+        assert!(
+            detail.contains(fragment),
+            "{fragment:?} missing from {detail}"
+        );
+    }
+    for shared in [
+        "AgentHistory",
+        "Repository",
+        "Receipt",
+        "Usage",
+        "JsonValue",
+    ] {
+        assert_eq!(detail.matches(&format!("type {shared} =")).count(), 1);
+    }
+    assert_eq!(detail, render(owner, &show, "--help"));
+    let agent = render(owner, &history, "--help");
+    for fragment in [
+        "type AgentHistory =",
+        "activity_cutoff: number | null",
+        "launch_context: ResolvedLaunchContext | null",
+        "settlement: Receipt | null",
+        "handoff: Handoff | null",
+        "raw: JsonValue",
+    ] {
+        assert!(
+            agent.contains(fragment),
+            "{fragment:?} missing from {agent}"
+        );
+    }
+    assert!(!agent.contains("type OwnerIssueDetail ="));
+    assert_eq!(agent, render(owner, &history, "--help"));
+    let run = Some("sk-shr-synthetic-run");
+    assert!(render(run, &show, "--help").contains("type AgentIssueView ="));
+    for args in [&show, &history] {
+        assert!(!render(owner, args, "-h").contains("JSON Output"));
+        assert!(!render(None, args, "--help").contains("JSON Output"));
+        assert!(!render(run, args, "--help").contains("type AgentHistory ="));
+    }
+}
+
+#[test]
+fn utility_json_help_uses_config_restore_usage_and_assignment_types() {
+    let render = |args: &[&str], flag| {
+        let output = cli()
+            .env("SHUNT_API_KEY", "sk-shu-utility-help-fixture")
+            .args(args)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(!help.contains("sk-shu-utility-help-fixture"));
+        help
+    };
+
+    for (args, expected) in [
+        (
+            &["config"][..],
+            &[
+                "JSON Output (--json)",
+                "type ConfigReport",
+                "kind: Kind | null",
+                "type Kind",
+            ][..],
+        ),
+        (
+            &["restore", "status"],
+            &["type RestoreStatus", "restore_id: string | null"],
+        ),
+        (
+            &["restore", "activate"],
+            &["type RestoreStatus", "restore_id: string | null"],
+        ),
+        (
+            &["usage", "export"],
+            &[
+                "type UsagePage",
+                "type SettledRun",
+                "next_cursor: string | null",
+                "usage: JsonValue | null",
+                "type JsonValue",
+            ],
+        ),
+        (
+            &["execute"],
+            &[
+                "JSON Input (stdin)",
+                "type Assignment",
+                "run_id: string",
+                "run_key: string",
+                "model: string",
+                "effort: string",
+                "plain text",
+            ],
+        ),
+    ] {
+        let long = render(args, "--help");
+        for fragment in expected {
+            assert!(long.contains(fragment), "{fragment:?} missing from {long}");
+        }
+        let short = render(args, "-h");
+        assert!(!short.contains("JSON Input") && !short.contains("JSON Output"));
+    }
+    assert!(!render(&["execute"], "--help").contains("JSON Output"));
 }

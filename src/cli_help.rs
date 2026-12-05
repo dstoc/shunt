@@ -2,6 +2,9 @@ use std::{any::TypeId, collections::HashSet};
 
 use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, Command};
+use shunt::protocol::{
+    AgentHandoff, Assignment, ClaimWorkflow, Created, ExternalWorkflow, WorkflowView,
+};
 use shunt::workflow_graph::WorkflowDefinition;
 use ts_rs::{Config, TS, TypeVisitor};
 use uuid::Uuid;
@@ -10,19 +13,65 @@ use crate::{
     api_key::Kind,
     artifacts::{NamePage, Receipt, VersionPage, folder::Entry},
     backup::Report,
+    cli_config::ConfigReport,
+    issue_comments::{CommentPage, CommentReceipt},
     issue_list::IssuePage,
     owner_context::Item,
     project_pause::{ProjectPage, ProjectRecord, ProjectView},
+    server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
+        IssueRunHistory, IssueUsage, OwnerIssueDetail,
         agent_settings::Setting,
         agent_work::Candidate,
+        agents::{ActionReceipt, AgentHistory},
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
+        issues::AgentIssueView,
         journals::{JournalVersionRecord, JournalWriteReceipt, LiveJournal, owner::JournalPage},
+        restore::RestoreStatus,
+        usage_export::UsagePage,
     },
 };
 
 pub(crate) fn matches(command: Command) -> clap::ArgMatches {
     let command = command
+        .mut_subcommand("config", |config| {
+            typed_help::<ConfigReport>(
+                config,
+                "JSON Output (--json)\nKey information includes presence and recognized kind.",
+                None,
+            )
+        })
+        .mut_subcommand("restore", |restore| {
+            restore.mut_subcommands(|sub| match sub.get_name() {
+                "status" => typed_help::<RestoreStatus>(
+                    sub,
+                    "JSON Output\nA null restore_id means dispatch is not held after restore.",
+                    None,
+                ),
+                "activate" => typed_help::<RestoreStatus>(
+                    sub,
+                    "JSON Output\nAfter fencing the original deployment, pass the ID from restore status.\nA successful activation returns a null restore_id.",
+                    None,
+                ),
+                _ => sub,
+            })
+        })
+        .mut_subcommand("usage", |usage| {
+            usage.mut_subcommand("export", |export| {
+                typed_help::<UsagePage>(
+                    export,
+                    "JSON Output\nPass next_cursor back with the same project and time window.\nRecorded usage includes the raw reporter payload.",
+                    None,
+                )
+            })
+        })
+        .mut_subcommand("execute", |execute| {
+            typed_help::<Assignment>(
+                execute,
+                "JSON Input (stdin)\nPass one runner assignment and close stdin. Treat run_key as a credential.\nThe execution UUID is printed on stdout as plain text.",
+                None,
+            )
+        })
         .mut_subcommand("issue", |issue| {
             issue
                 .mut_subcommand("list", |list| with_json_help(list, list_json_help()))
@@ -39,9 +88,23 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         })
         .mut_subcommand("artifact", artifact_help)
         .mut_subcommand("workflow", |workflow| {
-            workflow.mut_subcommand("definition", |definition| {
-                definition.mut_subcommands(workflow_help)
-            })
+            workflow
+                .mut_subcommand("definition", |definition| {
+                    definition.mut_subcommands(workflow_help)
+                })
+                .mut_subcommand("watch", |watch| {
+                    typed_help::<WatchFrame<'static>>(
+                        watch,
+                        concat!(
+                            "NDJSON Output\nSet SHUNT_API_KEY to the configured integration key.\n",
+                            "Each stdout line is one frame.\n",
+                            "ISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\n",
+                            "--queue emits ActorEvent events for the configured project. With --snapshot, issues is a list.\n",
+                            "Save the checkpoint's through value for --after."
+                        ),
+                        None,
+                    )
+                })
         })
         .mut_subcommand("serve", |serve| {
             with_json_help(
@@ -239,8 +302,11 @@ impl<'a> Definitions<'a> {
 impl TypeVisitor for Definitions<'_> {
     fn visit<T: TS + 'static + ?Sized>(&mut self) {
         if T::output_path().is_some() && self.seen.insert(TypeId::of::<T>()) {
-            self.declarations
-                .push(wrap_unions(format_record(T::decl(self.config))));
+            let declaration = wrap_unions(format_record(T::decl(self.config)));
+            // Recursive JsonValue can be visited through two Rust types.
+            if !self.declarations.contains(&declaration) {
+                self.declarations.push(declaration);
+            }
             T::visit_dependencies(self);
         }
     }
@@ -335,6 +401,88 @@ fn claim_json_help() -> String {
     )
 }
 
+fn owner_show_help(command: Command) -> Command {
+    let config = json_config();
+    let mut types = Definitions::new(&config);
+    types.visit::<OwnerIssueDetail>();
+    types.visit::<IssueRunHistory>();
+    with_json_help(
+        command,
+        format!(
+            "JSON Output\nWithout --run, returns OwnerIssueDetail.\nWith --run, returns IssueRunHistory for a run that claimed this issue.\n\n{}",
+            types.take(),
+        ),
+    )
+}
+
+fn issue_output_help(command: Command, kind: Kind) -> Command {
+    use Kind::{Integration, Owner, Run};
+
+    match (command.get_name(), kind) {
+        ("create", Owner | Run) => typed_help::<Created>(command, "JSON Output", None),
+        ("comment", Owner | Run) => typed_help::<CommentReceipt>(command, "JSON Output", None),
+        ("comments", Owner) => typed_help::<CommentPage>(
+            command,
+            "JSON Output\nPass next_after to --after when it is not null.",
+            None,
+        ),
+        ("comments", Run) => typed_help::<AgentCommentPage>(
+            command,
+            "JSON Output\nPass next_after to --after when it is not null.",
+            None,
+        ),
+        ("actions", Owner) => typed_help::<ExternalWorkflow>(
+            command,
+            "JSON Output\nroute_decision is null with an owner key.",
+            None,
+        ),
+        ("actions", Integration) => typed_help::<ExternalWorkflow>(
+            command,
+            "JSON Output\nroute_decision is the current actor route UUID, or null when unavailable.",
+            None,
+        ),
+        ("actions", Run) => typed_help::<ClaimWorkflow>(
+            command,
+            "JSON Output\nRun-key responses omit route_decision.",
+            None,
+        ),
+        ("workflow", Owner) => {
+            let guidance = command.get_after_help().map(ToString::to_string).unwrap_or_default();
+            typed_help::<WorkflowView>(command, &format!("{guidance}\n\nJSON Output"), None)
+        }
+        ("activate", Owner) => command.after_long_help(format!(
+            "JSON Output\n\n{}",
+            json_types::<WorkflowView>(None),
+        )),
+        // Transition already has Clap long help and its short-help hint.
+        ("transition", Run) => command.after_long_help(format!(
+            "JSON Output\n\n{}",
+            json_types::<ActionReceipt>(None),
+        )),
+        ("transition", Integration) => command.after_long_help(format!(
+            "JSON Output\nThe transition response omits route_decision. Read it with issue actions.\n\n{}",
+            json_types::<WorkflowView>(None),
+        )),
+        ("handoff", Run) => typed_help::<AgentHandoff>(
+            command,
+            "JSON Output\nhas_hidden_blocker appears when a blocker or its canonical issue\nis outside the run's project.",
+            None,
+        ),
+        ("show", Owner) => owner_show_help(command),
+        ("show", Run) => typed_help::<AgentIssueView>(
+            command,
+            "JSON Output\nThe state entry fields are null if the issue has no entry.",
+            None,
+        ),
+        ("usage", Owner) => typed_help::<IssueUsage>(
+            command,
+            "JSON Output\nusage is null when no report was recorded. A recorded report includes\nmetrics and the raw reporter payload.",
+            None,
+        ),
+        _ => command,
+    }
+}
+
 fn for_kind(mut command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run, Runner};
 
@@ -346,13 +494,35 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" => matches!(kind, Owner | Integration),
+                "artifact" => matches!(kind, Owner | Run),
                 "runner" => kind == Runner,
                 _ => kind == Owner,
             };
             sub.hide(!visible)
         })
         .mut_subcommand("agent", |sub| {
-            sub.mut_subcommands(|verb| verb.hide(kind != Owner))
+            sub.mut_subcommands(|verb| {
+                let verb = verb.hide(kind != Owner);
+                if kind == Owner && verb.get_name() == "history" {
+                    typed_help::<AgentHistory>(
+                        verb,
+                        "JSON Output\nRecorded settlement usage includes the raw reporter payload.",
+                        None,
+                    )
+                } else {
+                    verb
+                }
+            })
+        })
+        .mut_subcommand("artifact", |sub| {
+            if kind == Run {
+                sub.mut_subcommands(|verb| {
+                    let visible = verb.get_name() == "upload";
+                    verb.hide(!visible)
+                })
+            } else {
+                sub
+            }
         })
         .mut_subcommand("workflow", |sub| {
             sub.mut_subcommands(|verb| {
@@ -394,6 +564,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
             .mut_subcommand("show", |sub| {
                 sub.mut_arg("run", |arg| arg.hide(kind == Run))
             })
+            .mut_subcommands(|sub| issue_output_help(sub, kind))
         });
 
     if kind == Owner {
@@ -430,6 +601,73 @@ mod tests {
                 "{field} in {declaration}"
             );
         }
+    }
+
+    #[test]
+    fn workflow_view_serializes_optional_fields_with_the_documented_presence() {
+        use shunt::{
+            artifact_gate::{GateCheck, GateStatus},
+            protocol::{HandoffBlocker, WorkflowEntry},
+            workflow::{StateEntry, WorkflowStateId},
+            workflow_graph::{ArtifactKind, ArtifactRequirement},
+        };
+
+        let issue_id = Uuid::new_v4();
+        let mut view = WorkflowView {
+            issue_id,
+            version: 7,
+            workflow_revision: 2,
+            entry: WorkflowEntry::Absent {},
+            available_actions: vec![],
+            artifact_gates: Default::default(),
+            effective_blockers: vec![],
+            status: Some("quarantined".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            json!({
+                "issue_id": issue_id, "version": 7, "workflow_revision": 2,
+                "available_actions": [], "status": "quarantined",
+            })
+        );
+
+        view.entry = WorkflowEntry::Present(StateEntry {
+            state: WorkflowStateId::IMPLEMENT,
+            entry_version: 6,
+        });
+        view.status = None;
+        view.available_actions = vec!["complete".into()];
+        let proof = Uuid::new_v4();
+        view.artifact_gates.insert(
+            "complete".into(),
+            vec![GateCheck {
+                requirement: ArtifactRequirement {
+                    name: "proof".into(),
+                    kind: Some(ArtifactKind::File),
+                    content_type_prefix: None,
+                },
+                current_kind: Some(ArtifactKind::File),
+                status: GateStatus::Satisfied { version_id: proof },
+            }],
+        );
+        let blocked = Uuid::new_v4().to_string();
+        view.effective_blockers.push(HandoffBlocker {
+            issue_id: blocked.clone(),
+            canonical_issue_id: blocked.clone(),
+        });
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            json!({
+                "issue_id": issue_id, "version": 7, "workflow_revision": 2,
+                "workflow_state": WorkflowStateId::IMPLEMENT, "state_entry_version": 6,
+                "available_actions": ["complete"],
+                "artifact_gates": {"complete": [{
+                    "requirement": {"name": "proof", "kind": "file"},
+                    "current_kind": "file", "status": "satisfied", "version_id": proof,
+                }]},
+                "effective_blockers": [{"issue_id": blocked, "canonical_issue_id": blocked}],
+            })
+        );
     }
 
     #[test]

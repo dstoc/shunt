@@ -47,15 +47,15 @@ pub(super) struct AgentCommentsQuery {
     after: Option<i64>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, ts_rs::TS)]
 struct AgentComment {
     issue_version: i64,
     timestamp: i64,
     body: String,
 }
 
-#[derive(serde::Serialize)]
-struct AgentCommentPage {
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct AgentCommentPage {
     items: Vec<AgentComment>,
     next_after: Option<i64>,
 }

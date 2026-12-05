@@ -34,7 +34,7 @@ impl<'a> OwnerLifecycle<'a> {
         if matches!(self, Self::Configured) {
             return Ok(true);
         }
-        let Some(entry) = &view.entry else {
+        let Some(entry) = view.entry.as_ref() else {
             return Ok(false);
         };
         Ok(db.query_row(
@@ -216,6 +216,7 @@ impl Store {
         check_versions(&current, body.workflow_revision, body.base_version)?;
         let entry = current
             .entry
+            .into_option()
             .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
         let destination = body.state.to_string();
         let valid: bool = tx.query_row(
@@ -431,12 +432,15 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
         artifact_gates: Default::default(),
         effective_blockers: vec![],
         status,
-        entry: state
-            .zip(entry_version)
-            .map(|(state, entry_version)| StateEntry {
-                state,
-                entry_version,
-            }),
+        entry: state.zip(entry_version).map_or(
+            WorkflowEntry::Absent {},
+            |(state, entry_version)| {
+                WorkflowEntry::Present(StateEntry {
+                    state,
+                    entry_version,
+                })
+            },
+        ),
     })
 }
 
@@ -798,7 +802,10 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
 
         let result = store.actor_action(id, EXTERNAL, "complete", change())?;
         assert_eq!(result.version, observed.view.version + 1);
-        assert_eq!(result.entry.unwrap().state, WorkflowStateId::DONE);
+        assert_eq!(
+            result.entry.into_option().unwrap().state,
+            WorkflowStateId::DONE
+        );
         let after_action = activity::high_water(&store.db)?;
         assert!(matches!(
             store.actor_action(id, EXTERNAL, "complete", change()),

@@ -65,6 +65,17 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
         assert!(frames.contains("superseded") && !frames.contains("data:"));
         assert!(cli(&url, &["show", &issue])["claim"].is_null());
         assert!(!calls.exists());
+        let restore = |args: &[&str]| {
+            let result = command()
+                .env("SHUNT_API_KEY", USER)
+                .args(["--server", &url, "restore"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            serde_json::from_slice::<Value>(&result.stdout).unwrap()
+        };
+        assert_eq!(restore(&["status"]), json!({"restore_id": id}));
         if activate {
             let activate = |key: &str, observed: &str, fenced: bool| {
                 http()
@@ -79,21 +90,11 @@ fn connected_runner_waits_through_two_restored_boots_until_fenced_owner_activati
             assert_eq!(activate(RUNNER, id, true), 403);
             assert_eq!(activate(USER, &Uuid::new_v4().to_string(), true), 409);
             assert_eq!(activate(USER, id, false), 422);
-            assert!(
-                command()
-                    .env("SHUNT_API_KEY", USER)
-                    .args([
-                        "--server",
-                        &url,
-                        "restore",
-                        "activate",
-                        id,
-                        "--original-fenced"
-                    ])
-                    .status()
-                    .unwrap()
-                    .success()
+            assert_eq!(
+                restore(&["activate", id, "--original-fenced"]),
+                json!({"restore_id": null})
             );
+            assert_eq!(restore(&["status"]), json!({"restore_id": null}));
             wait_until(|| calls.with_extension("run").exists());
             let run = fs::read_to_string(calls.with_extension("run")).unwrap();
             wait_until(|| {

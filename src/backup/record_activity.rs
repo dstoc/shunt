@@ -141,25 +141,8 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
     verify_handoff_blockers(db)
 }
 
-fn verify_duplicate_claims(db: &Connection) -> Result<()> {
-    // The edit records one representative claim. When it belongs to a
-    // direct target, every recorded direct target needed a live claim.
-    // Peer projections identify those targets; they cannot prove completeness.
-    // Group lifecycle rows once, then seek each endpoint's neighboring state
-    // entries using the existing issue/version index.
-    let consistent: bool = db.query_row(
-        "WITH edits AS MATERIALIZED (
-             SELECT a.sequence,a.run_id,a.issue_id,a.issue_version,c.id AS claim_id,c.issue_id AS witness
-             FROM activity a JOIN claims c ON c.id=a.claim_id
-             WHERE a.kind='duplicate_changed'
-         ), required AS (
-             SELECT sequence,run_id,issue_id,issue_version,claim_id FROM edits WHERE witness=issue_id
-             UNION ALL
-             SELECT e.sequence,e.run_id,p.issue_id,p.issue_version,
-                    CASE WHEN p.issue_id=e.witness THEN e.claim_id END
-             FROM edits e JOIN activity_related p ON p.sequence=e.sequence
-             WHERE e.witness<>e.issue_id AND p.kind='duplicate_changed'
-         ), lifetimes AS MATERIALIZED (
+// The open and close events delimit the authority carried by the exact claim.
+const CLAIM_LIFETIMES: &str = "
              SELECT a.claim_id,
                     count(*) FILTER (WHERE a.kind='issue_claimed') AS starts,
                     min(a.sequence) FILTER (WHERE a.kind='issue_claimed'
@@ -175,8 +158,107 @@ fn verify_duplicate_claims(db: &Connection) -> Result<()> {
              WHERE a.kind IN ('issue_claimed','issue_transitioned','claim_handoff_confirmed',
                               'claim_revoked','claim_expired','claim_stalled')
                AND a.run_id=c.run_id AND a.issue_id=c.issue_id
-             GROUP BY a.claim_id
-         )
+             GROUP BY a.claim_id";
+
+const TYPED_AGENT_STARTS: &str = "
+    SELECT run_id,min(sequence) AS sequence,min(timestamp) AS timestamp
+    FROM activity WHERE kind='agent_started' AND run_id IS NOT NULL
+    GROUP BY run_id HAVING count(*)=1
+      AND count(*) FILTER (WHERE actor=run_id AND issue_id IS NULL AND claim_id IS NULL)=1";
+
+pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
+    // The revision history verifier checks publication order within each workflow.
+    // The recorded revision and its successor bound the effective interval.
+    let consistent: bool = db.query_row(
+        &format!(
+            "WITH lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES}), starts AS ({TYPED_AGENT_STARTS})
+             SELECT NOT EXISTS (
+                 SELECT 1 FROM artifact_versions v
+                 JOIN issues i ON i.id=v.issue
+                 LEFT JOIN activity a ON a.sequence=v.publication_sequence
+                 LEFT JOIN claims c ON c.id=a.claim_id
+                 LEFT JOIN runs r ON r.id=a.run_id
+                 LEFT JOIN lifetimes l ON l.claim_id=c.id
+                 LEFT JOIN starts s ON s.run_id=r.id
+                 LEFT JOIN workflow_definitions published ON published.revision=a.definition_revision
+                 LEFT JOIN workflow_states state ON (state.revision,state.id)=(published.revision,a.workflow_state)
+                 LEFT JOIN activity publication ON publication.definition_revision=published.revision
+                      AND publication.kind='workflow_definition_published'
+                 WHERE v.request_id IS NOT NULL AND (
+                     a.kind IS NOT 'artifact_published' OR a.issue_id IS NOT v.issue
+                     OR a.issue_version IS NOT v.base_version+1 OR a.issue_version>i.version
+                     OR CASE WHEN a.run_id IS NULL THEN
+                         a.actor IS NOT 'user' OR a.claim_id IS NOT NULL
+                     ELSE (
+                         a.actor IS r.id AND c.run_id IS r.id AND c.issue_id IS v.issue
+                         AND r.issue_id IS NULL AND r.execution_id IS NOT NULL
+                         AND r.agent_project IS i.project_id
+                         AND published.workflow_id IS r.agent_workflow AND a.workflow_state IS r.agent_state
+                         AND state.kind='active' AND publication.sequence<a.sequence
+                         AND NOT EXISTS (
+                             SELECT 1 FROM activity successor
+                             WHERE successor.kind='workflow_definition_published'
+                               AND successor.definition_revision=(
+                                   SELECT next.revision FROM workflow_definitions next
+                                   WHERE next.workflow_id=published.workflow_id AND next.revision>published.revision
+                                   ORDER BY next.revision LIMIT 1
+                               )
+                               AND successor.sequence<=a.sequence
+                         )
+                         AND c.observed_version<=v.base_version AND c.state_entry=v.state_entry_version
+                         AND l.starts=1 AND l.opened<a.sequence
+                         AND s.sequence>r.agent_activity_cutoff AND s.sequence<l.opened
+                         AND (r.settlement_sequence IS NULL OR a.sequence<r.settlement_sequence)
+                         AND ((c.outcome IS NULL AND l.ends=0) OR (l.ends=1 AND l.closed>a.sequence))
+                         AND v.state_entry_version=(
+                             SELECT CASE WHEN visit.sequence<a.sequence
+                                          AND visit.workflow_state IS a.workflow_state
+                                         THEN visit.issue_version END
+                             FROM activity visit WHERE visit.issue_id=v.issue
+                              AND visit.issue_version<=v.base_version
+                              AND visit.kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+                             ORDER BY visit.issue_version DESC LIMIT 1
+                         )
+                         AND coalesce((
+                             SELECT visit.sequence>a.sequence FROM activity visit
+                             WHERE visit.issue_id=v.issue AND visit.issue_version>v.base_version
+                               AND visit.kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+                             ORDER BY visit.issue_version LIMIT 1
+                         ), true)
+                     ) IS NOT TRUE END
+                 )
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM activity a LEFT JOIN artifact_versions v ON v.publication_sequence=a.sequence
+                 WHERE a.kind='artifact_published' AND v.id IS NULL
+                   AND (a.actor IS NOT 'user' OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL)
+             )"
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent file publication activity");
+    Ok(())
+}
+
+fn verify_duplicate_claims(db: &Connection) -> Result<()> {
+    // The edit records one representative claim. When it belongs to a
+    // direct target, every recorded direct target needed a live claim.
+    // Peer projections identify those targets; they cannot prove completeness.
+    // Group lifecycle rows once, then seek each endpoint's neighboring state
+    // entries using the existing issue/version index.
+    let consistent: bool = db.query_row(
+        &format!("WITH edits AS MATERIALIZED (
+             SELECT a.sequence,a.run_id,a.issue_id,a.issue_version,c.id AS claim_id,c.issue_id AS witness
+             FROM activity a JOIN claims c ON c.id=a.claim_id
+             WHERE a.kind='duplicate_changed'
+         ), required AS (
+             SELECT sequence,run_id,issue_id,issue_version,claim_id FROM edits WHERE witness=issue_id
+             UNION ALL
+             SELECT e.sequence,e.run_id,p.issue_id,p.issue_version,
+                    CASE WHEN p.issue_id=e.witness THEN e.claim_id END
+             FROM edits e JOIN activity_related p ON p.sequence=e.sequence
+             WHERE e.witness<>e.issue_id AND p.kind='duplicate_changed'
+         ), lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES})
          SELECT NOT EXISTS (
              SELECT 1 FROM required e WHERE NOT EXISTS (
                  SELECT 1 FROM claims c JOIN lifetimes l ON l.claim_id=c.id
@@ -202,7 +284,7 @@ fn verify_duplicate_claims(db: &Connection) -> Result<()> {
                          AND kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
                        ORDER BY issue_version LIMIT 1), true)
              )
-         )",
+         )"),
         [],
         |row| row.get(0),
     )?;
@@ -264,20 +346,15 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
     use crate::store::agents::AgentLaunch;
     use shunt::context::parse_canonical_uuid;
 
-    let mut runs = db.prepare(
-        "WITH starts AS (
-            SELECT run_id,min(sequence) AS sequence,min(timestamp) AS timestamp
-            FROM activity WHERE kind='agent_started' AND run_id IS NOT NULL
-            GROUP BY run_id HAVING count(*)=1
-              AND count(*) FILTER (WHERE actor=run_id AND issue_id IS NULL AND claim_id IS NULL)=1
-         )
+    let mut runs = db.prepare(&format!(
+        "WITH starts AS ({TYPED_AGENT_STARTS})
          SELECT r.agent_workflow,r.agent_state,r.launch,r.execution_id IS NOT NULL,r.id,
                 r.agent_activity_cutoff,s.timestamp,
                 CASE WHEN s.sequence IS NOT NULL THEN coalesce(
                    (SELECT max(sequence) FROM activity WHERE sequence<s.sequence),0
                 ) END
-         FROM runs r LEFT JOIN starts s ON s.run_id=r.id WHERE r.issue_id IS NULL",
-    )?;
+         FROM runs r LEFT JOIN starts s ON s.run_id=r.id WHERE r.issue_id IS NULL"
+    ))?;
     // The workflow head can advance after registration or admission. Resolve
     // the scope against the archived definition identified by the launch.
     let mut scope = db.prepare(

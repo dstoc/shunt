@@ -49,7 +49,7 @@ pub enum ChangeDuplicate {
     Remove { target: Uuid },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Created {
     pub issue_id: Uuid,
 }
@@ -87,27 +87,28 @@ pub struct ConfirmHandoff {
     pub base_version: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct HandoffBlocker {
     pub issue_id: String,
     pub canonical_issue_id: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct Handoff {
     pub base_version: i64,
     pub blockers: Vec<HandoffBlocker>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct AgentHandoff {
     #[serde(flatten)]
     pub proof: Handoff,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable, type = "true")]
     pub has_hidden_blocker: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct Assignment {
     pub run_id: Uuid,
@@ -116,7 +117,7 @@ pub struct Assignment {
     pub effort: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct Repository {
     pub path: PathBuf,
     pub revision: String,
@@ -157,30 +158,59 @@ pub struct LifecycleAction {
     pub evidence_versions: Vec<Uuid>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct ExternalWorkflow {
     #[serde(flatten)]
     pub view: WorkflowView,
     pub route_decision: Option<Uuid>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct WorkflowView {
     pub issue_id: Uuid,
     pub version: i64,
     pub workflow_revision: u32,
     #[serde(flatten)]
-    pub entry: Option<StateEntry>,
+    pub entry: WorkflowEntry,
     pub available_actions: Vec<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional = nullable)]
     pub artifact_gates: std::collections::BTreeMap<String, Vec<crate::artifact_gate::GateCheck>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
     pub effective_blockers: Vec<HandoffBlocker>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub status: Option<String>,
 }
 
-#[derive(Serialize)]
+/// Flatten the real entry when present, or omit the entire pair.
+#[derive(Serialize, ts_rs::TS)]
+#[serde(untagged)]
+pub enum WorkflowEntry {
+    Present(StateEntry),
+    // Use StateEntry's wire names to exclude either field from the absent shape.
+    #[ts(type = "{ [K in keyof StateEntry]?: never }")]
+    Absent {},
+}
+
+impl WorkflowEntry {
+    pub fn as_ref(&self) -> Option<&StateEntry> {
+        match self {
+            Self::Present(entry) => Some(entry),
+            Self::Absent {} => None,
+        }
+    }
+
+    pub fn into_option(self) -> Option<StateEntry> {
+        match self {
+            Self::Present(entry) => Some(entry),
+            Self::Absent {} => None,
+        }
+    }
+}
+
+#[derive(Serialize, ts_rs::TS)]
 pub struct ClaimWorkflow {
     #[serde(flatten)]
     pub view: WorkflowView,
@@ -188,7 +218,7 @@ pub struct ClaimWorkflow {
     pub task: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct PromptVersion {
     pub item: Uuid,
     pub revision: i64,
@@ -215,13 +245,15 @@ pub struct JournalAppend {
     pub body: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Launch {
     /// Scoped prompt revisions in the order used to build guidance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub prompt_versions: Option<Vec<PromptVersion>>,
     /// Journal bodies through this revision are available on the run journal route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub journal_revision: Option<i64>,
     pub issue_id: Uuid,
     pub task: String,
@@ -231,6 +263,7 @@ pub struct Launch {
     pub workflow_revision: u32,
     /// Older fixed assignments predate policy revisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub policy_revision: Option<i64>,
     pub guidance: String,
     pub model: String,
@@ -244,7 +277,7 @@ pub struct Start {
     pub execution_id: Uuid,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputStream {
     Stdout,
@@ -259,7 +292,7 @@ pub struct ExecutionReport<T> {
     pub report: T,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct LogChunk {
     pub sequence: u32,
@@ -268,7 +301,7 @@ pub struct LogChunk {
     pub truncated: bool,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcessResult {
     Exited {
@@ -291,7 +324,7 @@ pub struct Finish {
     pub usage: Option<Value>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Receipt {
     pub run_id: Uuid,
     pub process: ProcessResult,
@@ -299,7 +332,7 @@ pub struct Receipt {
     pub usage: Option<Usage>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -365,7 +398,7 @@ pub enum Directive {
 }
 
 /// Metadata recorded by the instance for one change to the requested issue.
-#[derive(Serialize)]
+#[derive(Serialize, ts_rs::TS)]
 pub struct IssueActivity {
     pub sequence: i64,
     pub timestamp: i64,
@@ -375,6 +408,7 @@ pub struct IssueActivity {
     pub actor: String,
     pub run_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub claim_id: Option<Uuid>,
     pub workflow_state: Option<WorkflowStateId>,
     pub issue_version: Option<i64>,

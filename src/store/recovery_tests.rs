@@ -1000,7 +1000,7 @@ fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
     fixture.at(300);
     s.sweep_at(1300).unwrap();
     assert_eq!(
-        s.agent_history(USER, unstarted).unwrap()["recovery"],
+        json!(s.agent_history(USER, unstarted).unwrap())["recovery"],
         "launch_timeout"
     );
     assert_eq!(s.show(USER, parent).unwrap()["strikes"], 0);
@@ -1017,7 +1017,7 @@ fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
         "stalled"
     );
     assert_eq!(s.show(USER, parent).unwrap()["strikes"], 1);
-    let progress = s.agent_history(USER, run).unwrap();
+    let progress = json!(s.agent_history(USER, run).unwrap());
     assert_eq!(progress["settlement"]["outcome"], "progress");
     assert_eq!(progress["claims"][0]["outcome"], "handed_off");
     let receipt: i64 =
@@ -1086,7 +1086,7 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
         s.confirm_handoff(run, &key, parent, confirm(owner, observed))
             .is_err()
     );
-    let stopped = s.agent_history(USER, run).unwrap();
+    let stopped = json!(s.agent_history(USER, run).unwrap());
     assert_eq!(stopped["recovery"], "interrupted");
     assert!(stopped["settlement"].is_null());
     assert_eq!(stopped["stop_pending"], true);
@@ -1205,7 +1205,7 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
         )
         .unwrap();
     assert_eq!(
-        store.agent_history(USER, run).unwrap()["claims"][0]["outcome"],
+        json!(store.agent_history(USER, run).unwrap())["claims"][0]["outcome"],
         "revoked"
     );
     let parent_view = store.show(USER, parent).unwrap();

@@ -1,5 +1,6 @@
 //! Activity discovery for the configured external:tracer actor.
 use super::*;
+use serde::Serialize;
 use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership};
 
 mod resume;
@@ -61,9 +62,37 @@ pub(crate) struct QualifiedActorIssue {
 
 pub(crate) struct ActorActivity {
     pub high_water: i64,
-    pub issues: Vec<Value>,
+    pub issues: Vec<ActorIssue>,
     pub state: Option<WorkflowStateId>,
     pub kind: Option<String>,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct ActorIssue {
+    issue_id: String,
+    workflow_revision: u32,
+    workflow_state: String,
+    state_entry_version: i64,
+    version: i64,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+#[serde(tag = "membership", rename_all = "snake_case")]
+pub(crate) enum ActorEvent {
+    Entered(ActorChange),
+    Updated(ActorChange),
+    Exited { sequence: i64, issue_id: String },
+}
+
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct ActorChange {
+    sequence: i64,
+    timestamp: i64,
+    issue_id: String,
+    kind: String,
+    workflow_revision: u32,
+    workflow_state: Option<String>,
+    issue_version: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -73,7 +102,7 @@ pub(crate) struct Position {
 }
 
 pub(crate) struct ActorPage {
-    pub events: Vec<Value>,
+    pub events: Vec<ActorEvent>,
     pub through: i64,
     pub more: Option<Position>,
 }
@@ -379,13 +408,13 @@ impl Store {
                 if issues.len() == SNAPSHOT_LIMIT {
                     return Err(Error::Conflict(ACTOR_SNAPSHOT_LIMIT_CONFLICT));
                 }
-                issues.push(json!({
-                    "issue_id":row.get::<_,String>(0)?,
-                    "workflow_revision":row.get::<_,u32>(1)?,
-                    "workflow_state":row.get::<_,String>(2)?,
-                    "state_entry_version":row.get::<_,i64>(3)?,
-                    "version":row.get::<_,i64>(4)?
-                }));
+                issues.push(ActorIssue {
+                    issue_id: row.get(0)?,
+                    workflow_revision: row.get(1)?,
+                    workflow_state: row.get(2)?,
+                    state_entry_version: row.get(3)?,
+                    version: row.get(4)?,
+                });
             }
         }
         tx.commit()?;
@@ -482,13 +511,22 @@ impl Store {
                 continue;
             }
             let event = match membership {
-                Membership::Exited => {
-                    json!({"sequence":sequence,"issue_id":issue_id,"membership":membership})
-                }
-                _ => {
-                    json!({"sequence":sequence,"timestamp":timestamp,"issue_id":issue_id,"kind":kind,
-                    "workflow_revision":revision,"workflow_state":state,
-                    "issue_version":row.get::<_,Option<i64>>(7)?,"membership":membership})
+                Membership::Exited => ActorEvent::Exited { sequence, issue_id },
+                Membership::Entered | Membership::Updated => {
+                    let change = ActorChange {
+                        sequence,
+                        timestamp,
+                        issue_id,
+                        kind,
+                        workflow_revision: revision,
+                        workflow_state: state,
+                        issue_version: row.get(7)?,
+                    };
+                    if membership == Membership::Entered {
+                        ActorEvent::Entered(change)
+                    } else {
+                        ActorEvent::Updated(change)
+                    }
                 }
             };
             events.push(event);
@@ -1034,9 +1072,10 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(continued.through, boundary);
         assert!(continued.more.is_none());
         assert_eq!(continued.events.len(), 1);
-        assert_eq!(continued.events[0]["issue_id"], local);
-        assert_eq!(continued.events[0]["sequence"], boundary);
-        assert_eq!(continued.events[0]["membership"], "updated");
+        let continued_events = serde_json::to_value(&continued.events)?;
+        assert_eq!(continued_events[0]["issue_id"], local);
+        assert_eq!(continued_events[0]["sequence"], boundary);
+        assert_eq!(continued_events[0]["membership"], "updated");
 
         // Reopen from a committed checkpoint, then follow a new live event.
         let resumed = store.open_actor_activity("sk-she-test", false, None, None)?;
@@ -1051,8 +1090,9 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(replay.through, replay_end);
         assert!(replay.more.is_none());
         assert_eq!(replay.events.len(), 1);
-        assert_eq!(replay.events[0]["issue_id"], local);
-        assert_eq!(replay.events[0]["sequence"], own_sequence);
+        let replay_events = serde_json::to_value(&replay.events)?;
+        assert_eq!(replay_events[0]["issue_id"], local);
+        assert_eq!(replay_events[0]["sequence"], own_sequence);
 
         let sibling_tail = add_primary(&store, &sibling, agent_work::ACTOR_NAME)?;
         add_related(&store, sibling_tail, &local)?;
@@ -1063,9 +1103,16 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(tail.through, local_tail);
         assert!(tail.more.is_none());
         assert_eq!(tail.events.len(), 2);
-        assert!(tail.events.iter().all(|event| event["issue_id"] == local));
-        assert_eq!(tail.events[0]["sequence"], sibling_tail);
-        assert_eq!(tail.events[1]["sequence"], local_tail);
+        let tail_events = serde_json::to_value(&tail.events)?;
+        assert!(
+            tail_events
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| event["issue_id"] == local)
+        );
+        assert_eq!(tail_events[0]["sequence"], sibling_tail);
+        assert_eq!(tail_events[1]["sequence"], local_tail);
         Ok(())
     }
 

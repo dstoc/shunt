@@ -71,12 +71,13 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(serde::Serialize, PartialEq, Eq)]
+#[derive(serde::Serialize, PartialEq, Eq, ts_rs::TS)]
 pub(super) struct Blocker {
     pub issue_id: String,
     pub canonical_issue_id: String,
     complete: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable, type = "true")]
     withdrawn: bool,
 }
 
