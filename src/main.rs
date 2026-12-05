@@ -451,9 +451,11 @@ fn main() -> Result<()> {
                             | project_pause::Command::Pause { .. }
                             | project_pause::Command::Resume { .. }
                             | project_pause::Command::SetDefaultWorkflow { .. }
+                            | project_pause::Command::AgentPairs { .. }
+                            | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, issue list/create, and project show/pause/resume/set-default-workflow"
+        "--project is supported only by context, issue list/create, and project show/pause/resume/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),

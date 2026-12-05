@@ -746,3 +746,124 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     activity::stop_activity_server(server);
     assert_eq!(counts(&fixture.db), [3, 3, 3, 1, 1]);
 }
+
+#[test]
+fn project_agent_pairs_cli_reads_replaces_and_clears_an_exact_project_setting() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let state = WorkflowStateId::IMPLEMENT.as_str();
+    let configured = project(&url, &["show"]);
+    let workflow = configured["default_workflow_id"].as_str().unwrap();
+    project(
+        &url,
+        &[
+            "create",
+            "ops",
+            "--name",
+            "Ops / Night Shift",
+            "--workflow-id",
+            workflow,
+            "--workflow-revision",
+            &shunt::workflow::WORKFLOW_REVISION.to_string(),
+        ],
+    );
+    let invoke = |key: &str, selector: Option<&str>, args: &[&str]| {
+        let mut command = command();
+        command.env("SHUNT_USER_KEY", key).args(["--server", &url]);
+        if let Some(selector) = selector {
+            command.args(["--project", selector]);
+        }
+        command.arg("project").args(args).output().unwrap()
+    };
+    let read = |selector| {
+        let result = invoke(USER, selector, &["agent-pairs", state]);
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let selected = Some("Ops / Night Shift");
+    let default = read(None);
+    assert_eq!(
+        default,
+        json!({"revision":1,"pairs":[{"model":"local-command","effort":"fixed"}]})
+    );
+    assert_eq!(read(selected), json!({"revision":0,"pairs":null}));
+
+    for args in [
+        vec!["set-agent-pairs", state, "--base-revision", "0"],
+        vec!["set-agent-pairs", state, "--clear"],
+        vec![
+            "set-agent-pairs",
+            state,
+            "--base-revision",
+            "0",
+            "--clear",
+            "--pair",
+            "local-command",
+            "fixed",
+        ],
+    ] {
+        let invalid = invoke(USER, selected, &args);
+        assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+        assert!(invalid.stdout.is_empty());
+    }
+    assert_eq!(read(selected), json!({"revision":0,"pairs":null}));
+
+    let replacement = invoke(
+        USER,
+        selected,
+        &[
+            "set-agent-pairs",
+            state,
+            "--base-revision",
+            "0",
+            "--pair",
+            "namespace/model",
+            "high",
+            "--pair",
+            "local-command",
+            "fixed",
+        ],
+    );
+    assert!(replacement.status.success(), "{replacement:?}");
+    let pairs = json!({"revision":1,"pairs":[{"model":"local-command","effort":"fixed"},{"model":"namespace/model","effort":"high"}]});
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replacement.stdout).unwrap(),
+        pairs
+    );
+    assert_eq!(read(Some("ops")), pairs);
+    assert_eq!(read(None), default);
+    assert!(
+        !invoke(USER, Some("ops / night shift"), &["agent-pairs", state])
+            .status
+            .success()
+    );
+    let denied = invoke(RUNNER, None, &["agent-pairs", state]);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 403"));
+
+    let clear = |revision| {
+        invoke(
+            USER,
+            selected,
+            &[
+                "set-agent-pairs",
+                state,
+                "--base-revision",
+                revision,
+                "--clear",
+            ],
+        )
+    };
+    let stale = clear("0");
+    assert!(!stale.status.success() && stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("HTTP 409"));
+    assert_eq!(read(selected), pairs);
+    let cleared = clear("1");
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cleared.stdout).unwrap(),
+        json!({"revision":2,"pairs":[]})
+    );
+    assert_eq!(read(selected), json!({"revision":2,"pairs":[]}));
+    assert_eq!(read(None), default);
+}
