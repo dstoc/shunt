@@ -783,11 +783,10 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
         403
     );
 
-    let claim_endpoint = format!("{url}/v1/agents/{}/claims/{claim}", agent.id());
     let child: Value = quarantine::post(
-        &format!("{claim_endpoint}/proposals"),
+        &quarantine::proposal_path(&url, agent.id(), &source),
         agent.key(),
-        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"child"}),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"child","parent_base_version":cli(&url, &["show", &source])["version"]}),
     )
     .error_for_status()
     .unwrap()

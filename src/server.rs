@@ -249,7 +249,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues/{id}/duplicate", post(change_duplicate))
         .route("/v1/issues/{id}/review", post(review_proposal))
         .route(
-            "/v1/agents/{id}/claims/{claim}/proposals",
+            "/v1/agents/{id}/issues/{parent}/proposals",
             post(propose_child),
         )
         .route(
@@ -637,13 +637,13 @@ async fn change_duplicate(
 
 async fn propose_child(
     State(app): State<App>,
-    Path((id, claim)): Path<(Uuid, Uuid)>,
+    Path((id, parent)): Path<(Uuid, Uuid)>,
     h: HeaderMap,
     Json(req): Json<ProposeChild>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
-        app.change(move |db| db.propose(id, &key, claim, req))
+        app.change(move |db| db.propose(id, &key, parent, req))
             .await?,
     ))
 }

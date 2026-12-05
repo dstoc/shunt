@@ -11,22 +11,22 @@ fn approve_or_reject(url: &str, child: &str, decision: &str) {
     .unwrap();
 }
 
-fn propose_blocker(url: &str, key: &str, run: &str, claim: &str, execution: &str) -> Value {
-    run_cli(
-        url,
-        key,
-        &[
-            "propose",
-            run,
-            "--claim-id",
-            claim,
-            "--execution-id",
-            execution,
-            "--task",
-            "proposed prerequisite",
-            "--blocks-parent",
-        ],
-    )
+fn propose_blocker(url: &str, key: &str, run: &str, parent: &str, execution: &str) -> Value {
+    let version = cli(url, &["show", parent])["version"].to_string();
+    let output = proposal_command(url, key, run, execution, parent, &version)
+        .args(["--task", "proposed prerequisite", "--blocks-parent"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "Submitted for approval."
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
@@ -56,8 +56,8 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
         409
     );
 
-    let first_child = propose_blocker(&url, key, run, first_claim, &execution_text);
-    let second_child = propose_blocker(&url, key, run, second_claim, &execution_text);
+    let first_child = propose_blocker(&url, key, run, &first, &execution_text);
+    let second_child = propose_blocker(&url, key, run, &second, &execution_text);
     let first_child = first_child["issue_id"].as_str().unwrap();
     let second_child = second_child["issue_id"].as_str().unwrap();
     let first_before = cli(&url, &["show", &first]);
@@ -278,7 +278,7 @@ fn admitted_agent_advances_one_live_claim_and_hands_off_the_other() {
     assert!(advanced["claim"].is_null());
     assert_eq!(cli(&url, &["show", &second]), second_before);
 
-    let blocker = propose_blocker(&url, key, run, second_claim, &execution_text);
+    let blocker = propose_blocker(&url, key, run, &second, &execution_text);
     let blocker = blocker["issue_id"].as_str().unwrap();
     let second_version = cli(&url, &["show", &second])["version"].to_string();
     handoff_cli(&url, key, run, &execution_text, &second, &second_version);
@@ -326,7 +326,7 @@ fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
     let run = agent["run_id"].as_str().unwrap();
     let route = claim_issue(&url, &agent, execution, &parent);
     let claim = route.rsplit('/').next().unwrap();
-    propose_blocker(&url, key, run, claim, &execution.to_string());
+    propose_blocker(&url, key, run, &parent, &execution.to_string());
     drop(stream);
     drop(server);
     {

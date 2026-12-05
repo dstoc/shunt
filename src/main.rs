@@ -114,21 +114,14 @@ enum Command {
     Execute(executor::CommandConfig),
     /// Inspect and manage workflow state and definitions.
     ///
-    /// Inspect accepts an owner or integration key. Use an integration key for take and watch, and an owner key for definition commands.
+    /// Inspect accepts an owner or integration key. Use an integration key for watch, and an owner key for definition commands.
     Workflow {
         #[command(subcommand)]
         command: Workflow,
     },
-    /// Propose child issues from a live claim.
-    ///
-    /// Set SHUNT_API_KEY to the key for the admitted run.
-    Run {
-        #[command(subcommand)]
-        command: RunCommand,
-    },
     /// Create, inspect, and manage issues.
     ///
-    /// Set SHUNT_API_KEY for the role you are using. Integration keys use issue transition. Agent show, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
+    /// Set SHUNT_API_KEY for the role you are using. Integration keys use issue transition. Agent create, show, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -242,33 +235,6 @@ impl WorkflowDefinitionCommand {
         stdout.write_all(b"\n")?;
         Ok(())
     }
-}
-
-#[derive(Subcommand)]
-enum RunCommand {
-    /// Propose a quarantined child issue from a live claim.
-    Propose {
-        /// Run UUID.
-        id: Uuid,
-        /// Live claim UUID within the run.
-        #[arg(long)]
-        claim_id: Uuid,
-        /// Execution UUID presented at run admission.
-        #[arg(long)]
-        execution_id: Uuid,
-        /// Task for the proposed child issue.
-        #[arg(long)]
-        task: String,
-        /// Requested workflow state ID. Omit to use the initial state.
-        #[arg(long)]
-        requested_state: Option<String>,
-        /// Make the proposed child block the claimed issue.
-        #[arg(long)]
-        blocks_parent: bool,
-        /// Reuse this UUID when retrying the same proposal.
-        #[arg(long, default_value_t=Uuid::new_v4())]
-        request_id: Uuid,
-    },
 }
 
 #[derive(Subcommand)]
@@ -397,6 +363,18 @@ enum Issue {
     Create {
         #[arg(long)]
         task: String,
+        /// Parent issue UUID for an agent proposal.
+        #[arg(long)]
+        parent: Option<Uuid>,
+        /// Parent issue version from issue show or issue actions.
+        #[arg(long)]
+        base_version: Option<i64>,
+        /// Requested workflow state ID. Defaults to the workflow's initial state.
+        #[arg(long)]
+        requested_state: Option<String>,
+        /// Make the proposed child block its parent.
+        #[arg(long)]
+        blocks_parent: bool,
         /// Pin the issue to an installed workflow revision.
         #[arg(long)]
         workflow_revision: Option<u32>,
@@ -600,32 +578,6 @@ fn main() -> Result<()> {
                 }
             };
             print_json(&bytes)
-        }
-        Command::Run { command } => {
-            let api = client::Api::new(&cli.server)?;
-            let key = crate::api_key::read()?;
-            let request = match command {
-                RunCommand::Propose {
-                    id,
-                    claim_id,
-                    execution_id,
-                    task,
-                    requested_state,
-                    blocks_parent,
-                    request_id,
-                } => api.post(
-                    &format!("/v1/agents/{id}/claims/{claim_id}/proposals"),
-                    &key,
-                    &ProposeChild {
-                        task,
-                        execution_id,
-                        request_id,
-                        requested_state: requested_state.map(Into::into),
-                        blocks_parent,
-                    },
-                ),
-            };
-            print_json(&client::request_action(request)?)
         }
         Command::Issue {
             command:
@@ -871,7 +823,54 @@ fn main() -> Result<()> {
                     blocked_by,
                     blocks,
                     duplicate_of,
+                    parent,
+                    base_version,
+                    requested_state,
+                    blocks_parent,
                 } => {
+                    if agent_issue_selected() {
+                        let (run, execution_id, key) = require_agent_work_credentials()?;
+                        anyhow::ensure!(
+                            cli.project.is_none()
+                                && workflow_revision.is_none()
+                                && blocked_by.is_empty()
+                                && blocks.is_empty()
+                                && duplicate_of.is_none(),
+                            "agent issue create does not accept owner project, workflow revision, or relation options"
+                        );
+                        let (Some(parent), Some(parent_base_version)) = (parent, base_version)
+                        else {
+                            anyhow::bail!(
+                                "agent issue create requires --parent and --base-version"
+                            );
+                        };
+                        anyhow::ensure!(
+                            parent_base_version > 0,
+                            "expected a positive parent issue version"
+                        );
+                        let bytes = client::request_action(api.post(
+                            &format!("/v1/agents/{run}/issues/{parent}/proposals"),
+                            &key,
+                            &ProposeChild {
+                                execution_id,
+                                request_id,
+                                parent_base_version,
+                                task,
+                                requested_state: requested_state.map(Into::into),
+                                blocks_parent,
+                            },
+                        ))?;
+                        print_json(&bytes)?;
+                        eprintln!("Submitted for approval.");
+                        return Ok(());
+                    }
+                    anyhow::ensure!(
+                        parent.is_none()
+                            && base_version.is_none()
+                            && requested_state.is_none()
+                            && !blocks_parent,
+                        "agent proposal options require an admitted run"
+                    );
                     let path = project.owner_collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
                         task,

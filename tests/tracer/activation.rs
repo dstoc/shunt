@@ -175,9 +175,9 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
         r#"
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
-        claim=$("$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" | jq -er '.')
-        child=$("$SHUNT_AGENT_CLI" run propose "$SHUNT_AGENT_RUN" --claim-id "$claim" \
-            --execution-id "$SHUNT_AGENT_EXECUTION" --task 'Assess prerequisite' \
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
+        child=$("$SHUNT_AGENT_CLI" issue create --parent "$2" --base-version "$version" --task 'Assess prerequisite' \
             --requested-state "$3" --blocks-parent | jq -er .issue_id)
         version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
         "$SHUNT_AGENT_CLI" issue handoff "$2" --base-version "$version" >/dev/null
@@ -549,7 +549,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
 #[test]
 fn imported_work_resumes_after_rejection_and_preserves_history_through_restore() {
     use super::blockers::{issue_activity, set};
-    use super::quarantine::{post, run_cli, stop};
+    use super::quarantine::{post, proposal_command, stop};
     use reqwest::Method;
     let mut f = Fixture::new();
     let (mut server, url) = installed(&f);
@@ -576,21 +576,17 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     .unwrap();
     let claim = claim_fixture(&url, run, key, Uuid::parse_str(&owner).unwrap());
     assert_eq!(cli(&url, &["show", &parent])["claim"]["id"], claim);
-    let created = run_cli(
-        &url,
-        key,
-        &[
-            "propose",
-            run,
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &owner,
-            "--task",
-            "proposed",
-            "--blocks-parent",
-        ],
+    let version = cli(&url, &["show", &parent])["version"].to_string();
+    let output = proposal_command(&url, key, run, &owner, &parent, &version)
+        .args(["--task", "proposed", "--blocks-parent"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let created: Value = serde_json::from_slice(&output.stdout).unwrap();
     let child = created["issue_id"].as_str().unwrap();
     assert!(set(&url, Method::PUT, &wait, child, USER).is_success());
     assert_eq!(cli(&url, &["show", &wait])["status"], "blocked");

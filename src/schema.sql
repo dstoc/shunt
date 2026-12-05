@@ -237,6 +237,7 @@ CREATE TABLE proposals (
     creator_claim TEXT NOT NULL REFERENCES claims(id),
     request_id TEXT NOT NULL, initial_task TEXT NOT NULL, requested_state TEXT NOT NULL,
     requested_state_input TEXT,
+    parent_base_version INTEGER NOT NULL CHECK (parent_base_version > 0),
     blocks_parent INTEGER NOT NULL CHECK(blocks_parent IN (0,1)),
     decision TEXT CHECK(decision IN ('approved','rejected')), reviewer TEXT,
     CHECK ((decision IS NULL) = (reviewer IS NULL)), UNIQUE(creator_run,request_id)

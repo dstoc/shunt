@@ -465,17 +465,51 @@ fn help_names_the_server_setting_without_displaying_its_value() {
 }
 
 #[test]
-fn run_help_describes_propose_and_retires_the_old_claim_verbs() {
-    let output = cli().args(["run", "propose", "--help"]).output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let help = String::from_utf8(output.stdout).unwrap();
-    assert!(help.contains("Propose a quarantined child issue"), "{help}");
-    assert!(
-        help.contains("Reuse this UUID when retrying the same proposal"),
-        "{help}"
-    );
+fn create_help_respects_credential_modes_and_retires_old_verbs() {
+    for (key, visible, hidden) in [
+        (
+            "sk-shr-synthetic-run",
+            [
+                "--parent",
+                "--base-version",
+                "--requested-state",
+                "--blocks-parent",
+            ],
+            [
+                "--workflow-revision",
+                "--blocked-by",
+                "--blocks <",
+                "--duplicate-of",
+            ],
+        ),
+        (
+            "sk-shu-synthetic-owner",
+            [
+                "--workflow-revision",
+                "--blocked-by",
+                "--blocks ",
+                "--duplicate-of",
+            ],
+            [
+                "--parent",
+                "--base-version",
+                "--requested-state",
+                "--blocks-parent",
+            ],
+        ),
+    ] {
+        let output = cli()
+            .env("SHUNT_API_KEY", key)
+            .args(["issue", "create", "--help"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(visible.iter().all(|flag| help.contains(flag)), "{help}");
+        assert!(!hidden.iter().any(|flag| help.contains(flag)), "{help}");
+    }
     for (group, verbs) in [
-        ("run", &["inspect", "take"][..]),
+        ("run", &["inspect", "take", "propose"][..]),
         ("workflow", &["take"][..]),
         ("agent", &["queue", "claim", "inspect", "take"][..]),
     ] {
@@ -658,6 +692,81 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("without agent execution context"));
+    for (key, context, flags, expected) in [
+        (
+            owner,
+            false,
+            &["--parent", id, "--base-version", "1"][..],
+            "require an admitted run",
+        ),
+        (
+            run,
+            false,
+            &["--parent", id, "--base-version", "1"],
+            "configure SHUNT_AGENT_RUN",
+        ),
+        (
+            owner,
+            true,
+            &["--parent", id, "--base-version", "1"],
+            "requires a run key",
+        ),
+        (
+            run,
+            true,
+            &["--parent", id],
+            "requires --parent and --base-version",
+        ),
+        (
+            run,
+            true,
+            &["--parent", id, "--base-version", "1", "--blocks", id],
+            "does not accept owner",
+        ),
+        (
+            run,
+            true,
+            &["--parent", id, "--base-version", "1", "--blocked-by", id],
+            "does not accept owner",
+        ),
+    ] {
+        let mut args = vec!["issue", "create", "--task", "fixture"];
+        args.extend_from_slice(flags);
+        let mut cmd = render(key, &args);
+        if context {
+            cmd.env("SHUNT_AGENT_RUN", id)
+                .env("SHUNT_AGENT_EXECUTION", id);
+        }
+        let rejected = bounded_output(cmd).await;
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(expected),
+            "{rejected:?}"
+        );
+    }
+    let mut project_override = render(
+        run,
+        &[
+            "--project",
+            "default",
+            "issue",
+            "create",
+            "--task",
+            "fixture",
+            "--parent",
+            id,
+            "--base-version",
+            "1",
+        ],
+    );
+    project_override
+        .env("SHUNT_AGENT_RUN", id)
+        .env("SHUNT_AGENT_EXECUTION", id);
+    let output = bounded_output(project_override).await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not accept owner"));
     let mut partial = render(owner, &["issue", "show", id]);
     partial.env("SHUNT_AGENT_RUN", id);
     let output = bounded_output(partial).await;
@@ -685,8 +794,8 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         (
             "sk-shr-synthetic-run",
             &[][..],
-            &["run", "issue"][..],
-            &["agent", "runner", "project", "workflow"][..],
+            &["issue"][..],
+            &["agent", "run", "runner", "project", "workflow"][..],
         ),
         (
             "sk-shn-synthetic-runner",
@@ -697,7 +806,7 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         (
             "sk-shr-synthetic-run",
             &["issue"],
-            &["queue", "claim", "actions", "transition"],
+            &["queue", "claim", "actions", "transition", "create"],
             &["list", "activate"],
         ),
         (

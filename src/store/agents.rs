@@ -747,7 +747,7 @@ fn transition_claim_at_version(
     Ok(first)
 }
 
-fn live_claim_for_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<String> {
+pub(super) fn live_claim_for_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<String> {
     tx.query_row(
         "SELECT c.id FROM claims c JOIN issues i ON i.id=c.issue_id
          WHERE c.issue_id=? AND c.run_id=? AND c.outcome IS NULL

@@ -228,14 +228,25 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
          JOIN workflow_definitions d ON d.revision=h.revision WHERE p.id='default';
          INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id)
          VALUES('claim','agent','parent',1,1,'request');
-         INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,blocks_parent)
-         SELECT 'child','agent','claim','request','proposal',workflow_state,0 FROM issues WHERE id='parent';
+         INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,parent_base_version,blocks_parent)
+         SELECT 'child','agent','claim','request','proposal',workflow_state,1,0 FROM issues WHERE id='parent';
          INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
          SELECT 'issue_claimed','agent',id,'agent','claim',workflow_state,1 FROM issues WHERE id='parent';
          INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,issue_version)
          VALUES('issue_proposed','agent','child','agent','claim',1);",
     )?;
     record_activity::verify_claims(&db)?;
+
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE proposals SET parent_base_version=2 WHERE child='child'",
+        [],
+    )?;
+    assert_eq!(
+        record_activity::verify_claims(&tx).unwrap_err().to_string(),
+        "inconsistent claim activity"
+    );
+    tx.rollback()?;
 
     // Keep the proposal's parent and child internally consistent so the
     // failed check is the claim issue's ownership by the authenticated run.

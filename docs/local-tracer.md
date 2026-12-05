@@ -458,15 +458,15 @@ Changing a duplicate can remove an issue or a dependent from an agent queue. An 
 
 ## Propose work, review it and confirm a handoff
 
-The trusted executor-side client uses a run key in `SHUNT_API_KEY`. It needs the run ID, admitted execution ID, and current claim ID. Keep this credential within the trusted command and its Shunt client. In the guide's shell, with `run_id`, `execution_id`, `claim_id`, a fresh UUID in `request_id`, and the parent UUID in `issue_uuid`, an admitted client can propose a prerequisite and inspect the parent. The client uses the executor’s `SHUNT_AGENT_RUN` and `SHUNT_AGENT_EXECUTION` for `issue actions`.
+The trusted executor-side client uses the run key in `SHUNT_API_KEY` and the injected `SHUNT_AGENT_RUN` and `SHUNT_AGENT_EXECUTION`. Keep the credential within the trusted command and its Shunt client. Read the parent version while its claim is live. Set `issue_uuid` to the parent UUID and `request_id` to a fresh UUID.
 
 ```bash
-"$bin" --server "$url" run propose "$run_id" --execution-id "$execution_id" --claim-id "$claim_id" \
+parent_version=$("$bin" --server "$url" issue actions "$issue_uuid" | jq -er .version)
+"$bin" --server "$url" issue create --parent "$issue_uuid" --base-version "$parent_version" \
     --request-id "$request_id" --task 'Review this proposed prerequisite' --blocks-parent
-"$bin" --server "$url" issue actions "$issue_uuid"
 ```
 
-Save the returned child ID. Omit `--blocks-parent` to propose an independent issue. Use `--requested-state` with a state UUID from the parent issue’s workflow. The default is that workflow’s initial state. An exact retry returns the original child while the same execution and claim still authorize the request.
+Save the returned child ID. Omit `--blocks-parent` to propose a child without a blocker edge. Use `--requested-state` with a state UUID from the parent issue’s workflow. The default is that workflow’s initial state. Retry with the same request ID, parent version, and fields to recover the original child while the execution remains authorized.
 
 Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. A proposal requesting a terminal state can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
 
