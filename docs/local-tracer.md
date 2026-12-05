@@ -346,11 +346,19 @@ Resume clears that issue's strikes, advances its version once, and records `issu
 
 A fresh database enables `local-command` with effort `fixed` for the default project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. The local command runner only supports the fixed pair.
 
-As the owner, use `GET /v1/projects/{project}/states/{state}/agent-pairs` with the stable project ID and state UUID. The response contains `revision` and `pairs`. An unconfigured state has revision 0 and `pairs: null`. To replace the set, send `PUT` to the same URL with the observed `base_revision` and the complete `pairs` list. For example, the first write can send:
+Find the project ID and default workflow with `shunt --project "$project" project show`. Run `shunt workflow definition show "$workflow_id"` to find the state UUID. The commands use the existing direct-user key.
 
-```json
-{"base_revision":0,"pairs":[{"model":"local-command","effort":"fixed"}]}
+Use `GET /v1/projects/{project}/states/{state}/agent-pairs` to read the current `revision` and `pairs`. An unconfigured state has revision 0 and `pairs: null`. For example, to configure an unconfigured state:
+
+```bash
+pairs_url="$url/v1/projects/$project_id/states/$state_id/agent-pairs"
+curl --fail-with-body -sS -H "Authorization: Bearer $SHUNT_USER_KEY" "$pairs_url"
+curl --fail-with-body -sS -X PUT -H "Authorization: Bearer $SHUNT_USER_KEY" \
+  -H 'Content-Type: application/json' \
+  --data '{"base_revision":0,"pairs":[{"model":"local-command","effort":"fixed"}]}' "$pairs_url"
 ```
+
+Replace `base_revision` with the value from your GET response when a setting already exists. Send `"pairs":[]` to clear the setting.
 
 A stale revision returns HTTP 409. Read the setting again before retrying a changed write. A change affects fresh launches and claims. Existing claims can finish. A restored instance holds these writes until owner activation.
 

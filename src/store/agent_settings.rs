@@ -82,7 +82,7 @@ pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
     let mut scan = db.prepare(
         "SELECT pairs, revision>0 AND length(CAST(pairs AS BLOB)) BETWEEN 2 AND 16384
             AND EXISTS(SELECT 1 FROM projects p WHERE p.id=setting.project_id)
-            AND EXISTS(SELECT 1 FROM workflow_states s WHERE s.id=setting.state_id)
+            AND EXISTS(SELECT 1 FROM workflow_states s WHERE s.id=setting.state_id AND s.kind='active')
          FROM project_state_agent_settings setting",
     )?;
     let mut rows = scan.query([])?;

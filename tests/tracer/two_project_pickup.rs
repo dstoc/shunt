@@ -55,8 +55,13 @@ print(project + ":" + expected[project])
 "#;
 
 fn allow_sibling_fixed_pair(url: &str) {
-    let state = WorkflowStateId::IMPLEMENT.as_str();
-    let path = format!("{url}/v1/projects/ops/states/{state}/agent-pairs");
+    let project = owner(url, &["--project", "ops", "project", "show"]);
+    let project_id = project["project_id"].as_str().unwrap();
+    let workflow = project["default_workflow_id"].as_str().unwrap();
+    let definition = owner(url, &["workflow", "definition", "show", workflow]);
+    let state = definition["initial_state_id"].as_str().unwrap();
+    assert_eq!(state, WorkflowStateId::IMPLEMENT.as_str());
+    let path = format!("{url}/v1/projects/{project_id}/states/{state}/agent-pairs");
     let view: Value = http()
         .get(&path)
         .bearer_auth(USER)
