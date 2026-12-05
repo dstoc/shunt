@@ -1,4 +1,4 @@
-//! Owner interface for the configured project.
+//! Owner project registry and configured-project controls.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -6,6 +6,32 @@ use crate::{client, print_json, secret};
 
 pub(crate) const PATH: &str = "/v1/project/pickup";
 pub(crate) const DEFAULT_WORKFLOW_PATH: &str = "/v1/project/default-workflow";
+
+pub(crate) const PROJECTS: &str = "/v1/projects";
+pub(crate) const PROJECT_PAGE_LIMIT: usize = 32;
+pub(crate) const PROJECT_BODY_LIMIT: usize = 4096;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateProject {
+    pub id: String,
+    pub name: String,
+    pub workflow_id: Uuid,
+    pub workflow_revision: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ProjectRecord {
+    pub id: String,
+    pub name: String,
+    pub default_workflow_id: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ProjectPage {
+    pub items: Vec<ProjectRecord>,
+    pub next_after: Option<String>,
+}
 
 #[derive(Serialize)]
 pub(crate) struct ProjectView {
@@ -33,6 +59,21 @@ pub(crate) struct SetDefaultWorkflow {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
+    /// List owner-visible projects in stable ID order.
+    List {
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Create a project with the observed revision of a shared workflow.
+    Create {
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        workflow_id: Uuid,
+        #[arg(long)]
+        workflow_revision: u32,
+    },
     /// Inspect the configured project's default workflow and pickup setting.
     Show,
     /// Set the shared workflow used for new issues.
@@ -58,6 +99,35 @@ impl Command {
         let api = client::Api::new(endpoint)?;
         let key = secret("SHUNT_USER_KEY")?;
         let request = match self {
+            Self::List { after } => {
+                let request = api.get(PROJECTS, &key);
+                let request = match after {
+                    Some(after) => request.query(&[("after", after)]),
+                    None => request,
+                };
+                return print_json(&client::request_bounded(request, 256 * 1024)?);
+            }
+            Self::Create {
+                id,
+                name,
+                workflow_id,
+                workflow_revision,
+            } => {
+                let body = CreateProject {
+                    id,
+                    name,
+                    workflow_id,
+                    workflow_revision,
+                };
+                let bytes = serde_json::to_vec(&body)?;
+                anyhow::ensure!(
+                    bytes.len() <= PROJECT_BODY_LIMIT,
+                    "project create exceeds {PROJECT_BODY_LIMIT} bytes"
+                );
+                api.request(reqwest::Method::POST, PROJECTS, &key)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(bytes)
+            }
             Self::Show => api.get(PATH, &key),
             Self::SetDefaultWorkflow {
                 workflow_id,

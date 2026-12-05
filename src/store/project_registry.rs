@@ -1,6 +1,27 @@
 //! Internal project records and their initial workflow assignment.
 use super::*;
 
+// Even at six JSON bytes per input byte, a name fits in the create body cap
+// and a full 32-entry page fits in the CLI response cap with room for metadata.
+const NAME_MAX_BYTES: usize = 512;
+
+fn validate_name(name: &[u8]) -> std::result::Result<(), &'static str> {
+    if !(1..=NAME_MAX_BYTES).contains(&name.len()) || std::str::from_utf8(name).is_err() {
+        return Err("expected a UTF-8 project name of 1 to 512 bytes");
+    }
+    Ok(())
+}
+
+pub(super) fn verify_names(db: &Connection) -> anyhow::Result<()> {
+    let mut query = db.prepare("SELECT name FROM projects")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let name = row.get_ref(0)?.as_bytes()?;
+        validate_name(name).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
 pub(super) fn create(
     tx: &mut Transaction<'_>,
     id: &str,
@@ -9,9 +30,7 @@ pub(super) fn create(
     observed_revision: u32,
 ) -> Result<()> {
     shunt::context::validate_id(id, "invalid project ID").map_err(Error::Invalid)?;
-    if name.is_empty() {
-        return Err(Error::Invalid("expected a nonempty project name"));
-    }
+    validate_name(name.as_bytes()).map_err(Error::Invalid)?;
     let write = tx.savepoint()?;
     let revision = definitions::workflow_head(&write, workflow)?;
     if revision != observed_revision {
@@ -38,13 +57,104 @@ pub(super) fn create(
         "INSERT INTO projects(id,name,default_workflow_id) VALUES (?,?,?)",
         params![id, name, workflow.to_string()],
     )?;
+    let actor = if id == agent_work::PROJECT {
+        "server"
+    } else {
+        "user"
+    };
     write.execute(
         "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
-         VALUES('project_created','server',?,1,?)",
-        params![id, revision],
+         VALUES('project_created',?,?,1,?)",
+        params![actor, id, revision],
     )?;
     write.commit()?;
     Ok(())
+}
+
+impl Store {
+    pub(crate) fn owner_projects(
+        &self,
+        key: &str,
+        selector: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<crate::project_pause::ProjectPage> {
+        use crate::project_pause::{PROJECT_PAGE_LIMIT, ProjectPage, ProjectRecord};
+        self.owner_issue_project(key, None)?;
+        if selector.is_some() && after.is_some() {
+            return Err(Error::Invalid("choose a project selector or a page cursor"));
+        }
+        if let Some(cursor) = after {
+            shunt::context::validate_id(cursor, "invalid project page cursor")
+                .map_err(Error::Invalid)?;
+        }
+        let mut stmt = self.db.prepare(if selector.is_some() {
+            "SELECT id,name,default_workflow_id FROM projects WHERE id=?1 OR name=?1
+             ORDER BY id LIMIT ?2"
+        } else {
+            "SELECT id,name,default_workflow_id FROM projects WHERE id>?1
+             ORDER BY id LIMIT ?2"
+        })?;
+        let mut rows = stmt.query(params![
+            selector.or(after).unwrap_or(""),
+            PROJECT_PAGE_LIMIT + 1
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(ProjectRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                default_workflow_id: parse_id(&row.get::<_, String>(2)?)?,
+            });
+        }
+        let next_after = if items.len() > PROJECT_PAGE_LIMIT {
+            items.pop();
+            items.last().map(|item| item.id.clone())
+        } else {
+            None
+        };
+        Ok(ProjectPage { items, next_after })
+    }
+
+    pub(crate) fn owner_create_project(
+        &mut self,
+        key: &str,
+        body: crate::project_pause::CreateProject,
+    ) -> Result<crate::project_pause::ProjectRecord> {
+        self.owner_issue_project(key, None)?;
+        let mut tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        restore::allow_work(&tx)?;
+        create(
+            &mut tx,
+            &body.id,
+            &body.name,
+            body.workflow_id,
+            body.workflow_revision,
+        )?;
+        tx.commit()?;
+        Ok(crate::project_pause::ProjectRecord {
+            id: body.id,
+            name: body.name,
+            default_workflow_id: body.workflow_id,
+        })
+    }
+
+    pub(crate) fn owner_registry_project<'a>(
+        &self,
+        key: &str,
+        project: &'a str,
+    ) -> Result<&'a str> {
+        self.owner_issue_project(key, None)?;
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+            [project],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(Error::Missing);
+        }
+        Ok(project)
+    }
 }
 
 #[cfg(test)]

@@ -179,7 +179,9 @@ pub(crate) fn verify_default_workflow_history(db: &Connection) -> anyhow::Result
                 OR count(*) FILTER (WHERE a.sequence IS NOT NULL AND (
                     target.workflow_id IS NULL
                     OR (a.project_default_workflow_revision=1 AND
-                        (a.kind<>'project_created' OR (p.id=?1 AND
+                        (a.kind<>'project_created'
+                         OR a.actor IS NOT CASE WHEN p.id=?1 THEN 'server' ELSE 'user' END
+                         OR (p.id=?1 AND
                             (target.workflow_id IS NOT ?2 OR a.definition_revision IS NOT ?3))))
                     OR (a.project_default_workflow_revision>1 AND
                         (a.kind<>'project_default_workflow_changed' OR predecessor.sequence IS NULL
@@ -328,7 +330,7 @@ mod tests {
             "INSERT INTO projects(id,name,default_workflow_id)
              SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default';
              INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
-             SELECT kind,actor,'sibling',project_default_workflow_revision,definition_revision
+             SELECT kind,'user','sibling',project_default_workflow_revision,definition_revision
              FROM activity WHERE kind='project_created' AND project_id='default';",
         )?;
         db.execute(

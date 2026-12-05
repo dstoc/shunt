@@ -330,7 +330,7 @@ fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
 }
 
 #[test]
-fn startup_and_offline_restore_still_require_the_configured_singleton() -> Result<()> {
+fn startup_and_offline_restore_require_sibling_creation_history() -> Result<()> {
     let root = tempfile::tempdir()?;
     let database = root.path().join("source.sqlite");
     let (server, _) = start_server(&database, root.path())?;
@@ -342,13 +342,109 @@ fn startup_and_offline_restore_still_require_the_configured_singleton() -> Resul
         &[(
             "INSERT INTO projects(id,name,default_workflow_id)
              SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default'",
-            "expected only the configured default project",
+            "inconsistent project default workflow history",
         )],
     )?;
     let sibling_image = root.path().join("bundle/shunt.sqlite");
     let before = std::fs::read(&sibling_image)?;
     assert!(start_server(&sibling_image, root.path()).is_err());
     assert_eq!(std::fs::read(&sibling_image)?, before);
+    Ok(())
+}
+
+#[test]
+fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let (server, url) = start_server(&database, root.path())?;
+    let owner = |args: &[&str]| {
+        cli()
+            .env("SHUNT_USER_KEY", "synthetic-test-user")
+            .args(["--server", &url])
+            .args(args)
+            .output()
+    };
+    let view = owner(&["project", "show"])?;
+    assert!(view.status.success(), "{view:?}");
+    let view: Value = serde_json::from_slice(&view.stdout)?;
+    let workflow = view["default_workflow_id"].as_str().unwrap();
+    let definition = owner(&["workflow", "definition", "show", workflow])?;
+    assert!(definition.status.success(), "{definition:?}");
+    let revision = serde_json::from_slice::<Value>(&definition.stdout)?["revision"].to_string();
+    let create = |id: &str, name: &str| {
+        owner(&[
+            "project",
+            "create",
+            id,
+            "--name",
+            name,
+            "--workflow-id",
+            workflow,
+            "--workflow-revision",
+            &revision,
+        ])
+    };
+    // Exercise multi-byte UTF-8 and a character that takes six JSON bytes.
+    let name = format!(" É{} ", "\u{1}".repeat(508));
+    assert_eq!(name.len(), 512);
+    let created = create("sibling", &name)?;
+    assert!(created.status.success(), "{created:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&created.stdout)?["name"],
+        name
+    );
+    let overlong = format!("{name}x");
+    let rejected = create("too-long", &overlong)?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 422"));
+
+    for selector in ["sibling", name.as_str()] {
+        let selected = owner(&["--project", selector, "issue", "list", "--json"])?;
+        assert!(selected.status.success(), "{selected:?}");
+    }
+    let list = owner(&["project", "list"])?;
+    assert!(list.status.success(), "{list:?}");
+    let catalog: Value = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(catalog["items"].as_array().unwrap().len(), 2);
+    assert_eq!(catalog["items"][1]["name"], name);
+    for project in ["default", "sibling"] {
+        let issue = owner(&[
+            "--project",
+            project,
+            "issue",
+            "create",
+            "--task",
+            "verify archive",
+        ])?;
+        assert!(issue.status.success(), "{issue:?}");
+    }
+    server.stop()?;
+
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[
+            (
+                "INSERT INTO issue_blockers(dependent,prerequisite)
+                 SELECT local.id,sibling.id FROM issues local JOIN issues sibling
+                 ON local.project_id='default' AND sibling.project_id='sibling'",
+                "issue relation crosses projects",
+            ),
+            (
+                "UPDATE issues SET duplicate_of=(SELECT id FROM issues WHERE project_id='sibling')
+                 WHERE project_id='default'",
+                "issue relation crosses projects",
+            ),
+            (
+                "UPDATE projects SET name=printf('%020000d',0) WHERE id='sibling'",
+                "expected a UTF-8 project name of 1 to 512 bytes",
+            ),
+        ],
+    )?;
+    let image = root.path().join("bundle/shunt.sqlite");
+    let before = std::fs::read(&image)?;
+    assert!(start_server(&image, root.path()).is_err());
+    assert_eq!(std::fs::read(&image)?, before);
     Ok(())
 }
 
@@ -745,6 +841,19 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
     let http = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
+    let configured: Value = http
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth("synthetic-test-user")
+        .send()?
+        .error_for_status()?
+        .json()?;
+    http.post(format!("{url}/v1/projects"))
+        .bearer_auth("synthetic-test-user")
+        .json(&json!({"id":"sibling","name":"Sibling",
+            "workflow_id":configured["default_workflow_id"],
+            "workflow_revision":shunt::workflow::WORKFLOW_REVISION}))
+        .send()?
+        .error_for_status()?;
     http.post(format!("{url}/v1/issues"))
         .bearer_auth("synthetic-test-user")
         .json(&json!({"request_id":uuid::Uuid::new_v4(),"task":"frozen agent fixture"}))
@@ -852,8 +961,37 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
                     launch=json_set(launch,'$.workflow_revision',32)",
                 "inconsistent claim activity",
             ),
+            (
+                "UPDATE runs SET agent_project='sibling'",
+                "agent run belongs to an unsupported project",
+            ),
         ],
     )?;
+
+    let sibling_run_image = root.path().join("bundle/shunt.sqlite");
+    let unchanged = std::fs::read(&sibling_run_image)?;
+    assert!(start_server(&sibling_run_image, &repository).is_err());
+    assert_eq!(std::fs::read(&sibling_run_image)?, unchanged);
+
+    // Leave the registered run in the configured project and change only the
+    // live claim's issue project in a separate offline copy.
+    let sibling_claim_image = root.path().join("sibling-claim.sqlite");
+    std::fs::copy(&database, &sibling_claim_image)?;
+    {
+        let db = Connection::open(&sibling_claim_image)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        assert_eq!(
+            db.execute(
+                "UPDATE issues SET project_id='sibling'
+                 WHERE id=(SELECT issue_id FROM claims WHERE id=? AND outcome IS NULL)",
+                [claim.to_string()],
+            )?,
+            1
+        );
+    }
+    let unchanged = std::fs::read(&sibling_claim_image)?;
+    assert!(start_server(&sibling_claim_image, &repository).is_err());
+    assert_eq!(std::fs::read(&sibling_claim_image)?, unchanged);
 
     let restored = Connection::open(root.path().join("restored/shunt.sqlite"))?;
     let (current, frozen, hold, stop): (i64, i64, String, bool) = restored.query_row(

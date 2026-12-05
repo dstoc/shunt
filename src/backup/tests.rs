@@ -48,6 +48,117 @@ impl Fixture {
 }
 
 #[test]
+fn project_registry_fixture_restores_under_hold_and_validates_before_publication() -> Result<()> {
+    use crate::store::{self, restore as dispatch_hold};
+    use shunt::workflow::WORKFLOW_REVISION;
+
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source.sqlite");
+    let bundle = root.path().join("bundle");
+    let destination = root.path().join("restored");
+    let refused = root.path().join("refused");
+    let reference = store::schema_reference()?;
+    let (primary, sibling, sibling_revision) = store::project_backup_source(&source)?;
+    let original = fs::read(&source)?;
+    let report = backup(&source, &bundle, &reference)?;
+    assert_eq!(verify(&bundle, &reference)?, report);
+    let restored = restore(&bundle, &destination, &reference)?;
+    let restore_id = restored.restore.unwrap().restore_id.to_string();
+    for _ in 0..2 {
+        let db = readonly(&destination.join(DATABASE))?;
+        assert_eq!(
+            dispatch_hold::identity(&db)?.as_deref(),
+            Some(restore_id.as_str())
+        );
+        assert!(matches!(
+            dispatch_hold::allow_work(&db),
+            Err(store::Error::Conflict("dispatch held after restore"))
+        ));
+        let mut issues = db.prepare(
+            "SELECT p.id,p.name,i.number,i.id,a.definition_revision
+             FROM projects p JOIN issues i ON i.project_id=p.id AND i.workflow_id=p.default_workflow_id
+             JOIN activity a ON a.project_id=p.id AND a.kind='project_created'
+             ORDER BY p.id",
+        )?;
+        assert_eq!(
+            issues
+                .query_map([], |r| Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?
+                )))?
+                .collect::<rusqlite::Result<Vec<(String, String, i64, String, u32)>>>()?,
+            [
+                (
+                    "default".into(),
+                    "default".into(),
+                    1,
+                    primary.to_string(),
+                    WORKFLOW_REVISION
+                ),
+                (
+                    "ops".into(),
+                    "Ops / West".into(),
+                    1,
+                    sibling.to_string(),
+                    sibling_revision
+                ),
+            ]
+        );
+        let pickup: (String, bool, u32) = db.query_row(
+            "SELECT id,pickup_paused,pickup_revision FROM configured_project",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(pickup, ("default".into(), true, 2));
+    }
+
+    let image = bundle.join(DATABASE);
+    let snapshot = fs::read(&image)?;
+    let manifest = bundle.join(MANIFEST);
+    let mut metadata: Manifest = serde_json::from_slice(&fs::read(&manifest)?)?;
+    for (change, expected) in [
+        (
+            "UPDATE projects SET name='ops' WHERE id='default'",
+            "expected only the configured default project",
+        ),
+        (
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT 'ops-west','ops',default_workflow_id FROM projects WHERE id='default'",
+            "inconsistent project name and ID namespace",
+        ),
+        (
+            "DELETE FROM activity WHERE project_id='ops' AND kind='project_created'",
+            "inconsistent project default workflow history",
+        ),
+        (
+            "DELETE FROM activity WHERE project_id='default' AND kind='project_created'",
+            "inconsistent project default workflow history",
+        ),
+        (
+            "DELETE FROM activity WHERE project_id='default' AND kind='project_pickup_paused'",
+            "inconsistent project pickup history",
+        ),
+    ] {
+        fs::write(&image, &snapshot)?;
+        assert_eq!(Connection::open(&image)?.execute(change, [])?, 1);
+        (metadata.bytes, metadata.sha256) = fingerprint(regular(&image)?)?;
+        fs::write(&manifest, serde_json::to_vec(&metadata)?)?;
+        for result in [
+            verify(&bundle, &reference),
+            restore(&bundle, &refused, &reference),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), expected, "{change}");
+        }
+        assert!(!refused.exists());
+    }
+    assert_eq!(fs::read(source)?, original);
+    Ok(())
+}
+
+#[test]
 fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Result<()> {
     let db = crate::store::schema_reference()?;
     // The offline ownership check is exercised directly. The public backup

@@ -6,6 +6,25 @@ const ADDED: &str = "blocking_relations_added";
 const REMOVED: &str = "blocking_relations_removed";
 const DIRECT_DEPENDENT_LIMIT: usize = 32;
 
+pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM issue_blockers b
+             JOIN issues dependent ON dependent.id=b.dependent
+             JOIN issues prerequisite ON prerequisite.id=b.prerequisite
+             WHERE dependent.project_id<>prerequisite.project_id
+         ) AND NOT EXISTS (
+             SELECT 1 FROM issues alias
+             JOIN issues target ON target.id=alias.duplicate_of
+             WHERE alias.project_id<>target.project_id
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, "issue relation crosses projects");
+    Ok(())
+}
+
 #[derive(serde::Serialize, PartialEq, Eq)]
 pub(super) struct Blocker {
     pub issue_id: String,
@@ -299,7 +318,7 @@ impl Store {
         self.create_in_project(project, request)
     }
 
-    pub(super) fn create_in_project(
+    pub(crate) fn create_in_project(
         &mut self,
         project: &str,
         request: CreateIssue,

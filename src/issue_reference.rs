@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -75,6 +76,17 @@ struct LookupIssue {
     issue_id: Uuid,
 }
 
+pub(crate) fn select_project_id<'a>(
+    selector: &str,
+    projects: &[(&'a str, &str)],
+) -> Option<&'a str> {
+    projects
+        .iter()
+        .find(|(id, _)| *id == selector)
+        .or_else(|| projects.iter().find(|(_, name)| *name == selector))
+        .map(|(id, _)| *id)
+}
+
 impl ConfiguredProject<'_> {
     pub(crate) fn collection_path(&self, selector: Option<&str>) -> Result<String> {
         let Some(selector) = selector else {
@@ -87,12 +99,50 @@ impl ConfiguredProject<'_> {
         .context("read the configured project")?;
         let project: ProjectIdentity =
             serde_json::from_slice(&response).context("invalid project metadata")?;
-        if selector != project.project_id {
-            ensure!(selector == project.name, "unknown project {selector:?}");
-        }
-        shunt::context::validate_id(&project.project_id, "invalid project ID in metadata")
+        let id = select_project_id(selector, &[(&project.project_id, &project.name)])
+            .with_context(|| format!("unknown project {selector:?}"))?;
+        shunt::context::validate_id(id, "invalid project ID in metadata")
             .map_err(anyhow::Error::msg)?;
-        Ok(format!("/v1/projects/{}/issues", project.project_id))
+        Ok(format!("/v1/projects/{id}/issues"))
+    }
+
+    pub(crate) fn owner_collection_path(&self, selector: Option<&str>) -> Result<String> {
+        let Some(selector) = selector else {
+            return Ok("/v1/issues".into());
+        };
+        let response = client::request_bounded(
+            self.api
+                .get(crate::project_pause::PROJECTS, self.owner_key)
+                .query(&[("selector", selector)]),
+            16 * 1024,
+        )
+        .context("select the owner project")?;
+        let page: crate::project_pause::ProjectPage =
+            serde_json::from_slice(&response).context("invalid project selection response")?;
+        let projects: Vec<_> = page
+            .items
+            .iter()
+            .map(|item| (item.id.as_str(), item.name.as_str()))
+            .collect();
+        let id = select_project_id(selector, &projects)
+            .with_context(|| format!("unknown project {selector:?}"))?;
+        shunt::context::validate_id(id, "invalid project ID in metadata")
+            .map_err(anyhow::Error::msg)?;
+        Ok(format!("/v1/projects/{id}/issues"))
+    }
+
+    pub(crate) fn owner_issue_path(&self, reference: &IssueReference) -> Result<String> {
+        match reference {
+            IssueReference::Number {
+                project: Some(selector),
+                number,
+            } => {
+                let path = self.owner_collection_path(Some(selector))?;
+                let id = self.lookup_number(&path, Some(selector), *number)?;
+                Ok(format!("{path}/{id}"))
+            }
+            reference => Ok(format!("/v1/issues/{}", self.resolve(reference)?)),
+        }
     }
 
     pub(crate) fn resolve(&self, reference: &IssueReference) -> Result<Uuid> {
@@ -101,14 +151,19 @@ impl ConfiguredProject<'_> {
             IssueReference::Number { project, number } => (project.as_deref(), *number),
         };
         let path = self.collection_path(project)?;
+        self.lookup_number(&path, project, number)
+    }
+
+    fn lookup_number(&self, path: &str, project: Option<&str>, number: i64) -> Result<Uuid> {
         let scope = match project {
             Some(project) => format!("project {project:?}"),
             None => "the configured project".into(),
         };
-        let bytes = client::request(
+        let bytes = client::request_bounded(
             self.api
-                .get(&path, self.owner_key)
+                .get(path, self.owner_key)
                 .query(&[("number", number)]),
+            64 * 1024,
         )
         .with_context(|| format!("look up issue number {number} in {scope}"))?;
         let page: LookupPage =
@@ -120,6 +175,47 @@ impl ConfiguredProject<'_> {
         }
     }
 
+    pub(crate) fn resolve_create_relation(
+        &self,
+        argument: &str,
+        reference: &IssueReference,
+        collection: &str,
+    ) -> Result<Uuid> {
+        let result = (|| match reference {
+            IssueReference::Id(id) => {
+                let status = self
+                    .api
+                    .get(&format!("{collection}/{id}"), self.owner_key)
+                    .timeout(Duration::from_secs(10))
+                    .send()?
+                    .status();
+                ensure!(
+                    status.is_success(),
+                    "Shunt request rejected (HTTP {})",
+                    status.as_u16()
+                );
+                Ok(*id)
+            }
+            IssueReference::Number { project, number } => {
+                if let Some(selector) = project {
+                    let selected = self.owner_collection_path(Some(selector))?;
+                    let target = if collection == "/v1/issues" {
+                        "/v1/projects/default/issues"
+                    } else {
+                        collection
+                    };
+                    if selected != target {
+                        bail!("relation target belongs to a different project");
+                    }
+                }
+                self.lookup_number(collection, project.as_deref(), *number)
+            }
+        })();
+        let id = result.with_context(|| format!("resolve {argument}"))?;
+        log_relation(argument, reference, id);
+        Ok(id)
+    }
+
     pub(crate) fn resolve_relation(
         &self,
         argument: &str,
@@ -128,24 +224,28 @@ impl ConfiguredProject<'_> {
         let id = self
             .resolve(reference)
             .with_context(|| format!("resolve {argument}"))?;
-        match reference {
-            IssueReference::Number {
-                project: Some(project),
-                number,
-            } => {
-                eprintln!(
-                    "Resolved {argument} issue reference {}/{number} to {id}",
-                    project.escape_debug()
-                );
-            }
-            IssueReference::Number {
-                project: None,
-                number,
-            } => {
-                eprintln!("Resolved {argument} issue number {number} to {id}");
-            }
-            IssueReference::Id(_) => {}
-        }
+        log_relation(argument, reference, id);
         Ok(id)
+    }
+}
+
+fn log_relation(argument: &str, reference: &IssueReference, id: Uuid) {
+    match reference {
+        IssueReference::Number {
+            project: Some(project),
+            number,
+        } => {
+            eprintln!(
+                "Resolved {argument} issue reference {}/{number} to {id}",
+                project.escape_debug()
+            );
+        }
+        IssueReference::Number {
+            project: None,
+            number,
+        } => {
+            eprintln!("Resolved {argument} issue number {number} to {id}");
+        }
+        IssueReference::Id(_) => {}
     }
 }

@@ -89,7 +89,7 @@ enum Command {
         #[command(subcommand)]
         command: usage_export::Command,
     },
-    /// Inspect or control agent pickup in the configured project.
+    /// Manage projects and control pickup in the configured project.
     Project {
         #[command(subcommand)]
         command: project_pause::Command,
@@ -636,13 +636,14 @@ fn main() -> Result<()> {
                     )?
                 }
                 Issue::Edit { id, edit } => {
-                    let id = project.resolve(&id)?;
-                    client::request(
-                        api.request(reqwest::Method::PATCH, &format!("/v1/issues/{id}"), &key)
-                            .json(&edit),
-                    )
-                    .with_context(|| {
-                        format!("edit failed. Inspect with `shunt issue show {id}`")
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.request(reqwest::Method::PATCH, &path, &key).json(&edit))
+                        .with_context(|| match path.strip_prefix("/v1/issues/") {
+                        Some(id) => format!("edit failed. Inspect with `shunt issue show {id}`"),
+                        None => {
+                            "edit failed. Inspect the same project-qualified issue before retrying"
+                                .into()
+                        }
                     })?;
                     return Ok(());
                 }
@@ -717,21 +718,25 @@ fn main() -> Result<()> {
                     blocks,
                     duplicate_of,
                 } => {
-                    let path = project.collection_path(cli.project.as_deref())?;
+                    let path = project.owner_collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
                         task,
                         workflow_revision,
                         duplicate_of: duplicate_of
-                            .map(|issue| project.resolve_relation("--duplicate-of", &issue))
+                            .map(|issue| {
+                                project.resolve_create_relation("--duplicate-of", &issue, &path)
+                            })
                             .transpose()?,
                         request_id,
                         blocked_by: blocked_by
                             .into_iter()
-                            .map(|issue| project.resolve_relation("--blocked-by", &issue))
+                            .map(|issue| {
+                                project.resolve_create_relation("--blocked-by", &issue, &path)
+                            })
                             .collect::<Result<_>>()?,
                         blocks: blocks
                             .into_iter()
-                            .map(|issue| project.resolve_relation("--blocks", &issue))
+                            .map(|issue| project.resolve_create_relation("--blocks", &issue, &path))
                             .collect::<Result<_>>()?,
                     };
                     client::request(api.post(&path, &key, &body))?
@@ -803,10 +808,9 @@ fn main() -> Result<()> {
                     client::request(api.get(&format!("/v1/issues/{id}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
-                    let id = project.resolve(&id)?;
                     let path = match run {
-                        Some(run) => format!("/v1/issues/{id}/runs/{run}"),
-                        None => format!("/v1/issues/{id}"),
+                        Some(run) => format!("/v1/issues/{}/runs/{run}", project.resolve(&id)?),
+                        None => project.owner_issue_path(&id)?,
                     };
                     client::request(api.get(&path, &key))?
                 }

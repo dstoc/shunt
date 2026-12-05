@@ -90,7 +90,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
         "missing routing policy"
     );
     crate::store::definitions::verify(db)?;
-    crate::store::definitions::verify_heads(db)?;
+    crate::store::definitions::verify_project_references(db)?;
     crate::store::project_pause::verify_pickup_history(db)?;
     crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;

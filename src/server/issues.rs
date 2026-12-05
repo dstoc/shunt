@@ -10,14 +10,37 @@ pub(super) async fn edit(
     body: Result<Json<EditIssue>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
+    edit_with_scope(app, key, id, None, body).await
+}
+
+pub(super) async fn edit_with_scope(
+    app: App,
+    key: String,
+    id: Uuid,
+    scope: Option<String>,
+    body: Result<Json<EditIssue>, JsonRejection>,
+) -> Result<Response, ApiError> {
     let edit = body
         .map(|Json(edit)| edit)
         .map_err(|_| Error::Invalid("invalid issue edit"));
-    match app.change(move |db| db.edit_issue(&key, id, edit)).await {
+    let path = scope.as_ref().map_or_else(
+        || format!("/v1/issues/{id}"),
+        |project| format!("/v1/projects/{project}/issues/{id}"),
+    );
+    match app
+        .change(move |db| match scope {
+            Some(project) => {
+                let project = db.owner_registry_project(&key, &project)?;
+                db.edit_issue_in_project(project, id, edit)
+            }
+            None => db.edit_issue(&key, id, edit),
+        })
+        .await
+    {
         Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
         Err(ApiError::Domain(Error::Conflict(reason))) => Ok((
             StatusCode::CONFLICT,
-            format!("{reason}. Fetch the current issue with GET /v1/issues/{id}"),
+            format!("{reason}. Fetch the current issue with GET {path}"),
         )
             .into_response()),
         Err(error) => Err(error),
@@ -80,7 +103,13 @@ pub(super) async fn list(
         .map_err(|_| Error::Invalid("invalid issue list query"));
     let project = project.map(|Path(project)| project);
     Ok(Json(
-        app.db(move |db| db.list_issues(&key, project.as_deref(), query))
-            .await?,
+        app.db(move |db| match project {
+            Some(project) => {
+                let project = db.owner_registry_project(&key, &project)?;
+                db.list_project_issues(project, query?)
+            }
+            None => db.list_issues(&key, None, query),
+        })
+        .await?,
     ))
 }

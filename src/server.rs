@@ -7,6 +7,7 @@ mod guidance;
 mod health;
 mod issues;
 mod journals;
+mod owner_projects;
 mod usage_export;
 
 use shunt::workflow_graph::{MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
@@ -170,10 +171,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .put(edit_workflow)
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
-        .route(
-            "/v1/projects/{project}/issues",
-            get(issues::list).post(create),
-        )
+        .merge(owner_projects::routes())
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))
@@ -467,7 +465,13 @@ async fn create(
     let key = bearer(&h)?;
     let project = project.map(|Path(project)| project);
     let result = app
-        .change(move |db| db.create(&key, project.as_deref(), req))
+        .change(move |db| match project {
+            Some(project) => {
+                let project = db.owner_registry_project(&key, &project)?;
+                db.create_in_project(project, req)
+            }
+            None => db.create(&key, None, req),
+        })
         .await?;
     Ok(Json(result))
 }

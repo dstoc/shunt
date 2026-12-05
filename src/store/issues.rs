@@ -88,9 +88,16 @@ impl Store {
         id: Uuid,
         edit: Result<EditIssue>,
     ) -> Result<()> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let project = self.owner_issue_project(key, None)?;
+        self.edit_issue_in_project(project, id, edit)
+    }
+
+    pub(crate) fn edit_issue_in_project(
+        &mut self,
+        project: &str,
+        id: Uuid,
+        edit: Result<EditIssue>,
+    ) -> Result<()> {
         let edit = edit?;
         blockers::validate_task(&edit.task)?;
         if edit.base_version < 1 {
@@ -101,7 +108,7 @@ impl Store {
         let version: i64 = tx
             .query_row(
                 "SELECT version FROM issues WHERE id=? AND project_id=?",
-                params![issue, agent_work::PROJECT],
+                params![issue, project],
                 |row| row.get(0),
             )
             .optional()?
@@ -131,7 +138,7 @@ impl Store {
         self.list_project_issues(project, query?)
     }
 
-    pub(super) fn owner_issue_project(
+    pub(crate) fn owner_issue_project(
         &self,
         key: &str,
         requested: Option<&str>,
@@ -146,7 +153,7 @@ impl Store {
         Ok(configured)
     }
 
-    pub(super) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
+    pub(crate) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
         let limit = query.limit.unwrap_or(PAGE_LIMIT);
         if !(1..=PAGE_LIMIT).contains(&limit) {
             return Err(Error::Invalid("issue list limit must be 1 to 32"));
@@ -315,13 +322,6 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(
-            definitions::verify_heads(&store.db)
-                .unwrap_err()
-                .to_string(),
-            "expected only the configured default project"
-        );
-
         let create = |store: &mut Store, project, label: &str| {
             let request = Uuid::new_v4();
             let body = || CreateIssue {

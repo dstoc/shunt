@@ -42,6 +42,7 @@ pub(super) fn verify_settlements(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn verify_claims(db: &Connection) -> Result<()> {
+    crate::store::agents::verify_configured_project_runs(db)?;
     verify_agent_launch_scopes(db)?;
     // Issue project and workflow IDs are fixed at creation. If issues can
     // move across either boundary, verify ownership against event-time data.
@@ -152,29 +153,28 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
     use shunt::context::parse_canonical_uuid;
 
     let mut runs = db.prepare(
-        "SELECT agent_project,agent_workflow,agent_state,launch,execution_id IS NOT NULL
+        "SELECT agent_workflow,agent_state,launch,execution_id IS NOT NULL
          FROM runs WHERE issue_id IS NULL",
     )?;
     // The workflow head can advance after registration or admission. Resolve
     // the scope against the archived definition identified by the launch.
     let mut scope = db.prepare(
         "SELECT EXISTS(
-            SELECT 1 FROM configured_project p CROSS JOIN workflow_definitions d
+            SELECT 1 FROM workflow_definitions d
             JOIN workflow_states s ON s.revision=d.revision
-            WHERE p.id=?1 AND d.workflow_id=?2 AND s.id=?3 AND d.revision=?4 AND s.kind='active'
+            WHERE d.workflow_id=?1 AND s.id=?2 AND d.revision=?3 AND s.kind='active'
          )",
     )?;
     let mut rows = runs.query([])?;
     while let Some(row) = rows.next()? {
-        let project: String = row.get(0)?;
-        let workflow: String = row.get(1)?;
-        let state: String = row.get(2)?;
-        let launch: String = row.get(3)?;
-        let admitted: bool = row.get(4)?;
+        let workflow: String = row.get(0)?;
+        let state: String = row.get(1)?;
+        let launch: String = row.get(2)?;
+        let admitted: bool = row.get(3)?;
         let launch: AgentLaunch = serde_json::from_str(&launch)
             .map_err(|_| anyhow::anyhow!("invalid stored agent launch"))?;
         let matches_graph: bool = scope.query_row(
-            rusqlite::params![project, workflow, state, launch.workflow_revision],
+            rusqlite::params![workflow, state, launch.workflow_revision],
             |row| row.get(0),
         )?;
         ensure!(

@@ -138,10 +138,9 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 ## Find issues
 
-With the server running, use the direct user key to list issues in the server's single project. The default view shows the project-local number, current workflow state, and a single-line task summary. A dash means the issue has never entered a workflow. Use `--json` in scripts to get the issue UUID, number, full task, version, current workflow definition revision, and current workflow state. In JSON, an issue that has never entered a workflow has a null state.
+Use the direct user key to list issues. The default view shows the project-local number, workflow state, and a single-line task summary. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
 
-Use `issue show default/1` to read issue number 1 in project `default`. A bare number such as `issue show 1` uses the configured project. These forms also work for owner edits, comments, review, claim revocation, usage, artifact commands, and issue links. The project prefix matches an exact ID or name, including case and spaces. The CLI treats the final slash as the separator. Prefer simple project names. Quote references with spaces, for example `shunt issue show "Ops / Night Shift/42"`. The singleton server currently reports `default` as both the ID and name. For link commands, the CLI prints the resolved UUID and argument name on stderr before sending the write. Issue UUIDs continue to work in these commands. Agent issue show and comment, run-scoped blocker edits, and external actor workflow inspect, take, and single-issue watch use issue UUIDs. Run IDs, claim IDs, artifact version IDs, and references sent directly to the API still use UUIDs.
-
+Use `issue show NAME/NUMBER` or `issue edit NAME/NUMBER` for a selected project's issue. Names match exactly, including case and spaces, and the final slash separates the issue number. Prefer simple project names and quote names with spaces, for example `shunt issue show "Ops / Night Shift/42"`. Bare numbers and bare issue UUIDs use the configured project. The scoped owner detail and edit API accepts the issue UUID under `/v1/projects/{project_id}/issues/{issue_id}`.
 ```sh
 issue list --number 1
 state=$(issue show "$id" | jq -er .workflow_state)
@@ -149,17 +148,19 @@ issue list --search 'review checklist' --state "$state" --workflow-revision 2 --
 SHUNT_USER_KEY="$user_key" "$bin" --server "$url" --project default issue list --number 1 --json
 ```
 
-Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Use the top-level `--project default` flag with `issue list` or `issue create` to select the project by exact ID or name. With no selector, the CLI uses `GET /v1/issues` for the server’s sole configured project. The explicit HTTP form is `GET /v1/projects/default/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
+Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Use the top-level `--project` flag with `issue list` or `issue create` to select a project by exact ID or name. With no selector, the CLI uses the configured project. The explicit HTTP form is `GET /v1/projects/default/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
 
 Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass the printed cursor, or `next_cursor` in JSON, to `--cursor` with the same filters to continue. An empty page can still have a cursor. If the list prints no cursor or returns a null `next_cursor`, the scan has ended. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
 
-## Create an issue in the configured project
+## Create an issue
 
 ```sh
 SHUNT_USER_KEY="$user_key" "$bin" --server "$url" --project default issue create --task 'Review the checklist'
 ```
 
-With no selector, `issue create` uses the sole configured project. The HTTP forms are `POST /v1/projects/default/issues` and `POST /v1/issues`. Both return the same receipt when you retry the same create with its original request ID. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
+With no selector, `issue create` uses the configured project. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A request ID replays the same create within its project. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
+
+For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to the project where the issue is created. Qualified numbers and issue UUIDs must identify issues in that same project.
 
 ## Edit an issue's task
 
@@ -308,7 +309,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 43 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 44 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -515,6 +516,17 @@ Use the direct user key to inspect folder metadata. Both commands accept an issu
 ```
 
 `current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.
+
+## Create and list projects
+
+Use the direct owner key. Run `shunt project list` to see project IDs, names, and default workflows. Names may contain 1 to 512 UTF-8 bytes. Shunt preserves case and spaces. Continue with `--after` using the returned `next_after` when present. To create a project, first inspect the shared workflow definition to get its current revision.
+
+```sh
+shunt project create ops --name 'Ops / Night Shift' --workflow-id "$workflow_id" --workflow-revision "$revision"
+shunt --project 'Ops / Night Shift' issue list
+```
+
+Additional projects support owner issue creation, list, detail, and task edits. Runner pickup and external actor queues remain scoped to the configured project. An active sibling issue can show the `project_pickup_unsupported` hold. Backup and held restore retain all project records and their issue histories.
 
 ## Change the project default workflow
 

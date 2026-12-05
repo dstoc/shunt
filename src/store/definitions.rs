@@ -512,18 +512,19 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_heads(db: &Connection) -> anyhow::Result<()> {
-    let configured_only: bool = db.query_row(
+pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
+    let (configured, collision): (bool, bool) = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM configured_project JOIN projects USING(id)
-             WHERE id='default' AND projects.name='default')
-         AND NOT EXISTS(SELECT 1 FROM projects WHERE id<>'default')",
+                       WHERE id='default' AND projects.name='default'),
+                EXISTS(SELECT 1 FROM projects named JOIN projects identified
+                       ON identified.id=named.name WHERE named.id<>identified.id)",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    anyhow::ensure!(
-        configured_only,
-        "expected only the configured default project"
-    );
+    anyhow::ensure!(configured, "expected only the configured default project");
+    anyhow::ensure!(!collision, "inconsistent project name and ID namespace");
+    super::project_registry::verify_names(db)?;
+    super::blockers::verify_project_endpoints(db)?;
 
     let valid: bool = db.query_row(
         "SELECT NOT EXISTS(

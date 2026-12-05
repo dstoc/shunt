@@ -56,7 +56,7 @@ pub(crate) struct IssueSummary {
 
 impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
-        let path = project.collection_path(selector)?;
+        let path = project.owner_collection_path(selector)?;
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
         if self.json {
             return crate::print_json(&bytes);

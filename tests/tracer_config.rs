@@ -109,7 +109,8 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests() {
     const NAME: &str = "Ops / Night Shift";
     const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
-    const METADATA: &str = "/v1/project/pickup";
+    const FOREIGN: &str = "5dfad185-68e4-4a37-9ded-f2996f309839";
+    const METADATA: &str = "/v1/projects";
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -119,7 +120,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
             let observed = observed.clone();
             async move {
-                observed.send((method, uri.to_string())).unwrap();
+                observed.send((method.clone(), uri.to_string())).unwrap();
                 match uri.path() {
                     METADATA
                         if headers
@@ -128,13 +129,22 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                     {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
+                    METADATA if uri.query() == Some("selector=default") => (
+                        StatusCode::OK,
+                        Json(json!({"items":[{"id":"default","name":"default","default_workflow_id":ISSUE}],"next_after":null})),
+                    ),
                     METADATA => (
                         StatusCode::OK,
-                        Json(json!({"project_id":"ops-7","name":NAME})),
+                        Json(json!({"items":[{"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
                     ),
                     "/v1/projects/ops-7/issues" if uri.query() == Some("number=42") => (
                         StatusCode::OK,
                         Json(json!({"items":[{"number":42,"issue_id":ISSUE}],"next_cursor":null})),
+                    ),
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}")
+                        && method == Method::PATCH => (StatusCode::NO_CONTENT, Json(json!(null))),
+                    path if path == format!("/v1/projects/ops-7/issues/{FOREIGN}") => (
+                        StatusCode::NOT_FOUND, Json(json!({})),
                     ),
                     _ => (StatusCode::OK, Json(json!({"items":[],"next_cursor":null}))),
                 }
@@ -158,6 +168,14 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         }
         assert!(requests.try_recv().is_err());
     };
+    let catalog = |selector| {
+        let url = reqwest::Url::parse_with_params(
+            "http://127.0.0.1/v1/projects",
+            [("selector", selector)],
+        )
+        .unwrap();
+        format!("{METADATA}?{}", url.query().unwrap())
+    };
     for (selector, target) in [
         (None, "/v1/issues"),
         (Some("ops-7"), "/v1/projects/ops-7/issues"),
@@ -176,8 +194,8 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                 parse_report(bounded_output(request).await),
                 json!({"items":[],"next_cursor":null})
             );
-            if selector.is_some() {
-                expect(&[(Method::GET, METADATA), (method, target)]);
+            if let Some(selector) = selector {
+                expect(&[(Method::GET, &catalog(selector)), (method, target)]);
             } else {
                 expect(&[(method, target)]);
             }
@@ -189,9 +207,66 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     show.args(["issue", "show", &reference]);
     parse_report(bounded_output(show).await);
     expect(&[
-        (Method::GET, METADATA),
+        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::GET, &format!("/v1/issues/{ISSUE}")),
+        (Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
+    ]);
+
+    let mut edit = owner();
+    edit.args([
+        "issue",
+        "edit",
+        &reference,
+        "--task",
+        "edited",
+        "--base-version",
+        "1",
+    ]);
+    assert!(bounded_output(edit).await.status.success());
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::PATCH, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
+    ]);
+
+    for flag in ["--blocked-by", "--blocks", "--duplicate-of"] {
+        let mut create = owner();
+        create.args([
+            "--project",
+            NAME,
+            "issue",
+            "create",
+            "--task",
+            "fixture",
+            flag,
+            "default/42",
+        ]);
+        let result = bounded_output(create).await;
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("different project"));
+        expect(&[
+            (Method::GET, &catalog(NAME)),
+            (Method::GET, &catalog("default")),
+        ]);
+    }
+
+    let mut create = owner();
+    create.args([
+        "--project",
+        NAME,
+        "issue",
+        "create",
+        "--task",
+        "fixture",
+        "--blocked-by",
+        FOREIGN,
+    ]);
+    let result = bounded_output(create).await;
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, &format!("/v1/projects/ops-7/issues/{FOREIGN}")),
     ]);
 
     for selector in ["ops / Night Shift", "Ops/Night Shift", "missing"] {
@@ -200,7 +275,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         let output = bounded_output(list).await;
         assert!(!output.status.success() && output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("unknown project"));
-        expect(&[(Method::GET, METADATA)]);
+        expect(&[(Method::GET, &catalog(selector))]);
     }
 
     let mut invalid = owner();
@@ -215,7 +290,27 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let output = bounded_output(denied).await;
     assert!(!output.status.success() && output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 403"));
-    expect(&[(Method::GET, METADATA)]);
+    expect(&[(Method::GET, &catalog(NAME))]);
+
+    let mut list_projects = owner();
+    list_projects.args(["project", "list", "--after", "default"]);
+    assert!(parse_report(bounded_output(list_projects).await)["items"].is_array());
+    expect(&[(Method::GET, "/v1/projects?after=default")]);
+
+    let mut create_project = owner();
+    create_project.args([
+        "project",
+        "create",
+        "ops-7",
+        "--name",
+        NAME,
+        "--workflow-id",
+        ISSUE,
+        "--workflow-revision",
+        "1",
+    ]);
+    parse_report(bounded_output(create_project).await);
+    expect(&[(Method::POST, "/v1/projects")]);
 
     let mut unsupported = owner();
     unsupported.args([

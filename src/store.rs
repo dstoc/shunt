@@ -18,6 +18,9 @@ pub(crate) mod gates;
 mod guidance;
 mod issues;
 pub(crate) mod journals;
+#[cfg(test)]
+#[path = "store/owner_project_tests.rs"]
+mod owner_project_tests;
 mod pending_cancel;
 pub(crate) mod project_pause;
 mod project_registry;
@@ -68,7 +71,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 43;
+pub(crate) const SCHEMA_VERSION: u32 = 44;
 
 #[cfg(test)]
 enum RunAccess {
@@ -186,7 +189,9 @@ impl Store {
             require_current_schema(&tx)?;
         }
         definitions::verify(&tx)?;
-        definitions::verify_heads(&tx)?;
+        definitions::verify_project_references(&tx)?;
+        agents::verify_startup_project_scope(&tx)?;
+        project_pause::verify_default_workflow_history(&tx)?;
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;
         }
@@ -560,9 +565,11 @@ impl Store {
     }
 
     pub fn show(&self, user: &str, id: Uuid) -> Result<Value> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        let project = self.owner_issue_project(user, None)?;
+        self.show_in_project(project, id)
+    }
+
+    pub(crate) fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
         let issue = id.to_string();
         let (number, task, version, strikes, state, entry, duplicate, revision, kind, state_name) = self
             .db
@@ -572,7 +579,7 @@ impl Store {
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=? AND i.project_id=?",
-                params![issue, agent_work::PROJECT],
+                params![issue, project],
                 |r| {
                     Ok((
                         r.get::<_, u64>(0)?,
@@ -679,7 +686,10 @@ impl Store {
             };
             view = self.run_view(&run)?;
         }
-        if work && let Some(reason) = self.route_hold(&issue)? {
+        if work && project != agent_work::PROJECT {
+            status = "ready";
+            hold = Some("project_pickup_unsupported".into());
+        } else if work && let Some(reason) = self.route_hold(&issue)? {
             status = "ready";
             if hold.is_none() {
                 hold = Some(reason.into());
@@ -946,6 +956,8 @@ fn event(
 
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+pub(crate) use recovery_tests::project_backup_source;
 
 #[cfg(test)]
 mod agent_tests;
