@@ -134,9 +134,11 @@ Every configured action uses the issue version and current definition revision o
 
 ### Project lifecycle
 
-A member can archive or unarchive any project in the instance. Archiving first puts the project into a draining state. Withhold new agent launches, claims, and ordinary project writes. Agents that already hold claims can finish those claims, including claim-scoped updates, evidence submission, transitions, and blocker handoffs. Claim revocation, agent cancellation, and terminal run reporting remain available during draining. An affected issue cannot be picked up again while the project is draining.
+A member can archive or unarchive any project in the instance. Pause project pickup before archiving. Pause blocks new agent launches and claims. Existing agents can finish their work. An authorized owner can cancel a run explicitly. Archive never cancels a run.
 
-When the last live claim ends, the project becomes archived and its work is read-only. Issues, links, artifacts, and run history remain accessible to authorized readers. Unarchiving restores ordinary writes and rechecks pickup eligibility under the current routing and pause settings.
+In one transaction, require pickup to be paused and check that the project has no active claims, pending reservations, running agents, or unresolved verified-stop holds. If any condition fails, leave the project unchanged and report which condition blocks archive.
+
+Archived work is read-only. Editing a cross-project relation writes to both endpoint issues, so both projects must be unarchived. Issues, links, artifacts, and run history remain accessible to authorized readers. A late exact retry of a successful request can return its recorded result under the existing replay rules without repeating the write or reopening work. Unarchiving restores writes and leaves pickup paused until an operator explicitly resumes pickup.
 
 ### Workflow schema
 
@@ -236,7 +238,7 @@ Require the instance owner's direct-user key to install, replace, or remove the 
 
 Check the current route in the same transaction as an agent claim or a normal actor action. A valid route identifies which queue may act. The caller still needs the workflow and key permissions for the action. Recheck the observed route when an actor acts, including when a program edit changes the destination without changing the issue. An existing claim keeps its authority until it is released, revoked, or expired. Members can revoke a claim directly. A member or an external actor explicitly authorized for direct issue moves can use a separate audited action to change an issue's workflow or state.
 
-Blocked, parked, quarantined, backlog, and terminal issues stay out of normal pickup queues. Explicit authorized actions such as approval, backlog activation, resume, and reopening can make an issue ready again. Model and effort belong to the agent run and are chosen at launch.
+Blocked, parked, quarantined, backlog, and terminal issues stay out of normal pickup queues. Issues in archived projects stay out of both agent and actor work queues. In a paused, unarchived project, authorized actor work remains available. Explicit authorized actions such as approval, backlog activation, resume, and reopening can make an issue ready again. Model and effort belong to the agent run and are chosen at launch.
 
 #### Rego example
 
@@ -325,7 +327,7 @@ Prepare the configured repository checkout when the agent starts and record the 
 
 ### Pause and cancel controls
 
-A user can pause and resume their own runners. A member can pause and resume agent pickup for any project in the instance. Persist both settings and check them when advertising available work, admitting an agent launch, and committing a claim. Either pause holds new agent work. Existing claims can finish, and ordinary authorized actor actions and project edits remain available. Resume rechecks current eligibility.
+A user can pause and resume their own runners. A member can pause and resume agent pickup for any project in the instance. Persist both settings and check them when advertising available work, admitting an agent launch, and committing a claim. Either pause holds new agent work. Existing claims can finish. Ordinary project edits and authorized actor actions remain available while a project is paused and unarchived. Unarchive a project before resuming its pickup. Resume rechecks current eligibility.
 
 Users can list and cancel agent runs on their own runners. On cancellation, record the acting user, revoke the agent credential, and end its live claims without strikes. Recheck each issue's eligibility in its current workflow state. The runner stops the matching process and acknowledges the stop before reusing that local slot. A disconnected runner reconciles the canceled run before allowing a surviving process to continue. Replaying cancellation preserves the recorded outcome.
 
@@ -438,7 +440,7 @@ The CLI should be sufficient to operate a self-hosted deployment. Use machine-re
 | State agents and claims | Configure allowed model and effort pairs, list claimable issues and outstanding claims, request a claim, hand it off to blockers, inspect destinations and holds, resume eligible work, list and cancel owned agent runs, and inspect agent history and usage. |
 | Sync and maintenance | Snapshot or follow a filtered stream, resume by cursor, extract usage and run history, back up and restore, and inspect or release the restore dispatch hold. |
 
-Report holds in terms an operator can act on: pending approval, an open dependency, the routed destination, a missing routing program or a pending or failed evaluation, absent consent, no configured model and effort pair, no matching runner capacity, a paused runner or project, a draining or archived project, an existing claim, or retry parking. Protect other users’ private runner details while explaining why the caller’s work is waiting.
+Report holds in terms an operator can act on: pending approval, an open dependency, the routed destination, a missing routing program or a pending or failed evaluation, absent consent, no configured model and effort pair, no matching runner capacity, a paused runner or project, an archived project, an existing claim, or retry parking. For a refused archive, report whether pickup must be paused or an active claim, pending reservation, running agent, or verified-stop hold remains. Protect other users’ private runner details while explaining why the caller’s work is waiting.
 
 ## Tines features outside Shunt’s scope
 
@@ -507,7 +509,7 @@ The following gates retain the broader roadmap, including operation with multipl
 | State agent configuration | Run agents with different allowed pairs in the same queue. Change the project settings, verify a removed pair cannot launch or claim, and let existing claims finish. Exercise concurrent claims and runner capacity limits. |
 | Integration and recovery | A CI actor subscribes, disconnects, resynchronizes, and advances only the current PR version. Kill and restart a runner around agent launch and claim responses. Verify reconciliation, credential revocation, and claim expiry. |
 | Self-development | Execute, verify, and accept a small change to Shunt through Shunt. Deployment of the new server build stays under operator control. |
-| Multi-project workflow rehearsals | Use one named instance workflow in two projects. Verify that a definition edit applies in both projects, while each has its own agent settings and project context. Verify that deletion is rejected while live references remain across projects, including a project default and a pending quarantine destination. Clear the references, delete the unused definition or state, and verify historical records remain readable. Verify project-local numbering, scoped queries, and authorized cross-project relations. Archive one project during execution, drain its live claims, and verify that work stays readable and sealed against writes until unarchived. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-specific agents. Rework requires a fresh claim. |
+| Multi-project workflow rehearsals | Use one named instance workflow in two projects. Verify that a definition edit applies in both projects, while each has its own agent settings and project context. Verify that deletion is rejected while live references remain across projects, including a project default and a pending quarantine destination. Clear the references, delete the unused definition or state, and verify historical records remain readable. Verify project-local numbering, scoped queries, and authorized cross-project relations. Pause pickup for one project during execution. Verify that archive is refused while its agent is active and again after the run settles but before verified stop. Verify that a stop report for a different execution leaves archive blocked. Verify that archive succeeds after the runner reports verified stop for the matching execution. Verify that archived work remains readable and rejects writes. Unarchive the project and verify that writes return while pickup stays paused until explicit resume. Rehearse decomposition, explicit backlog activation, external assessment on an ordinary issue, and acceptance. Separately rehearse implementation, checks, review, rework, and merge with versioned evidence and state-specific agents. Rework requires a fresh claim. |
 | Multi-project and instance restore | Restore a validated backup with dispatch held. Preserve separate project and instance histories and their access boundaries. Reconcile agent runs and claims, confirm the original deployment is fenced, and resume both project workflows. |
 
 ### Verification
