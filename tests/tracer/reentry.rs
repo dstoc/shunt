@@ -325,7 +325,36 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let (stream, assignment) = launch_fixture(&url);
     let run = Agent::registered(&assignment);
     assert_eq!(run.start(&url).status(), 204);
-    let old_claim = claim(&url, &run, &issue);
+    let queue: Vec<Value> = run
+        .queue(&url, &run.key)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let candidate = queue.iter().find(|row| row["issue"] == issue).unwrap();
+    let original_request = Uuid::new_v4();
+    for (field, value) in [("entry", json!(1)), ("decision", json!(Uuid::new_v4()))] {
+        let mut obsolete = candidate.clone();
+        obsolete[field] = value;
+        let rejected = post(
+            &format!("{url}/v1/agents/{}/claims", run.id),
+            &run.key,
+            json!({"execution_id":run.execution,"request":original_request,"candidate":obsolete}),
+        );
+        assert_eq!(rejected.status(), 422);
+    }
+    let pickup = |url: &str, agent: &Agent, request| {
+        post(
+            &format!("{url}/v1/agents/{}/claims", agent.id),
+            &agent.key,
+            json!({"execution_id":agent.execution,"request":request,"candidate":candidate}),
+        )
+    };
+    let old_claim: String = pickup(&url, &run, original_request)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
     let submit_body = json!({"execution_id":run.execution,"action":"submit",
         "body":{"base_version":version(&url,&issue),"workflow_revision":13,"evidence_versions":[old_proof]}});
     let submit = |body: Value| {
@@ -384,6 +413,15 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(work["workflow_state"], BUILD);
     let entry = work["state_entry_version"].as_i64().unwrap();
     assert_eq!(entry, base + 1);
+    assert!(work["version"].as_i64().unwrap() > candidate["version"].as_i64().unwrap());
+    assert_eq!(
+        pickup(&url, &run, original_request)
+            .error_for_status()
+            .unwrap()
+            .json::<String>()
+            .unwrap(),
+        old_claim
+    );
     let exit = frame(&mut queue);
     assert_eq!(exit["event"]["issue_id"], issue);
     assert_eq!(exit["event"]["membership"], "exited");
@@ -471,6 +509,13 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let next = register_next(&url, &mut stream);
     assert_ne!(next.id, run.id);
     assert_eq!(next.start(&url).status(), 204);
+    assert_eq!(pickup(&url, &next, Uuid::new_v4()).status(), 409);
+    assert!(
+        agent_history(&url, &next.id)["claims"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let new_claim = claim(&url, &next, &issue);
     assert_ne!(new_claim, old_claim);
     assert_eq!(

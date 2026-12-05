@@ -353,7 +353,7 @@ fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completi
     let agent = Agent::start(&url);
     let candidate = agent.candidate(&url, &dependent);
     let request = agent.request(candidate.clone());
-    let dependent_entry = candidate["entry"].clone();
+    let dependent_entry = cli(&url, &["show", &dependent])["state_entry_version"].clone();
     let prerequisite = cli(
         &url,
         &[
@@ -391,8 +391,7 @@ fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completi
 
     complete(&url, &prerequisite);
     let current = agent.candidate(&url, &dependent);
-    assert_eq!(current["entry"], dependent_entry);
-    assert_ne!(current["decision"], candidate["decision"]);
+    assert_ne!(current["version"], candidate["version"]);
     assert_eq!(agent.pickup(&url, request).status(), 409);
     let claim = agent.claim(&url, &dependent);
     let view = cli(&url, &["show", &dependent]);

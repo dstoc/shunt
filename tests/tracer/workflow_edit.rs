@@ -134,15 +134,14 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
         .status(),
         409
     );
-    assert_eq!(
-        agent
-            .pickup(&url, agent.request(stale_candidate.clone()))
-            .status(),
-        409
-    );
     let fresh = agent.candidate(&url, &candidate);
-    assert_ne!(fresh["decision"], stale_candidate["decision"]);
-    assert_eq!(fresh["version"], stale_candidate["version"]);
+    assert_eq!(fresh, stale_candidate);
+    assert!(
+        agent
+            .pickup(&url, agent.request(stale_candidate))
+            .status()
+            .is_success()
+    );
     let actor_after = observed(&url, &routed);
     assert_ne!(
         actor_after["route_decision"],

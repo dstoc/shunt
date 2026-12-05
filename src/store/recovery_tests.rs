@@ -914,11 +914,9 @@ fn admit_and_claim(s: &mut Store, parent: Uuid, run: Uuid, key: &str) -> (Uuid, 
             agents::ClaimRequest {
                 issue: parent,
                 request: Uuid::new_v4(),
-                route: None,
-                entry: view["state_entry_version"].as_i64().unwrap(),
                 version: view["version"].as_i64().unwrap(),
             },
-            |_, _| Ok(()),
+            |_, _| Ok(None),
         )
         .unwrap();
     (execution, claim)

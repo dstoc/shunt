@@ -298,9 +298,7 @@ pub(crate) struct ClaimPickup<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClaimRequest {
     pub request: Uuid,
-    pub route: Option<Uuid>,
     pub issue: Uuid,
-    pub entry: i64,
     pub version: i64,
 }
 
@@ -581,14 +579,14 @@ impl Store {
         key: &str,
         execution: Uuid,
         request: ClaimRequest,
-        pickup: impl FnOnce(&Transaction<'_>, ClaimPickup<'_>) -> Result<()>,
+        pickup: impl FnOnce(&Transaction<'_>, ClaimPickup<'_>) -> Result<Option<Uuid>>,
     ) -> Result<Uuid> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let issue = request.issue.to_string();
             let previous = tx.query_row(
-                "SELECT id, issue_id=?3 AND state_entry=?4 AND observed_version=?5 AND route_observation IS ?6
+                "SELECT id, issue_id=?3 AND observed_version=?4
                  FROM claims WHERE run_id=?1 AND request_id=?2",
-                params![run, request.request.to_string(), issue, request.entry, request.version, request.route.map(|id| id.to_string())],
+                params![run, request.request.to_string(), issue, request.version],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
             ).optional()?;
             if let Some((id, exact)) = previous {
@@ -596,26 +594,26 @@ impl Store {
             }
             restore::allow_work(tx)?;
             let observed = tx.query_row(
-                "SELECT r.agent_project,i.workflow_id,h.revision,i.workflow_state,p.revision
+                "SELECT r.agent_project,i.workflow_id,h.revision,i.workflow_state,p.revision,i.state_entry_version
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  JOIN runs r ON r.id=?1 CROSS JOIN routing_policy p
-                 WHERE i.id=?2 AND i.state_entry_version=?3 AND i.version=?4
+                 WHERE i.id=?2 AND i.version=?3
                  AND (i.project_id,i.workflow_id,i.workflow_state)=(r.agent_project,r.agent_workflow,r.agent_state)
                  AND p.singleton=1
                  AND NOT EXISTS(SELECT 1 FROM claims WHERE issue_id=i.id AND outcome IS NULL)",
-                params![run, issue, request.entry, request.version],
-                |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get(2)?,row.get::<_, String>(3)?,row.get(4)?)),
+                params![run, issue, request.version],
+                |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get(2)?,row.get::<_, String>(3)?,row.get(4)?,row.get::<_, i64>(5)?)),
             ).optional()?;
-            let Some((project, workflow, workflow_revision, state, policy_revision)) = observed else {
-                return Err(Error::Conflict("issue cannot be claimed at the observed entry and version"));
+            let Some((project, workflow, workflow_revision, state, policy_revision, entry)) = observed else {
+                return Err(Error::Conflict("issue cannot be claimed at the observed version"));
             };
-            // The route owner compares the caller's observed destination with the
-            // persisted route for precisely these inputs, using this transaction.
-            pickup(tx, ClaimPickup { request, project: &project, workflow: &workflow, workflow_revision, state: &state, policy_revision })?;
+            // Authorize against the current route and keep the server's decision
+            // as an audit observation, independently of caller replay intent.
+            let route = pickup(tx, ClaimPickup { request, project: &project, workflow: &workflow, workflow_revision, state: &state, policy_revision })?;
             let id = Uuid::new_v4();
             tx.execute(
                 "INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,route_observation) VALUES(?,?,?,?,?,?,?)",
-                params![id.to_string(), run, issue, request.entry, request.version, request.request.to_string(), request.route.map(|id| id.to_string())],
+                params![id.to_string(), run, issue, entry, request.version, request.request.to_string(), route.map(|id| id.to_string())],
             )?;
             claim_event(tx, "issue_claimed", &id.to_string())?;
             if super::agent_routes::withdraw(tx, request.issue)?.is_some() {

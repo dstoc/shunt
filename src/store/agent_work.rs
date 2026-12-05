@@ -52,12 +52,11 @@ pub(super) fn ready_predicate() -> String {
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Candidate {
     pub issue: Uuid,
     pub number: i64,
     pub version: i64,
-    pub entry: i64,
-    pub decision: Uuid,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -139,29 +138,21 @@ fn candidates(
     state: Option<&str>,
 ) -> Result<Vec<Candidate>> {
     let sql = candidate_sql(
-        "i.id,i.number,i.version,i.state_entry_version,r.decision_id",
+        "i.id,i.number,i.version",
         "issues i",
         "AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)",
         32,
     );
     let mut query = tx.prepare(&sql)?;
     let rows = query.query_map(params![project, workflow, state], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get::<_, String>(4)?,
-        ))
+        Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
     })?;
     rows.map(|row| {
-        let (issue, number, version, entry, decision) = row?;
+        let (issue, number, version) = row?;
         Ok(Candidate {
             issue: parse_id(&issue)?,
             number,
             version,
-            entry,
-            decision: parse_id(&decision)?,
         })
     })
     .collect()
@@ -736,9 +727,7 @@ impl Store {
             body.execution_id,
             agents::ClaimRequest {
                 request: body.request,
-                route: Some(c.decision),
                 issue: c.issue,
-                entry: c.entry,
                 version: c.version,
             },
             |tx, stamp| {
@@ -752,19 +741,17 @@ impl Store {
                     params![stamp.workflow_revision,stamp.state], |row| row.get(0),
                 )?;
                 if !work { return Err(Error::Conflict("state is unavailable for agent pickup")); }
-                if !matches!(
-                    agent_routes::check(
+                let RouteView::Routed { decision, destination: Destination::Agent } =
+                    agent_routes::inspect(
                         tx,
                         stamp.request.issue,
                         stamp.project,
                         route_status(tx, stamp.request.issue)?,
-                        c.decision
-                    )?,
-                    Some(Destination::Agent)
-                ) {
-                    return Err(Error::Conflict("destination observation changed"));
-                }
-                Ok(())
+                    )?
+                else {
+                    return Err(Error::Conflict("issue is not currently routed to an agent"));
+                };
+                Ok(Some(decision))
             },
         )
     }
@@ -1279,7 +1266,7 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].issue, issue);
         let candidate = candidates.into_iter().next().unwrap();
-        let decision = candidate.decision;
+        let observed = serde_json::to_value(&candidate)?;
         set_pause(&mut store, "sibling", 1, true)?;
         assert!(!project_pause::paused(&store.db, PROJECT)?);
         assert!(queue(&mut store)?.is_empty());
@@ -1293,8 +1280,19 @@ mod tests {
         assert!(project_pause::paused(&store.db, PROJECT)?);
         let candidates = queue(&mut store)?;
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].decision, decision);
+        assert_eq!(serde_json::to_value(&candidates[0])?, observed);
+        let decision: String = store.db.query_row(
+            "SELECT decision_id FROM agent_routes WHERE issue_id=?",
+            [issue.to_string()],
+            |row| row.get(0),
+        )?;
         let claim = pickup(&mut store, candidates.into_iter().next().unwrap())?;
+        let recorded: String = store.db.query_row(
+            "SELECT route_observation FROM claims WHERE id=?",
+            [claim.to_string()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(recorded, decision);
         let owned: bool = store.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims WHERE id=? AND run_id=? AND issue_id=? AND outcome IS NULL)",
             params![claim.to_string(), run, issue.to_string()],
