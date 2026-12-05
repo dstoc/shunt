@@ -518,9 +518,26 @@ fn owner_context_cli_controls_future_launches_and_preserves_history_under_restor
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("JSON Input (--file)"));
     assert!(help.contains("Unknown fields are rejected."));
-    assert!(help.contains("type Item ="));
-    assert!(help.contains("type ContextRevisionReceipt ="));
-    assert_eq!(help.matches("type ContextScope =").count(), 1);
+    assert_eq!(
+        help.lines()
+            .filter_map(|line| line
+                .strip_prefix("type ")?
+                .split_once(" =")
+                .map(|(name, _)| name))
+            .collect::<Vec<_>>(),
+        [
+            "Item",
+            "ContextPayload",
+            "ContextScope",
+            "EnvSpec",
+            "PromptSpec",
+            "RepositorySpec",
+            "SkillFile",
+            "SkillSpec",
+            "ContextRevisionReceipt",
+            "ContextKind",
+        ]
+    );
     assert!(help.contains(r#""scope": "project_state""#));
     assert!(help.contains(r#""kind": "prompt""#));
     assert!(help.contains(r#"| { "kind": "skill" } & SkillSpec"#));

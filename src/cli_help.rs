@@ -226,6 +226,10 @@ impl<'a> Definitions<'a> {
     }
 
     fn take(&mut self) -> String {
+        // Keep the root first and make dependency order independent of the visitor.
+        if let Some((_, dependencies)) = self.declarations.split_first_mut() {
+            dependencies.sort_unstable();
+        }
         let declarations = self.declarations.join("\n\n");
         self.declarations.clear();
         declarations
