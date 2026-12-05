@@ -1,38 +1,87 @@
-//! Durable grants for the one configured external actor.
+//! Durable qualified grants for the one configured external actor.
+//!
+//! Revocation here ends qualified access. Configured-project legacy authority
+//! remains governed independently by the configured external credential.
 
 use super::*;
 use std::collections::BTreeSet;
 
 const MAX_PROJECTS: usize = 32;
+const ACTOR_NAME: &str = "tracer";
 const GRANTED: &str = "external_project_granted";
 const REVOKED: &str = "external_project_revoked";
+
+#[allow(dead_code)] // Owner entry point belongs to the next slice.
+pub(crate) enum GrantRequest<'a> {
+    Selected(&'a [String]),
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantScope {
+    Selected,
+    All,
+    Revoked,
+}
+
+impl GrantScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Selected => "selected",
+            Self::All => "all",
+            Self::Revoked => "revoked",
+        }
+    }
+
+    fn active(self) -> bool {
+        self != Self::Revoked
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct GrantObservation {
     pub generation: i64,
     pub key_audit_id: Uuid,
     pub sequence: i64,
+    pub scope: GrantScope,
 }
 
-fn latest(db: &Connection) -> Result<Option<(GrantObservation, bool)>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ProjectGrant {
+    pub grant: GrantObservation,
+    /// Exclusive lower bound for replay using this generation and project.
+    pub replay_floor: i64,
+}
+
+fn latest(db: &Connection) -> Result<Option<GrantObservation>> {
     let row = db
         .query_row(
-            "SELECT g.generation,g.key_audit_id,g.sequence,a.kind='external_project_granted'
-             FROM external_project_grants g JOIN activity a ON a.sequence=g.sequence
-             ORDER BY g.generation DESC LIMIT 1",
+            "SELECT generation,key_audit_id,sequence,scope
+             FROM external_project_grants ORDER BY generation DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
         )
         .optional()?;
-    row.map(|(generation, id, sequence, active)| {
-        Ok((
-            GrantObservation {
-                generation,
-                key_audit_id: parse_id(&id)?,
-                sequence,
-            },
-            active,
-        ))
+    row.map(|(generation, id, sequence, scope)| {
+        let scope = match scope.as_str() {
+            "selected" => GrantScope::Selected,
+            "all" => GrantScope::All,
+            "revoked" => GrantScope::Revoked,
+            _ => return Err(Error::InvalidActivity),
+        };
+        Ok(GrantObservation {
+            generation,
+            key_audit_id: parse_id(&id)?,
+            sequence,
+            scope,
+        })
     })
     .transpose()
 }
@@ -41,21 +90,18 @@ fn write(
     tx: &Transaction<'_>,
     previous: i64,
     audit_id: Uuid,
+    scope: GrantScope,
     projects: &BTreeSet<&str>,
     actor: &str,
 ) -> Result<GrantObservation> {
     let generation = previous.checked_add(1).ok_or(Error::Conflict(
         "external project grant generation exhausted",
     ))?;
-    let kind = if projects.is_empty() {
-        REVOKED
-    } else {
-        GRANTED
-    };
+    let kind = if scope.active() { GRANTED } else { REVOKED };
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
-        "INSERT INTO external_project_grants(generation,sequence,key_audit_id) VALUES(?,?,?)",
-        params![generation, sequence, audit_id.to_string()],
+        "INSERT INTO external_project_grants(generation,sequence,key_audit_id,scope) VALUES(?,?,?,?)",
+        params![generation, sequence, audit_id.to_string(), scope.as_str()],
     )?;
     for project in projects {
         tx.execute(
@@ -67,19 +113,22 @@ fn write(
         generation,
         key_audit_id: audit_id,
         sequence,
+        scope,
     })
 }
 
 // A configured key change or an offline restore ends the previous grant.
 // Restoring an older key configuration cannot reopen a historical grant.
 pub(crate) fn reconcile_credential(tx: &Transaction<'_>, configured: Option<Uuid>) -> Result<()> {
-    if let Some((grant, true)) = latest(tx)?
+    if let Some(grant) = latest(tx)?
+        && grant.scope.active()
         && configured != Some(grant.key_audit_id)
     {
         write(
             tx,
             grant.generation,
             grant.key_audit_id,
+            GrantScope::Revoked,
             &BTreeSet::new(),
             "server",
         )?;
@@ -94,9 +143,14 @@ impl Store {
         &mut self,
         user: &str,
         expected_generation: i64,
-        projects: &[String],
+        request: GrantRequest<'_>,
     ) -> Result<Option<GrantObservation>> {
         self.owner_issue_project(user, None)?;
+        let (scope, projects) = match request {
+            GrantRequest::All => (GrantScope::All, &[][..]),
+            GrantRequest::Selected([]) => (GrantScope::Revoked, &[][..]),
+            GrantRequest::Selected(projects) => (GrantScope::Selected, projects),
+        };
         if projects.len() > MAX_PROJECTS {
             return Err(Error::Invalid("too many explicit project IDs"));
         }
@@ -109,12 +163,12 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
         let current = latest(&tx)?;
-        let generation = current.as_ref().map_or(0, |(grant, _)| grant.generation);
+        let generation = current.as_ref().map_or(0, |grant| grant.generation);
         if generation != expected_generation {
             return Err(Error::Conflict("stale external project grant generation"));
         }
-        let audit_id = if selected.is_empty() {
-            let Some((grant, true)) = current else {
+        let audit_id = if scope == GrantScope::Revoked {
+            let Some(grant) = current.filter(|grant| grant.scope.active()) else {
                 return Ok(None);
             };
             grant.key_audit_id
@@ -135,25 +189,30 @@ impl Store {
                 .keys
                 .external_audit_id()
                 .ok_or(Error::Conflict("no external credential configured"))?;
-            if let Some((grant, true)) = current {
+            if let Some(grant) = current
+                && grant.scope == scope
+                && grant.key_audit_id == audit_id
+            {
+                if scope == GrantScope::All {
+                    return Ok(Some(grant));
+                }
                 let mut query = tx.prepare(
                     "SELECT project_id FROM external_project_grant_members WHERE generation=? ORDER BY project_id"
                 )?;
                 let existing = query
                     .query_map([generation], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                if grant.key_audit_id == audit_id
-                    && existing
-                        .iter()
-                        .map(String::as_str)
-                        .eq(selected.iter().copied())
+                if existing
+                    .iter()
+                    .map(String::as_str)
+                    .eq(selected.iter().copied())
                 {
                     return Ok(Some(grant));
                 }
             }
             audit_id
         };
-        let grant = write(&tx, generation, audit_id, &selected, "user")?;
+        let grant = write(&tx, generation, audit_id, scope, &selected, "user")?;
         tx.commit()?;
         Ok(Some(grant))
     }
@@ -166,26 +225,36 @@ pub(crate) fn explicit_grant(
     db: &Connection,
     keys: &Keys,
     key: &str,
+    actor: &str,
     project: &str,
-) -> Result<Option<GrantObservation>> {
-    if !keys.external(key) {
+) -> Result<Option<ProjectGrant>> {
+    if actor != ACTOR_NAME || !keys.external(key) {
         return Err(Error::Unauthorized);
     }
     if restore::identity(db)?.is_some() {
         return Ok(None);
     }
-    let Some((grant, true)) = latest(db)? else {
+    let Some(grant) = latest(db)?.filter(|grant| grant.scope.active()) else {
         return Ok(None);
     };
     if keys.external_audit_id() != Some(grant.key_audit_id) {
         return Ok(None);
     }
-    let contains: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM external_project_grant_members WHERE generation=? AND project_id=?)",
-        params![grant.generation, project],
-        |r| r.get(0),
-    )?;
-    Ok(contains.then_some(grant))
+    let creation: Option<i64> = db
+        .query_row(
+            "SELECT a.sequence FROM projects p JOIN activity a ON a.project_id=p.id
+             WHERE p.id=?1 AND a.project_default_workflow_revision=1 AND a.kind='project_created'
+               AND (?2 OR EXISTS(
+                  SELECT 1 FROM external_project_grant_members WHERE generation=?3 AND project_id=p.id
+               ))",
+            params![project, grant.scope == GrantScope::All, grant.generation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(creation.map(|sequence| ProjectGrant {
+        replay_floor: grant.sequence.max(sequence),
+        grant,
+    }))
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
@@ -207,10 +276,11 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
            WHERE generation<>ordinal OR sequence<=previous_sequence OR valid_subject IS NOT 1
              OR kind NOT IN ('external_project_granted','external_project_revoked')
              OR (kind='external_project_granted' AND (
-                  coalesce(m.projects,0) NOT BETWEEN 1 AND ?1
+                  NOT ((scope='selected' AND coalesce(m.projects,0) BETWEEN 1 AND ?1)
+                    OR (scope='all' AND m.projects IS NULL))
                   OR (previous_kind='external_project_granted' AND previous_key<>key_audit_id)))
              OR (kind='external_project_revoked' AND (
-                  m.projects IS NOT NULL OR previous_kind IS NOT 'external_project_granted'
+                  scope<>'revoked' OR m.projects IS NOT NULL OR previous_kind IS NOT 'external_project_granted'
                   OR previous_key<>key_audit_id))
          ) OR EXISTS(
            SELECT 1 FROM activity a LEFT JOIN external_project_grants g USING(sequence)
@@ -237,7 +307,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         );
     }
     anyhow::ensure!(
-        restore::identity(db)?.is_none() || !latest(db)?.is_some_and(|(_, active)| active),
+        restore::identity(db)?.is_none() || !latest(db)?.is_some_and(|grant| grant.scope.active()),
         "held restore contains an active explicit external project grant"
     );
     Ok(())
@@ -284,12 +354,12 @@ mod tests {
         store.set_external_project_grant(
             USER,
             generation,
-            &projects.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            GrantRequest::Selected(&projects.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()),
         )
     }
 
-    fn read(store: &Store, key: &str, project: &str) -> Result<Option<GrantObservation>> {
-        explicit_grant(&store.db, &store.keys, key, project)
+    fn read(store: &Store, key: &str, project: &str) -> Result<Option<ProjectGrant>> {
+        explicit_grant(&store.db, &store.keys, key, ACTOR_NAME, project)
     }
 
     #[test]
@@ -301,7 +371,7 @@ mod tests {
         assert!(store.keys.external(KEY));
         assert!(read(&store, KEY, "default")?.is_none());
         assert!(matches!(
-            store.set_external_project_grant(KEY, 0, &["ops".into()]),
+            store.set_external_project_grant(KEY, 0, GrantRequest::Selected(&["ops".into()])),
             Err(Error::Unauthorized)
         ));
         assert!(matches!(set(&mut store, 0, &["all"]), Err(Error::Missing)));
@@ -330,7 +400,12 @@ mod tests {
         ));
         project(&mut store, "later", "Later project");
         assert!(read(&store, KEY, "later")?.is_none());
-        assert_eq!(read(&store, KEY, "ops")?.as_ref(), Some(&first));
+        assert_eq!(
+            read(&store, KEY, "ops")?
+                .map(|project| project.grant)
+                .as_ref(),
+            Some(&first)
+        );
         assert!(matches!(
             read(&store, RUNNER, "ops"),
             Err(Error::Unauthorized)
@@ -349,8 +424,91 @@ mod tests {
         drop(store);
 
         let store = open(&path, Some(KEY))?;
-        assert_eq!(latest(&store.db)?, Some((revoked, false)));
+        assert_eq!(latest(&store.db)?, Some(revoked));
         assert!(read(&store, KEY, "ops")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn all_includes_later_projects_from_their_creation_sequence() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source");
+        let mut store = open(&path, Some(KEY))?;
+        let default_issue = store
+            .create(
+                USER,
+                None,
+                CreateIssue {
+                    request_id: Uuid::new_v4(),
+                    workflow_revision: None,
+                    task: "check configured access".into(),
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )?
+            .issue_id;
+        let selected = set(&mut store, 0, &["default"])?.unwrap();
+        assert_eq!(selected.scope, GrantScope::Selected);
+
+        let all = store
+            .set_external_project_grant(USER, 1, GrantRequest::All)?
+            .unwrap();
+        assert_eq!(all.scope, GrantScope::All);
+        assert_eq!(all.generation, 2);
+        assert_eq!(all.key_audit_id, selected.key_audit_id);
+        assert!(all.sequence > selected.sequence);
+        assert_eq!(
+            read(&store, KEY, "default")?.unwrap().replay_floor,
+            all.sequence
+        );
+        assert!(read(&store, KEY, "ops")?.is_none());
+        assert!(matches!(
+            store.set_external_project_grant(USER, 1, GrantRequest::All),
+            Err(Error::Conflict(_))
+        ));
+
+        project(&mut store, "ops", "Operations");
+        let creation = activity::high_water(&store.db)?;
+        assert!(creation > all.sequence);
+        drop(store);
+
+        let mut store = open(&path, Some(KEY))?;
+        let authorized = read(&store, KEY, "ops")?.unwrap();
+        assert_eq!(authorized.grant, all);
+        assert_eq!(authorized.replay_floor, creation);
+        assert_eq!(
+            store.set_external_project_grant(USER, 2, GrantRequest::All)?,
+            Some(all)
+        );
+        assert!(matches!(
+            explicit_grant(&store.db, &store.keys, KEY, "different-actor", "ops"),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            read(&store, NEW_KEY, "ops"),
+            Err(Error::Unauthorized)
+        ));
+
+        let retained = set(&mut store, 2, &["ops"])?.unwrap();
+        let readback = read(&store, KEY, "ops")?.unwrap();
+        assert_eq!(readback.replay_floor, retained.sequence);
+        assert!(readback.replay_floor > creation);
+        assert_eq!(readback.grant, retained);
+        let revoked = set(&mut store, 3, &[])?.unwrap();
+        assert_eq!(revoked.scope, GrantScope::Revoked);
+        assert!(read(&store, KEY, "ops")?.is_none());
+        assert_eq!(
+            store.actor_workflow(default_issue, KEY)?.view.issue_id,
+            default_issue
+        );
+        verify(&store.db)?;
+        let malformed = store.db.transaction()?;
+        malformed.execute(
+            "INSERT INTO external_project_grant_members VALUES(2,'default')",
+            [],
+        )?;
+        assert!(verify(&malformed).is_err());
         Ok(())
     }
 
@@ -361,12 +519,14 @@ mod tests {
         let path = directory.path().join("source");
         let mut store = open(&path, Some(KEY))?;
         project(&mut store, "ops", "Operations");
-        let original = set(&mut store, 0, &["ops"])?.unwrap();
+        let original = store
+            .set_external_project_grant(USER, 0, GrantRequest::All)?
+            .unwrap();
         drop(store);
 
         let mut store = open(&path, Some(NEW_KEY))?;
-        let (revoked, active) = latest(&store.db)?.unwrap();
-        assert!(!active);
+        let revoked = latest(&store.db)?.unwrap();
+        assert_eq!(revoked.scope, GrantScope::Revoked);
         assert_eq!(revoked.generation, 2);
         assert_eq!(revoked.key_audit_id, original.key_audit_id);
         assert!(revoked.sequence > original.sequence);
@@ -388,7 +548,7 @@ mod tests {
             set(&mut store, 6, &["ops"]),
             Err(Error::Conflict(_))
         ));
-        assert_eq!(latest(&store.db)?.unwrap().0.generation, 6);
+        assert_eq!(latest(&store.db)?.unwrap().generation, 6);
         Ok(())
     }
 
@@ -406,22 +566,27 @@ mod tests {
         project(&mut store, "ops", "Operations");
         let original = set(&mut store, 0, &["ops"])?.unwrap();
         project(&mut store, "later", "Later project");
+        let all = store
+            .set_external_project_grant(USER, 1, GrantRequest::All)?
+            .unwrap();
+        assert_eq!(all.key_audit_id, original.key_audit_id);
         drop(store);
         backup::backup(&source, &bundle, &reference)?;
         let mut store = open(&source, Some(KEY))?;
-        set(&mut store, 1, &[])?;
+        set(&mut store, 2, &[])?;
         drop(store);
 
         let report = backup::restore(&bundle, &target, &reference)?;
         let restore_id = report.restore.unwrap().restore_id;
         let mut store = open(&target.join("shunt.sqlite"), Some(KEY))?;
-        let (revoked, active) = latest(&store.db)?.unwrap();
-        assert!(!active);
+        let revoked = latest(&store.db)?.unwrap();
+        assert_eq!(revoked.scope, GrantScope::Revoked);
         assert_eq!(revoked.key_audit_id, original.key_audit_id);
-        assert_eq!(revoked.generation, 2);
+        assert_eq!(revoked.generation, 3);
         assert!(read(&store, KEY, "ops")?.is_none());
+        assert!(read(&store, KEY, "later")?.is_none());
         assert!(matches!(
-            set(&mut store, 2, &["ops"]),
+            set(&mut store, 3, &["ops"]),
             Err(Error::Conflict("dispatch held after restore"))
         ));
         drop(store);
@@ -429,7 +594,8 @@ mod tests {
         let mut store = open(&target.join("shunt.sqlite"), Some(KEY))?;
         store.activate_restored(USER, restore_id, true)?;
         assert!(read(&store, KEY, "ops")?.is_none());
-        assert_eq!(set(&mut store, 2, &["ops"])?.unwrap().generation, 3);
+        assert!(read(&store, KEY, "later")?.is_none());
+        assert_eq!(set(&mut store, 3, &["ops"])?.unwrap().generation, 4);
         assert!(read(&store, KEY, "ops")?.is_some());
         drop(store);
 
