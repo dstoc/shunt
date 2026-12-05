@@ -389,6 +389,14 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nRun-key responses omit route_decision.",
             None,
         ),
+        ("workflow", Owner) => {
+            let guidance = command.get_after_help().map(ToString::to_string).unwrap_or_default();
+            typed_help::<WorkflowView>(command, &format!("{guidance}\n\nJSON Output"), None)
+        }
+        ("activate", Owner) => command.after_long_help(format!(
+            "JSON Output\n\n{}",
+            json_types::<WorkflowView>(None),
+        )),
         // Transition already has Clap long help and its short-help hint.
         ("transition", Run) => command.after_long_help(format!(
             "JSON Output\n\n{}",
@@ -513,6 +521,73 @@ mod tests {
                 "{field} in {declaration}"
             );
         }
+    }
+
+    #[test]
+    fn workflow_view_serializes_optional_fields_with_the_documented_presence() {
+        use shunt::{
+            artifact_gate::{GateCheck, GateStatus},
+            protocol::{HandoffBlocker, WorkflowEntry},
+            workflow::{StateEntry, WorkflowStateId},
+            workflow_graph::{ArtifactKind, ArtifactRequirement},
+        };
+
+        let issue_id = Uuid::new_v4();
+        let mut view = WorkflowView {
+            issue_id,
+            version: 7,
+            workflow_revision: 2,
+            entry: WorkflowEntry::Absent {},
+            available_actions: vec![],
+            artifact_gates: Default::default(),
+            effective_blockers: vec![],
+            status: Some("quarantined".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            json!({
+                "issue_id": issue_id, "version": 7, "workflow_revision": 2,
+                "available_actions": [], "status": "quarantined",
+            })
+        );
+
+        view.entry = WorkflowEntry::Present(StateEntry {
+            state: WorkflowStateId::IMPLEMENT,
+            entry_version: 6,
+        });
+        view.status = None;
+        view.available_actions = vec!["complete".into()];
+        let proof = Uuid::new_v4();
+        view.artifact_gates.insert(
+            "complete".into(),
+            vec![GateCheck {
+                requirement: ArtifactRequirement {
+                    name: "proof".into(),
+                    kind: Some(ArtifactKind::File),
+                    content_type_prefix: None,
+                },
+                current_kind: Some(ArtifactKind::File),
+                status: GateStatus::Satisfied { version_id: proof },
+            }],
+        );
+        let blocked = Uuid::new_v4().to_string();
+        view.effective_blockers.push(HandoffBlocker {
+            issue_id: blocked.clone(),
+            canonical_issue_id: blocked.clone(),
+        });
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            json!({
+                "issue_id": issue_id, "version": 7, "workflow_revision": 2,
+                "workflow_state": WorkflowStateId::IMPLEMENT, "state_entry_version": 6,
+                "available_actions": ["complete"],
+                "artifact_gates": {"complete": [{
+                    "requirement": {"name": "proof", "kind": "file"},
+                    "current_kind": "file", "status": "satisfied", "version_id": proof,
+                }]},
+                "effective_blockers": [{"issue_id": blocked, "canonical_issue_id": blocked}],
+            })
+        );
     }
 
     #[test]

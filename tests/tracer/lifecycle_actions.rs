@@ -346,6 +346,16 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     assert_eq!(current["available_actions"], json!(["activate", slug]));
     assert!(current.get("route_decision").is_none());
     let path = format!("/v1/projects/ops/issues/{issue}/activation");
+    let http_view: Value = http()
+        .get(format!("{url}{path}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(current, http_view);
     let request = |url: &str, path: &str, key: &str, action: &str, view: &Value| {
         post(
             &format!("{url}{path}/{action}"),
@@ -459,13 +469,19 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
             &observed["workflow_revision"].to_string(),
         ],
     );
-    assert_eq!(response["issue_id"], issue);
-    assert_eq!(response["workflow_state"], active.to_string());
+    let advanced = observed["version"].as_i64().unwrap() + 1;
     assert_eq!(
-        response["state_entry_version"],
-        observed["version"].as_i64().unwrap() + 1
+        response,
+        json!({
+            "issue_id": issue,
+            "version": advanced,
+            "workflow_revision": observed["workflow_revision"],
+            "workflow_state": active.to_string(),
+            "state_entry_version": advanced,
+            "available_actions": [],
+        })
     );
-    assert_eq!(inspect(&url)["available_actions"], json!([]));
+    assert_eq!(inspect(&url), response);
     assert_eq!(
         cli(&url, &["show", "1"])["workflow_state"],
         shunt::workflow::WorkflowStateId::DONE.as_str()

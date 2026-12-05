@@ -609,6 +609,27 @@ fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
     assert!(!short.contains("JSON Output"), "{short}");
 }
 
+fn assert_workflow_declarations(page: &str, root: &str, extra: &[&str]) {
+    let mut names: Vec<_> = page
+        .lines()
+        .filter_map(|line| line.strip_prefix("type "))
+        .map(|line| line.split_once(" = ").unwrap().0)
+        .collect();
+    let mut expected = vec![
+        root,
+        "ArtifactKind",
+        "ArtifactRequirement",
+        "GateCheck",
+        "HandoffBlocker",
+        "StateEntry",
+        "WorkflowStateId",
+    ];
+    expected.extend_from_slice(extra);
+    names.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(names, expected, "{page}");
+}
+
 #[test]
 fn issue_output_help_uses_the_selected_key_kind() {
     let render = |key, verb| {
@@ -657,9 +678,11 @@ fn issue_output_help_uses_the_selected_key_kind() {
         (integration, "actions", "ExternalWorkflow", true),
         (run, "actions", "ClaimWorkflow", false),
         (integration, "transition", "WorkflowView", false),
+        (owner, "workflow", "WorkflowView", false),
+        (owner, "activate", "WorkflowView", false),
     ] {
         let page = render(key, verb);
-        assert!(page.contains(&format!("type {root} =")), "{page}");
+        assert_workflow_declarations(&page, root, &[]);
         assert!(page.contains("type StateEntry ="), "{page}");
         assert!(page.contains("workflow_state: WorkflowStateId"), "{page}");
         assert!(page.contains("state_entry_version: number"), "{page}");
@@ -675,6 +698,12 @@ fn issue_output_help_uses_the_selected_key_kind() {
             key == run,
             "{page}"
         );
+    }
+    assert!(render(owner, "workflow").contains("Copy the action ID"));
+    for verb in ["workflow", "activate"] {
+        for key in [None, run, integration] {
+            assert!(!render(key, verb).contains("type WorkflowView ="));
+        }
     }
     assert!(!render(owner, "show").contains("type AgentIssueView"));
     assert_eq!(
@@ -777,6 +806,20 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         ] {
             assert!(watch.contains(text), "{text} in {watch}");
         }
+        assert_workflow_declarations(
+            &watch,
+            "WatchFrame",
+            &[
+                "ActorChange",
+                "ActorEvent",
+                "ActorIssue",
+                "IssueActivity",
+                "Membership",
+                "Phase",
+                "WatchEvent",
+                "WorkflowView",
+            ],
+        );
         assert!(!watch.contains("grant_id") && !watch.contains("route_decision"));
     }
     let short = help(bounded_output(render(integration, &["workflow", "watch", "-h"])).await);
