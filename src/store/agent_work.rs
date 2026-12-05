@@ -165,30 +165,35 @@ impl Store {
             .is_some_and(|(id, _)| id == generation)
     }
 
-    pub(crate) fn next_destination(&mut self, project: &str) -> Result<Option<(Uuid, Evaluation)>> {
+    pub(crate) fn next_destination(&mut self, project: &str) -> Result<Option<Evaluation>> {
         let tx = self.db.transaction()?;
         let next: Option<String> = tx
             .query_row(&next_destination_sql(), [project], |row| row.get(0))
             .optional()?;
         let Some(issue) = next else { return Ok(None) };
         let issue = parse_id(&issue)?;
-        Ok(
-            agent_routes::observe(&tx, issue, project, IssueStatus::Ready, &[], &json!({}))?
-                .map(|work| (issue, work)),
-        )
+        Ok(agent_routes::observe(
+            &tx,
+            issue,
+            project,
+            IssueStatus::Ready,
+            &[],
+            &json!({}),
+        )?)
     }
 
     pub(crate) fn publish_destination(
         &mut self,
         project: &str,
-        issue: Uuid,
         evaluated: Evaluated,
     ) -> Result<()> {
         // Withdrawal triggers also emit actor exits from stored decisions.
         // Keep sibling actor outcomes out of this projection while actor pickup is configured-only.
+        // A scan loop must not retry suppressed outcomes as fresh, unpublished work.
         if project != PROJECT && evaluated.targets_external_actor() {
             return Ok(());
         }
+        let issue = evaluated.issue();
         let tx = self.db.transaction()?;
         if let Published::Current(Some(change)) =
             agent_routes::publish(&tx, project, route_status(&tx, issue)?, evaluated)?
@@ -458,8 +463,8 @@ mod tests {
                 source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
             },
         )?;
-        let (_, work) = store.next_destination(PROJECT)?.unwrap();
-        store.publish_destination(PROJECT, issue, work.evaluate().unwrap())?;
+        let work = store.next_destination(PROJECT)?.unwrap();
+        store.publish_destination(PROJECT, work.evaluate().unwrap())?;
         let generation = store.declare(RUNNER, None, Declaration::local_command())?;
         let registration = Register {
             request: Uuid::new_v4(),
@@ -567,12 +572,16 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
             },
         )?;
         let evaluate = |store: &mut Store, project, expected| -> Result<Evaluated> {
-            let (issue, work) = store.next_destination(project)?.unwrap();
-            assert_eq!(issue, expected);
-            Ok(work.evaluate().unwrap())
+            let evaluated = store
+                .next_destination(project)?
+                .unwrap()
+                .evaluate()
+                .unwrap();
+            assert_eq!(evaluated.issue(), expected);
+            Ok(evaluated)
         };
         let local = evaluate(&mut store, PROJECT, local_issue)?;
-        store.publish_destination(PROJECT, local_issue, local)?;
+        store.publish_destination(PROJECT, local)?;
         let routes = |db: &Connection| -> anyhow::Result<Vec<(String, String, String)>> {
             Ok(db
                 .prepare("SELECT issue_id,project_id,outcome FROM agent_routes ORDER BY issue_id")?
@@ -587,22 +596,46 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
         assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
 
         let foreign = evaluate(&mut store, SIBLING, sibling_issue)?;
-        store.publish_destination(PROJECT, sibling_issue, foreign)?;
+        store.publish_destination(PROJECT, foreign)?;
+        // Park this issue without changing its route observation.
+        let parked = evaluate(&mut store, SIBLING, sibling_issue)?;
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE id=?",
+            params![STALL_LIMIT, sibling_issue.to_string()],
+        )?;
+        store.publish_destination(SIBLING, parked)?;
+        assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
+        store.db.execute(
+            "UPDATE issues SET strikes=0 WHERE id=?",
+            [sibling_issue.to_string()],
+        )?;
         let stale = evaluate(&mut store, SIBLING, sibling_issue)?;
         store.db.execute(
             "UPDATE issues SET version=2 WHERE id=?",
             [sibling_issue.to_string()],
         )?;
-        store.publish_destination(SIBLING, sibling_issue, stale)?;
+        store.publish_destination(SIBLING, stale)?;
         assert_eq!(routes(&store.db)?, std::slice::from_ref(&expected_local));
 
         let current = evaluate(&mut store, SIBLING, sibling_issue)?;
-        store.publish_destination(SIBLING, sibling_issue, current)?;
+        store.publish_destination(SIBLING, current)?;
         assert_eq!(
             routes(&store.db)?,
             [
                 expected_local,
                 (sibling_issue.to_string(), SIBLING.into(), "agent".into())
+            ]
+        );
+        let entered = store
+            .db
+            .prepare("SELECT issue_id, route_actor FROM activity WHERE kind='route_entered' ORDER BY sequence")?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            entered,
+            [
+                (local_issue.to_string(), Some(ACTOR_NAME.into())),
+                (sibling_issue.to_string(), None)
             ]
         );
         for (base_revision, destination) in [
@@ -617,7 +650,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                 },
             )?;
             let actor = evaluate(&mut store, SIBLING, sibling_issue)?;
-            store.publish_destination(SIBLING, sibling_issue, actor)?;
+            store.publish_destination(SIBLING, actor)?;
             assert!(routes(&store.db)?.is_empty());
         }
         let actor_events: i64 = store.db.query_row(
@@ -649,7 +682,13 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                  FROM numbers;",
             )
             .unwrap();
-        assert_eq!(store.next_destination(PROJECT).unwrap().unwrap().0, first);
+        let evaluated = store
+            .next_destination(PROJECT)
+            .unwrap()
+            .unwrap()
+            .evaluate()
+            .unwrap();
+        assert_eq!(evaluated.issue(), first);
         let mut statement = store.db.prepare(&next_destination_sql()).unwrap();
         assert_eq!(
             statement

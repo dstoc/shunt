@@ -353,7 +353,7 @@ impl App {
     }
 
     async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        while let Some((issue, work)) = self
+        while let Some(work) = self
             .db(|db| db.next_destination(crate::store::agent_work::PROJECT))
             .await?
         {
@@ -366,7 +366,7 @@ impl App {
                 if stopped.is_stopped() {
                     return Ok(());
                 }
-                db.publish_destination(crate::store::agent_work::PROJECT, issue, result)
+                db.publish_destination(crate::store::agent_work::PROJECT, result)
             })
             .await?;
         }

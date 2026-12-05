@@ -110,6 +110,7 @@ fn same_state_issues_have_distinct_routes_and_only_current_decisions_can_act() {
     let (mut db, a, b) = fixture();
     policy(&db, 1, &source());
     let agent = work(&mut db, a, false);
+    assert_eq!(agent.issue(), a);
     assert!(!agent.targets_external_actor());
     let external = work(&mut db, b, true);
     assert!(external.targets_external_actor());

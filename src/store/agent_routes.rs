@@ -86,6 +86,10 @@ pub(crate) struct Evaluated {
 }
 
 impl Evaluated {
+    pub(crate) fn issue(&self) -> Uuid {
+        self.issue
+    }
+
     pub(crate) fn targets_external_actor(&self) -> bool {
         matches!(
             self.outcome,
