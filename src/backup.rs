@@ -2,6 +2,8 @@
 //! reference database built from the current Store schema.
 mod record_activity;
 
+pub(crate) use record_activity::verify_persisted_runs;
+
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -97,8 +99,8 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::artifact_reaffirmations::verify(db)?;
     verify_configured_evidence(db)?;
     verify_direct_moves(db)?;
-    record_activity::verify_settlements(db)?;
-    record_activity::verify_claims(db)?;
+    crate::store::agents::verify_configured_project_runs(db)?;
+    verify_persisted_runs(db)?;
     record_activity::verify_comments(db)?;
     record_activity::verify_pending_cancellations(db)?;
     record_activity::verify_context_and_journals(db)?;

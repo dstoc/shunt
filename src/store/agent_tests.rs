@@ -89,6 +89,172 @@ fn add_sibling_project(store: &Store) {
 }
 
 #[test]
+fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() -> anyhow::Result<()>
+{
+    use crate::backup::{backup, verify_persisted_runs};
+    const LIFECYCLE: &str = "inconsistent sibling run lifecycle";
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    add_sibling_project(&store);
+    let workflow = definitions::STARTER_WORKFLOW.to_string();
+    let run = recovery_tests::register_fixture_sibling(&fixture, &mut store, "sibling", &workflow)?;
+    let key = store.keys.issue(run);
+    let execution = Uuid::new_v4();
+    let run_id = run.to_string();
+    let rejected = |db: &Connection, sql: &str, expected: &str| -> anyhow::Result<()> {
+        let tx = db.unchecked_transaction()?;
+        assert_eq!(tx.execute(sql, [&run_id])?, 1);
+        let error = verify_persisted_runs(&tx).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        tx.rollback()?;
+        Ok(())
+    };
+
+    verify_persisted_runs(&store.db)?;
+    rejected(
+        &store.db,
+        "INSERT INTO activity(kind,actor,run_id) VALUES('agent_started',?1,?1)",
+        LIFECYCLE,
+    )?;
+
+    rejected(
+        &store.db,
+        "UPDATE runs SET launch=json_set(launch,'$.repository',
+            json_object('path','/configured','revision','main','commit','fixture')) WHERE id=?",
+        "inconsistent frozen repository context",
+    )?;
+
+    store.admit_agent(run, &key, execution, |_| Ok(()))?;
+    let inputs = store.agent_inputs(run, &key, execution)?;
+    let frozen = inputs.launch.repository_context.unwrap();
+    store.owner_context_delete(
+        "test-user",
+        Some("sibling"),
+        context::DeleteContextItem {
+            item_id: frozen.source.item_id,
+            base_revision: frozen.source.revision,
+        },
+    )?;
+    let issue = Uuid::new_v4();
+    store.db.execute(
+        "INSERT INTO issues(number,id,task,project_id) VALUES(1,?,'private issue','sibling')",
+        [issue.to_string()],
+    )?;
+    store.claim_issue(run, &key, execution, request(issue), |_, _| Ok(()))?;
+    verify_persisted_runs(&store.db)?;
+    for (sql, expected) in [
+        (
+            "UPDATE runs SET launch=json_set(launch,'$.workflow_revision',0) WHERE id=?",
+            "inconsistent frozen agent launch scope",
+        ),
+        (
+            "UPDATE runs SET agent_activity_cutoff=agent_activity_cutoff+1 WHERE id=?",
+            "inconsistent frozen repository activity cutoff",
+        ),
+        (
+            "UPDATE runs SET launch=json_set(launch,'$.repository_context.source.revision',99) WHERE id=?",
+            "inconsistent frozen repository context",
+        ),
+        (
+            "UPDATE issues SET project_id='default' WHERE id=(SELECT issue_id FROM claims WHERE run_id=?)",
+            "inconsistent claim activity",
+        ),
+    ] {
+        rejected(&store.db, sql, expected)?;
+    }
+
+    store.finish(
+        run,
+        &key,
+        execution,
+        Finish {
+            process: ProcessResult::Exited {
+                code: 0,
+                revision: inputs.launch.repository.commit,
+            },
+            usage: None,
+        },
+    )?;
+    verify_persisted_runs(&store.db)?;
+    for (sql, expected) in [
+        (
+            "UPDATE runs SET settlement_sequence=NULL,settlement_timestamp=NULL WHERE id=?",
+            "inconsistent run settlement activity",
+        ),
+        (
+            "UPDATE runs SET finish=json_set(finish,'$.process.revision','other') WHERE id=?",
+            "reported checkout revision differs from frozen commit",
+        ),
+        ("UPDATE runs SET stop_pending=0 WHERE id=?", LIFECYCLE),
+    ] {
+        rejected(&store.db, sql, expected)?;
+    }
+    store.ownership(
+        run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: execution,
+            observation: Ownership::Stopped,
+        },
+    )?;
+    verify_persisted_runs(&store.db)?;
+    rejected(
+        &store.db,
+        "UPDATE activity SET actor='user' WHERE kind='local_stop_verified' AND run_id=?",
+        LIFECYCLE,
+    )?;
+
+    let unstarted = store.register_agent(
+        RUNNER,
+        Uuid::new_v4(),
+        ("sibling", &workflow, WorkflowStateId::IMPLEMENT.as_str()),
+        "local",
+        |_| Ok(()),
+    )?;
+    let deadline = store.db.query_row(
+        "SELECT assignment_deadline FROM runs WHERE id=?",
+        [unstarted.to_string()],
+        |row| row.get(0),
+    )?;
+    assert!(store.sweep_at(deadline)?);
+    assert_eq!(
+        store.agent_history("test-user", unstarted)?["recovery"],
+        "launch_timeout"
+    );
+    verify_persisted_runs(&store.db)?;
+
+    drop(store);
+    let path = fixture.path();
+    let before = std::fs::read(&path)?;
+    let startup = Store::open(
+        &path,
+        Keys::new(&"ab".repeat(32), "test-user", RUNNER, None)?,
+        Err("fixture repository unavailable".into()),
+        String::new(),
+        None,
+    );
+    let Err(error) = startup else {
+        anyhow::bail!("startup accepted a sibling run");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("agent run belongs to an unsupported project")
+    );
+    let bundle = path.with_file_name("bundle");
+    let error = backup(&path, &bundle, &schema_reference()?).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("agent run belongs to an unsupported project")
+    );
+    assert!(!bundle.exists());
+    assert_eq!(std::fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
 fn proposal_review_rejects_foreign_targets_and_crossed_blocker_graphs() {
     let fixture = Fixture::new();
     let mut store = fixture.open();
