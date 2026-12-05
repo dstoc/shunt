@@ -167,6 +167,8 @@ const TYPED_AGENT_STARTS: &str = "
       AND count(*) FILTER (WHERE actor=run_id AND issue_id IS NULL AND claim_id IS NULL)=1";
 
 pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
+    // The revision history verifier checks publication order within each workflow.
+    // The recorded revision and its successor bound the effective interval.
     let consistent: bool = db.query_row(
         &format!(
             "WITH lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES}), starts AS ({TYPED_AGENT_STARTS})
@@ -179,6 +181,9 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
                  LEFT JOIN lifetimes l ON l.claim_id=c.id
                  LEFT JOIN starts s ON s.run_id=r.id
                  LEFT JOIN workflow_definitions published ON published.revision=a.definition_revision
+                 LEFT JOIN workflow_states state ON (state.revision,state.id)=(published.revision,a.workflow_state)
+                 LEFT JOIN activity publication ON publication.definition_revision=published.revision
+                      AND publication.kind='workflow_definition_published'
                  WHERE v.request_id IS NOT NULL AND (
                      a.kind IS NOT 'artifact_published' OR a.issue_id IS NOT v.issue
                      OR a.issue_version IS NOT v.base_version+1 OR a.issue_version>i.version
@@ -189,6 +194,17 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
                          AND r.issue_id IS NULL AND r.execution_id IS NOT NULL
                          AND r.agent_project IS i.project_id
                          AND published.workflow_id IS r.agent_workflow AND a.workflow_state IS r.agent_state
+                         AND state.kind='active' AND publication.sequence<a.sequence
+                         AND NOT EXISTS (
+                             SELECT 1 FROM activity successor
+                             WHERE successor.kind='workflow_definition_published'
+                               AND successor.definition_revision=(
+                                   SELECT next.revision FROM workflow_definitions next
+                                   WHERE next.workflow_id=published.workflow_id AND next.revision>published.revision
+                                   ORDER BY next.revision LIMIT 1
+                               )
+                               AND successor.sequence<=a.sequence
+                         )
                          AND c.observed_version<=v.base_version AND c.state_entry=v.state_entry_version
                          AND l.starts=1 AND l.opened<a.sequence
                          AND s.sequence>r.agent_activity_cutoff AND s.sequence<l.opened

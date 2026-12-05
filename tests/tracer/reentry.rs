@@ -366,6 +366,26 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         .unwrap()
         .json()
         .unwrap();
+    let edit = |definition: &mut Value, description: &str| {
+        definition["description"] = json!(description);
+        let graph: Value = http()
+            .put(format!(
+                "{url}/v1/workflows/{}",
+                definition["id"].as_str().unwrap()
+            ))
+            .bearer_auth(USER)
+            .json(definition)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        *definition = graph;
+        definition["revision"].as_u64().unwrap() as u32
+    };
+    let publication_revision = edit(&mut spec, "edited while the original claim is live");
+    assert!(publication_revision > 13);
     let proof_file = f.root.path().join("agent-proof");
     fs::write(&proof_file, b"claim-owned evidence").unwrap();
     let upload_base = version(&url, &issue).to_string();
@@ -406,8 +426,10 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(projected["actor"], "run");
     assert!(projected["run_id"].is_null());
     assert!(projected["claim_id"].is_null());
+    let current_revision = edit(&mut spec, "edited after the file publication");
+    assert!(current_revision > publication_revision);
     let submit_body = json!({"execution_id":run.execution,"action":"submit",
-        "body":{"base_version":version(&url,&issue),"workflow_revision":13,"evidence_versions":[old_proof]}});
+        "body":{"base_version":version(&url,&issue),"workflow_revision":current_revision,"evidence_versions":[old_proof]}});
     let submit = |body: Value| {
         post(
             &format!("{url}/v1/agents/{}/claims/{old_claim}/action", run.id),
@@ -493,8 +515,14 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     );
     assert_eq!(current["transition_evidence"]["from_entry_version"], check);
     assert_eq!(
-        run.action(&url, &old_claim, "submit", version(&url, &issue), 13)
-            .status(),
+        run.action(
+            &url,
+            &old_claim,
+            "submit",
+            version(&url, &issue),
+            current_revision
+        )
+        .status(),
         409
     );
     assert_eq!(
@@ -530,7 +558,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         );
     }
     let image = bundle.join("shunt.sqlite");
-    let mut db = Connection::open(&image).unwrap();
+    let db = Connection::open(&image).unwrap();
     let ordered: bool = db
         .query_row(
             "SELECT start.sequence < ?3 AND ?3 < claim.sequence
@@ -542,15 +570,16 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         )
         .unwrap();
     assert!(ordered);
-    let (actor, published_run, published_claim, published_entry, bytes): (
+    let (actor, published_run, published_claim, published_entry, recorded_revision, bytes): (
         String,
         String,
         String,
         i64,
+        u32,
         Vec<u8>,
     ) = db
         .query_row(
-            "SELECT a.actor,a.run_id,a.claim_id,v.state_entry_version,b.content
+            "SELECT a.actor,a.run_id,a.claim_id,v.state_entry_version,a.definition_revision,b.content
              FROM artifact_versions v JOIN activity a ON a.sequence=v.publication_sequence
              JOIN artifact_blobs b USING(sha256) WHERE v.id=?",
             [old_proof],
@@ -561,6 +590,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -574,54 +604,90 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         ),
         (run.id.as_str(), run.id.as_str(), old_claim.as_str(), 1)
     );
+    assert_eq!(recorded_revision, publication_revision);
     assert_eq!(bytes, b"claim-owned evidence");
-    // Keep the artifact and its visit intact, but displace its publication past claim close.
-    let tx = db.transaction().unwrap();
-    tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
-    let late: i64 = tx
-        .query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(
-        tx.execute(
-            "UPDATE activity SET sequence=?1
-         WHERE sequence=(SELECT publication_sequence FROM artifact_versions WHERE id=?2)",
-            rusqlite::params![late, old_proof],
-        )
-        .unwrap(),
-        1
-    );
-    assert_eq!(
-        tx.execute(
-            "UPDATE artifact_versions SET publication_sequence=?1 WHERE id=?2",
-            rusqlite::params![late, old_proof],
-        )
-        .unwrap(),
-        1
-    );
-    tx.commit().unwrap();
     drop(db);
+    let pristine = fs::read(&image).unwrap();
     let manifest = bundle.join("manifest.json");
     let mut meta: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    let bytes = fs::read(&image).unwrap();
-    meta["bytes"] = json!(bytes.len());
-    meta["sha256"] = json!(hex::encode(ring::digest::digest(
-        &ring::digest::SHA256,
-        &bytes
-    )));
-    fs::write(&manifest, serde_json::to_vec(&meta).unwrap()).unwrap();
     let refused = f.root.path().join("refused-restore");
-    for (op, args) in [
-        ("verify", vec![&bundle]),
-        ("restore", vec![&bundle, &refused]),
+    for (case, invalid_revision) in [
+        ("superseded definition", Some(13)),
+        ("future definition", Some(current_revision)),
+        ("inactive archived state", None),
+        ("publication after claim", None),
     ] {
-        let result = command().args(["backup", op]).args(args).output().unwrap();
-        assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr)
-                .contains("inconsistent file publication activity")
-        );
+        fs::write(&image, &pristine).unwrap();
+        let mut db = Connection::open(&image).unwrap();
+        let tx = db.transaction().unwrap();
+        if let Some(revision) = invalid_revision {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE activity SET definition_revision=?1
+                 WHERE sequence=(SELECT publication_sequence FROM artifact_versions WHERE id=?2)",
+                    rusqlite::params![revision, old_proof],
+                )
+                .unwrap(),
+                1
+            );
+        } else if case == "inactive archived state" {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE workflow_states SET kind='backlog' WHERE revision=?1 AND id=?2",
+                    rusqlite::params![publication_revision, BUILD],
+                )
+                .unwrap(),
+                1
+            );
+        } else {
+            // Keep the artifact and its visit intact, but displace its publication past claim close.
+            tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+            let late: i64 = tx
+                .query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                tx.execute(
+                    "UPDATE activity SET sequence=?1
+                 WHERE sequence=(SELECT publication_sequence FROM artifact_versions WHERE id=?2)",
+                    rusqlite::params![late, old_proof],
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                tx.execute(
+                    "UPDATE artifact_versions SET publication_sequence=?1 WHERE id=?2",
+                    rusqlite::params![late, old_proof],
+                )
+                .unwrap(),
+                1
+            );
+        }
+        tx.commit().unwrap();
+        drop(db);
+        let bytes = fs::read(&image).unwrap();
+        meta["bytes"] = json!(bytes.len());
+        meta["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &bytes
+        )));
+        fs::write(&manifest, serde_json::to_vec(&meta).unwrap()).unwrap();
+        for (op, args) in [
+            ("verify", vec![&bundle]),
+            ("restore", vec![&bundle, &refused]),
+        ] {
+            let result = command().args(["backup", op]).args(args).output().unwrap();
+            assert!(!result.status.success(), "{op}: {case}");
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            let expected = if case == "inactive archived state" {
+                "state ID must retain its historical category"
+            } else {
+                "inconsistent file publication activity"
+            };
+            assert!(stderr.contains(expected), "{op}: {case}: {stderr}");
+        }
+        assert!(!refused.exists());
     }
-    assert!(!refused.exists());
     f.db = restored.join("shunt.sqlite");
     let (_server, url) = f.server("");
     let downloaded = http()
@@ -694,7 +760,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             &format!("{url}/v1/agents/{}/claims/{new_claim}/action", next.id),
             &next.key,
             json!({"execution_id":next.execution,"action":"submit",
-                "body":{"base_version":base_version,"workflow_revision":13,"evidence_versions":[proof]}}),
+                "body":{"base_version":base_version,"workflow_revision":current_revision,"evidence_versions":[proof]}}),
         )
     };
     let before = show(&url, &issue);
