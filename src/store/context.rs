@@ -755,7 +755,7 @@ mod tests {
     fn test_store() -> Store {
         Store::open(
             Path::new(":memory:"),
-            Keys::new(&"ab".repeat(32), "user", "runner", Some("ext_actor")).unwrap(),
+            Keys::new(&"ab".repeat(32), "user", "runner", Some("sk-she-actor")).unwrap(),
             Err("no repository needed".into()),
             String::new(),
             None,
@@ -1399,7 +1399,7 @@ mod tests {
             .issue_id;
         let issue_sub = store
             .open_activity(
-                "ext_actor",
+                "sk-she-actor",
                 IssueQuery {
                     issue_id,
                     state: Some(WorkflowStateId::IMPLEMENT),
@@ -1408,7 +1408,7 @@ mod tests {
             )
             .unwrap();
         let actor_sub = store
-            .open_actor_activity("ext_actor", true, None, None)
+            .open_actor_activity("sk-she-actor", true, None, None)
             .unwrap();
 
         let prompt_id = Uuid::from_u128(100);

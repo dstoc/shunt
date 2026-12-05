@@ -19,7 +19,7 @@ fn checked(request_id: Uuid, base: i64, text: &str) -> Value {
 
 fn comment_command(url: &str, id: &str) -> Command {
     let mut cmd = command();
-    cmd.env("SHUNT_USER_KEY", USER)
+    cmd.env("SHUNT_API_KEY", USER)
         .args(["--server", url, "issue", "comment", id]);
     cmd
 }
@@ -378,7 +378,7 @@ fn comment_bounds_and_pagination_use_issue_version_order() {
     }
     for args in [&[][..], &["--base-version", "1", "--blind"]] {
         let output = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args([
                 "--server", &url, "issue", "comment", &id, "--body", "fixture",
             ])
@@ -587,11 +587,12 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     let agent_env = [
         ("SHUNT_AGENT_RUN", run),
         ("SHUNT_AGENT_EXECUTION", execution_arg.as_str()),
-        ("SHUNT_RUN_KEY", key),
+        ("SHUNT_API_KEY", key),
     ];
     let issue_command = |args: &[&str], env: &[(&str, &str)]| {
         let mut cmd = command();
-        cmd.envs(env.iter().copied())
+        cmd.env("SHUNT_API_KEY", USER)
+            .envs(env.iter().copied())
             .args(["--server", &url, "issue"])
             .args(args);
         cmd
@@ -616,12 +617,8 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     let owner_view = cli(&url, &["show", &issue]);
     let number = owner_view["number"].to_string();
     assert_eq!(cli(&url, &["show", &number])["issue_id"], issue);
-    let call_with_owner = |args: &[&str], env: &[(&str, &str)]| {
-        issue_command(args, env)
-            .env("SHUNT_USER_KEY", USER)
-            .output()
-            .unwrap()
-    };
+    let denied_cli =
+        |args: &[&str], env: &[(&str, &str)]| issue_command(args, env).output().unwrap();
     let wrong_execution = Uuid::new_v4().to_string();
     for env in [
         &agent_env[..1],
@@ -639,7 +636,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             &["show", &issue][..],
             &["comment", &issue, "--blind", "--body", "denied"],
         ] {
-            let output = call_with_owner(args, env);
+            let output = denied_cli(args, env);
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
         }
@@ -649,7 +646,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         &["comment", &number, "--blind", "--body", "denied"],
         &["show", &issue, "--run", run],
     ] {
-        let output = call_with_owner(args, &agent_env);
+        let output = denied_cli(args, &agent_env);
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         let error = String::from_utf8_lossy(&output.stderr);

@@ -1,8 +1,10 @@
 mod agent_cli;
+mod api_key;
 mod artifacts;
 mod auth;
 mod backup;
 mod cli_config;
+mod cli_help;
 mod client;
 mod executor;
 mod issue_comments;
@@ -57,16 +59,16 @@ enum Command {
     Serve(server::Options),
     /// Claim eligible work or manage agent runs.
     ///
-    /// History and cancel use SHUNT_USER_KEY. Queue, claim, inspect, and take use SHUNT_RUN_KEY, SHUNT_AGENT_RUN, and SHUNT_AGENT_EXECUTION.
+    /// Use an owner key for history and cancel. For queue, claim, inspect, and take, use a run key with SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION.
     Agent {
         #[command(subcommand)]
         command: agent_cli::Command,
     },
-    /// Show the effective API origin and which client keys are set.
+    /// Show the effective API origin and the client key setting.
     Config(cli_config::Options),
     /// Manage scoped launch context.
     #[command(
-        after_help = "Set SHUNT_USER_KEY to the direct user key. To select a project by exact name or ID, put --project before context.\n\n  shunt --project 'Ops / West' context list"
+        after_help = "Set SHUNT_API_KEY to the owner key. To select a project by exact name or ID, put --project before context.\n\n  shunt --project 'Ops / West' context list"
     )]
     Context {
         #[command(subcommand)]
@@ -74,7 +76,7 @@ enum Command {
     },
     /// Manage the live state journal.
     ///
-    /// Set SHUNT_USER_KEY to the direct user key.
+    /// Set SHUNT_API_KEY to the owner key.
     Journal {
         #[command(subcommand)]
         command: owner_journal::Command,
@@ -86,7 +88,7 @@ enum Command {
     },
     /// Publish and retrieve issue evidence.
     ///
-    /// Set SHUNT_USER_KEY to the direct user key.
+    /// Set SHUNT_API_KEY to the owner key.
     Artifact {
         #[command(subcommand)]
         command: artifacts::Command,
@@ -112,21 +114,21 @@ enum Command {
     Execute(executor::CommandConfig),
     /// Inspect and manage workflow state and definitions.
     ///
-    /// Inspect, take, and watch use SHUNT_EXTERNAL_KEY. Definition commands use SHUNT_USER_KEY.
+    /// Use an integration key for inspect, take, and watch. Use an owner key for definition commands.
     Workflow {
         #[command(subcommand)]
         command: Workflow,
     },
     /// Inspect claims, take actions, and propose child issues.
     ///
-    /// Set SHUNT_RUN_KEY to the key for the admitted run.
+    /// Set SHUNT_API_KEY to the key for the admitted run.
     Run {
         #[command(subcommand)]
         command: RunCommand,
     },
     /// Create, inspect, and manage issues.
     ///
-    /// Owner commands use SHUNT_USER_KEY. Agent show, comment, and handoff use SHUNT_RUN_KEY, SHUNT_AGENT_RUN, and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
+    /// Set SHUNT_API_KEY to the owner or run key. Agent show, comment, and handoff also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -151,7 +153,7 @@ enum Restore {
 enum Workflow {
     /// Read or edit a workflow definition.
     ///
-    /// Set SHUNT_USER_KEY to the direct user key.
+    /// Set SHUNT_API_KEY to the owner key.
     Definition {
         #[command(subcommand)]
         command: WorkflowDefinitionCommand,
@@ -162,7 +164,7 @@ enum Workflow {
     Inspect { id: Uuid },
     /// Take a routed workflow action.
     ///
-    /// Set SHUNT_EXTERNAL_KEY to the key for the routed actor.
+    /// Set SHUNT_API_KEY to the integration key.
     Take {
         id: Uuid,
         action: String,
@@ -204,7 +206,7 @@ impl WorkflowDefinitionCommand {
         use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
         use std::io::{Read, Write};
         let api = client::Api::new(endpoint)?;
-        let key = secret("SHUNT_USER_KEY")?;
+        let key = crate::api_key::read()?;
         let request = match self {
             Self::Show { id, revision } => {
                 let request = api.get(&format!("/v1/workflows/{id}"), &key);
@@ -492,12 +494,14 @@ fn secret(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("configure {name} in the environment"))
 }
 
-const AGENT_ISSUE_ENV: [&str; 3] = ["SHUNT_AGENT_RUN", "SHUNT_AGENT_EXECUTION", "SHUNT_RUN_KEY"];
+const AGENT_RUN: &str = "SHUNT_AGENT_RUN";
+const AGENT_EXECUTION: &str = "SHUNT_AGENT_EXECUTION";
 
 fn agent_issue_selected() -> bool {
-    AGENT_ISSUE_ENV
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
+    api_key::Kind::from_env() == Some(api_key::Kind::Run)
+        || [AGENT_RUN, AGENT_EXECUTION]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
 }
 
 fn agent_issue_credentials() -> Result<(Uuid, Uuid, String)> {
@@ -507,11 +511,9 @@ fn agent_issue_credentials() -> Result<(Uuid, Uuid, String)> {
     };
     let parse_id =
         |name| Uuid::parse_str(&read(name)?).map_err(|_| anyhow::anyhow!("{name} must be a UUID"));
-    let [run, execution, key] = AGENT_ISSUE_ENV;
-    let run = parse_id(run)?;
-    let execution = parse_id(execution)?;
-    let key = read(key)?;
-    anyhow::ensure!(!key.trim().is_empty(), "SHUNT_RUN_KEY must be nonblank");
+    let run = parse_id(AGENT_RUN)?;
+    let execution = parse_id(AGENT_EXECUTION)?;
+    let key = api_key::read()?;
     Ok((run, execution, key))
 }
 
@@ -535,7 +537,7 @@ fn path() -> OsString {
 }
 
 fn main() -> Result<()> {
-    let mut matches = Cli::command().get_matches();
+    let mut matches = cli_help::matches(Cli::command());
     let server_source = matches.value_source("server");
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
     anyhow::ensure!(
@@ -573,7 +575,7 @@ fn main() -> Result<()> {
             .block_on(server::serve(options)),
         Command::Restore { command } => {
             let api = client::Api::new(&cli.server)?;
-            let key = secret("SHUNT_USER_KEY")?;
+            let key = crate::api_key::read()?;
             let path = "/v1/restore";
             let bytes = match command {
                 Restore::Status => client::request(api.get(path, &key))?,
@@ -595,7 +597,7 @@ fn main() -> Result<()> {
         } => command.run(&cli.server),
         Command::Workflow { command } => {
             let api = client::Api::new(&cli.server)?;
-            let key = secret("SHUNT_EXTERNAL_KEY")?;
+            let key = crate::api_key::read()?;
             let bytes = match command {
                 Workflow::Watch(watch) => return watch.run(&api, &key),
                 Workflow::Definition { .. } => unreachable!(),
@@ -631,7 +633,7 @@ fn main() -> Result<()> {
         }
         Command::Run { command } => {
             let api = client::Api::new(&cli.server)?;
-            let key = secret("SHUNT_RUN_KEY")?;
+            let key = crate::api_key::read()?;
             let request = match command {
                 RunCommand::Inspect {
                     id,
@@ -725,12 +727,7 @@ fn main() -> Result<()> {
                 }
                 command => command,
             };
-            let key = secret(match &command {
-                Issue::Block(args) | Issue::Unblock(args) if args.run_id.is_some() => {
-                    "SHUNT_RUN_KEY"
-                }
-                _ => "SHUNT_USER_KEY",
-            })?;
+            let key = api_key::read()?;
             let project = ConfiguredProject {
                 api: &api,
                 owner_key: &key,

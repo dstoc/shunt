@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use shunt::context::{ContextPayload, ContextScope, SKILL_MAX_TOTAL_BYTES};
 use uuid::Uuid;
 
-use crate::{client, issue_reference::ConfiguredProject, print_json, secret};
+use crate::{client, issue_reference::ConfiguredProject, print_json};
 
 pub(crate) const ITEMS: &str = "/v1/context/items";
 // JSON can encode one decoded byte as six bytes. The skill limit includes
@@ -67,7 +67,7 @@ pub(crate) enum Command {
 impl Command {
     pub fn run(self, server: &str, project: Option<&str>) -> Result<()> {
         let api = client::Api::new(server)?;
-        let key = secret("SHUNT_USER_KEY")?;
+        let key = crate::api_key::read()?;
         let items = match project {
             Some(selector) => {
                 let id = ConfiguredProject {

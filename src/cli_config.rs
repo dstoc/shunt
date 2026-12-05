@@ -12,7 +12,7 @@ pub(crate) struct Options {
 #[derive(Serialize)]
 struct Report {
     server: Server,
-    keys: [KeySetting; 4],
+    key: KeySetting,
 }
 
 #[derive(Serialize)]
@@ -26,6 +26,7 @@ struct KeySetting {
     name: &'static str,
     present: bool,
     source: Option<&'static str>,
+    kind: Option<crate::api_key::Kind>,
 }
 
 impl Options {
@@ -40,20 +41,16 @@ impl Options {
         })?;
         let report = Report {
             server: Server { origin, source },
-            keys: [
-                "SHUNT_USER_KEY",
-                "SHUNT_EXTERNAL_KEY",
-                "SHUNT_RUN_KEY",
-                "SHUNT_RUNNER_KEY",
-            ]
-            .map(|name| {
+            key: {
+                let name = crate::api_key::ENV;
                 let present = std::env::var_os(name).is_some();
                 KeySetting {
                     name,
                     present,
                     source: present.then_some("environment"),
+                    kind: crate::api_key::Kind::from_env(),
                 }
-            }),
+            },
         };
         if self.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -62,14 +59,12 @@ impl Options {
                 "API origin {} ({})",
                 report.server.origin, report.server.source
             );
-            for key in report.keys {
-                let status = if key.present {
-                    "set (environment)"
-                } else {
-                    "unset"
-                };
-                println!("{} {status}", key.name);
-            }
+            let status = if report.key.present {
+                "set (environment)"
+            } else {
+                "unset"
+            };
+            println!("{} {status}", report.key.name);
         }
         Ok(())
     }

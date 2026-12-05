@@ -66,8 +66,8 @@ fn start_server(database: &Path, repository: &Path) -> Result<(Process, String)>
             .arg(repository)
             .args(["--revision", "HEAD"])
             .env("SHUNT_SERVER_SEED", "ab".repeat(32))
-            .env("SHUNT_USER_KEY", "synthetic-test-user")
-            .env("SHUNT_RUNNER_KEY", "synthetic-test-runner")
+            .env("SHUNT_USER_KEY", "sk-shu-synthetic-test-user")
+            .env("SHUNT_RUNNER_KEY", "sk-shn-synthetic-test-runner")
             .stdout(Stdio::piped())
             .spawn()?,
     );
@@ -249,7 +249,7 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
     let task = "preserve issue through offline backup";
     let output = cli()
         .args(["--server", &url, "issue", "create", "--task", task])
-        .env("SHUNT_USER_KEY", "synthetic-test-user")
+        .env("SHUNT_API_KEY", "sk-shu-synthetic-test-user")
         .output()?;
     ensure!(
         output.status.success(),
@@ -295,7 +295,7 @@ fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
         let output = cli()
             .args(["--server", &url])
             .args(args)
-            .env("SHUNT_USER_KEY", "synthetic-test-user")
+            .env("SHUNT_API_KEY", "sk-shu-synthetic-test-user")
             .output()?;
         ensure!(
             output.status.success(),
@@ -361,7 +361,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
     let (server, url) = start_server(&database, root.path())?;
     let owner = |args: &[&str]| {
         cli()
-            .env("SHUNT_USER_KEY", "synthetic-test-user")
+            .env("SHUNT_API_KEY", "sk-shu-synthetic-test-user")
             .args(["--server", &url])
             .args(args)
             .output()
@@ -567,7 +567,7 @@ fn offline_commands_require_creation_to_pin_the_bootstrap_starter_revision() -> 
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()?;
-    let owner = "synthetic-test-user";
+    let owner = "sk-shu-synthetic-test-user";
     let project: Value = http
         .get(format!("{url}/v1/project/pickup"))
         .bearer_auth(owner)
@@ -925,28 +925,28 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         .build()?;
     let configured: Value = http
         .get(format!("{url}/v1/project/pickup"))
-        .bearer_auth("synthetic-test-user")
+        .bearer_auth("sk-shu-synthetic-test-user")
         .send()?
         .error_for_status()?
         .json()?;
     http.post(format!("{url}/v1/projects"))
-        .bearer_auth("synthetic-test-user")
+        .bearer_auth("sk-shu-synthetic-test-user")
         .json(&json!({"id":"sibling","name":"Sibling",
             "workflow_id":configured["default_workflow_id"],
             "workflow_revision":shunt::workflow::WORKFLOW_REVISION}))
         .send()?
         .error_for_status()?;
     http.post(format!("{url}/v1/issues"))
-        .bearer_auth("synthetic-test-user")
+        .bearer_auth("sk-shu-synthetic-test-user")
         .json(&json!({"request_id":uuid::Uuid::new_v4(),"task":"frozen agent fixture"}))
         .send()?
         .error_for_status()?;
-    http.put(format!("{url}/v1/policy")).bearer_auth("synthetic-test-user")
+    http.put(format!("{url}/v1/policy")).bearer_auth("sk-shu-synthetic-test-user")
         .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\"}"}))
         .send()?.error_for_status()?;
     let mut stream = http
         .post(format!("{url}/v1/work-availability"))
-        .bearer_auth("synthetic-test-runner")
+        .bearer_auth("sk-shn-synthetic-test-runner")
         .json(&shunt::runner_declaration::Declaration::local_command())
         .send()?
         .error_for_status()?;
@@ -962,7 +962,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         .expect("agent availability");
     let registered: shunt::protocol::Assignment = http
         .post(format!("{url}/v1/agent-launches"))
-        .bearer_auth("synthetic-test-runner")
+        .bearer_auth("sk-shn-synthetic-test-runner")
         .json(&json!({"request":uuid::Uuid::new_v4(),"available":available}))
         .send()?
         .error_for_status()?
@@ -994,7 +994,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
     let history = |url: &str| -> Result<Value> {
         Ok(http
             .get(format!("{url}/v1/agents/{}", registered.run_id))
-            .bearer_auth("synthetic-test-user")
+            .bearer_auth("sk-shu-synthetic-test-user")
             .send()?
             .error_for_status()?
             .json()?)
@@ -1107,7 +1107,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
     }
     let status: Value = http
         .get(format!("{url}/v1/restore"))
-        .bearer_auth("synthetic-test-user")
+        .bearer_auth("sk-shu-synthetic-test-user")
         .send()?
         .error_for_status()?
         .json()?;

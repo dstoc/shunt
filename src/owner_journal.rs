@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use shunt::context::{JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT};
 use uuid::Uuid;
 
-use crate::{client, print_json, secret};
+use crate::{client, print_json};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -77,7 +77,7 @@ fn read_text(file: PathBuf, limit: usize) -> Result<String> {
 impl Command {
     pub fn run(self, server: &str) -> Result<()> {
         let api = client::Api::new(server)?;
-        let key = secret("SHUNT_USER_KEY")?;
+        let key = crate::api_key::read()?;
         let request = match self {
             Self::Show { state, version } => {
                 let request = api.get(&path(state), &key);

@@ -192,7 +192,7 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
             Err(Error::Missing)
         ));
     }
-    for key in ["test-runner", "ext_test"] {
+    for key in ["test-runner", "sk-she-test"] {
         for (project, issue) in [(default, local), (SIBLING_NAME, sibling)] {
             assert!(matches!(
                 list(&store, key, project, json!({"number":1})),

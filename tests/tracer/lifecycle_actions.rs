@@ -587,7 +587,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
 
     let owner_command = |args: &[&str]| {
         let output = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", &url])
             .args(args)
             .output()

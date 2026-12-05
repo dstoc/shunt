@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use shunt::routing::ModelEffort;
 use uuid::Uuid;
 
-use crate::{client, issue_reference::ConfiguredProject, print_json, secret};
+use crate::{client, issue_reference::ConfiguredProject, print_json};
 
 pub(crate) const PATH: &str = "/v1/project/pickup";
 pub(crate) const ARCHIVE_PATH: &str = "/v1/project/archive";
@@ -136,7 +136,7 @@ pub(crate) enum Command {
 impl Command {
     pub(crate) fn run(self, endpoint: &str, selector: Option<&str>) -> anyhow::Result<()> {
         let api = client::Api::new(endpoint)?;
-        let key = secret("SHUNT_USER_KEY")?;
+        let key = crate::api_key::read()?;
         let project = ConfiguredProject {
             api: &api,
             owner_key: &key,

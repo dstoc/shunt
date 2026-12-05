@@ -6,10 +6,10 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use uuid::Uuid;
 
-const USER: &str = "synthetic-test-user";
+const USER: &str = "sk-shu-synthetic-test-user";
 fn owner_cli(url: &str) -> Command {
     let mut cmd = cli();
-    cmd.env("SHUNT_USER_KEY", USER).args(["--server", url]);
+    cmd.env("SHUNT_API_KEY", USER).args(["--server", url]);
     cmd
 }
 
@@ -104,7 +104,7 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
         "versions?before=invalid",
     ] {
         let endpoint = format!("{base}/{tail}");
-        for key in [None, Some("synthetic-test-runner")] {
+        for key in [None, Some("sk-shn-synthetic-test-runner")] {
             let request = web.get(&endpoint);
             let response = match key {
                 Some(key) => request.bearer_auth(key),
@@ -119,7 +119,7 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
         }
     }
     let denied = owner_cli(&url)
-        .env("SHUNT_USER_KEY", "synthetic-test-runner")
+        .env("SHUNT_API_KEY", "sk-shn-synthetic-test-runner")
         .args(["artifact", "list", id, "--json"])
         .output()?;
     assert!(!denied.status.success() && denied.stdout.is_empty());
@@ -291,7 +291,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let download = format!("{endpoint}/{id1}");
     assert_eq!(
         web.get(&download)
-            .bearer_auth("synthetic-test-runner")
+            .bearer_auth("sk-shn-synthetic-test-runner")
             .send()?
             .status()
             .as_u16(),
@@ -440,7 +440,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     }
 
     let denied = owner_cli(&url)
-        .env("SHUNT_USER_KEY", "synthetic-test-runner")
+        .env("SHUNT_API_KEY", "sk-shn-synthetic-test-runner")
         .args(["artifact", "get", issue, "log", "--version", id1, "--out"])
         .arg(&rejected_path)
         .output()?;
@@ -481,7 +481,7 @@ fn one_publication_wins_each_observed_issue_version() -> Result<()> {
         Ok((response.status().as_u16(), response.bytes()?.to_vec()))
     };
     let request = Uuid::new_v4();
-    assert_eq!(submit(1, request, "synthetic-test-runner")?.0, 403);
+    assert_eq!(submit(1, request, "sk-shn-synthetic-test-runner")?.0, 403);
     let race = |base, left, right| -> Result<_> {
         let barrier = std::sync::Barrier::new(2);
         let once = |id| {

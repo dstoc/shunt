@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 use ring::hmac;
 use uuid::Uuid;
 
+use crate::api_key::{EXTERNAL_PREFIX, RUN_PREFIX};
+
 pub struct Keys {
     seed: hmac::Key,
     user_tag: hmac::Tag,
@@ -29,10 +31,11 @@ impl Keys {
         );
         if let Some(key) = external {
             ensure!(
-                key.strip_prefix("ext_").is_some_and(|s| !s.is_empty())
+                key.strip_prefix(EXTERNAL_PREFIX)
+                    .is_some_and(|s| !s.is_empty())
                     && key != user
                     && key != runner,
-                "configure an independent external key with the ext_ prefix"
+                "configure an independent external key with the {EXTERNAL_PREFIX} prefix"
             );
         }
         let seed = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
@@ -69,10 +72,16 @@ impl Keys {
     }
 
     pub fn issue(&self, id: Uuid) -> String {
-        hex::encode(hmac::sign(&self.seed, &Self::input(id)).as_ref())
+        format!(
+            "{RUN_PREFIX}{}",
+            hex::encode(hmac::sign(&self.seed, &Self::input(id)).as_ref())
+        )
     }
 
     pub fn valid_run(&self, id: Uuid, bearer: &str) -> bool {
+        let Some(bearer) = bearer.strip_prefix(RUN_PREFIX) else {
+            return false;
+        };
         bearer.len() == 64
             && bearer
                 .bytes()
@@ -94,18 +103,33 @@ mod tests {
     #[test]
     fn external_key_is_optional_and_disjoint_from_other_roles_and_run_bearers() {
         let seed = "ab".repeat(32);
-        let external = "ext_synthetic";
+        let external = "sk-she-synthetic";
         let keys = Keys::new(&seed, "user", "runner", None).unwrap();
         let id = Uuid::new_v4();
         let run = keys.issue(id);
         assert!(!keys.external(external));
-        for invalid in ["", "ext_", &seed, &run, "user", "runner"] {
+        for invalid in [
+            "",
+            EXTERNAL_PREFIX,
+            "ext_fixture",
+            &seed,
+            &run,
+            "user",
+            "runner",
+        ] {
             assert!(Keys::new(&seed, "user", "runner", Some(invalid)).is_err());
         }
         assert!(Keys::new(&seed, external, "runner", Some(external)).is_err());
         assert!(Keys::new(&seed, "user", external, Some(external)).is_err());
         let configured = Keys::new(&seed, "user", "runner", Some(external)).unwrap();
         assert!(configured.external(external));
+        assert!(!configured.external("synthetic"));
+        assert!(!configured.external("ext_synthetic"));
+        assert!(configured.valid_run(id, &run));
+        assert!(!configured.valid_run(Uuid::new_v4(), &run));
+        let payload = run.strip_prefix(RUN_PREFIX).unwrap();
+        assert!(!configured.valid_run(id, payload));
+        assert!(!configured.valid_run(id, &format!("{EXTERNAL_PREFIX}{payload}")));
         assert!(!configured.valid_run(id, external));
         assert!(!configured.external(&run));
     }

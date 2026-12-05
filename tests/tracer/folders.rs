@@ -7,12 +7,12 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use uuid::Uuid;
 
-const USER: &str = "synthetic-test-user";
-const RUNNER: &str = "synthetic-test-runner";
+const USER: &str = "sk-shu-synthetic-test-user";
+const RUNNER: &str = "sk-shn-synthetic-test-runner";
 
 fn issue(url: &str, task: &str) -> Result<String> {
     let response = cli()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", url, "issue", "create", "--task", task])
         .output()?;
     ensure!(response.status.success(), "create failed");
@@ -89,7 +89,7 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
         .json()?;
     let invoke = |key: &str, args: &[&str]| -> Result<std::process::Output> {
         let output = cli()
-            .env("SHUNT_USER_KEY", key)
+            .env("SHUNT_API_KEY", key)
             .args(["--server", &url, "artifact", "folder"])
             .args(args)
             .output()?;
@@ -175,7 +175,7 @@ fn download(
     out: &Path,
 ) -> Result<std::process::Output> {
     Ok(cli()
-        .env("SHUNT_USER_KEY", key)
+        .env("SHUNT_API_KEY", key)
         .args([
             "--server", url, "artifact", "folder", "download", issue, version, "--out",
         ])
@@ -200,7 +200,7 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     let second = Uuid::new_v4().to_string();
     let upload = |key, issue, directory: &Path, base, request| {
         cli()
-            .env("SHUNT_USER_KEY", key)
+            .env("SHUNT_API_KEY", key)
             .args([
                 "--server", &url, "artifact", "folder", "upload", issue, "proof",
             ])
@@ -252,7 +252,7 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     reject_source(&source, "exceeds folder byte limits")?;
     fs::remove_file(oversized)?;
     let current = cli()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args([
             "--server", &url, "artifact", "folder", "current", &id, "proof",
         ])

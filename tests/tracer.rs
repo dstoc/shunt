@@ -77,9 +77,9 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_shunt");
-const USER: &str = "synthetic-direct-user-key";
-const RUNNER: &str = "synthetic-tracer-runner-key";
-const EXTERNAL: &str = "ext_synthetic-workflow-actor";
+const USER: &str = "sk-shu-synthetic-direct-user-key";
+const RUNNER: &str = "sk-shn-synthetic-tracer-runner-key";
+const EXTERNAL: &str = "sk-she-synthetic-workflow-actor";
 const SEED: &str = "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -237,7 +237,7 @@ impl Fixture {
 
 fn cli(url: &str, args: &[&str]) -> Value {
     let output = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", url, "issue"])
         .args(args)
         .output()
@@ -287,10 +287,10 @@ fn allow_fixed_pair(url: &str, project: &str, state: &str) {
 
 fn runner_command(url: &str) -> Command {
     let mut cmd = command();
-    // Deliberately give the daemon both credentials to test the child environment allowlist.
+    // Deliberately give the daemon unused server credentials to test the child environment allowlist.
     cmd.env("SHUNT_EXTERNAL_KEY", EXTERNAL)
         .env("SHUNT_USER_KEY", USER)
-        .env("SHUNT_RUNNER_KEY", RUNNER)
+        .env("SHUNT_API_KEY", RUNNER)
         .args(["--server", url, "runner"]);
     cmd
 }
@@ -351,8 +351,8 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         test "$(cat fixture)" = "committed fixture"
         test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}"
         if test -r "/proc/$PPID/environ"; then
-            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|RUN_KEY)=' || exit 90
-            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE '[0-9a-f]{64}' || exit 91
+            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|API_KEY)=' || exit 90
+            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE 'sk-shr-[0-9a-f]{64}' || exit 91
         fi
         input=$(cat)
         case "$input" in *run_key*) exit 92;; esac
@@ -1309,3 +1309,65 @@ mod supervision;
 #[cfg(target_os = "linux")]
 #[path = "tracer/inherited_output.rs"]
 mod inherited_output;
+
+#[test]
+fn server_checks_typed_bearers_against_the_requested_role() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let issue = cli(&url, &["create", "--task", "typed bearer fixture"])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    declarations::install_agent_policy(&url);
+    let agent = blockers::Agent::start(&url);
+    assert!(agent.key().starts_with("sk-shr-"));
+    let execution = agent.execution.to_string();
+    let scoped = format!(
+        "{url}/v1/issues/{issue}?run_id={}&execution_id={execution}",
+        agent.id()
+    );
+
+    for (path, valid, invalid) in [
+        (
+            format!("{url}/v1/issues/{issue}"),
+            USER,
+            "sk-shu-placeholder",
+        ),
+        (
+            format!("{url}/v1/issues/{issue}/workflow"),
+            EXTERNAL,
+            "sk-she-placeholder",
+        ),
+        (
+            format!("{url}/v1/runner/holds"),
+            RUNNER,
+            "sk-shn-placeholder",
+        ),
+        (scoped, agent.key(), "sk-shr-placeholder"),
+    ] {
+        for (key, expected) in [(valid, 200), (invalid, 403)] {
+            assert_eq!(
+                http().get(&path).bearer_auth(key).send().unwrap().status(),
+                expected
+            );
+        }
+    }
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/issues/{issue}"))
+            .bearer_auth(EXTERNAL)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/runner/holds"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+}

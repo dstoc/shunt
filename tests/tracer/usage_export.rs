@@ -7,7 +7,7 @@ use rusqlite::params;
 
 pub(super) fn export(url: &str, since: &str, until: &str, cursor: Option<&str>) -> Value {
     let mut command = command();
-    command.env("SHUNT_USER_KEY", USER).args([
+    command.env("SHUNT_API_KEY", USER).args([
         "--server", url, "usage", "export", "--since", since, "--until", until,
     ]);
     if let Some(cursor) = cursor {
@@ -392,7 +392,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     assert_eq!(item["usage"], receipt["usage"]);
     let scope = |url: &str, issue: &str| {
         let output = command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", url, "agent", "history", run])
             .output()
             .unwrap();

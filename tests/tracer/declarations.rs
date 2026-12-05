@@ -473,7 +473,7 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
         Command::new(&binary)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("SHUNT_RUNNER_KEY", RUNNER)
+            .env("SHUNT_API_KEY", RUNNER)
             .args([
                 "--server",
                 &url,

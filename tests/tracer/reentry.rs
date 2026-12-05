@@ -444,14 +444,14 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(agent_history(&url, &run.id)["claims"][0]["id"], old_claim);
     assert_eq!(agent_history(&url, &run.id)["stop_pending"], false);
     let hold = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args(["--server", &url, "restore", "status"])
         .output()
         .unwrap();
     let status: Value = serde_json::from_slice(&hold.stdout).unwrap();
     let hold_id = status["restore_id"].as_str().unwrap();
     let release = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args([
             "--server",
             &url,
@@ -1001,7 +1001,7 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
     let download = fixture.root.path().join("restored-proof");
     assert!(
         command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", &url, "artifact", "download", &issue, &proof])
             .arg(&download)
             .status()
@@ -1075,7 +1075,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     assert_eq!(frame(&mut queue)["issues"], json!([]));
 
     let output = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args([
             "--server",
             &url,
@@ -1315,7 +1315,7 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     assert_eq!(observed(&url, &issue), before);
 
     let file_result = command()
-        .env("SHUNT_USER_KEY", USER)
+        .env("SHUNT_API_KEY", USER)
         .args([
             "--server",
             &url,
@@ -1606,7 +1606,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     );
     let owner = |url: &str, args: &[&str]| {
         command()
-            .env("SHUNT_USER_KEY", USER)
+            .env("SHUNT_API_KEY", USER)
             .args(["--server", url])
             .args(args)
             .output()
