@@ -121,10 +121,8 @@ impl Declaration {
     pub fn total_slots(&self) -> u16 {
         self.total_slots
     }
-    pub fn with_enabled_agents(mut self, scopes: Vec<EnabledAgent>) -> Self {
-        if !scopes.is_empty() {
-            self.enabled_agents = Some(scopes);
-        }
+    pub fn with_enabled_agents(mut self, scopes: Option<Vec<EnabledAgent>>) -> Self {
+        self.enabled_agents = scopes;
         self
     }
 
