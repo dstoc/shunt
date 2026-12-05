@@ -63,7 +63,6 @@ fn actor_observation(url: &str, issue: &str) -> Value {
 
 fn guarded(mut body: Value, observation: &Value) -> Value {
     body["workflow_revision"] = observation["workflow_revision"].clone();
-    body["route_decision"] = observation["route_decision"].clone();
     body
 }
 
@@ -443,7 +442,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
         &["create", "--task", "dependent", "--blocked-by", &issue],
     );
     let dep = dep["issue_id"].as_str().unwrap();
-    let path = format!("{url}/v1/issues/{issue}/workflow");
+    let path = format!("{url}/v1/integration/issues/{issue}/transition");
     let base = cli(&url, &["show", &issue])["version"].as_i64().unwrap();
     let post = |path: &str, key: &str, body: Value| {
         http()
@@ -995,7 +994,9 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         let take = |url: &str, key: &str, body: Value| {
             let observation = actor_observation(url, &issue);
             http()
-                .post(format!("{url}/v1/issues/{issue}/workflow/activate"))
+                .post(format!(
+                    "{url}/v1/integration/issues/{issue}/transition/activate"
+                ))
                 .bearer_auth(key)
                 .json(&guarded(body, &observation))
                 .send()
@@ -1275,12 +1276,13 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     let current = cli(&url, &["show", &issue]);
     assert_eq!(current["claim"]["id"], claim);
     let base = current["version"].as_i64().unwrap();
-    let issue_action = |name: &str| format!("{url}/v1/issues/{issue}/workflow/{name}");
+    let issue_action =
+        |name: &str| format!("{url}/v1/integration/issues/{issue}/transition/{name}");
     assert_eq!(
         post(
             &issue_action("submit"),
             EXTERNAL,
-            json!({"base_version":base,"workflow_revision":13,"route_decision":Uuid::new_v4()})
+            json!({"base_version":base,"workflow_revision":13})
         )
         .status(),
         409
@@ -1385,21 +1387,27 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     let current_observation = actor_observation(&url, &issue);
     let current_body =
         json!({"base_version":current_observation["version"],"evidence_versions":[evidence]});
-    let mut stale_route = current_observation.clone();
-    stale_route["route_decision"] = observed["route_decision"].clone();
     let mut stale_revision = current_observation.clone();
     stale_revision["workflow_revision"] = json!(12);
-    for stale in [stale_route, stale_revision] {
-        assert_eq!(
-            post(
-                &issue_action("accept"),
-                EXTERNAL,
-                guarded(current_body.clone(), &stale),
-            )
-            .status(),
-            409
-        );
-    }
+    assert_eq!(
+        post(
+            &issue_action("accept"),
+            EXTERNAL,
+            guarded(current_body, &stale_revision),
+        )
+        .status(),
+        409
+    );
+    let missing_proof = post(
+        &issue_action("accept"),
+        EXTERNAL,
+        guarded(
+            json!({"base_version":current_observation["version"]}),
+            &current_observation,
+        ),
+    );
+    assert_eq!(missing_proof.status(), 409);
+    assert!(missing_proof.json::<Value>().unwrap()["artifact_gates"].is_array());
     let accept = actor_take(
         &url,
         &issue,
@@ -1698,7 +1706,7 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
     let observed = actor_observation(&url, &issue);
     let action = |url: &str, observation: &Value, base: &Value, versions: Value| {
         post(
-            &format!("{url}/v1/issues/{issue}/workflow/accept"),
+            &format!("{url}/v1/integration/issues/{issue}/transition/accept"),
             EXTERNAL,
             guarded(
                 json!({"base_version":base,"evidence_versions":versions}),
@@ -1710,10 +1718,10 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
         action(&url, &observed, &before["version"], json!(third)).status(),
         409
     );
-    assert_eq!(
-        action(&url, &before, &observed["version"], json!(third)).status(),
-        409
-    );
+    assert_ne!(observed["route_decision"], before["route_decision"]);
+    let stale_evidence = action(&url, &observed, &observed["version"], json!(second));
+    assert_eq!(stale_evidence.status(), 409);
+    assert!(stale_evidence.json::<Value>().unwrap()["artifact_gates"].is_array());
     let duplicate = [third[0].clone(), third[0].clone()];
     assert_eq!(
         action(&url, &observed, &observed["version"], json!(duplicate)).status(),

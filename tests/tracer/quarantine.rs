@@ -165,12 +165,12 @@ fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
     changed["requested_state"] = json!(WorkflowStateId::IMPLEMENT.as_str());
     assert_eq!(post(&proposal, key, changed).status(), 409);
     let r = format!("{url}/v1/issues/{child}/review");
-    let workflow = format!("{url}/v1/issues/{child}/workflow/complete");
+    let workflow = format!("{url}/v1/integration/issues/{child}/transition/complete");
     assert_eq!(
         post(
             &workflow,
             EXTERNAL,
-            json!({"base_version":1,"workflow_revision":2,"route_decision":Uuid::new_v4()})
+            json!({"base_version":1,"workflow_revision":2})
         )
         .status(),
         409

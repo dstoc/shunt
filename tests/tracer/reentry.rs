@@ -868,11 +868,11 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
             403
         );
     }
-    let endpoint = format!("{url}/v1/issues/{issue}/workflow/reopen");
+    let endpoint = format!("{url}/v1/integration/issues/{issue}/transition/reopen");
     assert_eq!(
         post(&endpoint, EXTERNAL, json!({
             "base_version":terminal["version"],"workflow_revision":terminal["workflow_revision"],
-            "route_decision":Uuid::new_v4(),"evidence_versions":[proof]
+            "evidence_versions":[proof]
         })).status(),
         409
     );

@@ -13,34 +13,6 @@ pub(super) enum ActionAuthor<'a> {
     User,
 }
 
-/// The integration request's versions and evidence, with an optional observed route.
-pub(crate) struct RoutedAction {
-    change: TakeClaimAction,
-    route_decision: Option<Uuid>,
-}
-
-impl From<ExternalAction> for RoutedAction {
-    fn from(body: ExternalAction) -> Self {
-        Self {
-            change: TakeClaimAction {
-                base_version: body.base_version,
-                workflow_revision: body.workflow_revision,
-                evidence_versions: body.evidence_versions,
-            },
-            route_decision: Some(body.route_decision),
-        }
-    }
-}
-
-impl From<TakeClaimAction> for RoutedAction {
-    fn from(change: TakeClaimAction) -> Self {
-        Self {
-            change,
-            route_decision: None,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum OwnerLifecycle<'a> {
     Configured,
@@ -139,7 +111,7 @@ impl Store {
         id: Uuid,
         key: &str,
         action: &str,
-        body: impl Into<RoutedAction>,
+        body: TakeClaimAction,
     ) -> Result<WorkflowView> {
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
@@ -150,14 +122,8 @@ impl Store {
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         restore::allow_work(&tx)?;
         let current = workflow(&tx, &issue, Actor::External)?;
-        let RoutedAction {
-            change,
-            route_decision,
-        } = body.into();
-        check_versions(&current, change.workflow_revision, change.base_version)?;
-        if !agent_work::actor_route(&tx, id)?
-            .is_some_and(|route| route_decision.is_none_or(|observed| observed == route))
-        {
+        check_versions(&current, body.workflow_revision, body.base_version)?;
+        if agent_work::actor_route(&tx, id)?.is_none() {
             return Err(Error::Conflict(
                 "stale or unauthorized route. GET the workflow again",
             ));
@@ -169,8 +135,8 @@ impl Store {
             None,
             action,
             TakeAction {
-                base_version: change.base_version,
-                evidence_versions: change.evidence_versions,
+                base_version: body.base_version,
+                evidence_versions: body.evidence_versions,
             },
         )?;
         tx.commit()?;
@@ -672,22 +638,6 @@ mod tests {
             ),
             Err(Error::ArtifactGates(_))
         ));
-        assert!(matches!(
-            store.actor_action(
-                id,
-                EXTERNAL,
-                "complete",
-                ExternalAction {
-                    base_version: observed.view.version,
-                    workflow_revision: observed.view.workflow_revision,
-                    route_decision: original_route,
-                    evidence_versions: vec![],
-                }
-            ),
-            Err(Error::Conflict(
-                "stale or unauthorized route. GET the workflow again"
-            ))
-        ));
         assert_eq!(activity::high_water(&store.db)?, before_denials);
 
         let result = store.actor_action(id, EXTERNAL, "complete", change())?;
@@ -734,10 +684,9 @@ mod tests {
             }
         }
 
-        let routed = || ExternalAction {
+        let routed = || TakeClaimAction {
             base_version: 1,
             workflow_revision: WORKFLOW_REVISION,
-            route_decision: Uuid::new_v4(),
             evidence_versions: vec![],
         };
         let lifecycle = || LifecycleAction {

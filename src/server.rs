@@ -266,7 +266,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/activity", get(activity::subscribe_actor))
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
-        .route("/v1/issues/{id}/workflow/{action}", post(external_action))
+        .route(
+            "/v1/issues/{id}/workflow/{action}",
+            post(owner_lifecycle_action),
+        )
         .route(
             "/v1/integration/issues/{id}/transition/{action}",
             post(integration_transition),
@@ -1232,27 +1235,17 @@ async fn external_workflow(
     Ok(Json(app.db(move |db| db.actor_workflow(id, &key)).await?))
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum IssueAction {
-    Routed(ExternalAction),
-    Lifecycle(LifecycleAction),
-}
-
-async fn external_action(
+async fn owner_lifecycle_action(
     State(app): State<App>,
     Path((id, action)): Path<(Uuid, String)>,
-    h: HeaderMap,
-    Json(body): Json<IssueAction>,
+    headers: HeaderMap,
+    Json(body): Json<LifecycleAction>,
 ) -> Result<Json<WorkflowView>, ApiError> {
-    let key = bearer(&h)?;
-    let view = app
-        .change(move |db| match body {
-            IssueAction::Routed(body) => db.actor_action(id, &key, &action, body),
-            IssueAction::Lifecycle(body) => db.lifecycle_action(id, &key, &action, body),
-        })
-        .await?;
-    Ok(Json(view))
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.lifecycle_action(id, &key, &action, body))
+            .await?,
+    ))
 }
 
 async fn integration_transition(

@@ -147,16 +147,6 @@ pub struct DirectMove {
     pub workflow_revision: u32,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExternalAction {
-    pub base_version: i64,
-    pub workflow_revision: u32,
-    pub route_decision: Uuid,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence_versions: Vec<Uuid>,
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LifecycleAction {

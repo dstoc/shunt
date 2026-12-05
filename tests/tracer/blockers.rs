@@ -48,10 +48,9 @@ pub(super) fn actor_observation(url: &str, issue: &str) -> Value {
 
 pub(super) fn actor_complete(url: &str, issue: &str, view: &Value) -> reqwest::blocking::Response {
     quarantine::post(
-        &format!("{url}/v1/issues/{issue}/workflow/complete"),
+        &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
         EXTERNAL,
-        json!({"base_version":view["version"],"workflow_revision":view["workflow_revision"],
-               "route_decision":view["route_decision"]}),
+        json!({"base_version":view["version"],"workflow_revision":view["workflow_revision"]}),
     )
 }
 

@@ -45,9 +45,8 @@ pub(super) fn actor_write(
     mut body: Value,
 ) -> Response {
     body["workflow_revision"] = observation["workflow_revision"].clone();
-    body["route_decision"] = observation["route_decision"].clone();
     post(
-        &format!("{url}/v1/issues/{issue}/workflow/{action}"),
+        &format!("{url}/v1/integration/issues/{issue}/transition/{action}"),
         key,
         body,
     )
@@ -362,15 +361,13 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         let claimed = inspect(&url, &issue);
         assert!(claimed["route_decision"].is_null());
         assert_eq!(claimed["available_actions"], json!([]));
-        let mut bogus = claimed;
-        bogus["route_decision"] = json!(Uuid::new_v4());
         assert_eq!(
             actor_write(
                 &url,
                 &issue,
                 "complete",
                 EXTERNAL,
-                &bogus,
+                &claimed,
                 json!({"base_version":version})
             )
             .status(),

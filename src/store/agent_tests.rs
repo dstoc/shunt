@@ -2081,10 +2081,9 @@ destination := {"kind":"agent"} if input.project.id == "ops"
         first,
         "sk-she-test",
         "complete",
-        ExternalAction {
+        TakeClaimAction {
             base_version: before.view.version,
             workflow_revision: before.view.workflow_revision,
-            route_decision: before.route_decision.unwrap(),
             evidence_versions: vec![],
         },
     );

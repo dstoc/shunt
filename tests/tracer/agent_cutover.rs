@@ -296,12 +296,11 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     };
     let take = |key: &str, view: &Value, revision: &Value| {
         http()
-            .post(format!("{workflow}/complete"))
+            .post(format!(
+                "{url}/v1/integration/issues/{issue}/transition/complete"
+            ))
             .bearer_auth(key)
-            .json(
-                &json!({"base_version":view["version"],"workflow_revision":revision,
-                "route_decision":view["route_decision"]}),
-            )
+            .json(&json!({"base_version":view["version"],"workflow_revision":revision}))
             .send()
             .unwrap()
             .status()
@@ -359,9 +358,33 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     let current = inspect();
     assert_eq!(current["version"], before["version"]);
     assert_ne!(current["route_decision"], before["route_decision"]);
-    assert_eq!(take(EXTERNAL, &before, &before["workflow_revision"]), 409);
     assert_eq!(take(EXTERNAL, &current, &json!(3)), 409);
     assert_eq!(take(USER, &current, &current["workflow_revision"]), 403);
+    let owner_url = format!("{workflow}/complete");
+    let body = json!({
+        "base_version": current["version"],
+        "workflow_revision": current["workflow_revision"],
+    });
+    assert_eq!(
+        quarantine::post(&owner_url, EXTERNAL, body.clone()).status(),
+        403
+    );
+    let mut retired_body = body;
+    retired_body["route_decision"] = current["route_decision"].clone();
+    assert_eq!(
+        quarantine::post(&owner_url, EXTERNAL, retired_body.clone()).status(),
+        422
+    );
+    assert_eq!(
+        quarantine::post(
+            &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
+            EXTERNAL,
+            retired_body,
+        )
+        .status(),
+        422
+    );
+    assert_eq!(inspect(), current);
     denied(transition("sk-she-unconfigured", &current), "HTTP 403");
     let mut stale_workflow = current.clone();
     stale_workflow["workflow_revision"] = json!(3);
