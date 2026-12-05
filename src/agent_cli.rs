@@ -30,9 +30,9 @@ pub(crate) enum Command {
         #[arg(long = "evidence-version")]
         evidence_versions: Vec<Uuid>,
     },
-    /// Inspect an agent run as its owner.
+    /// Inspect an agent run.
     History { run: Uuid },
-    /// Cancel an agent run on the configured runner as its direct owner.
+    /// Cancel an agent run on the configured runner.
     Cancel { run: Uuid },
 }
 

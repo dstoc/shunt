@@ -71,7 +71,7 @@ pub(crate) struct SetDefaultWorkflow {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// List owner-visible projects in stable ID order.
+    /// List projects in stable ID order.
     List {
         #[arg(long)]
         after: Option<String>,
