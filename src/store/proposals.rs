@@ -52,20 +52,27 @@ pub(super) fn decode_handoff(base_version: i64, blockers: &str) -> Result<Handof
     })
 }
 
-pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<Value>> {
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(super) struct ProposalView {
+    creator_run: String,
+    requested_state: String,
+    pub(super) decision: String,
+    reviewer: Option<String>,
+}
+
+pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<ProposalView>> {
     Ok(db
         .query_row(
             "SELECT creator_run,requested_state,COALESCE(decision,'pending'),reviewer
         FROM proposals WHERE child=?",
             [child],
             |r| {
-                Ok(json!({
-                    "creator_run": r.get::<_, String>(0)?,
-                    "requested_state": r.get::<_, String>(1)?,
-                    "decision": r.get::<_, String>(2)?,
-                    "reviewer": r.get::<_, Option<String>>(3)?,
-
-                }))
+                Ok(ProposalView {
+                    creator_run: r.get(0)?,
+                    requested_state: r.get(1)?,
+                    decision: r.get(2)?,
+                    reviewer: r.get(3)?,
+                })
             },
         )
         .optional()?)
