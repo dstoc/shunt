@@ -138,9 +138,9 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 ## Find issues
 
-Use the direct user key to list issues. The default view shows the project-local number, workflow state, and a single-line task summary. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
+Use the direct user key to list issues. The text view shows a number in the configured project and a qualified reference in a selected sibling project, along with the workflow state and a single-line task summary. If a sibling name contains unprintable characters or begins with whitespace, the reference uses its stable project ID. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
 
-Use `issue show NAME/NUMBER` or `issue edit NAME/NUMBER` for a selected project's issue. Names match exactly, including case and spaces, and the final slash separates the issue number. Prefer simple project names and quote names with spaces, for example `shunt issue show "Ops / Night Shift/42"`. Bare numbers and bare issue UUIDs use the configured project. The scoped owner detail and edit API accepts the issue UUID under `/v1/projects/{project_id}/issues/{issue_id}`.
+Use the printed reference with `issue show` or `issue edit` for a selected project's issue. Names match exactly, including case and spaces, and the final slash separates the issue number. Prefer simple project names and quote references with spaces, for example `shunt issue show -- 'Ops / Night Shift/42'`. Bare numbers and bare issue UUIDs use the configured project. The scoped owner detail and edit API accepts the issue UUID under `/v1/projects/{project_id}/issues/{issue_id}`.
 ```sh
 issue list --number 1
 state=$(issue show "$id" | jq -er .workflow_state)

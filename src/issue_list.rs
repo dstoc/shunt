@@ -2,7 +2,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::client;
-use crate::issue_reference::ConfiguredProject;
+use crate::issue_reference::{ConfiguredProject, IssueReference};
+use crate::project_pause::ProjectRecord;
 
 const TASK_SUMMARY_CHARS: usize = 80;
 
@@ -56,7 +57,7 @@ pub(crate) struct IssueSummary {
 
 impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
-        let path = project.owner_collection_path(selector)?;
+        let (path, selected) = project.owner_collection(selector)?;
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
         if self.json {
             return crate::print_json(&bytes);
@@ -66,12 +67,22 @@ impl Options {
         if items.is_empty() {
             println!("No issues on this page.");
         } else {
-            let number_width = items
+            let qualifier = selected.as_ref().and_then(display_project);
+            let heading = if qualifier.is_some() {
+                "REFERENCE"
+            } else {
+                "NUMBER"
+            };
+            let references: Vec<_> = items
                 .iter()
-                .map(|item| item.number.to_string().len())
+                .map(|item| IssueReference::format_number(qualifier, item.number))
+                .collect();
+            let reference_width = references
+                .iter()
+                .map(|reference| reference.chars().count())
                 .max()
                 .unwrap_or_default()
-                .max("NUMBER".len());
+                .max(heading.len());
             let state_width = items
                 .iter()
                 .filter_map(|item| item.workflow_state.as_deref())
@@ -80,10 +91,10 @@ impl Options {
                 .unwrap_or_default()
                 .max("STATE".len());
             println!(
-                "{:>number_width$}  {:<state_width$}  TASK",
-                "NUMBER", "STATE"
+                "{heading:>reference_width$}  {:<state_width$}  TASK",
+                "STATE"
             );
-            for item in items {
+            for (item, reference) in items.into_iter().zip(references) {
                 let state = item
                     .workflow_state
                     .as_deref()
@@ -91,8 +102,7 @@ impl Options {
                     .escape_debug()
                     .to_string();
                 println!(
-                    "{:>number_width$}  {state:<state_width$}  {}",
-                    item.number,
+                    "{reference:>reference_width$}  {state:<state_width$}  {}",
                     task_summary(&item.task)
                 );
             }
@@ -104,11 +114,48 @@ impl Options {
     }
 }
 
+fn display_project(project: &ProjectRecord) -> Option<&str> {
+    if project.id == crate::store::agent_work::PROJECT {
+        return None;
+    }
+    let name = &project.name;
+    // Escaping an unprintable name would produce a different selector. Use
+    // the stable ID when the terminal cannot show the name as entered.
+    let literal = !name.is_empty()
+        && name.trim_start() == name
+        && name
+            .chars()
+            .all(|ch| matches!(ch, '\'' | '"' | '\\') || ch.escape_debug().count() == 1);
+    Some(if literal { name } else { &project.id })
+}
+
 fn task_summary(task: &str) -> String {
     let line = task.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = line.char_indices().nth(TASK_SUMMARY_CHARS) {
         format!("{:?}…", &line[..end])
     } else {
         format!("{line:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_labels_use_an_exact_name_or_a_terminal_safe_id() {
+        for (name, expected) in [
+            ("Ops / Night Shift", "Ops / Night Shift"),
+            ("Ops\nNight", "ops"),
+            ("Ops\u{202e}", "ops"),
+            (" Ops", "ops"),
+        ] {
+            let project = ProjectRecord {
+                id: "ops".into(),
+                name: name.into(),
+                default_workflow_id: uuid::Uuid::nil(),
+            };
+            assert_eq!(display_project(&project), Some(expected));
+        }
     }
 }
