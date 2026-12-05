@@ -138,6 +138,19 @@ fn qualified_uuid(row: &rusqlite::Row<'_>, index: usize) -> Result<Uuid> {
         .ok_or(Error::InvalidActivity)
 }
 
+fn qualified_versions(
+    row: &rusqlite::Row<'_>,
+    revision: usize,
+    version: usize,
+) -> Result<(u32, i64)> {
+    let revision = row.get(revision)?;
+    let version = row.get(version)?;
+    if revision == 0 || version <= 0 {
+        return Err(Error::InvalidActivity);
+    }
+    Ok((revision, version))
+}
+
 pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
     // Reuse the runtime discriminator when inspecting an offline image.
     let consistent: bool = db.query_row(
@@ -225,12 +238,13 @@ impl Store {
                 if issues.len() == QUALIFIED_SNAPSHOT_LIMIT {
                     return Err(Error::Conflict(QUALIFIED_SNAPSHOT_OVERFLOW));
                 }
+                let (workflow_revision, version) = qualified_versions(row, 1, 4)?;
                 issues.push(QualifiedActorIssue {
                     issue_id: qualified_uuid(row, 0)?,
-                    workflow_revision: row.get(1)?,
+                    workflow_revision,
                     workflow_state: qualified_uuid(row, 2)?,
                     state_entry_version: row.get(3)?,
-                    version: row.get(4)?,
+                    version,
                 });
             }
         }
@@ -308,6 +322,7 @@ impl Store {
                     break;
                 }
                 let issue_id = qualified_uuid(row, 2)?;
+                let (workflow_revision, issue_version) = qualified_versions(row, 4, 6)?;
                 let membership = match row.get::<_, u8>(3)? {
                     1 => Membership::Entered,
                     2 => Membership::Exited,
@@ -316,9 +331,9 @@ impl Store {
                 page.events.push(QualifiedActorEvent {
                     issue_id,
                     membership,
-                    workflow_revision: row.get(4)?,
+                    workflow_revision,
                     workflow_state: qualified_uuid(row, 5)?,
-                    issue_version: row.get(6)?,
+                    issue_version,
                 });
                 page.position.last = Some(QualifiedEventKey {
                     sequence: row.get(0)?,
@@ -802,6 +817,11 @@ mod tests {
             replay(&mut store, &before_birth),
             Err(Error::InvalidActivity)
         ));
+        let valid = primary(&store, "ops", "comment_added")?;
+        store.db.execute(
+            "UPDATE activity SET issue_version=2 WHERE sequence=?",
+            [valid],
+        )?;
         let malformed = primary(&store, "ops", "comment_added")?;
         store.db.execute(
             "UPDATE activity SET workflow_state=? WHERE sequence=?",
@@ -811,6 +831,38 @@ mod tests {
             replay(&mut store, &second.position),
             Err(Error::InvalidActivity)
         ));
+        store.db.execute(
+            "UPDATE activity SET workflow_state=? WHERE sequence=?",
+            params![WorkflowStateId::IMPLEMENT.as_str(), malformed],
+        )?;
+        // A malformed stored revision can bypass the foreign key in a damaged image.
+        store.db.pragma_update(None, "foreign_keys", false)?;
+        for (version, revision) in [(0, WORKFLOW_REVISION), (-1, WORKFLOW_REVISION), (1, 0)] {
+            assert_eq!(
+                store.db.execute(
+                    "UPDATE activity SET issue_version=?,definition_revision=? WHERE sequence=?",
+                    params![version, revision, malformed],
+                )?,
+                1
+            );
+            assert!(
+                matches!(
+                    replay(&mut store, &second.position),
+                    Err(Error::InvalidActivity)
+                ),
+                "accepted version {version}, revision {revision}"
+            );
+        }
+        store.db.execute(
+            "UPDATE activity SET issue_version=1,definition_revision=? WHERE sequence=?",
+            params![WORKFLOW_REVISION, malformed],
+        )?;
+        store.db.pragma_update(None, "foreign_keys", true)?;
+        let retried = replay(&mut store, &second.position)?;
+        assert_eq!(retried.events.len(), 2);
+        assert_eq!(retried.events[0].issue_version, 2);
+        assert_eq!(retried.events[1].issue_version, 1);
+        assert_eq!(retried.position.last.as_ref().unwrap().sequence, malformed);
         Ok(())
     }
 
