@@ -22,6 +22,7 @@ pub(crate) mod journals;
 #[path = "store/owner_project_tests.rs"]
 mod owner_project_tests;
 mod pending_cancel;
+pub(crate) mod project_archive;
 pub(crate) mod project_pause;
 mod project_registry;
 mod proposals;
@@ -73,7 +74,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 47;
+pub(crate) const SCHEMA_VERSION: u32 = 48;
 
 #[cfg(test)]
 enum RunAccess {
@@ -196,6 +197,7 @@ impl Store {
         agents::verify_startup_project_scope(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;
+        project_archive::verify_history(&tx)?;
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;
         }

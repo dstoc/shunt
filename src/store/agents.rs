@@ -653,6 +653,7 @@ impl Store {
                 "UPDATE claims SET outcome='transitioned',action_intent=?,action_receipt=? WHERE id=?",
                 params![intent, serde_json::to_string(&receipt)?, claim],
             )?;
+            project_archive::after_claim_close(tx, &claim)?;
             Ok(receipt)
         })
     }
@@ -740,6 +741,9 @@ pub(super) fn claim_event_as(
          SELECT ?1,coalesce(?3,c.run_id),c.issue_id,c.run_id,c.id,i.workflow_state,i.version FROM claims c
          JOIN issues i ON i.id=c.issue_id WHERE c.id=?2", params![kind,claim,actor],
     )?;
+    if kind != "issue_claimed" {
+        project_archive::after_claim_close(tx, claim)?;
+    }
     Ok(())
 }
 

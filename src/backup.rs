@@ -107,6 +107,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     verify_workflow_publications(db)?;
     crate::store::project_pause::verify_default_workflow_history(db)?;
     crate::store::project_pause::verify_pickup_history(db)?;
+    crate::store::project_archive::verify_history(db)?;
     Ok(Report {
         restore: None,
         schema,
