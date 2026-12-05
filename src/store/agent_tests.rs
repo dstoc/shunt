@@ -102,14 +102,16 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
     let key = store.keys.issue(run);
     let execution = Uuid::new_v4();
     let run_id = run.to_string();
-    let rejected = |db: &Connection, sql: &str, expected: &str| -> anyhow::Result<()> {
+    let reject_for = |db: &Connection, id: &str, sql: &str, expected: &str| -> anyhow::Result<()> {
         let tx = db.unchecked_transaction()?;
-        assert_eq!(tx.execute(sql, [&run_id])?, 1);
+        assert_eq!(tx.execute(sql, [id])?, 1);
         let error = verify_persisted_runs(&tx).unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
         tx.rollback()?;
         Ok(())
     };
+
+    let rejected = |db: &Connection, sql, expected| reject_for(db, &run_id, sql, expected);
 
     verify_persisted_runs(&store.db)?;
     rejected(
@@ -125,6 +127,17 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
         "inconsistent frozen repository context",
     )?;
 
+    for sql in [
+        "DELETE FROM activity WHERE kind='agent_registered' AND run_id=?",
+        "UPDATE activity SET actor='user' WHERE kind='agent_registered' AND run_id=?",
+        "INSERT INTO activity(kind,actor,run_id) SELECT kind,actor,run_id
+         FROM activity WHERE kind='agent_registered' AND run_id=?",
+    ] {
+        rejected(&store.db, sql, LIFECYCLE)?;
+    }
+
+    // Keep a valid start cutoff when testing registration's own ordering.
+    recovery_tests::issue(&mut store);
     store.admit_agent(run, &key, execution, |_| Ok(()))?;
     let inputs = store.agent_inputs(run, &key, execution)?;
     let frozen = inputs.launch.repository_context.unwrap();
@@ -157,12 +170,16 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
             "inconsistent frozen repository context",
         ),
         (
-            "UPDATE issues SET project_id='default' WHERE id=(SELECT issue_id FROM claims WHERE run_id=?)",
+            "UPDATE issues SET project_id='default',number=2 WHERE id=(SELECT issue_id FROM claims WHERE run_id=?)",
             "inconsistent claim activity",
         ),
     ] {
         rejected(&store.db, sql, expected)?;
     }
+
+    let late_registration = "UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+         WHERE kind='agent_registered' AND run_id=?";
+    rejected(&store.db, late_registration, LIFECYCLE)?;
 
     store.finish(
         run,
@@ -185,6 +202,10 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
         (
             "UPDATE runs SET finish=json_set(finish,'$.process.revision','other') WHERE id=?",
             "reported checkout revision differs from frozen commit",
+        ),
+        (
+            "UPDATE activity SET actor='server' WHERE kind='run_finished' AND run_id=?",
+            LIFECYCLE,
         ),
         ("UPDATE runs SET stop_pending=0 WHERE id=?", LIFECYCLE),
     ] {
@@ -223,6 +244,35 @@ fn sibling_persisted_evidence_is_verified_without_enabling_restore_or_startup() 
         "launch_timeout"
     );
     verify_persisted_runs(&store.db)?;
+
+    reject_for(
+        &store.db,
+        &unstarted.to_string(),
+        late_registration,
+        LIFECYCLE,
+    )?;
+    reject_for(
+        &store.db,
+        &unstarted.to_string(),
+        "UPDATE activity SET actor=run_id WHERE kind='run_finished' AND run_id=?",
+        LIFECYCLE,
+    )?;
+
+    let cancelled = store.register_agent(
+        RUNNER,
+        Uuid::new_v4(),
+        ("sibling", &workflow, WorkflowStateId::IMPLEMENT.as_str()),
+        "local",
+        |_| Ok(()),
+    )?;
+    store.cancel_agent("test-user", cancelled)?;
+    verify_persisted_runs(&store.db)?;
+    reject_for(
+        &store.db,
+        &cancelled.to_string(),
+        "UPDATE activity SET actor='server' WHERE kind='agent_cancelled' AND run_id=?",
+        "inconsistent run settlement activity",
+    )?;
 
     drop(store);
     let path = fixture.path();
