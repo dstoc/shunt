@@ -110,6 +110,11 @@ impl ConfiguredProject<'_> {
         let Some(selector) = selector else {
             return Ok("/v1/issues".into());
         };
+        let id = self.resolve_owner_project(selector)?;
+        Ok(format!("/v1/projects/{id}/issues"))
+    }
+
+    pub(crate) fn resolve_owner_project(&self, selector: &str) -> Result<String> {
         let response = client::request_bounded(
             self.api
                 .get(crate::project_pause::PROJECTS, self.owner_key)
@@ -128,7 +133,7 @@ impl ConfiguredProject<'_> {
             .with_context(|| format!("unknown project {selector:?}"))?;
         shunt::context::validate_id(id, "invalid project ID in metadata")
             .map_err(anyhow::Error::msg)?;
-        Ok(format!("/v1/projects/{id}/issues"))
+        Ok(id.to_owned())
     }
 
     pub(crate) fn owner_issue_path(&self, reference: &IssueReference) -> Result<String> {
