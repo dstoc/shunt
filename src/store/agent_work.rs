@@ -131,18 +131,47 @@ fn candidates(
     .collect()
 }
 
-fn availability_sql(explicit: bool) -> String {
-    // Drive the existing workflow/state index from the bounded declaration
-    // list. It does not provide issue-number order across the matching rows.
-    let source = if explicit {
+fn availability_prefix_sql() -> String {
+    // Limit the physical project rows before testing declaration or eligibility.
+    // The first remaining project number also tells us whether a seek is needed.
+    let first = candidate_sql(
+        "i.workflow_id,i.workflow_state",
+        "prefix i",
+        "AND (i.project_id,i.workflow_id,i.workflow_state) IN (
+            SELECT value->>'project_id',value->>'workflow',value->>'state' FROM json_each(?2)
+         )",
+        1,
+    );
+    format!(
+        "WITH prefix AS MATERIALIZED (
+             SELECT id,number,version,state_entry_version,project_id,workflow_id,workflow_state,
+                    strikes,duplicate_of
+             FROM issues WHERE project_id=?1 ORDER BY number LIMIT 32
+         ), first AS ({first})
+         SELECT first.workflow_id,first.workflow_state,CASE WHEN first.workflow_id IS NULL THEN (
+             SELECT number FROM issues WHERE project_id=?1 AND number>(SELECT max(number) FROM prefix)
+             ORDER BY number LIMIT 1
+         ) END
+         FROM (SELECT 1) LEFT JOIN first ON true"
+    )
+}
+
+fn availability_seek_sql() -> String {
+    // The workflow/state index skips disabled states. Matching rows still need
+    // project and eligibility checks, and issue-number ordering.
+    candidate_sql(
+        "i.workflow_id,i.workflow_state",
         "json_each(?2) enabled CROSS JOIN issues i INDEXED BY actor_activity_issues
          ON i.project_id=enabled.value->>'project_id'
          AND i.workflow_id=enabled.value->>'workflow'
-         AND i.workflow_state=enabled.value->>'state'"
-    } else {
-        "issues i"
-    };
-    candidate_sql("i.project_id,i.workflow_id,i.workflow_state", source, "", 1)
+         AND i.workflow_state=enabled.value->>'state'",
+        "AND i.number>=?3",
+        1,
+    )
+}
+
+fn availability_default_sql() -> String {
+    candidate_sql("i.workflow_id,i.workflow_state", "issues i", "", 1)
 }
 
 fn first_availability(
@@ -150,23 +179,41 @@ fn first_availability(
     generation: Uuid,
     scopes: Option<&[EnabledAgent]>,
 ) -> Result<Option<Availability>> {
-    if matches!(scopes, Some([])) {
+    let read_offer = |row: &rusqlite::Row<'_>| {
+        Ok(Availability {
+            generation,
+            project_id: PROJECT.into(),
+            workflow: row.get(0)?,
+            state: row.get(1)?,
+        })
+    };
+    let Some(scopes) = scopes else {
+        return Ok(db
+            .prepare_cached(&availability_default_sql())?
+            .query_row([PROJECT], read_offer)
+            .optional()?);
+    };
+    if scopes.is_empty() {
         return Ok(None);
     }
-    let enabled = scopes.map(serde_json::to_string).transpose()?;
+    let enabled = serde_json::to_string(scopes)?;
+    let (offer, tail) = db.prepare_cached(&availability_prefix_sql())?.query_row(
+        params![PROJECT, enabled],
+        |row| {
+            let offer = if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Null) {
+                Some(read_offer(row)?)
+            } else {
+                None
+            };
+            Ok((offer, row.get::<_, Option<i64>>(2)?))
+        },
+    )?;
+    let Some(tail) = tail else {
+        return Ok(offer);
+    };
     Ok(db
-        .prepare_cached(&availability_sql(enabled.is_some()))?
-        .query_row(
-            rusqlite::params_from_iter(std::iter::once(PROJECT).chain(enabled.as_deref())),
-            |row| {
-                Ok(Availability {
-                    generation,
-                    project_id: row.get(0)?,
-                    workflow: row.get(1)?,
-                    state: row.get(2)?,
-                })
-            },
-        )
+        .prepare_cached(&availability_seek_sql())?
+        .query_row(params![PROJECT, enabled, tail], read_offer)
         .optional()?)
 }
 
@@ -493,7 +540,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn availability_seeks_enabled_states_without_scanning_disabled_backlog() -> anyhow::Result<()> {
+    fn availability_bounds_dense_sparse_and_sibling_backlogs() -> anyhow::Result<()> {
         use rusqlite::StatementStatus::{Run, VmStep};
         use shunt::runner_declaration::Declaration;
 
@@ -525,39 +572,85 @@ mod tests {
                     h.revision,p.revision,i.id,'agent'
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p;",
         )?;
-        let explicit = availability_sql(true);
-        let implicit = availability_sql(false);
-        let declaration = Declaration::local_command().with_enabled_agents(Some(
-            [later, enabled]
+        let prefix = availability_prefix_sql();
+        let seek = availability_seek_sql();
+        let implicit = availability_default_sql();
+        let metrics = |store: &Store, sql: &str| -> anyhow::Result<(i32, i32)> {
+            let stmt = store.db.prepare_cached(sql)?;
+            Ok((stmt.reset_status(Run), stmt.reset_status(VmStep)))
+        };
+        let declare = |store: &mut Store, states: &[&str]| {
+            let scopes = states
+                .iter()
                 .map(|state| format!("default/{workflow}/{state}").parse().unwrap())
-                .to_vec(),
-        ));
-        let generation = store.declare("test-runner", None, declaration)?;
+                .collect();
+            store.declare(
+                "test-runner",
+                None,
+                Declaration::local_command().with_enabled_agents(Some(scopes)),
+            )
+        };
+
+        let generation = declare(&mut store, &[&later.to_string(), &enabled.to_string()])?;
         let offer = store
             .availability(generation)?
-            .expect("enabled state beyond the first page");
+            .expect("enabled state in the tail");
         assert_eq!(offer.state, enabled.to_string());
-        let statement = store.db.prepare_cached(&explicit)?;
-        let steps = statement.reset_status(VmStep);
-        assert_eq!(statement.reset_status(Run), 1);
-        assert!(steps < 2048, "availability seek used {steps} VM steps");
-        eprintln!("availability seek with 65536 disabled issues: {steps} VM steps");
-        drop(statement);
-
-        let empty = Declaration::local_command().with_enabled_agents(Some(Vec::new()));
-        assert_eq!(empty.enabled_agents().unwrap().len(), 0);
-        let generation = store.declare("test-runner", None, empty)?;
-        assert!(store.availability(generation)?.is_none());
-        assert_eq!(store.db.prepare_cached(&explicit)?.get_status(Run), 0);
-        assert_eq!(store.db.prepare_cached(&implicit)?.get_status(Run), 0);
-
-        let omitted = Declaration::local_command().with_enabled_agents(None);
-        assert!(omitted.enabled_agents().is_none());
-        let generation = store.declare("test-runner", None, omitted)?;
-        assert_eq!(
-            store.availability(generation)?.unwrap().state,
-            WorkflowStateId::IMPLEMENT.as_str()
+        let (prefix_runs, prefix_steps) = metrics(&store, &prefix)?;
+        let (seek_runs, seek_steps) = metrics(&store, &seek)?;
+        assert_eq!((prefix_runs, seek_runs), (1, 1));
+        assert!(
+            prefix_steps + seek_steps < 5_000,
+            "{prefix_steps} + {seek_steps} steps"
         );
+        eprintln!("sparse disabled backlog: {prefix_steps} prefix + {seek_steps} seek VM steps");
+
+        let implement = WorkflowStateId::IMPLEMENT.as_str();
+        let generation = declare(&mut store, &[implement])?;
+        assert_eq!(store.availability(generation)?.unwrap().state, implement);
+        let (runs, steps) = metrics(&store, &prefix)?;
+        assert_eq!(runs, 1);
+        assert!(steps < 5_000, "dense enabled backlog: {steps} VM steps");
+        assert_eq!(metrics(&store, &seek)?, (0, 0));
+        eprintln!("dense enabled backlog: {steps} VM steps");
+
+        let generation = declare(&mut store, &[])?;
+        assert!(store.availability(generation)?.is_none());
+        for sql in [&prefix, &seek, &implicit] {
+            assert_eq!(metrics(&store, sql)?, (0, 0));
+        }
+        let omitted = Declaration::local_command().with_enabled_agents(None);
+        let generation = store.declare("test-runner", None, omitted)?;
+        assert_eq!(store.availability(generation)?.unwrap().state, implement);
+
+        store.db.execute_batch(
+            "INSERT INTO projects(id,name,default_workflow_id)
+             SELECT 'sibling','Sibling',default_workflow_id FROM projects WHERE id='default';
+             UPDATE issues SET project_id='sibling' WHERE number>1;
+             UPDATE agent_routes SET project_id='sibling'
+             WHERE issue_id IN (SELECT id FROM issues WHERE project_id='sibling');",
+        )?;
+        let generation = declare(&mut store, &[implement])?;
+        assert_eq!(store.availability(generation)?.unwrap().state, implement);
+        let (runs, steps) = metrics(&store, &prefix)?;
+        assert_eq!(runs, 1);
+        assert!(
+            steps < 1_000,
+            "shared-state sibling backlog: {steps} VM steps"
+        );
+        assert_eq!(metrics(&store, &seek)?, (0, 0));
+        eprintln!("shared-state sibling backlog with a match: {steps} VM steps");
+
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE project_id='default'",
+            [STALL_LIMIT.get()],
+        )?;
+        assert!(store.availability(generation)?.is_none());
+        let (runs, steps) = metrics(&store, &prefix)?;
+        assert_eq!(runs, 1);
+        assert!(steps < 1_000, "exhausted project prefix: {steps} VM steps");
+        assert_eq!(metrics(&store, &seek)?, (0, 0));
+        eprintln!("shared-state sibling backlog without a match: {steps} VM steps");
         Ok(())
     }
 
