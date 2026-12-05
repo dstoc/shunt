@@ -264,7 +264,8 @@ CREATE TABLE activity (
         WHEN kind IN ('project_created','project_default_workflow_changed') THEN
             project_id IS NOT NULL AND project_default_workflow_revision IS NOT NULL
             AND (
-                (kind='project_created' AND project_default_workflow_revision=1 AND actor='server')
+                (kind='project_created' AND project_default_workflow_revision=1
+                 AND actor=CASE WHEN project_id='default' THEN 'server' ELSE 'user' END)
                 OR (kind='project_default_workflow_changed' AND project_default_workflow_revision>=2 AND actor='user')
             )
             AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL

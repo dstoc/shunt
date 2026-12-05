@@ -1,6 +1,27 @@
 //! Internal project records and their initial workflow assignment.
 use super::*;
 
+// Even at six JSON bytes per input byte, a name fits in the create body cap
+// and a full 32-entry page fits in the CLI response cap with room for metadata.
+const NAME_MAX_BYTES: usize = 512;
+
+fn validate_name(name: &[u8]) -> std::result::Result<(), &'static str> {
+    if !(1..=NAME_MAX_BYTES).contains(&name.len()) || std::str::from_utf8(name).is_err() {
+        return Err("expected a UTF-8 project name of 1 to 512 bytes");
+    }
+    Ok(())
+}
+
+pub(super) fn verify_names(db: &Connection) -> anyhow::Result<()> {
+    let mut query = db.prepare("SELECT name FROM projects")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let name = row.get_ref(0)?.as_bytes()?;
+        validate_name(name).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
 pub(super) fn create(
     tx: &mut Transaction<'_>,
     id: &str,
@@ -9,9 +30,7 @@ pub(super) fn create(
     observed_revision: u32,
 ) -> Result<()> {
     shunt::context::validate_id(id, "invalid project ID").map_err(Error::Invalid)?;
-    if name.is_empty() {
-        return Err(Error::Invalid("expected a nonempty project name"));
-    }
+    validate_name(name.as_bytes()).map_err(Error::Invalid)?;
     let write = tx.savepoint()?;
     let revision = definitions::workflow_head(&write, workflow)?;
     if revision != observed_revision {
@@ -38,10 +57,15 @@ pub(super) fn create(
         "INSERT INTO projects(id,name,default_workflow_id) VALUES (?,?,?)",
         params![id, name, workflow.to_string()],
     )?;
+    let actor = if id == agent_work::PROJECT {
+        "server"
+    } else {
+        "user"
+    };
     write.execute(
         "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
-         VALUES('project_created','server',?,1,?)",
-        params![id, revision],
+         VALUES('project_created',?,?,1,?)",
+        params![actor, id, revision],
     )?;
     write.commit()?;
     Ok(())

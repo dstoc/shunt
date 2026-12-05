@@ -682,21 +682,26 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    let history: Vec<(String, String, u32)> = db
+    let history: Vec<(String, String, u32, String)> = db
         .prepare(
-            "SELECT p.id,p.name,a.definition_revision FROM projects p JOIN activity a
+            "SELECT p.id,p.name,a.definition_revision,a.actor FROM projects p JOIN activity a
          ON a.project_id=p.id AND a.kind='project_created' ORDER BY a.sequence",
         )
         .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(
         history,
         [
-            ("default".into(), "default".into(), WORKFLOW_REVISION),
-            ("ops-7".into(), name.into(), 13)
+            (
+                "default".into(),
+                "default".into(),
+                WORKFLOW_REVISION,
+                "server".into()
+            ),
+            ("ops-7".into(), name.into(), 13, "user".into())
         ]
     );
 }

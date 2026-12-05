@@ -21,6 +21,20 @@ pub(crate) struct AgentInputs {
     pub context: ResolvedLaunchContext,
 }
 
+pub(crate) fn verify_configured_project_runs(db: &Connection) -> anyhow::Result<()> {
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM runs r WHERE r.issue_id IS NULL AND NOT EXISTS (
+                 SELECT 1 FROM configured_project p WHERE p.id=r.agent_project
+             )
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, "agent run belongs to an unsupported project");
+    Ok(())
+}
+
 pub(super) fn agent_scope(db: &Connection, run: &str) -> Result<(String, Uuid)> {
     let (project, state): (String, String) = db.query_row(
         "SELECT agent_project,agent_state FROM runs WHERE id=?",

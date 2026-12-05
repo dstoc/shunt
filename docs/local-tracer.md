@@ -309,7 +309,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 43 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 44 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -519,7 +519,7 @@ Use the direct user key to inspect folder metadata. Both commands accept an issu
 
 ## Create and list projects
 
-Use the direct owner key. Run `shunt project list` to see project IDs, names, and default workflows. Continue with `--after` using the returned `next_after` when present. To create a project, first inspect the shared workflow definition to get its current revision.
+Use the direct owner key. Run `shunt project list` to see project IDs, names, and default workflows. Names may contain 1 to 512 UTF-8 bytes. Shunt preserves case and spaces. Continue with `--after` using the returned `next_after` when present. To create a project, first inspect the shared workflow definition to get its current revision.
 
 ```sh
 shunt project create ops --name 'Ops / Night Shift' --workflow-id "$workflow_id" --workflow-revision "$revision"
