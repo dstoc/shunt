@@ -153,7 +153,7 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
     use shunt::context::parse_canonical_uuid;
 
     let mut runs = db.prepare(
-        "SELECT agent_workflow,agent_state,launch,execution_id IS NOT NULL
+        "SELECT agent_workflow,agent_state,launch,execution_id IS NOT NULL,id,agent_activity_cutoff
          FROM runs WHERE issue_id IS NULL",
     )?;
     // The workflow head can advance after registration or admission. Resolve
@@ -184,6 +184,8 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
                 && launch.admitted_at.is_some() == admitted,
             "inconsistent frozen agent launch scope"
         );
+        let id: String = row.get(4)?;
+        crate::store::agents::verify_repository_context(db, &id, &launch, row.get(5)?)?;
     }
     Ok(())
 }

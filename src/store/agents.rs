@@ -2,16 +2,71 @@
 use super::*;
 use rusqlite::TransactionBehavior;
 use shunt::claim_lifecycle::{Claim, ClaimEnd, ClaimOutcome, StrikeChange};
-use shunt::context::{LaunchBounds, LaunchContextOutcome, ResolvedLaunchContext};
+use shunt::context::{
+    ContextSource, LaunchBounds, LaunchContextOutcome, ResolvedLaunchContext, ResolvedRepository,
+};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct AgentLaunch {
     pub repository: Repository,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_context: Option<RepositoryContext>,
     pub model: String,
     pub effort: String,
     pub guidance: String,
     pub workflow_revision: u32,
     pub admitted_at: Option<i64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RepositoryContext {
+    pub source: ContextSource,
+    pub checkout_dir: String,
+}
+
+fn local_repository(context: &ResolvedLaunchContext) -> Result<Option<&ResolvedRepository>> {
+    match context.repositories.as_slice() {
+        [] => Ok(None),
+        [entry]
+            if entry.source.scope.as_ids().0 == Some(context.project_id.as_str())
+                && Path::new(&entry.repository.source).is_absolute()
+                && entry.repository.reference.is_some() =>
+        {
+            Ok(Some(entry))
+        }
+        _ => Err(Error::Conflict(
+            "launch requires one project-scoped local repository with an explicit reference",
+        )),
+    }
+}
+
+pub(crate) fn verify_repository_context(
+    db: &Connection,
+    run: &str,
+    launch: &AgentLaunch,
+    cutoff: Option<i64>,
+) -> anyhow::Result<()> {
+    let context = cutoff
+        .map(|cutoff| resolve_inputs(db, run, launch, cutoff))
+        .transpose()?;
+    let declared = context
+        .as_ref()
+        .map(local_repository)
+        .transpose()?
+        .flatten();
+    let valid = match (declared, &launch.repository_context) {
+        (None, None) => true,
+        (Some(entry), Some(frozen)) => {
+            frozen.source == entry.source
+                && frozen.checkout_dir == entry.repository.checkout_dir
+                && launch.repository.path == Path::new(&entry.repository.source)
+                && entry.repository.reference.as_deref() == Some(&launch.repository.revision)
+                && launch.repository.valid_frozen_commit()
+        }
+        _ => false,
+    };
+    anyhow::ensure!(valid, "inconsistent frozen repository context");
+    Ok(())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -184,6 +239,7 @@ impl Store {
         let id = Uuid::new_v4();
         let launch = serde_json::to_string(&AgentLaunch {
             repository: repository.clone(),
+            repository_context: None,
             model: FIXED_CHOICE.model.into(),
             effort: FIXED_CHOICE.effort.into(),
             guidance: self.guidance.clone(),
@@ -213,16 +269,13 @@ impl Store {
         }
         let now = (self.clock)();
         self.sweep_at(now)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = id.to_string();
-        let (old, cutoff): (Option<String>, Option<i64>) = tx
+        let (old, cutoff, stored): (Option<String>, Option<i64>, String) = self.db
             .query_row(
-                "SELECT execution_id,agent_activity_cutoff FROM runs WHERE id=? AND issue_id IS NULL AND seed_id=?
+                "SELECT execution_id,agent_activity_cutoff,launch FROM runs WHERE id=? AND issue_id IS NULL AND seed_id=?
              AND recovery IS NULL AND finish IS NULL",
                 params![id, self.keys.fingerprint()],
-                |row| Ok((row.get(0)?,row.get(1)?)),
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
             )
             .optional()?
             .ok_or(Error::Unauthorized)?;
@@ -234,16 +287,44 @@ impl Store {
                 Err(Error::Unauthorized)
             };
         }
-        restore::allow_work(&tx)?;
-        let stored: String = tx.query_row("SELECT launch FROM runs WHERE id=?", [&id], |row| {
-            row.get(0)
-        })?;
+        restore::allow_work(&self.db)?;
         let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
+        let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
+        let declared = local_repository(&context)?;
+        // The Store serializes access to the connection. Git lookup runs before
+        // admission opens the write transaction and never runs on exact replay.
+        let repository = if let Some(entry) = declared {
+            let reference = entry
+                .repository
+                .reference
+                .as_ref()
+                .ok_or(Error::InvalidActivity)?;
+            let repository =
+                Repository::local_context((&entry.repository.source).into(), reference.clone())
+                    .map_err(|_| {
+                        Error::Conflict("declared local repository or reference is unavailable")
+                    })?;
+            Some(repository)
+        } else {
+            None
+        };
+        let now = if repository.is_some() {
+            let after_lookup = (self.clock)();
+            self.sweep_at(after_lookup)?;
+            after_lookup
+        } else {
+            now
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        restore::allow_work(&tx)?;
         let current_scope: bool = tx.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM runs r JOIN projects p ON p.id=r.agent_project
                 JOIN current_workflow_states s ON (s.workflow_id,s.id)=(r.agent_workflow,r.agent_state)
-                WHERE r.id=? AND s.revision=? AND s.kind='active'
+                WHERE r.id=? AND r.recovery IS NULL AND r.finish IS NULL AND r.execution_id IS NULL
+                   AND s.revision=? AND s.kind='active'
             )",
             params![id, launch.workflow_revision],
             |row| row.get(0),
@@ -254,10 +335,17 @@ impl Store {
         check(&tx)?;
         let cutoff = activity::high_water(&tx)?;
         let resolved = resolve_inputs(&tx, &id, &launch, cutoff)?;
-        if !resolved.repositories.is_empty() {
+        if local_repository(&resolved)? != declared {
             return Err(Error::Conflict(
-                "scoped repository checkout is unavailable for this runner",
+                "repository context changed during admission",
             ));
+        }
+        if let (Some(entry), Some(repository)) = (declared, repository) {
+            launch.repository = repository;
+            launch.repository_context = Some(RepositoryContext {
+                source: entry.source.clone(),
+                checkout_dir: entry.repository.checkout_dir.clone(),
+            });
         }
         let admitted_at: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
         launch.admitted_at = Some(admitted_at);
@@ -853,6 +941,7 @@ impl Store {
             "run_id":run, "project_id":project_id, "workflow":workflow, "workflow_revision":workflow_revision, "state":state, "activity_cutoff":cutoff,
             "phase":run_phase(receipt.is_some() || recovery.is_some(), admitted),
             "launch_context":launch_context,"admitted_at":launch.admitted_at,
+            "repository":launch.repository,"repository_context":launch.repository_context,
             "runner":runner, "model":model, "effort":effort, "usage_scope":"agent_run",
             "claims":claims, "logs":logs, "settlement":receipt, "recovery":recovery,
             "stop_pending":stop, "settlement_sequence":sequence,
