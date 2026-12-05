@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 fn usage_capture_belongs_to_one_real_agent_run() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
+    let unrelated = blockers::new_issue(&url, "unrelated issue");
     let harness = f.root.path().join("harness");
     let stale = f.root.path().join("prior-usage.json");
     let paths = f.root.path().join("paths");
@@ -41,7 +42,7 @@ printf '%s' "$SHUNT_AGENT_RUN" > "$5.tmp"
 mv "$5.tmp" "$5"
 case "$(cat "$4")" in
     *"failed with usage"*)
-        printf '%s' '{"input_tokens":11,"output_tokens":0}' > "$SHUNT_USAGE_FILE"
+        printf '%s' '{"input_tokens":11,"output_tokens":0,"reporter_data":{"examples":[null,0,"value"]}}' > "$SHUNT_USAGE_FILE"
         printf '%s' '{"input_tokens":81}' > "$1"
         echo failed-command
         exit 7
@@ -97,10 +98,35 @@ echo success-marker
         let view = agent_history(&url, &id);
         assert_eq!(cli(&url, &["show", &issue, "--run", &id])["run"], view);
         let usage = cli(&url, &["usage", &issue, "--run", &id]);
-        assert_eq!(usage["run_id"], id);
-        assert_eq!(usage["phase"], "settled");
-        assert_eq!(usage["usage_scope"], "agent_run");
-        assert_eq!(usage["usage"], view["settlement"]["usage"]);
+        let endpoint = |issue: &str, key: &str| {
+            http()
+                .get(format!("{url}/v1/issues/{issue}/runs/{id}/usage"))
+                .bearer_auth(key)
+                .send()
+                .unwrap()
+        };
+        assert_eq!(
+            usage,
+            json!({
+                "issue_id": issue,
+                "run_id": id,
+                "phase": "settled",
+                "usage_scope": "agent_run",
+                "usage": view["settlement"]["usage"],
+            })
+        );
+        assert_eq!(
+            endpoint(&issue, USER)
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .unwrap(),
+            usage
+        );
+        assert_eq!(endpoint(&unrelated, USER).status(), 404);
+        for key in [RUNNER, EXTERNAL] {
+            assert_eq!(endpoint(&issue, key).status(), 403);
+        }
         view
     };
 
@@ -109,6 +135,10 @@ echo success-marker
     assert_eq!(failed["settlement"]["process"]["revision"], f.revision);
     assert_eq!(failed["settlement"]["usage"]["input_tokens"], 11);
     assert_eq!(failed["settlement"]["usage"]["output_tokens"], 0);
+    assert_eq!(
+        failed["settlement"]["usage"]["raw"]["reporter_data"],
+        json!({"examples":[null,0,"value"]})
+    );
     assert_eq!(failed["logs"][0]["text"], "failed-command\n");
 
     for task in [
