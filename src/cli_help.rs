@@ -1,9 +1,20 @@
-use clap::Command;
 use clap::error::ErrorKind;
+use clap::{Arg, ArgAction, Command};
+use ts_rs::{Config, TS};
+use uuid::Uuid;
 
-use crate::api_key::Kind;
+use crate::{
+    api_key::Kind,
+    issue_list::{IssuePage, IssueSummary},
+    store::agent_work::Candidate,
+};
 
 pub(crate) fn matches(command: Command) -> clap::ArgMatches {
+    let command = command.mut_subcommand("issue", |issue| {
+        issue
+            .mut_subcommand("list", |list| with_json_help(list, list_json_help()))
+            .mut_subcommand("claim", |claim| with_json_help(claim, claim_json_help()))
+    });
     match command.clone().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -19,6 +30,51 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
             error.exit();
         }
     }
+}
+
+fn with_json_help(command: Command, help: String) -> Command {
+    // Adding long help would otherwise change Clap's existing short-help hint.
+    command
+        .disable_help_flag(true)
+        .arg(
+            Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(ArgAction::Help)
+                .help("Print help"),
+        )
+        .after_long_help(help)
+}
+
+fn json_config() -> Config {
+    // Serde emits i64 and u64 as JSON numbers. TS's default is bigint.
+    Config::new().with_large_int("number")
+}
+
+fn list_json_help() -> String {
+    let config = json_config();
+    format!(
+        "JSON Output (--json)\n\
+         The default output is a table. Owner and run keys use the same JSON shape.\n\
+         Pass next_cursor to --cursor with the same filters. null means no next page.\n\n\
+         {}\n{}",
+        IssuePage::decl(&config),
+        IssueSummary::decl(&config),
+    )
+}
+
+fn claim_json_help() -> String {
+    let config = json_config();
+    format!(
+        "JSON Input (--candidate)\n\
+         Pass one JSON object returned by issue queue for this execution.\n\n\
+         {}\n\n\
+         JSON Output\n\
+         The claim UUID is a JSON string.\n\n\
+         type ClaimId = {};",
+        Candidate::decl(&config),
+        Uuid::inline(&config),
+    )
 }
 
 fn for_kind(mut command: Command, kind: Kind) -> Command {
@@ -95,4 +151,61 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
         }
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn check_fields(wire: Value, declaration: &str) {
+        for (field, value) in wire.as_object().unwrap() {
+            let ty = match value {
+                Value::Number(_) => "number",
+                Value::Null => "string | null",
+                Value::String(_) => "string",
+                _ => panic!("unexpected fixture field {field}"),
+            };
+            assert!(
+                declaration.contains(&format!("{field}: {ty}")),
+                "{field} in {declaration}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_help_uses_the_wire_names_numeric_types_and_required_nullable_fields() {
+        let id = Uuid::new_v4();
+        let candidate = Candidate {
+            issue: id,
+            number: i64::MAX,
+            version: 17,
+        };
+        let input = serde_json::to_value(&candidate).unwrap();
+        let round_trip: Candidate = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(round_trip.number, i64::MAX);
+        let claim = claim_json_help();
+        check_fields(input, &claim);
+        assert_eq!(serde_json::to_value(id).unwrap(), json!(id.to_string()));
+        assert!(claim.contains("type ClaimId = string;"));
+
+        let page = IssuePage {
+            items: vec![IssueSummary {
+                issue_id: id.to_string(),
+                number: i64::MAX,
+                task: "fixture".into(),
+                version: 17,
+                workflow_revision: 2,
+                workflow_state: None,
+            }],
+            next_cursor: None,
+        };
+        let wire = serde_json::to_value(&page).unwrap();
+        let list = list_json_help();
+        assert!(wire["next_cursor"].is_null());
+        assert!(list.contains("next_cursor: string | null"));
+        assert!(list.contains("items: Array<IssueSummary>"));
+        check_fields(wire["items"][0].clone(), &list);
+        assert!(!list.contains("bigint"));
+    }
 }

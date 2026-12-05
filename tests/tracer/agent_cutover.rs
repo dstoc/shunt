@@ -92,6 +92,9 @@ denied_claim("claim", "--candidate", json.dumps(stale), "--request-id", request)
 claim = agent(*args)
 assert claim == agent(*args)
 denied_claim("claim", "--candidate", json.dumps(queue[0]), "--request-id", request)
+help_text = subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", "claim", "--help"], text=True, timeout=5)
+assert all(f"{field}:" in help_text for field in c)
+assert isinstance(claim, str) and "type ClaimId = string;" in help_text
 before = agent("actions", c["issue"])
 assert before["issue_id"] == c["issue"] and before["version"] == c["version"]
 assert before["state_entry_version"] == 1

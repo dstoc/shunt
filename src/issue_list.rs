@@ -39,13 +39,13 @@ pub(crate) struct IssueList {
     pub cursor: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct IssuePage {
     pub items: Vec<IssueSummary>,
     pub next_cursor: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct IssueSummary {
     pub issue_id: String,
     pub number: i64,

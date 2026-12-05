@@ -560,6 +560,36 @@ fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
     }
 }
 
+#[test]
+fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
+    let render = |key: &str, verb: &str, flag: &str| {
+        let output = cli()
+            .env("SHUNT_API_KEY", key)
+            .args(["issue", verb, flag])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for key in ["sk-shu-synthetic-owner", "sk-shr-synthetic-run"] {
+        let long = render(key, "list", "--help");
+        assert!(long.contains("JSON Output (--json)"), "{long}");
+        assert!(long.contains("The default output is a table."), "{long}");
+        assert!(long.contains("next_cursor: string | null"), "{long}");
+        assert!(long.contains("workflow_state: string | null"), "{long}");
+        assert!(!render(key, "list", "-h").contains("JSON Output"));
+    }
+    let key = "sk-shr-synthetic-run";
+    let long = render(key, "claim", "--help");
+    assert!(long.contains("JSON Input (--candidate)"), "{long}");
+    assert!(long.contains("type ClaimId = string;"), "{long}");
+    let short = render(key, "claim", "-h");
+    assert!(short.contains("--candidate <CANDIDATE>"), "{short}");
+    assert!(!short.contains("JSON Input"), "{short}");
+    assert!(!short.contains("JSON Output"), "{short}");
+}
+
 #[tokio::test]
 async fn typed_help_is_offline_and_preserves_the_full_parser() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
