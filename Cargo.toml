@@ -24,7 +24,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "signal"] }
-ts-rs = { version = "12.0.1", features = ["uuid-impl"] }
+# The input help states the deny_unknown_fields rule that Serde enforces at runtime.
+ts-rs = { version = "12.0.1", features = ["uuid-impl", "no-serde-warnings"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [workspace]
