@@ -273,6 +273,12 @@ CREATE TABLE activity (
             AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN kind='project_agent_pairs_changed' THEN
+            project_id IS NOT NULL AND workflow_state IS NOT NULL AND definition_revision IS NOT NULL
+            AND actor='user' AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND project_pickup_revision IS NULL AND project_default_workflow_revision IS NULL
+            AND route_actor IS NULL AND issue_version IS NULL AND action IS NULL
+            AND from_state IS NULL AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('project_pickup_paused','project_pickup_resumed') THEN
             project_id IS NOT NULL AND project_pickup_revision IS NOT NULL
             AND project_pickup_revision>=2 AND project_default_workflow_revision IS NULL AND actor='user'
@@ -298,7 +304,7 @@ CREATE TABLE activity (
     CHECK (
         (project_id IS NULL AND project_pickup_revision IS NULL
          AND project_default_workflow_revision IS NULL
-         AND kind NOT IN ('project_created','project_pickup_paused','project_pickup_resumed','project_default_workflow_changed'))
+         AND kind NOT IN ('project_agent_pairs_changed','project_created','project_pickup_paused','project_pickup_resumed','project_default_workflow_changed'))
          OR valid_subject
     ),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))

@@ -28,6 +28,9 @@ pub(super) fn allow_declared_scope(
     run: &str,
 ) -> Result<()> {
     let (project, workflow, state) = registered_scope(db, run)?;
+    if !agent_settings::allows_fixed(db, &project, &state)? {
+        return Err(Error::CapabilityUnavailable);
+    }
     // Retain the existing default lookup/recheck ordering.
     if project != PROJECT
         && !connection
@@ -207,8 +210,25 @@ fn availability_seek_sql() -> String {
     )
 }
 
-fn availability_default_sql() -> String {
-    candidate_sql("i.workflow_id,i.workflow_state", "issues i", "", 1)
+fn availability_with_settings_sql() -> String {
+    // Resolve the set of eligible workflow states before touching issue rows.
+    // Each state seeks its first candidate in the existing ordered range.
+    let allowed = agent_settings::allows_sql("?1", "s.id");
+    let first = candidate_sql(
+        "i.number",
+        "issues i INDEXED BY issues_availability_tail",
+        "AND i.workflow_id=eligible.workflow_id AND i.workflow_state=eligible.id",
+        1,
+    );
+    format!(
+        "WITH eligible AS MATERIALIZED (
+             SELECT s.workflow_id,s.id FROM current_workflow_states s
+             WHERE s.kind='active' AND {allowed}
+         )
+         SELECT workflow_id,workflow_state FROM issues WHERE (project_id,number)=(?1,(
+             SELECT min(({first})) FROM eligible
+         ))"
+    )
 }
 
 fn first_availability(
@@ -227,8 +247,11 @@ fn first_availability(
     };
     let Some(scopes) = scopes else {
         return Ok(db
-            .prepare_cached(&availability_default_sql())?
-            .query_row([project], read_offer)
+            .prepare_cached(&availability_with_settings_sql())?
+            .query_row(
+                params![project, FIXED_CHOICE.model, FIXED_CHOICE.effort],
+                read_offer,
+            )
             .optional()?);
     };
     if scopes.is_empty() {
@@ -286,23 +309,26 @@ fn next_project_offer(
         {
             continue;
         }
-        let mut sibling_scopes = Vec::new();
-        let eligible_scopes = if project == PROJECT {
-            scopes
-        } else {
+        let mut eligible = Vec::new();
+        let eligible_scopes = if let Some(scopes) = scopes {
             let cutoff = activity::high_water(db)?;
-            for scope in scopes
-                .into_iter()
-                .flatten()
-                .filter(|scope| scope.project_id == project)
-            {
-                if agents::sibling_repository_declaration(db, &project, &scope.state, cutoff)?
-                    .is_some()
+            for scope in scopes.iter().filter(|scope| scope.project_id == project) {
+                if agent_settings::allows_fixed(db, &project, &scope.state)?
+                    && (project == PROJECT
+                        || agents::sibling_repository_declaration(
+                            db,
+                            &project,
+                            &scope.state,
+                            cutoff,
+                        )?
+                        .is_some())
                 {
-                    sibling_scopes.push(scope.clone());
+                    eligible.push(scope.clone());
                 }
             }
-            Some(sibling_scopes.as_slice())
+            Some(eligible.as_slice())
+        } else {
+            None
         };
         if let Some(offer) = first_availability(db, generation, &project, eligible_scopes)? {
             return Ok(Some(offer));
@@ -485,6 +511,9 @@ impl Store {
             if project_pause::paused(&tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
+            if agent && let Some(hold) = agent_settings::hold(&tx, project, state)? {
+                return Ok(Some(hold));
+            }
             if project != PROJECT {
                 if self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
                     || !self
@@ -573,6 +602,9 @@ impl Store {
                 {
                     return Err(Error::Conflict("work is no longer available"));
                 }
+                if !agent_settings::allows_fixed(tx, project, &state)? {
+                    return Err(Error::OfferPairWithdrawn);
+                }
                 if project != PROJECT
                     && agents::sibling_repository_declaration(
                         tx,
@@ -622,7 +654,9 @@ impl Store {
         self.finish_agent_admission(plan, key, repository, |tx| {
             let (project, workflow, state): (String, String, String) = registered_scope(tx, &id)?;
             project_pause::allow_pickup(tx, &project)?;
-            if !dispatch::pending_can_start(tx, &connection, &id)? {
+            if !agent_settings::allows_fixed(tx, &project, &state)?
+                || !dispatch::pending_can_start(tx, &connection, &id)?
+            {
                 return Err(Error::CapabilityUnavailable);
             }
             if !connection
@@ -658,7 +692,9 @@ impl Store {
         self.with_agent_launch(run, key, execution, |tx, _, _| {
             let (project, workflow, state): (String, String, String) =
                 registered_scope(tx, &run.to_string())?;
-            if project_pause::paused(tx, &project)? {
+            if project_pause::paused(tx, &project)?
+                || !agent_settings::allows_fixed(tx, &project, &state)?
+            {
                 return Ok(Vec::new());
             }
             // A disconnect did not previously hide the queue. A declared
@@ -695,7 +731,8 @@ impl Store {
             },
             |tx, stamp| {
                 project_pause::allow_pickup(tx, stamp.project)?;
-                if !supported || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
+                if !supported || !agent_settings::allows_fixed(tx, stamp.project, stamp.state)?
+                    || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
                 let work: bool = tx.query_row(
@@ -725,6 +762,110 @@ impl Store {
 mod tests {
     use super::*;
 
+    fn allow_fixed_fixture(store: &mut Store, project: &str, states: &[&str]) -> Result<()> {
+        for state in states {
+            store.set_agent_pairs(
+                "test-user",
+                project,
+                parse_id(state)?,
+                agent_settings::SetPairs {
+                    base_revision: 0,
+                    pairs: vec![agent_settings::Pair {
+                        model: FIXED_CHOICE.model.into(),
+                        effort: FIXED_CHOICE.effort.into(),
+                    }],
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_declaration_seeks_past_withdrawn_state_backlog() -> anyhow::Result<()> {
+        use rusqlite::StatementStatus::{Run, Sort, VmStep};
+
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        let withdrawn = WorkflowStateId::IMPLEMENT.as_str();
+        let allowed = Uuid::from_u128(71).to_string();
+        store.db.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,?1,'active','Allowed',2 FROM workflow_heads WHERE id=?2",
+            params![allowed, workflow],
+        )?;
+        store.set_agent_pairs(
+            "test-user",
+            PROJECT,
+            parse_id(withdrawn)?,
+            agent_settings::SetPairs {
+                base_revision: 1,
+                pairs: vec![],
+            },
+        )?;
+        allow_fixed_fixture(&mut store, PROJECT, &[&allowed])?;
+        let generation = store.declare("test-runner", None, Declaration::local_command())?;
+        let sql = availability_with_settings_sql();
+        let plan = store
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(
+                params![PROJECT, FIXED_CHOICE.model, FIXED_CHOICE.effort],
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH i USING INDEX issues_availability_tail")),
+            "{plan:?}"
+        );
+        let mut measurements = Vec::new();
+        for (from, through) in [(1, 32), (33, 65_536)] {
+            store.db.execute(
+                "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
+                 INSERT INTO issues(number,id,task,workflow_state)
+                 SELECT n,printf('00000000-0000-0000-0000-%012d',n),'withdrawn',?3 FROM numbers",
+                params![from, through, withdrawn],
+            )?;
+            store.db.execute(
+                "INSERT INTO issues(number,id,task,workflow_state)
+                 VALUES(?1,'00000000-0000-0000-0000-999999999999','later eligible work',?2)
+                 ON CONFLICT(id) DO UPDATE SET number=excluded.number",
+                params![through + 1, allowed],
+            )?;
+            store.db.execute(
+                "INSERT OR IGNORE INTO agent_routes(
+                     issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                     workflow_revision,policy_revision,decision_id,outcome
+                 )
+                 SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                        h.revision,p.revision,i.id,'agent'
+                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
+                 WHERE i.number>=?1",
+                 [from],
+            )?;
+            let start = std::time::Instant::now();
+            assert_eq!(store.availability(generation)?.unwrap().state, allowed);
+            let elapsed = start.elapsed();
+            let stmt = store.db.prepare_cached(&sql)?;
+            assert_eq!(stmt.reset_status(Run), 1);
+            assert_eq!(stmt.reset_status(Sort), 0);
+            let steps = stmt.reset_status(VmStep);
+            measurements.push(steps);
+            eprintln!(
+                "omitted declaration, {through} withdrawn issues: {steps} VM steps, {elapsed:?} end to end"
+            );
+            // Leave room for the next batch of withdrawn issues.
+            store.db.execute(
+                "UPDATE issues SET number=100000 WHERE workflow_state=?",
+                [&allowed],
+            )?;
+        }
+        assert!(measurements[1] < 5_000, "VM steps: {measurements:?}");
+        assert_eq!(measurements[0], measurements[1]);
+        Ok(())
+    }
+
     #[test]
     fn availability_bounds_dense_sparse_and_sibling_backlogs() -> anyhow::Result<()> {
         use rusqlite::StatementStatus::{Run, VmStep};
@@ -742,6 +883,11 @@ mod tests {
                 params![state.to_string(), name, position, workflow],
             )?;
         }
+        allow_fixed_fixture(
+            &mut store,
+            PROJECT,
+            &[&enabled.to_string(), &later.to_string()],
+        )?;
         store.db.execute(
             "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<65538)
              INSERT INTO issues(number,id,task,workflow_state)
@@ -760,7 +906,7 @@ mod tests {
         )?;
         let prefix = availability_prefix_sql();
         let seek = availability_seek_sql();
-        let implicit = availability_default_sql();
+        let implicit = availability_with_settings_sql();
         let metrics = |store: &Store, sql: &str| -> anyhow::Result<(i32, i32)> {
             let stmt = store.db.prepare_cached(sql)?;
             Ok((stmt.reset_status(Run), stmt.reset_status(VmStep)))
@@ -930,6 +1076,7 @@ mod tests {
                 later_state.to_string()
             ],
         )?;
+        allow_fixed_fixture(&mut store, "ops", &[first_state, &later_state.to_string()])?;
         let mut repo = recovery_tests::repository_fixture_item(
             "ops",
             Path::new("/synthetic-repository"),
@@ -1111,6 +1258,11 @@ mod tests {
             )
         };
 
+        allow_fixed_fixture(
+            &mut store,
+            "sibling",
+            &[WorkflowStateId::IMPLEMENT.as_str()],
+        )?;
         let candidates = queue(&mut store)?;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].issue, issue);

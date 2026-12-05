@@ -398,6 +398,7 @@ fn proposal_uses_the_claimed_issues_workflow_for_default_and_named_destinations(
     )
     .unwrap();
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", BUILD);
     let parent = super::activation::imported(&url, "configured parent");
     let (_stream, agent, execution) = admit_agent(&url);
     let key = agent["run_key"].as_str().unwrap();

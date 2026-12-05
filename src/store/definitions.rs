@@ -440,6 +440,10 @@ const LIVE_STATE_REFERENCES: &str = "
     SELECT NULL,j.state_id,'journal in project',j.project_id FROM journals j
     UNION ALL
     SELECT j.workflow_id,j.state,'legacy journal for workflow',j.workflow_id FROM journal_entries j
+    UNION ALL
+    SELECT NULL,s.state_id,'agent pairs for project',s.project_id
+    FROM projects p CROSS JOIN project_state_agent_settings s ON s.project_id=p.id
+    WHERE json_array_length(s.pairs)>0
 ";
 
 fn require_unused_state(
@@ -627,6 +631,7 @@ pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
     anyhow::ensure!(!collision, "inconsistent project name and ID namespace");
     super::project_registry::verify_names(db)?;
     super::blockers::verify_project_endpoints(db)?;
+    super::agent_settings::verify(db)?;
 
     let valid: bool = db.query_row(
         "SELECT NOT EXISTS(
@@ -718,6 +723,9 @@ mod tests {
         let small = measure(&db)?;
         grow_history(&mut db, 9, 800)?;
         let large = measure(&db)?;
+        eprintln!(
+            "live reference lookup over 2,000 issues and one nonempty setting: {small} to {large} VM steps"
+        );
         assert!(
             large <= small + 100,
             "VM steps grew from {small} to {large}"

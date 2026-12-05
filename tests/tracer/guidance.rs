@@ -680,6 +680,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
     );
 
     let (server, url) = f.server("base");
+    allow_fixed_pair(&url, "default", &implement.to_string());
     install_routing_policy(
         &url,
         &format!(
@@ -1281,6 +1282,7 @@ fn canonical_required_context_holds_admission_before_the_command_can_start() {
         }
     }
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", &state.to_string());
     install_agent_policy(&url);
     cli(
         &url,

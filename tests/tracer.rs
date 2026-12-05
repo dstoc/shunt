@@ -266,6 +266,21 @@ fn http() -> Client {
         .unwrap()
 }
 
+fn allow_fixed_pair(url: &str, project: &str, state: &str) {
+    let path = format!("{url}/v1/projects/{project}/states/{state}/agent-pairs");
+    let response = http()
+        .put(&path)
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
+        .send()
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "configure pair for {project}/{state}: {}",
+        response.text().unwrap()
+    );
+}
+
 fn runner_command(url: &str) -> Command {
     let mut cmd = command();
     // Deliberately give the daemon both credentials to test the child environment allowlist.

@@ -43,7 +43,12 @@ const DEFINITION: &str = r#"{
 fn server(f: &Fixture) -> (Process, String) {
     let definition = f.root.path().join("reentry.json");
     fs::write(&definition, DEFINITION).unwrap();
-    f.server_with_workflow("", "127.0.0.1:0", Some(&definition))
+    let fresh = !f.db.exists();
+    let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    if fresh {
+        allow_fixed_pair(&url, "default", BUILD);
+    }
+    (server, url)
 }
 
 fn create(url: &str, args: &[&str]) -> String {
@@ -308,6 +313,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     spec["transitions"][0]["requirements"] = json!([{"kind":"file","name":"proof"}]);
     fs::write(&definition, spec.to_string()).unwrap();
     let (process, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", BUILD);
     install_routing_policy(&url, ROUTES);
     let issue = create(&url, &["--workflow-revision", "13"]);
     let superseded = publish(&url, &issue);

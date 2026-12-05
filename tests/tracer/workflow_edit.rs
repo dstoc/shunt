@@ -1052,6 +1052,19 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         .unwrap()
         .json()
         .unwrap();
+    allow_fixed_pair(&url, "default", &target);
+    let sibling: Value = quarantine::post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Ops","workflow_id":STARTER,
+            "workflow_revision":original["revision"]}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(sibling["id"], "ops");
+    allow_fixed_pair(&url, "ops", &target);
     declarations::install_agent_policy(&url);
     let parent = blockers::new_issue(&url, "Parent");
     let agent = blockers::Agent::start(&url);
@@ -1146,6 +1159,25 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     let run = agent.id().to_owned();
     drop(agent);
 
+    let setting_path =
+        |project: &str| format!("/v1/projects/{project}/states/{target}/agent-pairs");
+    let clear_pairs = |project: &str| {
+        let cleared: Value = http()
+            .put(format!("{url}{}", setting_path(project)))
+            .bearer_auth(USER)
+            .json(&json!({"base_revision":1,"pairs":[]}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(cleared, json!({"revision":2,"pairs":[]}));
+    };
+    clear_pairs("default");
+    refused("agent pairs for project", "ops");
+    clear_pairs("ops");
+
     let declaration = |sequence: u64, scopes: Value| {
         let mut declaration =
             declarations::declaration(sequence, "local", &[("local-command", "fixed")]);
@@ -1178,7 +1210,30 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
 
     let restored = restore::restore_copy(&f, server);
     f.db = restored.join("shunt.sqlite");
+    {
+        let db =
+            Connection::open_with_flags(&f.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        for project in ["default", "ops"] {
+            let cleared: (i64, String) = db.query_row(
+                "SELECT revision,pairs FROM project_state_agent_settings WHERE project_id=? AND state_id=?",
+                [project, &target],
+                |row| Ok((row.get(0)?,row.get(1)?)),
+            ).unwrap();
+            assert_eq!(cleared, (2, "[]".to_owned()));
+        }
+    }
     let (_server, url) = f.server("");
+    for project in ["default", "ops"] {
+        assert_eq!(
+            http()
+                .get(format!("{url}{}", setting_path(project)))
+                .bearer_auth(USER)
+                .send()
+                .unwrap()
+                .status(),
+            404
+        );
+    }
     assert_eq!(head(&url, STARTER), current);
     assert_eq!(
         read(
@@ -1271,10 +1326,38 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     assert_eq!(denied.status(), 422);
     assert_eq!(denied.text().unwrap(), "unknown current workflow state");
 
-    // Rehash the bundle after removing the tombstone and its event. The old
-    // context revision then becomes a live head pointing at the removed state.
     let bundle = f.root.path().join("bundle");
     let image = bundle.join("shunt.sqlite");
+    let original_image = fs::read(&image).unwrap();
+    let manifest = bundle.join("manifest.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let mut rejected_bundle = |case: &str, missing: &str| {
+        let bytes = fs::read(&image).unwrap();
+        metadata["bytes"] = json!(bytes.len());
+        metadata["sha256"] = json!(hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &bytes
+        )));
+        fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let rejected_restore = f.root.path().join(case);
+        for (action, paths) in [
+            ("verify", vec![&bundle]),
+            ("restore", vec![&bundle, &rejected_restore]),
+        ] {
+            let output = command()
+                .args(["backup", action])
+                .args(paths)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(missing), "{stderr}");
+        }
+        assert!(!rejected_restore.exists());
+        assert!(rejected_startup(&f, &image, None).contains(missing));
+    };
+
+    // Removing the tombstone makes the old context revision a live head.
     {
         let db = Connection::open(&image).unwrap();
         let sequence: i64 = db.query_row(
@@ -1284,32 +1367,24 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         db.execute("DELETE FROM activity WHERE sequence=?", [sequence])
             .unwrap();
     }
-    let manifest = bundle.join("manifest.json");
-    let mut metadata: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    let bytes = fs::read(&image).unwrap();
-    metadata["bytes"] = json!(bytes.len());
-    metadata["sha256"] = json!(hex::encode(ring::digest::digest(
-        &ring::digest::SHA256,
-        &bytes
-    )));
-    fs::write(&manifest, serde_json::to_vec(&metadata).unwrap()).unwrap();
-    let missing = format!("missing current workflow state for context item {item}");
-    let rejected_restore = f.root.path().join("rejected-live-context");
-    for (action, paths) in [
-        ("verify", vec![&bundle]),
-        ("restore", vec![&bundle, &rejected_restore]),
-    ] {
-        let output = command()
-            .args(["backup", action])
-            .args(paths)
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(&missing), "{stderr}");
+    rejected_bundle(
+        "rejected-live-context",
+        &format!("missing current workflow state for context item {item}"),
+    );
+
+    // Restore the original image, then make only the sibling setting nonempty.
+    fs::write(&image, original_image).unwrap();
+    {
+        let db = Connection::open(&image).unwrap();
+        assert_eq!(db.execute(
+            "UPDATE project_state_agent_settings SET pairs=? WHERE project_id='ops' AND state_id=?",
+            rusqlite::params![json!([shunt::protocol::FIXED_CHOICE]).to_string(), target],
+        ).unwrap(), 1);
     }
-    assert!(!rejected_restore.exists());
-    assert!(rejected_startup(&f, &image, None).contains(&missing));
+    rejected_bundle(
+        "rejected-live-agent-pairs",
+        "missing current workflow state for agent pairs for project ops",
+    );
 }
 
 #[test]

@@ -9,6 +9,7 @@ use super::restore::restore_copy;
 use super::usage_export::export;
 use super::*;
 
+const WORK: &str = "00000000-0000-0000-0000-000000000064";
 const CHECK: &str = "00000000-0000-0000-0000-000000000065";
 const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
 
@@ -120,6 +121,7 @@ fn installed_command_acceptance() {
     .unwrap();
 
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", WORK);
     install_routing_policy(
         &url,
         &format!(
