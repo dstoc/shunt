@@ -2,8 +2,9 @@
 use super::*;
 use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership};
 
-#[allow(dead_code)] // Qualified transport is wired in a later slice.
 mod resume;
+
+pub(crate) use resume::TOKEN_LEN as QUALIFIED_RESUME_TOKEN_LEN;
 
 const SNAPSHOT_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 64;
@@ -14,7 +15,6 @@ const QUALIFIED_ROUTE_OVERFLOW: &str =
     "qualified actor snapshot exceeds 8192 project and grant route candidates";
 const QUALIFIED_SNAPSHOT_OVERFLOW: &str = "qualified actor snapshot exceeds 1024 matching issues";
 
-#[allow(dead_code)] // Transport is wired in a later slice.
 pub(crate) struct QualifiedActorSnapshot {
     pub position: QualifiedActorPosition,
     pub issues: Vec<QualifiedActorIssue>,
@@ -35,14 +35,13 @@ struct QualifiedEventKey {
     related_issue: Option<Uuid>,
 }
 
-#[allow(dead_code)] // Qualified transport is wired in a later slice.
 pub(crate) struct QualifiedActorPage {
     pub events: Vec<QualifiedActorEvent>,
     pub position: QualifiedActorPosition,
     pub more: bool,
 }
 
-#[allow(dead_code)] // Only the projected issue and its event-time workflow fields.
+#[derive(serde::Serialize)]
 pub(crate) struct QualifiedActorEvent {
     pub issue_id: Uuid,
     pub membership: Membership,
@@ -51,7 +50,7 @@ pub(crate) struct QualifiedActorEvent {
     pub issue_version: i64,
 }
 
-#[allow(dead_code)] // Keep the snapshot projection fixed-size until transport is wired.
+#[derive(serde::Serialize)]
 pub(crate) struct QualifiedActorIssue {
     pub issue_id: Uuid,
     pub workflow_revision: u32,
@@ -187,7 +186,6 @@ pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
 }
 
 impl Store {
-    #[allow(dead_code)] // Qualified transport is wired in a later slice.
     pub(crate) fn qualified_actor_snapshot(
         &mut self,
         key: &str,
@@ -263,7 +261,6 @@ impl Store {
         })
     }
 
-    #[allow(dead_code)] // Qualified transport is wired in a later slice.
     pub(crate) fn qualified_actor_replay(
         &mut self,
         key: &str,

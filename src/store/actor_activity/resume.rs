@@ -13,7 +13,7 @@ const SALT_END: usize = 1 + 16;
 const HEADER_LEN: usize = SALT_END + ring::aead::NONCE_LEN;
 const RECORD_LEN: usize = 33;
 const ENVELOPE_LEN: usize = HEADER_LEN + RECORD_LEN + ring::aead::MAX_TAG_LEN;
-const TOKEN_LEN: usize = (ENVELOPE_LEN * 4).div_ceil(3);
+pub(crate) const TOKEN_LEN: usize = (ENVELOPE_LEN * 4).div_ceil(3);
 const INVALID: Error = Error::Invalid("invalid qualified actor resume token");
 
 impl Store {

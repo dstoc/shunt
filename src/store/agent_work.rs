@@ -338,7 +338,7 @@ fn next_project_offer(
     Ok(None)
 }
 
-pub(super) const ACTOR_NAME: &str = "tracer";
+pub(crate) const ACTOR_NAME: &str = "tracer";
 
 const ACTOR_ROUTE_PAGE: usize = 32;
 
