@@ -129,14 +129,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let routes = Router::new()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
-        .route(crate::owner_context::ITEMS, get(context::list))
-        .route(
-            "/v1/context/items/{item}",
-            get(context::show).delete(context::delete).merge(
-                axum::routing::put(context::put)
-                    .layer(DefaultBodyLimit::max(crate::owner_context::PUT_LIMIT)),
-            ),
-        )
+        .merge(context::routes())
         .route("/v1/prompts", get(guidance::prompts))
         .route(
             "/v1/prompts/{item}",

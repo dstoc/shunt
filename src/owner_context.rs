@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use shunt::context::{ContextPayload, ContextScope, SKILL_MAX_TOTAL_BYTES};
 use uuid::Uuid;
 
-use crate::{client, print_json, secret};
+use crate::{client, issue_reference::ConfiguredProject, print_json, secret};
 
 pub(crate) const ITEMS: &str = "/v1/context/items";
 // JSON can encode one decoded byte as six bytes. The skill limit includes
@@ -62,19 +62,30 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    pub fn run(self, server: &str) -> Result<()> {
+    pub fn run(self, server: &str, project: Option<&str>) -> Result<()> {
         let api = client::Api::new(server)?;
         let key = secret("SHUNT_USER_KEY")?;
+        let items = match project {
+            Some(selector) => {
+                let id = ConfiguredProject {
+                    api: &api,
+                    owner_key: &key,
+                }
+                .resolve_owner_project(selector)?;
+                format!("/v1/projects/{id}/context/items")
+            }
+            None => ITEMS.into(),
+        };
         let request = match self {
             Self::List { cursor } => {
-                let request = api.get(ITEMS, &key);
+                let request = api.get(&items, &key);
                 match cursor {
                     Some(cursor) => request.query(&[("cursor", cursor)]),
                     None => request,
                 }
             }
             Self::Show { item, revision } => {
-                let request = api.get(&format!("{ITEMS}/{item}"), &key);
+                let request = api.get(&format!("{items}/{item}"), &key);
                 match revision {
                     Some(revision) => request.query(&[("revision", revision)]),
                     None => request,
@@ -103,7 +114,7 @@ impl Command {
                     body.len() <= PUT_LIMIT,
                     "encoded context request exceeds {PUT_LIMIT} bytes"
                 );
-                api.request(Method::PUT, &format!("{ITEMS}/{item}"), &key)
+                api.request(Method::PUT, &format!("{items}/{item}"), &key)
                     .header(CONTENT_TYPE, "application/json")
                     .body(body)
             }
@@ -111,7 +122,7 @@ impl Command {
                 item,
                 base_revision,
             } => api
-                .request(Method::DELETE, &format!("{ITEMS}/{item}"), &key)
+                .request(Method::DELETE, &format!("{items}/{item}"), &key)
                 .query(&[("base_revision", base_revision)]),
         };
         print_json(&client::request_bounded(request, RESPONSE_LIMIT)?)

@@ -44,7 +44,7 @@ struct Cli {
         global = true
     )]
     server: String,
-    /// Select a project by exact name or ID for supported issue and project commands.
+    /// Select a project by exact name or ID for context and supported issue and project commands.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -442,20 +442,22 @@ fn main() -> Result<()> {
         cli.project.is_none()
             || matches!(
                 &cli.command,
-                Command::Issue {
-                    command: Issue::List(_) | Issue::Create { .. }
-                } | Command::Project {
-                    command: project_pause::Command::Show
-                        | project_pause::Command::Pause { .. }
-                        | project_pause::Command::Resume { .. }
-                        | project_pause::Command::SetDefaultWorkflow { .. }
-                }
+                Command::Context { .. }
+                    | Command::Issue {
+                        command: Issue::List(_) | Issue::Create { .. }
+                    }
+                    | Command::Project {
+                        command: project_pause::Command::Show
+                            | project_pause::Command::Pause { .. }
+                            | project_pause::Command::Resume { .. }
+                            | project_pause::Command::SetDefaultWorkflow { .. }
+                    }
             ),
-        "--project is supported only by issue list/create and project show/pause/resume/set-default-workflow"
+        "--project is supported only by context, issue list/create, and project show/pause/resume/set-default-workflow"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),
-        Command::Context { command } => command.run(&cli.server),
+        Command::Context { command } => command.run(&cli.server, cli.project.as_deref()),
         Command::Journal { command } => command.run(&cli.server),
         Command::Artifact { command } => command.run(&cli.server),
         Command::Backup { command } => command.run(),

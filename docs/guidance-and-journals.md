@@ -24,11 +24,13 @@ shunt context show "$item" --revision 1
 shunt context delete "$item" --base-revision 1
 ```
 
-Use the observed revision for a replacement or deletion. Read the current record again after a stale write returns HTTP 409. A deletion records a new revision with a null payload. An older revision remains readable if its scope is global or belongs to the configured project.
+Use the observed revision for a replacement or deletion. Read the current record again after a stale write returns HTTP 409. A deletion records a new revision with a null payload. An older revision remains readable from its own project or, for shared revisions, from any selected project.
 
 The API uses `GET /v1/context/items` for metadata pages and `GET /v1/context/items/{item}` for exact records. Pass `revision` to inspect a retained version. Use `PUT` on the item path with `{"base_revision":0,"item":{...}}`, where `item` has the file format above. Use `DELETE` on the same path with `base_revision` in the query. The metadata list returns up to 32 visible items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt context list --cursor CURSOR` to continue in the same project at the same activity cutoff.
 
-The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the configured project ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
+Use `shunt --project 'Ops / West' context list` to select an owner project by exact name or ID. The same selector works with `show`, `put`, and `delete`. A selected project shows its own revisions and shared instance revisions. A cursor belongs to the selected project. For a sibling project, set the item's `project_id` to that project's stable ID. Sibling context commands write only that project's items. Use the configured shorthand for shared instance writes. The project-qualified API uses `/v1/projects/{project}/context/items` and the same item paths, where `{project}` is the stable ID.
+
+The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the selected project's stable ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
 
 Context PUT accepts up to 800 KiB of encoded JSON. This covers six-byte JSON escapes on up to 128 KiB of decoded skill paths and contents, plus 32 KiB for the request wrapper, scope, name, and up to 16 file records. The CLI reads at most 2 MiB from the input file and sends compact JSON within the same 800 KiB request limit. The decoded payload limits are unchanged.
 

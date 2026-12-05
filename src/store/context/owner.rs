@@ -2,21 +2,13 @@ use super::*;
 
 const PAGE_SIZE: usize = 32;
 
-fn live_scope(tx: &Transaction<'_>, scope: &ContextScope) -> Result<()> {
+fn live_scope(tx: &Transaction<'_>, selected: &str, scope: &ContextScope) -> Result<()> {
     scope.validate().map_err(Error::Invalid)?;
     let (project, state) = scope.as_ids();
-    if let Some(project) = project {
-        if project != agent_work::PROJECT {
-            return Err(Error::Invalid("unknown context project"));
-        }
-        let exists = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM configured_project WHERE id=?)",
-            [project],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if !exists {
-            return Err(Error::Invalid("unknown context project"));
-        }
+    if !writable_scope(selected, project) {
+        return Err(Error::Invalid(
+            "context scope does not match selected project",
+        ));
     }
     if let Some(state) = state {
         let exists = tx.query_row(
@@ -31,13 +23,24 @@ fn live_scope(tx: &Transaction<'_>, scope: &ContextScope) -> Result<()> {
     Ok(())
 }
 
-fn visible_head_exists(tx: &Transaction<'_>, item: Uuid) -> Result<bool> {
+// Shared items are writable through the configured adapter. A sibling
+// selection can read shared revisions but can only write its own.
+fn writable_scope(selected: &str, project: Option<&str>) -> bool {
+    project.map_or(selected == agent_work::PROJECT, |project| {
+        project == selected
+    })
+}
+
+fn visible_head_exists(tx: &Transaction<'_>, item: Uuid, project: &str) -> Result<bool> {
     let visible: Option<bool> = tx
         .query_row(
-            "SELECT project_id IS NULL OR project_id=?2 FROM context_item_versions
-         WHERE item_id=?1 ORDER BY revision DESC LIMIT 1",
-            params![canonical_uuid(item), agent_work::PROJECT],
-            |row| row.get(0),
+            "SELECT project_id FROM context_item_versions
+             WHERE item_id=?1 ORDER BY revision DESC LIMIT 1",
+            [canonical_uuid(item)],
+            |row| {
+                let scope: Option<String> = row.get(0)?;
+                Ok(writable_scope(project, scope.as_deref()))
+            },
         )
         .optional()?;
     match visible {
@@ -89,11 +92,14 @@ fn cursor<'a>(
 }
 
 impl Store {
-    pub(crate) fn owner_context_list(&self, key: &str, after: Option<&str>) -> Result<ContextPage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        self.context_page(agent_work::PROJECT, after)
+    pub(crate) fn owner_context_list(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<ContextPage> {
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        self.context_page(project, after)
     }
 
     fn context_page(&self, project: &str, after: Option<&str>) -> Result<ContextPage> {
@@ -153,31 +159,29 @@ impl Store {
     pub(crate) fn owner_context_show(
         &self,
         key: &str,
+        project: Option<&str>,
         item: Uuid,
         revision: Option<i64>,
     ) -> Result<ContextItemRecord> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        get_context_item_scoped(&self.db, item, revision, Some(agent_work::PROJECT))
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        get_context_item_scoped(&self.db, item, revision, Some(project))
     }
 
     pub(crate) fn owner_context_put(
         &mut self,
         key: &str,
+        project: Option<&str>,
         edit: UpsertContextItem,
     ) -> Result<ContextRevisionReceipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
-        if !visible_head_exists(&tx, edit.item_id)? && edit.base_revision != 0 {
+        if !visible_head_exists(&tx, edit.item_id, project)? && edit.base_revision != 0 {
             return Err(Error::Missing);
         }
-        live_scope(&tx, &edit.scope)?;
+        live_scope(&tx, project, &edit.scope)?;
         let receipt = upsert_in(&tx, "user", edit)?;
         tx.commit()?;
         Ok(receipt)
@@ -186,19 +190,18 @@ impl Store {
     pub(crate) fn owner_context_delete(
         &mut self,
         key: &str,
+        project: Option<&str>,
         delete: DeleteContextItem,
     ) -> Result<ContextRevisionReceipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
-        if !visible_head_exists(&tx, delete.item_id)? {
+        if !visible_head_exists(&tx, delete.item_id, project)? {
             return Err(Error::Missing);
         }
-        let receipt = delete_in(&tx, "user", delete, |scope| live_scope(&tx, scope))?;
+        let receipt = delete_in(&tx, "user", delete, |scope| live_scope(&tx, project, scope))?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -241,14 +244,18 @@ mod tests {
             }),
         };
         for id in 1..=33 {
-            store.owner_context_put(USER, edit(id, 0, local.clone()))?;
+            store.owner_context_put(USER, None, edit(id, 0, local.clone()))?;
         }
-        store.owner_context_put(USER, edit(34, 0, ContextScope::Global))?;
-        store.owner_context_put(USER, edit(35, 0, ContextScope::GlobalState { state_id }))?;
+        store.owner_context_put(USER, None, edit(34, 0, ContextScope::Global))?;
+        store.owner_context_put(
+            USER,
+            None,
+            edit(35, 0, ContextScope::GlobalState { state_id }),
+        )?;
         for id in 100..=132 {
             store.upsert_context_item("user", edit(id, 0, sibling.clone()))?;
         }
-        let current = store.owner_context_list(USER, None)?;
+        let current = store.owner_context_list(USER, None, None)?;
         assert_eq!(
             current
                 .items
@@ -263,7 +270,7 @@ mod tests {
         let wrong_revision = format!("{}:2", anchor.rsplit_once(':').unwrap().0);
         for cursor in [&foreign, &relabeled, &wrong_revision] {
             assert!(matches!(
-                store.owner_context_list(USER, Some(cursor)),
+                store.owner_context_list(USER, None, Some(cursor)),
                 Err(Error::Invalid(_))
             ));
         }
@@ -271,7 +278,7 @@ mod tests {
         for id in [32, 33] {
             store.upsert_context_item("user", edit(id, 1, sibling.clone()))?;
         }
-        let continued = store.owner_context_list(USER, Some(&anchor))?;
+        let continued = store.owner_context_list(USER, None, Some(&anchor))?;
         assert_eq!(
             continued
                 .items
@@ -282,14 +289,14 @@ mod tests {
                 .map(|id| (Uuid::from_u128(id), 1))
                 .collect::<Vec<_>>()
         );
-        let fresh = store.owner_context_list(USER, None)?;
+        let fresh = store.owner_context_list(USER, None, None)?;
         assert_eq!(fresh.items.last().unwrap().item_id, Uuid::from_u128(34));
-        let tail = store.owner_context_list(USER, fresh.next_cursor.as_deref())?;
+        let tail = store.owner_context_list(USER, None, fresh.next_cursor.as_deref())?;
         assert_eq!(tail.items.len(), 1);
         assert_eq!(tail.items[0].item_id, Uuid::from_u128(35));
         assert_eq!(
             store
-                .owner_context_show(USER, Uuid::from_u128(33), Some(1))?
+                .owner_context_show(USER, None, Uuid::from_u128(33), Some(1))?
                 .scope,
             local
         );
@@ -301,7 +308,7 @@ mod tests {
             (200, None),
         ] {
             assert!(matches!(
-                store.owner_context_show(USER, Uuid::from_u128(id), revision),
+                store.owner_context_show(USER, None, Uuid::from_u128(id), revision),
                 Err(Error::Missing)
             ));
         }
@@ -310,12 +317,13 @@ mod tests {
         for id in [33, 200] {
             for base in [-1, 1, 2] {
                 assert!(matches!(
-                    store.owner_context_put(USER, edit(id, base, ContextScope::Global)),
+                    store.owner_context_put(USER, None, edit(id, base, ContextScope::Global)),
                     Err(Error::Missing)
                 ));
                 assert!(matches!(
                     store.owner_context_delete(
                         USER,
+                        None,
                         DeleteContextItem {
                             item_id: Uuid::from_u128(id),
                             base_revision: base
@@ -326,21 +334,23 @@ mod tests {
             }
         }
         assert!(matches!(
-            store.owner_context_put(USER, edit(33, 0, ContextScope::Global)),
+            store.owner_context_put(USER, None, edit(33, 0, ContextScope::Global)),
             Err(Error::Missing)
         ));
         assert!(matches!(
-            store.owner_context_put(USER, edit(201, 0, sibling)),
+            store.owner_context_put(USER, None, edit(201, 0, sibling)),
             Err(Error::Invalid(_))
         ));
         assert_eq!(activity::high_water(&store.db)?, before);
         assert_eq!(
-            store.owner_context_put(USER, edit(34, 1, local))?.revision,
+            store
+                .owner_context_put(USER, None, edit(34, 1, local))?
+                .revision,
             2
         );
         assert_eq!(
             store
-                .owner_context_put(USER, edit(34, 2, ContextScope::Global))?
+                .owner_context_put(USER, None, edit(34, 2, ContextScope::Global))?
                 .revision,
             3
         );
@@ -348,6 +358,7 @@ mod tests {
             store
                 .owner_context_delete(
                     USER,
+                    None,
                     DeleteContextItem {
                         item_id: Uuid::from_u128(34),
                         base_revision: 3,
