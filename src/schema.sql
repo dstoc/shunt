@@ -329,7 +329,7 @@ CREATE TABLE activity_related (
 
 CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
-CREATE INDEX actor_activity_issues ON issues(workflow_id,workflow_state,id);
+CREATE INDEX issues_availability_tail ON issues(workflow_id,workflow_state,project_id,number);
 
 CREATE INDEX usage_settlement_time ON runs(agent_project,settlement_timestamp,settlement_sequence,id,issue_id)
     WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL;
