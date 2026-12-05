@@ -3,6 +3,7 @@ pub(crate) mod activity;
 pub(crate) mod actor_activity;
 mod agent_controls;
 mod agent_routes;
+mod agent_settings;
 pub(crate) mod agent_work;
 #[allow(dead_code)]
 pub(crate) mod agents;
@@ -79,7 +80,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 48;
+pub(crate) const SCHEMA_VERSION: u32 = 49;
 
 #[cfg(test)]
 enum RunAccess {
@@ -132,6 +133,7 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     )?;
     tx.execute_batch(include_str!("store/claim_handoffs.sql"))?;
     tx.execute_batch(include_str!("store/agent_routes.sql"))?;
+    tx.execute_batch(include_str!("store/agent_settings.sql"))?;
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
     tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

@@ -28,6 +28,9 @@ pub(super) fn allow_declared_scope(
     run: &str,
 ) -> Result<()> {
     let (project, workflow, state) = registered_scope(db, run)?;
+    if !agent_settings::allows_fixed(db, &project, &state)? {
+        return Err(Error::CapabilityUnavailable);
+    }
     // Retain the existing default lookup/recheck ordering.
     if project != PROJECT
         && !connection
@@ -226,6 +229,27 @@ fn first_availability(
         })
     };
     let Some(scopes) = scopes else {
+        let has_settings: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_state_agent_settings WHERE project_id=?)",
+            [project],
+            |row| row.get(0),
+        )?;
+        if has_settings {
+            let allowed = agent_settings::allows_sql("i.project_id", "i.workflow_state");
+            let sql = candidate_sql(
+                "i.workflow_id,i.workflow_state",
+                "issues i",
+                &format!("AND {allowed}"),
+                1,
+            );
+            return Ok(db
+                .prepare_cached(&sql)?
+                .query_row(
+                    params![project, FIXED_CHOICE.model, FIXED_CHOICE.effort],
+                    read_offer,
+                )
+                .optional()?);
+        }
         return Ok(db
             .prepare_cached(&availability_default_sql())?
             .query_row([project], read_offer)
@@ -286,23 +310,26 @@ fn next_project_offer(
         {
             continue;
         }
-        let mut sibling_scopes = Vec::new();
-        let eligible_scopes = if project == PROJECT {
-            scopes
-        } else {
+        let mut eligible = Vec::new();
+        let eligible_scopes = if let Some(scopes) = scopes {
             let cutoff = activity::high_water(db)?;
-            for scope in scopes
-                .into_iter()
-                .flatten()
-                .filter(|scope| scope.project_id == project)
-            {
-                if agents::sibling_repository_declaration(db, &project, &scope.state, cutoff)?
-                    .is_some()
+            for scope in scopes.iter().filter(|scope| scope.project_id == project) {
+                if agent_settings::allows_fixed(db, &project, &scope.state)?
+                    && (project == PROJECT
+                        || agents::sibling_repository_declaration(
+                            db,
+                            &project,
+                            &scope.state,
+                            cutoff,
+                        )?
+                        .is_some())
                 {
-                    sibling_scopes.push(scope.clone());
+                    eligible.push(scope.clone());
                 }
             }
-            Some(sibling_scopes.as_slice())
+            Some(eligible.as_slice())
+        } else {
+            None
         };
         if let Some(offer) = first_availability(db, generation, &project, eligible_scopes)? {
             return Ok(Some(offer));
@@ -573,6 +600,9 @@ impl Store {
                 {
                     return Err(Error::Conflict("work is no longer available"));
                 }
+                if !agent_settings::allows_fixed(tx, project, &state)? {
+                    return Err(Error::CapabilityUnavailable);
+                }
                 if project != PROJECT
                     && agents::sibling_repository_declaration(
                         tx,
@@ -622,7 +652,9 @@ impl Store {
         self.finish_agent_admission(plan, key, repository, |tx| {
             let (project, workflow, state): (String, String, String) = registered_scope(tx, &id)?;
             project_pause::allow_pickup(tx, &project)?;
-            if !dispatch::pending_can_start(tx, &connection, &id)? {
+            if !agent_settings::allows_fixed(tx, &project, &state)?
+                || !dispatch::pending_can_start(tx, &connection, &id)?
+            {
                 return Err(Error::CapabilityUnavailable);
             }
             if !connection
@@ -658,7 +690,9 @@ impl Store {
         self.with_agent_launch(run, key, execution, |tx, _, _| {
             let (project, workflow, state): (String, String, String) =
                 registered_scope(tx, &run.to_string())?;
-            if project_pause::paused(tx, &project)? {
+            if project_pause::paused(tx, &project)?
+                || !agent_settings::allows_fixed(tx, &project, &state)?
+            {
                 return Ok(Vec::new());
             }
             // A disconnect did not previously hide the queue. A declared
@@ -695,7 +729,8 @@ impl Store {
             },
             |tx, stamp| {
                 project_pause::allow_pickup(tx, stamp.project)?;
-                if !supported || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
+                if !supported || !agent_settings::allows_fixed(tx, stamp.project, stamp.state)?
+                    || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
                 let work: bool = tx.query_row(
