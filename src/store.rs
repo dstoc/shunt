@@ -18,6 +18,9 @@ pub(crate) mod gates;
 mod guidance;
 mod issues;
 pub(crate) mod journals;
+#[cfg(test)]
+#[path = "store/owner_project_tests.rs"]
+mod owner_project_tests;
 mod pending_cancel;
 pub(crate) mod project_pause;
 mod project_registry;
@@ -560,9 +563,11 @@ impl Store {
     }
 
     pub fn show(&self, user: &str, id: Uuid) -> Result<Value> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        let project = self.owner_issue_project(user, None)?;
+        self.show_in_project(project, id)
+    }
+
+    fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
         let issue = id.to_string();
         let (number, task, version, strikes, state, entry, duplicate, revision, kind, state_name) = self
             .db
@@ -572,7 +577,7 @@ impl Store {
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=? AND i.project_id=?",
-                params![issue, agent_work::PROJECT],
+                params![issue, project],
                 |r| {
                     Ok((
                         r.get::<_, u64>(0)?,
