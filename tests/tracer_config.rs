@@ -1079,3 +1079,70 @@ async fn typed_placeholders_are_forwarded_verbatim() {
     }
     server.abort();
 }
+
+#[test]
+fn utility_json_help_uses_config_restore_usage_and_assignment_types() {
+    let render = |args: &[&str], flag| {
+        let output = cli()
+            .env("SHUNT_API_KEY", "sk-shu-utility-help-fixture")
+            .args(args)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(!help.contains("sk-shu-utility-help-fixture"));
+        help
+    };
+
+    for (args, expected) in [
+        (
+            &["config"][..],
+            &[
+                "JSON Output (--json)",
+                "type ConfigReport",
+                "kind: Kind | null",
+                "type Kind",
+            ][..],
+        ),
+        (
+            &["restore", "status"],
+            &["type RestoreStatus", "restore_id: string | null"],
+        ),
+        (
+            &["restore", "activate"],
+            &["type RestoreStatus", "restore_id: string | null"],
+        ),
+        (
+            &["usage", "export"],
+            &[
+                "type UsagePage",
+                "type SettledRun",
+                "next_cursor: string | null",
+                "usage: JsonValue | null",
+                "type JsonValue",
+            ],
+        ),
+        (
+            &["execute"],
+            &[
+                "JSON Input (stdin)",
+                "type Assignment",
+                "run_id: string",
+                "run_key: string",
+                "model: string",
+                "effort: string",
+                "plain text",
+            ],
+        ),
+    ] {
+        let long = render(args, "--help");
+        for fragment in expected {
+            assert!(long.contains(fragment), "{fragment:?} missing from {long}");
+        }
+        let short = render(args, "-h");
+        assert!(!short.contains("JSON Input") && !short.contains("JSON Output"));
+    }
+    assert!(!render(&["execute"], "--help").contains("JSON Output"));
+}

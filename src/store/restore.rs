@@ -1,6 +1,11 @@
 use super::*;
 use crate::restore::ActivationConflict;
 
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct RestoreStatus {
+    pub(crate) restore_id: Option<String>,
+}
+
 pub(crate) fn identity(db: &Connection) -> rusqlite::Result<Option<String>> {
     db.query_row(
         "SELECT restore_id FROM restore_control WHERE singleton=1",
@@ -18,19 +23,21 @@ pub(crate) fn allow_work(db: &Connection) -> Result<()> {
 }
 
 impl Store {
-    pub fn restore_status(&self, user: &str) -> Result<Value> {
+    pub(crate) fn restore_status(&self, user: &str) -> Result<RestoreStatus> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
-        Ok(json!({"restore_id": identity(&self.db)?}))
+        Ok(RestoreStatus {
+            restore_id: identity(&self.db)?,
+        })
     }
 
-    pub fn activate_restored(
+    pub(crate) fn activate_restored(
         &mut self,
         user: &str,
         id: Uuid,
         original_fenced: bool,
-    ) -> Result<Value> {
+    ) -> Result<RestoreStatus> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
@@ -54,6 +61,6 @@ impl Store {
             [],
         )?;
         tx.commit()?;
-        Ok(json!({"restore_id": null}))
+        Ok(RestoreStatus { restore_id: None })
     }
 }

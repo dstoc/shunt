@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::store::agent_work::{Act, Claim, Register};
 use crate::store::agents::{ActionReceipt, Admission, REPOSITORY_DECLARATION_REQUIRED};
+use crate::store::restore::RestoreStatus;
 use crate::{
     api_key::Kind,
     auth::Keys,
@@ -798,7 +799,10 @@ async fn set_project_default_workflow(
     ))
 }
 
-async fn restore_status(State(app): State<App>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn restore_status(
+    State(app): State<App>,
+    h: HeaderMap,
+) -> Result<Json<RestoreStatus>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.db(move |db| db.restore_status(&key)).await?))
 }
@@ -812,7 +816,7 @@ async fn activate_restore(
     State(app): State<App>,
     h: HeaderMap,
     Json(req): Json<ActivateRestore>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<RestoreStatus>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
         app.change(move |db| db.activate_restored(&key, req.restore_id, req.original_fenced))
