@@ -1119,6 +1119,41 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
     );
 
     allow_sibling_fixed_pair(&url);
+    let state = WorkflowStateId::IMPLEMENT.as_str();
+    let default_pairs = json!({"revision":1,"pairs":[shunt::protocol::FIXED_CHOICE]});
+    let ops_pairs = json!({"revision":2,"pairs":[
+        shunt::protocol::FIXED_CHOICE,
+        {"model":"namespace/model","effort":"high"},
+    ]});
+    let read_pairs = |selector| {
+        owner(
+            &url,
+            &["--project", selector, "project", "agent-pairs", state],
+        )
+    };
+    assert_eq!(
+        owner(
+            &url,
+            &[
+                "--project",
+                "Ops Team",
+                "project",
+                "set-agent-pairs",
+                state,
+                "--base-revision",
+                "1",
+                "--pair",
+                "local-command",
+                "fixed",
+                "--pair",
+                "namespace/model",
+                "high",
+            ],
+        ),
+        ops_pairs
+    );
+    assert_eq!(read_pairs("default"), default_pairs);
+    assert_eq!(read_pairs("Ops Team"), ops_pairs);
     let projects = [
         ("default", default["name"].as_str().unwrap(), "primary"),
         ("ops", "Ops Team", "operations"),
@@ -1174,6 +1209,8 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         .json()
         .unwrap();
     assert_ne!(edited["revision"], graph["revision"]);
+    assert_eq!(read_pairs("default"), default_pairs);
+    assert_eq!(read_pairs("Ops Team"), ops_pairs);
 
     declarations::install_agent_policy(&url);
     for ((project, selector, checkout_dir), (item, before)) in projects.into_iter().zip(fixtures) {
@@ -1183,7 +1220,6 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         assert_eq!(current["version"], before["version"]);
         assert_eq!(current["workflow_state"], before["workflow_state"]);
 
-        let state = WorkflowStateId::IMPLEMENT.as_str();
         let declaration =
             serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
                 format!("{project}/{workflow}/{state}").parse().unwrap(),
