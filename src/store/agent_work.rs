@@ -52,7 +52,7 @@ pub(super) fn ready_predicate() -> String {
     format!("{ACTIVE_UNHELD} AND i.strikes<{}", STALL_LIMIT.get())
 }
 
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Candidate {
     pub issue: Uuid,

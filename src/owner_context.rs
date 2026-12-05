@@ -16,7 +16,7 @@ pub(crate) const PUT_LIMIT: usize = 6 * SKILL_MAX_TOTAL_BYTES + 32 * 1024;
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const RESPONSE_LIMIT: u64 = 2 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Item {
     pub scope: ContextScope,

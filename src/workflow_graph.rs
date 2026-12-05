@@ -20,12 +20,13 @@ const MAX_DESCRIPTION_BYTES: usize = 4096;
 pub const MAX_WORKFLOW_EDIT_BYTES: usize =
     MAX_DEFINITION_BYTES + 4 * (2 + MAX_STATES + 3 * MAX_TRANSITIONS) + 9;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowDefinition {
     pub id: Uuid,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub description: Option<String>,
     #[serde(default)]
     pub revision: u32,
@@ -34,7 +35,7 @@ pub struct WorkflowDefinition {
     pub transitions: Vec<Transition>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     pub id: Uuid,
@@ -43,7 +44,7 @@ pub struct State {
     pub category: StateCategory,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum StateCategory {
     Backlog,
@@ -51,7 +52,7 @@ pub enum StateCategory {
     Terminal,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct Transition {
     pub id: Uuid,
@@ -59,12 +60,13 @@ pub struct Transition {
     pub source_state_id: Uuid,
     pub destination_state_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub actors: Option<Vec<ActionActor>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<ArtifactRequirement>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionActor {
     User,
@@ -72,17 +74,19 @@ pub enum ActionActor {
     External { name: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactRequirement {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub kind: Option<ArtifactKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub content_type_prefix: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactKind {
     Text,

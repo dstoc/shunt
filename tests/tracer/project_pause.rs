@@ -1026,6 +1026,13 @@ fn project_agent_pairs_cli_reads_replaces_and_clears_an_exact_project_setting() 
         json!({"revision":1,"pairs":[{"model":"local-command","effort":"fixed"}]})
     );
     assert_eq!(read(selected), json!({"revision":0,"pairs":null}));
+    let help = invoke(USER, selected, &["set-agent-pairs", "--help"]);
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("pairs: Array<Pair> | null"));
+    assert_eq!(help.matches("type Pair =").count(), 1);
+    assert!(help.contains("--pair <MODEL> <EFFORT>"));
+    assert!(!help.contains("JSON Input"));
 
     for args in [
         vec!["set-agent-pairs", state, "--base-revision", "0"],

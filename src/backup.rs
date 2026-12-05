@@ -34,16 +34,17 @@ struct Manifest {
     sha256: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
 pub struct Report {
     pub schema: u32,
     pub live_claims: u64,
     pub stop_holds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub restore: Option<RestoreInfo>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
 pub struct RestoreInfo {
     pub restore_id: uuid::Uuid,
     pub snapshot_sha256: String,

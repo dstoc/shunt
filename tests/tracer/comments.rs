@@ -626,6 +626,23 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     let first = agent_cli(&["list", "--limit", "1", "--json"]);
     assert_eq!(first["items"].as_array().unwrap().len(), 1);
     assert_eq!(first["items"][0]["issue_id"], issue);
+    let help = issue_command(&["list", "--help"], &agent_env)
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8(help.stdout).unwrap();
+    let owner = issue_command(&["list", "--limit", "1", "--json"], &[])
+        .output()
+        .unwrap();
+    assert!(owner.status.success(), "{owner:?}");
+    let owner: Value = serde_json::from_slice(&owner.stdout).unwrap();
+    for page in [&first, &owner] {
+        for object in [page, &page["items"][0]] {
+            for field in object.as_object().unwrap().keys() {
+                assert!(help.contains(&format!("{field}:")), "{field}: {help}");
+            }
+        }
+    }
     let cursor = first["next_cursor"].as_str().unwrap();
     assert_eq!(
         agent_cli(&["list", "--cursor", cursor, "--json"])["items"][0]["issue_id"],
