@@ -44,7 +44,7 @@ struct Cli {
         global = true
     )]
     server: String,
-    /// Select a project by exact name or ID for context and supported issue and project commands.
+    /// Select a project by exact name or ID for context, usage export, and supported issue and project commands.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -467,6 +467,7 @@ fn main() -> Result<()> {
             || matches!(
                 &cli.command,
                 Command::Context { .. }
+                    | Command::Usage { .. }
                     | Command::Issue {
                         command: Issue::List(_) | Issue::Create { .. }
                     }
@@ -481,7 +482,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, issue list/create, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, usage export, issue list/create, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     match cli.command {
         Command::Config(options) => options.run(&cli.server, server_source),
@@ -509,7 +510,7 @@ fn main() -> Result<()> {
             print_json(&bytes)
         }
         Command::Agent { command } => command.run(&cli.server),
-        Command::Usage { command } => command.run(&cli.server),
+        Command::Usage { command } => command.run(&cli.server, cli.project.as_deref()),
         Command::Project { command } => command.run(&cli.server, cli.project.as_deref()),
         Command::Runner(config) => client::runner(&cli.server, config),
         Command::Execute(config) => executor::execute(&cli.server, config),

@@ -61,11 +61,14 @@ pub(super) fn decode_usage(receipt_usage: Option<&str>) -> Result<Option<Value>>
 }
 
 impl Store {
-    pub(crate) fn usage_page(&self, key: &str, query: Result<ExportUsage>) -> Result<UsagePage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        self.project_usage_page(agent_work::PROJECT, query?)
+    pub(crate) fn usage_page(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        query: Result<ExportUsage>,
+    ) -> Result<UsagePage> {
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        self.project_usage_page(project, query?)
     }
 
     fn project_usage_page(&self, project: &str, query: ExportUsage) -> Result<UsagePage> {
@@ -234,8 +237,12 @@ mod tests {
             until: 110,
             cursor: cursor.map(str::to_owned),
         };
-        let first = store.usage_page("test-user", Ok(query(None))).unwrap();
-        let foreign = store.project_usage_page("sibling", query(None)).unwrap();
+        let first = store
+            .usage_page("test-user", None, Ok(query(None)))
+            .unwrap();
+        let foreign = store
+            .usage_page("test-user", Some("sibling"), Ok(query(None)))
+            .unwrap();
         let anchor = first.next_cursor.as_deref().unwrap();
         let foreign = foreign.next_cursor.as_deref().unwrap();
         let unscoped = anchor.split_once('.').unwrap().1;
@@ -243,32 +250,38 @@ mod tests {
         let wrong_time = anchor.replacen(".100.", ".101.", 1);
         for cursor in [foreign, &relabeled, unscoped, &wrong_time] {
             assert!(matches!(
-                store.usage_page("test-user", Ok(query(Some(cursor)))),
+                store.usage_page("test-user", None, Ok(query(Some(cursor)))),
                 Err(Error::Invalid(_))
             ));
         }
+        assert!(matches!(
+            store.usage_page("test-user", Some("sibling"), Ok(query(Some(anchor)))),
+            Err(Error::Invalid(_))
+        ));
         assert_eq!(first.items.len(), PAGE_ROWS);
         assert_eq!(
             first.items[0].run_id,
             "00000000-0000-4000-8000-000000000051"
         );
         let tail = store
-            .usage_page("test-user", Ok(query(Some(anchor))))
+            .usage_page("test-user", None, Ok(query(Some(anchor))))
             .unwrap();
         assert_eq!(tail.items.len(), 1);
         assert_eq!(tail.items[0].run_id, "00000000-0000-4000-8000-000000000083");
         assert!(tail.next_cursor.is_none());
         insert(default, 150, 1);
         let continued = store
-            .usage_page("test-user", Ok(query(Some(anchor))))
+            .usage_page("test-user", None, Ok(query(Some(anchor))))
             .unwrap();
         assert_eq!(
             serde_json::to_value(continued).unwrap(),
             serde_json::to_value(tail).unwrap()
         );
-        let fresh = store.usage_page("test-user", Ok(query(None))).unwrap();
+        let fresh = store
+            .usage_page("test-user", None, Ok(query(None)))
+            .unwrap();
         let fresh_tail = store
-            .usage_page("test-user", Ok(query(fresh.next_cursor.as_deref())))
+            .usage_page("test-user", None, Ok(query(fresh.next_cursor.as_deref())))
             .unwrap();
         assert_eq!(fresh_tail.items.len(), 2);
         assert_eq!(

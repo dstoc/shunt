@@ -300,6 +300,7 @@ fn assert_legacy_recovery_is_excluded_from_agent_export(s: &Store, run: Uuid) {
     let page = s
         .usage_page(
             USER,
+            None,
             Ok(crate::usage_export::ExportUsage {
                 since: timestamp,
                 until: timestamp + 1,

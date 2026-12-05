@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::issue_reference::ConfiguredProject;
+
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExportUsage {
@@ -9,7 +11,7 @@ pub(crate) struct ExportUsage {
     /// Include settlements before this Unix timestamp in seconds.
     #[arg(long)]
     pub until: i64,
-    /// Continue the same time window using its next_cursor.
+    /// Continue the same project and time window using its next_cursor.
     #[arg(long)]
     pub cursor: Option<String>,
 }
@@ -23,10 +25,21 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    pub(crate) fn run(self, endpoint: &str) -> anyhow::Result<()> {
+    pub(crate) fn run(self, endpoint: &str, project: Option<&str>) -> anyhow::Result<()> {
         let Self::Export(query) = self;
         let api = crate::client::Api::new(endpoint)?;
         let key = crate::secret("SHUNT_USER_KEY")?;
-        crate::print_json(&crate::client::request(api.get(PATH, &key).query(&query))?)
+        let path = match project {
+            Some(selector) => {
+                let id = ConfiguredProject {
+                    api: &api,
+                    owner_key: &key,
+                }
+                .resolve_owner_project(selector)?;
+                format!("/v1/projects/{id}/runs/usage")
+            }
+            None => PATH.into(),
+        };
+        crate::print_json(&crate::client::request(api.get(&path, &key).query(&query))?)
     }
 }

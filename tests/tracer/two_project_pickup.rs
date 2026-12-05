@@ -435,6 +435,44 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(default_later_stamp["issue"], default_later);
     wait_until(|| agent_history(&url, &default_later_run)["stop_pending"] == false);
     drop(runner);
+    let default_usage = owner(
+        &url,
+        &[
+            "usage",
+            "export",
+            "--since",
+            "0",
+            "--until",
+            "9223372036854775807",
+        ],
+    );
+    let sibling_usage = owner(
+        &url,
+        &[
+            "--project",
+            "Ops",
+            "usage",
+            "export",
+            "--since",
+            "1",
+            "--until",
+            "9223372036854775807",
+        ],
+    );
+    let run_ids = |page: &Value| {
+        assert!(page["next_cursor"].is_null());
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["run_id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let configured_runs = run_ids(&default_usage);
+    let sibling_runs = run_ids(&sibling_usage);
+    assert!(configured_runs.contains(&default_run) && configured_runs.contains(&default_later_run));
+    assert!(sibling_runs.contains(&sibling_run));
+    assert!(configured_runs.is_disjoint(&sibling_runs));
     let archived = control(&url, "ops", "archive", "1");
     assert_eq!(archived["archived"], true);
     assert_eq!(cli(&url, &["show", "ops/1"])["issue_id"], sibling);
