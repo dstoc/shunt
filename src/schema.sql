@@ -409,6 +409,8 @@ CREATE TABLE artifact_versions (
     base_version INTEGER NOT NULL CHECK(base_version>0),
     state_entry_version INTEGER,
     sha256 BLOB NOT NULL REFERENCES artifact_blobs(sha256),
+    publication_sequence INTEGER UNIQUE REFERENCES activity(sequence),
+    CHECK ((request_id IS NULL) = (publication_sequence IS NULL)),
     UNIQUE(issue,request_id),
     -- The last publication by issue version is the current pointer for the name.
     UNIQUE(issue,name,base_version)

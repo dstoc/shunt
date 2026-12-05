@@ -1107,6 +1107,160 @@ fn expiry_and_stop_are_independent_and_wrong_execution_cannot_release_capacity()
 }
 
 #[test]
+fn artifact_upload_replay_is_bound_to_the_original_live_claim() {
+    use crate::artifacts::Upload;
+    use ring::digest::{SHA256, digest};
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let issue = issue(&mut store);
+    let key_owner = "test-user";
+    let owned = Uuid::new_v4();
+    let requested = Uuid::new_v4();
+    let file = |request_id, base_version, bytes: &'static [u8]| {
+        Upload {
+            name: "proof".into(),
+            request_id,
+            base_version,
+            sha256: hex::encode(digest(&SHA256, bytes)),
+        }
+        .check(bytes.into())
+        .unwrap()
+    };
+    let owner_file = || file(owned, 1, b"owner");
+    let original = || file(requested, 2, b"agent");
+    let (run, key, execution) = launch(&mut store);
+    let state = |store: &Store| {
+        (
+            store.show(key_owner, issue).unwrap()["version"].clone(),
+            count(store, "SELECT count(*) FROM artifact_versions"),
+            count(store, "SELECT count(*) FROM artifact_blobs"),
+            count(
+                store,
+                "SELECT count(*) FROM activity WHERE kind='artifact_published'",
+            ),
+        )
+    };
+    let initial = state(&store);
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, original()),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(state(&store), initial);
+    let claim = store
+        .claim_issue(run, &key, execution, request(issue), |_, _| Ok(None))
+        .unwrap();
+    let owner = store
+        .publish_artifact(key_owner, issue, owner_file())
+        .unwrap();
+    let before = state(&store);
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, owner_file()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, Uuid::new_v4(), issue, original()),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, file(requested, 1, b"stale")),
+        Err(Error::Conflict("stale artifact base version"))
+    ));
+    assert_eq!(state(&store), before);
+    let receipt = store
+        .publish_artifact_for_agent(run, &key, execution, issue, original())
+        .unwrap();
+    assert_eq!(receipt.issue_version, 3);
+    assert_eq!(state(&store), (json!(3), 2, 2, 2));
+    assert_eq!(
+        store
+            .publish_artifact_for_agent(run, &key, execution, issue, original())
+            .unwrap()
+            .version_id,
+        receipt.version_id
+    );
+    assert!(matches!(
+        store.publish_artifact(key_owner, issue, original()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.publish_artifact_for_agent(
+            run,
+            &key,
+            execution,
+            issue,
+            file(requested, 2, b"changed")
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        store
+            .publish_artifact(key_owner, issue, owner_file())
+            .unwrap()
+            .version_id,
+        owner.version_id
+    );
+    assert_eq!(state(&store), (json!(3), 2, 2, 2));
+
+    store
+        .db
+        .execute(
+            "UPDATE restore_control SET restore_id=?",
+            [Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, original()),
+        Err(Error::Conflict("dispatch held after restore"))
+    ));
+    assert_eq!(state(&store), (json!(3), 2, 2, 2));
+    store
+        .db
+        .execute("UPDATE restore_control SET restore_id=NULL", [])
+        .unwrap();
+
+    store.revoke_claim(key_owner, issue, claim).unwrap();
+    let revoked = state(&store);
+    assert!(matches!(
+        store.publish_artifact_for_agent(run, &key, execution, issue, original()),
+        Err(Error::Unauthorized)
+    ));
+    let replacement = store
+        .claim_issue(
+            run,
+            &key,
+            execution,
+            agents::ClaimRequest {
+                version: 4,
+                ..request(issue)
+            },
+            |_, _| Ok(None),
+        )
+        .unwrap();
+    assert_ne!(claim, replacement);
+    for upload in [original(), file(requested, 4, b"agent")] {
+        assert!(matches!(
+            store.publish_artifact_for_agent(run, &key, execution, issue, upload),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert_eq!(state(&store), revoked);
+    assert_eq!(
+        store
+            .publish_artifact_for_agent(
+                run,
+                &key,
+                execution,
+                issue,
+                file(Uuid::new_v4(), 4, b"new claim")
+            )
+            .unwrap()
+            .issue_version,
+        5
+    );
+}
+
+#[test]
 fn owner_revoke_stays_final_through_agent_reconnect_or_grace_expiry() {
     owner_revocation_during_grace(None);
 }

@@ -98,7 +98,7 @@ impl Store {
              FROM activity a LEFT JOIN claims claimed ON claimed.id=a.claim_id
              LEFT JOIN runs private_run
              ON a.actor=a.run_id AND private_run.id=a.run_id AND (
-                 a.kind='comment_added'
+                 a.kind IN ('comment_added','artifact_published')
                  OR (a.kind IN ('blocking_relations_added','blocking_relations_removed','duplicate_changed')
                      AND coalesce(private_run.issue_id,claimed.issue_id)<>a.issue_id)
              )

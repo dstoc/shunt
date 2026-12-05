@@ -140,6 +140,9 @@ pub enum Command {
         json: bool,
     },
     /// Publish a new immutable version of a named file (up to 64 KiB).
+    ///
+    /// Agents pass the issue UUID and use their admitted execution's credentials.
+    /// Keep the request ID for an exact retry while the same claim remains live.
     Upload {
         issue: IssueReference,
         name: String,
@@ -255,7 +258,18 @@ impl Command {
                 base_version,
                 request_id,
             } => {
-                let path = project.owner_issue_path(&issue)?;
+                let (path, key) = if crate::agent_issue_selected() {
+                    let (run, execution, key) = crate::require_agent_work_credentials()?;
+                    let IssueReference::Id(issue) = issue else {
+                        anyhow::bail!("agent artifact uploads require an issue UUID");
+                    };
+                    (
+                        format!("/v1/agents/{run}/executions/{execution}/issues/{issue}"),
+                        key,
+                    )
+                } else {
+                    (project.owner_issue_path(&issue)?, key)
+                };
                 let mut bytes = Vec::new();
                 File::open(file)?
                     .take(LIMIT as u64 + 1)

@@ -5,6 +5,102 @@ use crate::artifacts::{
 
 const PAGE_SIZE: usize = 32;
 
+fn publish_file(
+    tx: &Transaction<'_>,
+    issue: &str,
+    publisher: Option<(&str, &str)>,
+    body: Checked,
+) -> Result<Receipt> {
+    let meta = body.upload;
+    let request = meta.request_id.to_string();
+    let (actor, run, claim) = publisher.map_or(("user", None, None), |(run, claim)| {
+        (run, Some(run), Some(claim))
+    });
+    let existing = tx
+        .query_row(
+            "SELECT v.id,v.base_version,
+                a.kind IS 'artifact_published' AND a.issue_id IS v.issue
+                AND a.issue_version IS v.base_version+1
+                AND a.actor IS ?3 AND a.run_id IS ?4 AND a.claim_id IS ?5
+                AND v.name=?6 AND v.base_version=?7 AND v.sha256=?8
+         FROM artifact_versions v LEFT JOIN activity a ON a.sequence=v.publication_sequence
+         WHERE v.issue=?1 AND v.request_id=?2",
+            params![
+                issue,
+                request,
+                actor,
+                run,
+                claim,
+                meta.name,
+                meta.base_version,
+                body.digest
+            ],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+        )
+        .optional()?;
+    if let Some((version_id, base, exact)) = existing {
+        if !exact {
+            return Err(Error::Conflict(
+                "request ID already used for a different artifact upload",
+            ));
+        }
+        return Ok(Receipt {
+            version_id,
+            issue_version: base + 1,
+        });
+    }
+    if publisher.is_none() {
+        project_archive::allow_issue_write(tx, issue)?;
+    }
+    let (current, entry): (i64, Option<i64>) = tx
+        .query_row(
+            "SELECT version,state_entry_version FROM issues WHERE id=?",
+            [&issue],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::Missing)?;
+    if current != meta.base_version {
+        return Err(Error::Conflict("stale artifact base version"));
+    }
+    let issue_version = current
+        .checked_add(1)
+        .ok_or(Error::Conflict("issue version exhausted"))?;
+    tx.execute(
+        "INSERT INTO artifact_blobs VALUES(?,?) ON CONFLICT(sha256) DO NOTHING",
+        params![body.digest, &body.bytes[..]],
+    )?;
+    tx.execute(
+        "UPDATE issues SET version=? WHERE id=?",
+        params![issue_version, issue],
+    )?;
+    match claim {
+        Some(claim) => agents::claim_event(tx, "artifact_published", claim)?,
+        None => event(tx, "artifact_published", "user", issue, None)?,
+    }
+    let sequence = tx.last_insert_rowid();
+    let version_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO artifact_versions(
+             id,issue,name,request_id,base_version,state_entry_version,sha256,publication_sequence
+         ) VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            version_id,
+            issue,
+            meta.name,
+            request,
+            current,
+            entry,
+            body.digest,
+            sequence
+        ],
+    )?;
+    Ok(Receipt {
+        version_id,
+        issue_version,
+    })
+}
+
 impl Store {
     pub fn publish_artifact(&mut self, key: &str, issue: Uuid, body: Checked) -> Result<Receipt> {
         self.publish_artifact_in_scope(key, None, issue, body)
@@ -24,58 +120,26 @@ impl Store {
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
         issues::require_project_issue(&tx, project, &issue)?;
-        let meta = body.upload;
-        let request = meta.request_id.to_string();
-        let existing = tx.query_row(
-            "SELECT id,name,base_version,sha256 FROM artifact_versions WHERE issue=? AND request_id=?",
-            params![issue, request],
-            |r| Ok((r.get(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?, r.get::<_,Vec<u8>>(3)?)),
-        ).optional()?;
-        if let Some((version_id, name, base, hash)) = existing {
-            if name != meta.name || base != meta.base_version || hash != body.digest {
-                return Err(Error::Conflict(
-                    "request ID already used for a different artifact upload",
-                ));
-            }
-            return Ok(Receipt {
-                version_id,
-                issue_version: base + 1,
-            });
-        }
-        project_archive::allow_issue_write(&tx, &issue)?;
-        let (current, entry): (i64, Option<i64>) = tx
-            .query_row(
-                "SELECT version,state_entry_version FROM issues WHERE id=?",
-                [&issue],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or(Error::Missing)?;
-        if current != meta.base_version {
-            return Err(Error::Conflict("stale artifact base version"));
-        }
-        let issue_version = current
-            .checked_add(1)
-            .ok_or(Error::Conflict("issue version exhausted"))?;
-        tx.execute(
-            "INSERT INTO artifact_blobs VALUES(?,?) ON CONFLICT(sha256) DO NOTHING",
-            params![body.digest, &body.bytes[..]],
-        )?;
-        let version_id = Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO artifact_versions(id,issue,name,request_id,base_version,state_entry_version,sha256)
-             VALUES(?,?,?,?,?,?,?)",
-            params![version_id, issue, meta.name, request, current, entry, body.digest],
-        )?;
-        tx.execute(
-            "UPDATE issues SET version=? WHERE id=?",
-            params![issue_version, issue],
-        )?;
-        event(&tx, "artifact_published", "user", &issue, None)?;
+        let receipt = publish_file(&tx, &issue, None, body)?;
         tx.commit()?;
-        Ok(Receipt {
-            version_id,
-            issue_version,
+        Ok(receipt)
+    }
+
+    pub(crate) fn publish_artifact_for_agent(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        issue: Uuid,
+        body: Checked,
+    ) -> Result<Receipt> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let issue = issue.to_string();
+            issues::require_agent_issue(tx, run, &issue)?;
+            let claim = agents::live_claim_for_issue(tx, run, &issue)?;
+            restore::allow_work(tx)?;
+            project_archive::allow_issue_write(tx, &issue)?;
+            publish_file(tx, &issue, Some((run, &claim)), body)
         })
     }
 

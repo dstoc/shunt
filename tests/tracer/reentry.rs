@@ -321,7 +321,6 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     install_routing_policy(&url, ROUTES);
     let issue = create(&url, &["--workflow-revision", "13"]);
     let superseded = publish(&url, &issue);
-    let old_proof = publish(&url, &issue);
     let (stream, assignment) = launch_fixture(&url);
     let run = Agent::registered(&assignment);
     assert_eq!(run.start(&url).status(), 204);
@@ -355,6 +354,46 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         .unwrap()
         .json()
         .unwrap();
+    let proof_file = f.root.path().join("agent-proof");
+    fs::write(&proof_file, b"claim-owned evidence").unwrap();
+    let upload_base = version(&url, &issue).to_string();
+    let upload_request = Uuid::new_v4().to_string();
+    let upload = |url: &str| {
+        command()
+            .env("SHUNT_API_KEY", &run.key)
+            .env("SHUNT_AGENT_RUN", &run.id)
+            .env("SHUNT_AGENT_EXECUTION", run.execution.to_string())
+            .args(["--server", url, "artifact", "upload", &issue, "proof"])
+            .arg(&proof_file)
+            .args([
+                "--base-version",
+                &upload_base,
+                "--request-id",
+                &upload_request,
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = upload(&url);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let publication: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(publication["issue_version"], version(&url, &issue));
+    assert_eq!(upload(&url).stdout, output.stdout);
+    let old_proof = publication["version_id"].as_str().unwrap();
+    let projected = super::blockers::issue_activity(&url, &issue, 0)
+        .into_iter()
+        .find(|event| {
+            event["kind"] == "artifact_published"
+                && event["issue_version"] == publication["issue_version"]
+        })
+        .unwrap();
+    assert_eq!(projected["actor"], "run");
+    assert!(projected["run_id"].is_null());
+    assert!(projected["claim_id"].is_null());
     let submit_body = json!({"execution_id":run.execution,"action":"submit",
         "body":{"base_version":version(&url,&issue),"workflow_revision":13,"evidence_versions":[old_proof]}});
     let submit = |body: Value| {
@@ -374,6 +413,14 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         .unwrap()
         .json()
         .unwrap();
+    let after_submit = show(&url, &issue);
+    assert_eq!(
+        after_submit["transition_evidence"]["artifacts"][0]["version_id"],
+        old_proof
+    );
+    let denied = upload(&url);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert_eq!(show(&url, &issue), after_submit);
     let check = version(&url, &issue);
     observed(&url, &issue);
     let before = show(&url, &issue);
@@ -470,8 +517,92 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    let image = bundle.join("shunt.sqlite");
+    let mut db = Connection::open(&image).unwrap();
+    let (actor, published_run, published_claim, published_entry, bytes): (
+        String,
+        String,
+        String,
+        i64,
+        Vec<u8>,
+    ) = db
+        .query_row(
+            "SELECT a.actor,a.run_id,a.claim_id,v.state_entry_version,b.content
+             FROM artifact_versions v JOIN activity a ON a.sequence=v.publication_sequence
+             JOIN artifact_blobs b USING(sha256) WHERE v.id=?",
+            [old_proof],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            actor.as_str(),
+            published_run.as_str(),
+            published_claim.as_str(),
+            published_entry
+        ),
+        (run.id.as_str(), run.id.as_str(), old_claim.as_str(), 1)
+    );
+    assert_eq!(bytes, b"claim-owned evidence");
+    // Keep the artifact and its visit intact, but displace its publication past claim close.
+    let tx = db.transaction().unwrap();
+    tx.pragma_update(None, "defer_foreign_keys", true).unwrap();
+    let late: i64 = tx
+        .query_row("SELECT max(sequence)+1 FROM activity", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE activity SET sequence=?1
+         WHERE sequence=(SELECT publication_sequence FROM artifact_versions WHERE id=?2)",
+            rusqlite::params![late, old_proof],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx.execute(
+            "UPDATE artifact_versions SET publication_sequence=?1 WHERE id=?2",
+            rusqlite::params![late, old_proof],
+        )
+        .unwrap(),
+        1
+    );
+    tx.commit().unwrap();
+    drop(db);
+    let manifest = bundle.join("manifest.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let bytes = fs::read(&image).unwrap();
+    meta["bytes"] = json!(bytes.len());
+    meta["sha256"] = json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &bytes
+    )));
+    fs::write(&manifest, serde_json::to_vec(&meta).unwrap()).unwrap();
+    let refused = f.root.path().join("refused-restore");
+    for (op, args) in [
+        ("verify", vec![&bundle]),
+        ("restore", vec![&bundle, &refused]),
+    ] {
+        let result = command().args(["backup", op]).args(args).output().unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("inconsistent file publication activity")
+        );
+    }
+    assert!(!refused.exists());
     f.db = restored.join("shunt.sqlite");
     let (_server, url) = f.server("");
+    let denied = upload(&url);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
     let mut stream = availability_stream(&url, WAIT);
     assert_eq!(finish(&url, &run, &f.revision), receipt);
     assert_eq!(
