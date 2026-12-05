@@ -135,6 +135,168 @@ fn backup(action: &str, paths: &[&Path]) {
 }
 
 #[test]
+fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
+    const ACCEPTANCE: &str = "10000000-0000-4000-8000-000000000006";
+    let fixture = Fixture::new();
+    let definition = fixture.root.path().join("decomposition.json");
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    graph["initial_state_id"] = json!(BUILD);
+    graph["states"][0]["category"] = json!("backlog");
+    graph["states"].as_array_mut().unwrap().extend([
+        json!({"id":CHECK,"name":"Assess","position":3,"category":"active"}),
+        json!({"id":ACCEPTANCE,"name":"Acceptance","position":4,"category":"active"}),
+    ]);
+    graph["transitions"][0]["actors"] = json!([{"kind":"user"}]);
+    graph["transitions"][0]["destination_state_id"] = json!(CHECK);
+    for (action, source, destination) in [
+        ("assess", CHECK, ACCEPTANCE),
+        ("accept", ACCEPTANCE, SHIPPED),
+    ] {
+        graph["transitions"].as_array_mut().unwrap().push(json!({
+            "id":Uuid::new_v4(),"action":action,
+            "source_state_id":source,"destination_state_id":destination,
+            "actors":[{"kind":"external","name":"tracer"}],
+            "requirements":[{"kind":"file","name":"assessment"}]
+        }));
+    }
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", BUILD);
+    install_routing_policy(
+        &url,
+        &format!(
+            r#"package shunt.routing
+            destination := {{"kind":"agent"}} if input.state.id == "{BUILD}"
+            destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id != "{BUILD}""#
+        ),
+    );
+    let parent = imported(&url, "decompose");
+    let marker = fixture.root.path().join("handoff");
+    let runner = run_runner(
+        &url,
+        r#"
+        cat >/dev/null
+        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
+        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er '.')
+        child=$("$SHUNT_AGENT_CLI" run propose "$SHUNT_AGENT_RUN" --claim-id "$claim" \
+            --execution-id "$SHUNT_AGENT_EXECUTION" --task 'Assess prerequisite' \
+            --requested-state "$3" --blocks-parent | jq -er .issue_id)
+        version=$("$SHUNT_AGENT_CLI" agent inspect "$claim" | jq -er .version)
+        "$SHUNT_AGENT_CLI" issue handoff "$2" --base-version "$version" >/dev/null
+        printf '%s\n%s\n' "$SHUNT_AGENT_RUN" "$child" > "$1.tmp"
+        mv "$1.tmp" "$1"
+        "#,
+        &[&marker, Path::new(&parent), Path::new(INTAKE)],
+    );
+    wait_until(|| marker.exists());
+    let ids = fs::read_to_string(marker).unwrap();
+    let mut ids = ids.lines();
+    let run = ids.next().unwrap();
+    let child = ids.next().unwrap();
+    wait_until(|| {
+        let history = agent_history(&url, run);
+        history["settlement"]["outcome"] == "progress" && history["stop_pending"] == false
+    });
+    let history = agent_history(&url, run);
+    assert_eq!(history["claims"][0]["issue_id"], parent);
+    assert_eq!(history["claims"][0]["outcome"], "handed_off");
+    assert_eq!(
+        history["claims"][0]["handoff"]["blockers"][0]["issue_id"],
+        child
+    );
+    drop(runner);
+
+    let show = |issue: &str| cli(&url, &["show", issue]);
+    assert_eq!(show(&parent)["status"], "blocked");
+    assert_eq!(show(child)["status"], "quarantined");
+    super::quarantine::post(
+        &format!("{url}/v1/issues/{child}/review"),
+        USER,
+        json!({"decision":"approve","base_version":1}),
+    )
+    .error_for_status()
+    .unwrap();
+    let backlog = show(child);
+    assert_eq!(backlog["workflow_state"], INTAKE);
+    assert_eq!(backlog["status"], "backlog");
+    assert!(backlog["claim"].is_null());
+    super::blockers::assert_no_available_work(&url);
+    let (watch, frames) = super::activity::actor_queue(&url, &["--snapshot"]);
+    assert_eq!(super::activity::queue_frame(&frames)["issues"], json!([]));
+    super::quarantine::post(
+        &format!("{url}/v1/issues/{child}/workflow/activate"),
+        USER,
+        json!({"base_version":backlog["version"],"workflow_revision":backlog["workflow_revision"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    drop(watch);
+
+    let publish = |text| {
+        publish_gate_artifact(
+            &url,
+            child,
+            show(child)["version"].as_i64().unwrap(),
+            "assessment",
+            "file",
+            text,
+        )
+    };
+    let take = |action, evidence: &str| {
+        let observed = actor_observation(&url, child);
+        actor_take(
+            &url,
+            child,
+            action,
+            observed["version"].as_i64().unwrap(),
+            &observed,
+            &["--evidence-version", evidence],
+        )
+    };
+    let assessment = publish("assessment visit");
+    let succeeded = |output: std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        succeeded(take("assess", &assessment))["workflow_state"],
+        ACCEPTANCE
+    );
+    let before = show(child);
+    assert_eq!(
+        before["transition_evidence"]["artifacts"][0]["version_id"],
+        assessment
+    );
+    let stale = take("accept", &assessment);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("HTTP 409"));
+    assert_eq!(show(child), before);
+    assert_eq!(show(&parent)["status"], "blocked");
+
+    let evidence = publish("acceptance visit");
+    assert_eq!(
+        succeeded(take("accept", &evidence))["workflow_state"],
+        SHIPPED
+    );
+    let pin = &show(child)["transition_evidence"];
+    assert_eq!(pin["action"], "accept");
+    assert_eq!(pin["actor"], "external:tracer");
+    assert_eq!(pin["from_entry_version"], before["state_entry_version"]);
+    assert_eq!(pin["artifacts"][0]["version_id"], evidence);
+    let unblocked = show(&parent);
+    assert_eq!(unblocked["blockers"][0]["issue_id"], child);
+    assert_eq!(unblocked["blockers"][0]["complete"], true);
+    let mut available = super::declarations::availability_stream(&url, WAIT);
+    let offer = frame(&mut available);
+    assert_eq!(offer["project_id"], "default");
+    assert_eq!(offer["state"], BUILD);
+}
+
+#[test]
 fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     let mut f = Fixture::new();
     let (mut server, url) = installed(&f);
