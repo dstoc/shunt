@@ -521,3 +521,156 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     ).unwrap();
     assert!(sibling_stopped_before_next_default);
 }
+
+#[test]
+fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let default = owner(&url, &["project", "show"]);
+    let workflow = default["default_workflow_id"].as_str().unwrap();
+    let revision = shunt::workflow::WORKFLOW_REVISION.to_string();
+    owner(
+        &url,
+        &[
+            "project",
+            "create",
+            "ops",
+            "--name",
+            "Ops Team",
+            "--workflow-id",
+            workflow,
+            "--workflow-revision",
+            &revision,
+        ],
+    );
+
+    let projects = [
+        ("default", default["name"].as_str().unwrap(), "primary"),
+        ("ops", "Ops Team", "operations"),
+    ];
+    let show = |selector: &str| cli(&url, &["show", &format!("{selector}/1")]);
+    let fixtures = projects.map(|(project, selector, checkout_dir)| {
+        let item = Uuid::new_v4();
+        http().put(format!("{url}/v1/projects/{project}/context/items/{item}"))
+            .bearer_auth(USER)
+            .json(&json!({"base_revision":0,"item":{
+                "scope":{"scope":"project","project_id":project},"position":0,"name":"work",
+                "payload":{"kind":"repository","source":fixture.repo,"reference":"HEAD","checkout_dir":checkout_dir}
+            }}))
+            .send().unwrap().error_for_status().unwrap();
+        let created = owner(
+            &url, &["--project", selector, "issue", "create", "--task", checkout_dir],
+        );
+        let issue = show(selector);
+        assert_eq!(issue["issue_id"], created["issue_id"]);
+        assert_eq!(issue["workflow_revision"], shunt::workflow::WORKFLOW_REVISION);
+        (item, issue)
+    });
+
+    let workflow_path = format!("{url}/v1/workflows/{workflow}");
+    let mut graph: Value = http()
+        .get(&workflow_path)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let edge = graph["transitions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|edge| edge["action"] == "complete")
+        .unwrap();
+    let destination = edge["destination_state_id"].clone();
+    edge["action"] = json!("deliver");
+    let edited: Value = http()
+        .put(&workflow_path)
+        .bearer_auth(USER)
+        .json(&graph)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(edited["revision"], graph["revision"]);
+
+    declarations::install_agent_policy(&url);
+    for ((project, selector, checkout_dir), (item, before)) in projects.into_iter().zip(fixtures) {
+        let current = show(selector);
+        assert_eq!(current["issue_id"], before["issue_id"]);
+        assert_eq!(current["workflow_revision"], edited["revision"]);
+        assert_eq!(current["version"], before["version"]);
+        assert_eq!(current["workflow_state"], before["workflow_state"]);
+
+        let state = WorkflowStateId::IMPLEMENT.as_str();
+        let declaration =
+            serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
+                format!("{project}/{workflow}/{state}").parse().unwrap(),
+            ])))
+            .unwrap();
+        let mut work = BufReader::new(
+            connect_work(&url, RUNNER, &declaration, WAIT)
+                .error_for_status()
+                .unwrap(),
+        );
+        let offer = frame(&mut work);
+        assert_eq!(offer["project_id"], project);
+        let run: Value = register(&url, Uuid::new_v4(), &offer)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        let id = run["run_id"].as_str().unwrap();
+        let key = run["run_key"].as_str().unwrap();
+        let execution = Uuid::new_v4();
+        post(
+            &format!("{url}/v1/runs/{id}/start"),
+            key,
+            json!({"execution_id":execution}),
+        )
+        .error_for_status()
+        .unwrap();
+        let admitted = agent_history(&url, id);
+        assert_eq!(
+            admitted["repository_context"]["source"]["item_id"],
+            json!(item)
+        );
+        assert_eq!(admitted["repository_context"]["checkout_dir"], checkout_dir);
+
+        let claim = declarations::claim_fixture(&url, id, key, execution);
+        let path = format!("{url}/v1/agents/{id}/claims/{claim}");
+        let view: Value = http()
+            .get(format!("{path}/workflow"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(view["issue_id"], before["issue_id"]);
+        assert_eq!(view["workflow_revision"], edited["revision"]);
+        assert_eq!(view["available_actions"], json!(["deliver"]));
+        post(&format!("{path}/action"), key, json!({
+            "execution_id":execution, "action":"deliver",
+            "body":{"base_version":view["version"],"workflow_revision":view["workflow_revision"]}
+        })).error_for_status().unwrap();
+        assert_eq!(show(selector)["workflow_state"], destination);
+
+        post(
+            &format!("{url}/v1/runs/{id}/finish"),
+            key,
+            json!({
+                "execution_id":execution,
+                "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}
+            }),
+        )
+        .error_for_status()
+        .unwrap();
+        stop(&url, id, &execution.to_string());
+    }
+}
