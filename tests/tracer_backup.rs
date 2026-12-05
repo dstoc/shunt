@@ -973,6 +973,26 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
     assert!(start_server(&sibling_run_image, &repository).is_err());
     assert_eq!(std::fs::read(&sibling_run_image)?, unchanged);
 
+    // Leave the registered run in the configured project and change only the
+    // live claim's issue project in a separate offline copy.
+    let sibling_claim_image = root.path().join("sibling-claim.sqlite");
+    std::fs::copy(&database, &sibling_claim_image)?;
+    {
+        let db = Connection::open(&sibling_claim_image)?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        assert_eq!(
+            db.execute(
+                "UPDATE issues SET project_id='sibling'
+                 WHERE id=(SELECT issue_id FROM claims WHERE id=? AND outcome IS NULL)",
+                [claim.to_string()],
+            )?,
+            1
+        );
+    }
+    let unchanged = std::fs::read(&sibling_claim_image)?;
+    assert!(start_server(&sibling_claim_image, &repository).is_err());
+    assert_eq!(std::fs::read(&sibling_claim_image)?, unchanged);
+
     let restored = Connection::open(root.path().join("restored/shunt.sqlite"))?;
     let (current, frozen, hold, stop): (i64, i64, String, bool) = restored.query_row(
         "SELECT h.revision,json_extract(r.launch,'$.workflow_revision'),c.restore_id,r.stop_pending

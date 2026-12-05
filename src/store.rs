@@ -190,7 +190,7 @@ impl Store {
         }
         definitions::verify(&tx)?;
         definitions::verify_project_references(&tx)?;
-        agents::verify_configured_project_runs(&tx)?;
+        agents::verify_startup_project_scope(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;

@@ -35,6 +35,23 @@ pub(crate) fn verify_configured_project_runs(db: &Connection) -> anyhow::Result<
     Ok(())
 }
 
+pub(super) fn verify_startup_project_scope(db: &Connection) -> anyhow::Result<()> {
+    verify_configured_project_runs(db)?;
+    let consistent: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM claims c
+             LEFT JOIN runs r ON r.id=c.run_id
+             LEFT JOIN issues i ON i.id=c.issue_id
+             WHERE c.outcome IS NULL AND
+                 (r.agent_project IS NULL OR r.agent_project IS NOT i.project_id)
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(consistent, "live claim issue lies outside its run project");
+    Ok(())
+}
+
 pub(super) fn agent_scope(db: &Connection, run: &str) -> Result<(String, Uuid)> {
     let (project, state): (String, String) = db.query_row(
         "SELECT agent_project,agent_state FROM runs WHERE id=?",
