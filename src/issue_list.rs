@@ -59,23 +59,39 @@ impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
         let (path, selected) = project.owner_collection(selector)?;
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
+        self.display(&bytes, selected.as_ref().and_then(display_project), false)
+    }
+
+    pub(crate) fn run_for_agent(self, request: reqwest::blocking::RequestBuilder) -> Result<()> {
+        let bytes = client::request(request.query(&self.query))?;
+        self.display(&bytes, None, true)
+    }
+
+    fn display(&self, bytes: &[u8], qualifier: Option<&str>, agent: bool) -> Result<()> {
         if self.json {
-            return crate::print_json(&bytes);
+            return crate::print_json(bytes);
         }
 
-        let IssuePage { items, next_cursor } = serde_json::from_slice(&bytes)?;
+        let IssuePage { items, next_cursor } = serde_json::from_slice(bytes)?;
         if items.is_empty() {
             println!("No issues on this page.");
         } else {
-            let qualifier = selected.as_ref().and_then(display_project);
-            let heading = if qualifier.is_some() {
+            let heading = if agent {
+                "ISSUE UUID"
+            } else if qualifier.is_some() {
                 "REFERENCE"
             } else {
                 "NUMBER"
             };
             let references: Vec<_> = items
                 .iter()
-                .map(|item| IssueReference::format_number(qualifier, item.number))
+                .map(|item| {
+                    if agent {
+                        item.issue_id.clone()
+                    } else {
+                        IssueReference::format_number(qualifier, item.number)
+                    }
+                })
                 .collect();
             let reference_width = references
                 .iter()

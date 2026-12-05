@@ -1,5 +1,5 @@
 use super::*;
-use crate::issue_comments::{AppendComment, ListComments};
+use crate::issue_comments::{AppendComment, CommentPage, ListComments};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 
 pub(super) async fn append(
@@ -37,16 +37,72 @@ pub(super) async fn append(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentCommentsQuery {
+    #[serde(rename = "run_id")]
+    _run_id: Option<Uuid>,
+    #[serde(rename = "execution_id")]
+    _execution_id: Option<Uuid>,
+    after: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct AgentComment {
+    issue_version: i64,
+    timestamp: i64,
+    body: String,
+}
+
+#[derive(serde::Serialize)]
+struct AgentCommentPage {
+    items: Vec<AgentComment>,
+    next_after: Option<i64>,
+}
+
+impl From<CommentPage> for AgentCommentPage {
+    fn from(page: CommentPage) -> Self {
+        Self {
+            items: page
+                .items
+                .into_iter()
+                .map(|comment| AgentComment {
+                    issue_version: comment.receipt.issue_version,
+                    timestamp: comment.timestamp,
+                    body: comment.body,
+                })
+                .collect(),
+            next_after: page.next_after,
+        }
+    }
+}
+
 pub(super) async fn list(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    query: Result<Query<ListComments>, QueryRejection>,
+    actor: Result<Query<IssueActor>, QueryRejection>,
+    owner: Result<Query<ListComments>, QueryRejection>,
+    agent: Result<Query<AgentCommentsQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    let query = query
-        .map(|Query(value)| value)
-        .map_err(|_| Error::Invalid("invalid comment list query"));
-    let page = app.db(move |db| db.list_comments(&key, id, query)).await?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
+    let actor = issue_actor(actor)?;
+    let invalid = |_| Error::Invalid("invalid comment list query");
+    let page = app
+        .db(move |db| match actor {
+            Some(scope) => {
+                let query = agent
+                    .map(|Query(query)| ListComments { after: query.after })
+                    .map_err(invalid);
+                let page = db.list_comments_for_agent(&key, scope, id, query)?;
+                Ok(Json(AgentCommentPage::from(page)).into_response())
+            }
+            None => {
+                let query = owner.map(|Query(query)| query).map_err(invalid);
+                let page = db.list_comments(&key, id, query)?;
+                Ok(Json(page).into_response())
+            }
+        })
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], page).into_response())
 }
