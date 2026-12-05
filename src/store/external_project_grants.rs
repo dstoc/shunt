@@ -342,6 +342,16 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             "invalid external key audit ID"
         );
     }
+    let invalid_route: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM agent_routes r WHERE r.grant_id IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM current_qualified_route_grants g
+                             WHERE g.issue_id=r.issue_id)
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(!invalid_route, "invalid persisted qualified actor route");
     anyhow::ensure!(
         restore::identity(db)?.is_none() || !latest(db)?.is_some_and(|grant| grant.scope.active()),
         "held restore contains an active explicit external project grant"
@@ -585,6 +595,138 @@ mod tests {
             Err(Error::Conflict(_))
         ));
         assert_eq!(latest(&store.db)?.unwrap().generation, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_rejects_unauthorized_persisted_actor_routes() -> anyhow::Result<()> {
+        use crate::backup;
+        const ERROR: &str = "invalid persisted qualified actor route";
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let bundle = root.path().join("bundle");
+        let restored = root.path().join("restored");
+        let refused = root.path().join("refused");
+        let reference = schema_reference()?;
+        let mut store = open(&source, Some(KEY))?;
+        for (id, name) in [("ops", "Operations"), ("peer", "Peer")] {
+            project(&mut store, id, name);
+        }
+        store.create_in_project(
+            "ops",
+            CreateIssue {
+                task: "Qualified actor work".into(),
+                request_id: Uuid::new_v4(),
+                workflow_revision: None,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?;
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        set(&mut store, 0, &["ops"])?;
+        set(&mut store, 1, &["ops", "peer"])?;
+        let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
+        store.publish_destination("ops", route)?;
+        drop(store);
+
+        backup::backup(&source, &bundle, &reference)?;
+        backup::verify(&bundle, &reference)?;
+        backup::restore(&bundle, &restored, &reference)?;
+        let mut restored_store = open(&restored.join("shunt.sqlite"), Some(KEY))?;
+        assert!(matches!(
+            restored_store.next_actor_destination(&mut Default::default())?,
+            agent_work::ActorRouteTurn::Done
+        ));
+        assert!(restored_store.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM agent_routes WHERE grant_id IS NOT NULL)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
+        drop(restored_store);
+
+        let image = bundle.join("shunt.sqlite");
+        let manifest_path = bundle.join("manifest.json");
+        let original = std::fs::read(&image)?;
+        let metadata = std::fs::read(&manifest_path)?;
+        for (case, defect) in [
+            (
+                "historical grant",
+                "UPDATE agent_routes SET grant_id=
+                  (SELECT grant_id FROM external_project_grants WHERE generation=1)",
+            ),
+            (
+                "out of scope",
+                "DELETE FROM external_project_grant_members
+                  WHERE generation=2 AND project_id='ops'",
+            ),
+            (
+                "wrong issue project",
+                "UPDATE agent_routes SET project_id='peer'",
+            ),
+            ("restore hold", "UPDATE restore_control SET restore_id=?1"),
+            ("latest grant revoked", ""),
+        ] {
+            std::fs::write(&image, &original)?;
+            let mut db = Connection::open(&image)?;
+            db.pragma_update(None, "foreign_keys", true)?;
+            if case == "latest grant revoked" {
+                let tx = db.transaction()?;
+                tx.execute_batch("CREATE TEMP TABLE saved_routes AS SELECT * FROM agent_routes")?;
+                reconcile_credential(&tx, None)?;
+                tx.execute_batch("INSERT INTO agent_routes SELECT * FROM saved_routes")?;
+                tx.commit()?;
+            } else if case == "restore hold" {
+                db.execute(defect, [Uuid::new_v4().to_string()])?;
+            } else {
+                assert_eq!(db.execute(defect, [])?, 1, "{case}");
+            }
+            assert_eq!(
+                db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
+                "ok"
+            );
+            assert!(
+                db.prepare("PRAGMA foreign_key_check")?
+                    .query([])?
+                    .next()?
+                    .is_none()
+            );
+            assert!(
+                verify(&db).unwrap_err().to_string().contains(ERROR),
+                "{case}"
+            );
+            drop(db);
+
+            let bytes = std::fs::read(&image)?;
+            let mut manifest: Value = serde_json::from_slice(&metadata)?;
+            manifest["bytes"] = json!(bytes.len());
+            manifest["sha256"] = json!(hex::encode(ring::digest::digest(
+                &ring::digest::SHA256,
+                &bytes
+            )));
+            std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+            match open(&image, Some(KEY)) {
+                Err(error) => assert!(error.to_string().contains(ERROR), "{case}: {error}"),
+                Ok(_) => anyhow::bail!("{case}: startup accepted invalid route"),
+            }
+            for result in [
+                backup::verify(&bundle, &reference),
+                backup::restore(&bundle, &refused, &reference),
+            ] {
+                assert!(result.unwrap_err().to_string().contains(ERROR), "{case}");
+            }
+            assert!(!refused.exists(), "{case}: invalid restore published");
+            assert_eq!(std::fs::read(&image)?, bytes, "{case}: source changed");
+        }
         Ok(())
     }
 

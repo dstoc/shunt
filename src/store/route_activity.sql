@@ -107,8 +107,11 @@ SELECT r.* FROM actor_route_projection r JOIN configured_project p ON p.id=r.pro
 
 CREATE VIEW current_qualified_route_grants AS
 SELECT r.issue_id FROM agent_routes r
+JOIN issues i ON (i.id,i.project_id)=(r.issue_id,r.project_id)
+JOIN projects p ON p.id=i.project_id
 JOIN external_project_grants g ON g.grant_id=r.grant_id
-WHERE g.generation=(SELECT max(generation) FROM external_project_grants)
+WHERE r.project_id<>'default' AND r.outcome='external_actor' AND r.target='tracer'
+  AND g.generation=(SELECT max(generation) FROM external_project_grants)
   AND NOT EXISTS(SELECT 1 FROM restore_control WHERE restore_id IS NOT NULL)
   AND (g.scope='all' OR (g.scope='selected' AND EXISTS(
        SELECT 1 FROM external_project_grant_members m
