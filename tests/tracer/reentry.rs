@@ -1507,7 +1507,16 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
 #[test]
 fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let mut f = Fixture::new();
-    let (server_process, url) = server(&f);
+    let definition = f.root.path().join("cross-project-reentry.json");
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    graph["transitions"].as_array_mut().unwrap().push(json!({
+        "id":"00000000-0000-0000-0000-000000000073","action":"complete",
+        "source_state_id":BUILD,"destination_state_id":DONE,
+        "actors":[{"kind":"agent"}],"requirements":[]
+    }));
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (server_process, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", BUILD);
     policy(
         &url,
         1,
@@ -1541,10 +1550,10 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     )
     .error_for_status()
     .unwrap();
+    let ops_repository = Uuid::new_v4();
     http()
         .put(format!(
-            "{url}/v1/projects/ops/context/items/{}",
-            Uuid::new_v4()
+            "{url}/v1/projects/ops/context/items/{ops_repository}"
         ))
         .bearer_auth(USER)
         .json(&json!({"base_revision":0,"item":{
@@ -1731,6 +1740,71 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let offer = frame(&mut stream);
     assert_eq!(offer["project_id"], "ops");
     assert_eq!(sibling(&url)["blockers"][0]["complete"], true);
+    let registration: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run = registration["run_id"].as_str().unwrap();
+    let mut executor = super::blockers::run_executor(
+        &url,
+        &registration,
+        r#"
+        jq -e '.context.project_id == "ops"' >/dev/null
+        test "${PWD##*/}" = ops
+        test "$(cat fixture)" = "committed fixture"
+        candidate=$("$SHUNT_AGENT_CLI" agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
+        claim=$("$SHUNT_AGENT_CLI" agent claim --candidate "$candidate" | jq -er .)
+        observed=$("$SHUNT_AGENT_CLI" agent inspect "$claim")
+        base=$(printf '%s' "$observed" | jq -er .version)
+        revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
+        "$SHUNT_AGENT_CLI" agent take "$claim" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
+        printf '%s' '{"output_tokens":0,"scope":"restored-ops-fixture"}' > "$SHUNT_USAGE_FILE"
+        "#,
+        &[Path::new(id)],
+    );
+    let execution = executor.execution_id();
+    assert!(executor.wait_for_exit().success());
+    let history = agent_history(&url, run);
+    assert_eq!(history["project_id"], "ops");
+    assert_eq!(
+        history["repository_context"]["source"]["item_id"],
+        json!(ops_repository)
+    );
+    assert_eq!(history["repository_context"]["checkout_dir"], "ops");
+    assert_eq!(history["phase"], "settled");
+    assert_eq!(history["settlement"]["process"]["code"], 0);
+    assert_eq!(history["settlement"]["process"]["revision"], f.revision);
+    assert_eq!(history["settlement"]["outcome"], "progress");
+    assert_eq!(history["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(history["claims"][0]["issue_id"], id);
+    assert_eq!(history["claims"][0]["outcome"], "transitioned");
+    assert_eq!(sibling(&url)["workflow_state"], DONE);
+    assert_eq!(history["stop_pending"], true);
+    quarantine::stop(&url, run, &execution);
+    assert_eq!(agent_history(&url, run)["stop_pending"], false);
+
+    let window = [
+        "usage",
+        "export",
+        "--since",
+        "0",
+        "--until",
+        "9223372036854775807",
+    ];
+    let usage = read_result(owner(
+        &url,
+        &[&["--project", "Ops / Night"][..], &window].concat(),
+    ));
+    assert!(usage["next_cursor"].is_null());
+    let rows = usage["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["run_id"], run);
+    assert_eq!(rows[0]["usage_scope"], "agent_run");
+    assert_eq!(rows[0]["usage"], history["settlement"]["usage"]);
+    assert_eq!(rows[0]["usage"]["output_tokens"], 0);
+    assert_eq!(rows[0]["usage"]["scope"], "restored-ops-fixture");
+    assert_eq!(read_result(owner(&url, &window))["items"], json!([]));
     drop(stream);
     shutdown(server_process);
 
