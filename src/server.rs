@@ -353,7 +353,10 @@ impl App {
     }
 
     async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        while let Some((issue, work)) = self.db(Store::next_destination).await? {
+        while let Some((issue, work)) = self
+            .db(|db| db.next_destination(crate::store::agent_work::PROJECT))
+            .await?
+        {
             let result = tokio::task::spawn_blocking(move || work.evaluate())
                 .await
                 .map_err(|_| ApiError::Internal)?
@@ -363,7 +366,7 @@ impl App {
                 if stopped.is_stopped() {
                     return Ok(());
                 }
-                db.publish_destination(issue, result)
+                db.publish_destination(crate::store::agent_work::PROJECT, issue, result)
             })
             .await?;
         }

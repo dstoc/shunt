@@ -1144,9 +1144,12 @@ fn registered_agent_waits_for_a_current_route_and_matching_capability_before_adm
     store
         .install_destination("test-user", policy(1, source))
         .unwrap();
-    let (_, work) = store.next_destination().unwrap().unwrap();
+    let (_, work) = store
+        .next_destination(super::agent_work::PROJECT)
+        .unwrap()
+        .unwrap();
     store
-        .publish_destination(issue, work.evaluate().unwrap())
+        .publish_destination(super::agent_work::PROJECT, issue, work.evaluate().unwrap())
         .unwrap();
     let generation = store
         .declare(RUNNER, None, Declaration::local_command())
@@ -1190,9 +1193,12 @@ fn registered_agent_waits_for_a_current_route_and_matching_capability_before_adm
     store
         .install_destination("test-user", policy(3, source))
         .unwrap();
-    let (_, work) = store.next_destination().unwrap().unwrap();
+    let (_, work) = store
+        .next_destination(super::agent_work::PROJECT)
+        .unwrap()
+        .unwrap();
     store
-        .publish_destination(issue, work.evaluate().unwrap())
+        .publish_destination(super::agent_work::PROJECT, issue, work.evaluate().unwrap())
         .unwrap();
     start(&mut store).unwrap();
     assert_eq!(
