@@ -310,6 +310,12 @@ CREATE TABLE activity (
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN kind IN ('external_project_granted','external_project_revoked') THEN
+            (actor='user' OR (actor='server' AND kind='external_project_revoked'))
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND definition_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
+            AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
+            AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
             THEN issue_id IS NULL AND run_id IS NULL
         WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
@@ -335,6 +341,18 @@ WHEN NOT NEW.valid_subject
 BEGIN
     SELECT RAISE(ABORT,'invalid activity subject');
 END;
+
+CREATE TABLE external_project_grants (
+    generation INTEGER PRIMARY KEY CHECK(generation>0),
+    sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    key_audit_id TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE external_project_grant_members (
+    generation INTEGER NOT NULL REFERENCES external_project_grants(generation),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    PRIMARY KEY(generation,project_id)
+) STRICT;
 
 CREATE UNIQUE INDEX project_archive_activity ON activity(project_id,project_archive_revision)
     WHERE project_archive_revision IS NOT NULL;
