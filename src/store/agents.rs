@@ -787,14 +787,14 @@ impl Store {
             "SELECT agent_workflow,agent_state,agent_activity_cutoff,receipt,recovery,stop_pending,
                     settlement_sequence,execution_id IS NOT NULL,runner,
                     json_extract(launch,'$.model'),json_extract(launch,'$.effort'),
-                    json_extract(launch,'$.workflow_revision'),launch
+                    json_extract(launch,'$.workflow_revision'),launch,agent_project
              FROM runs WHERE id=? AND issue_id IS NULL",
             [&id],
             |row| Ok((
                 row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<i64>>(2)?,
                 row.get::<_,Option<String>>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,bool>(5)?,
                 row.get::<_,Option<i64>>(6)?, row.get::<_,bool>(7)?, row.get::<_,String>(8)?,
-                row.get::<_,String>(9)?, row.get::<_,String>(10)?, row.get::<_,u32>(11)?, row.get::<_,String>(12)?,
+                row.get::<_,String>(9)?, row.get::<_,String>(10)?, row.get::<_,u32>(11)?, row.get::<_,String>(12)?, row.get::<_,String>(13)?,
             )),
         ).optional()?.ok_or(Error::Missing)?;
         let (
@@ -811,6 +811,7 @@ impl Store {
             effort,
             workflow_revision,
             launch,
+            project_id,
         ) = run_record;
         let launch: AgentLaunch = serde_json::from_str(&launch)?;
         let launch_context = cutoff
@@ -849,7 +850,7 @@ impl Store {
             .map(serde_json::from_str::<Receipt>)
             .transpose()?;
         Ok(json!({
-            "run_id":run, "workflow":workflow, "workflow_revision":workflow_revision, "state":state, "activity_cutoff":cutoff,
+            "run_id":run, "project_id":project_id, "workflow":workflow, "workflow_revision":workflow_revision, "state":state, "activity_cutoff":cutoff,
             "phase":run_phase(receipt.is_some() || recovery.is_some(), admitted),
             "launch_context":launch_context,"admitted_at":launch.admitted_at,
             "runner":runner, "model":model, "effort":effort, "usage_scope":"agent_run",
