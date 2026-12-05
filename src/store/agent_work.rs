@@ -4,6 +4,7 @@ use super::*;
 use shunt::claim_lifecycle::{IssueStatus, STALL_LIMIT};
 use shunt::runner_declaration::{Declaration, EnabledAgent};
 use shunt_policy::Destination;
+use std::collections::BTreeMap;
 
 pub(crate) const PROJECT: &str = "default";
 
@@ -339,6 +340,23 @@ fn next_project_offer(
 
 pub(super) const ACTOR_NAME: &str = "tracer";
 
+const ACTOR_ROUTE_PAGE: usize = 32;
+
+#[derive(Default)]
+pub(crate) struct ActorRouteScan {
+    grant_id: Option<Uuid>,
+    after_project: String,
+    // A missing project starts at issue number zero. None marks exhaustion
+    // until the scheduler picks up the next wake.
+    after_issue: BTreeMap<String, Option<i64>>,
+}
+
+pub(crate) enum ActorRouteTurn {
+    Done,
+    Continue,
+    Evaluate(String, Box<Evaluation>),
+}
+
 pub(super) fn actor_route(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Uuid>> {
     if project_archive::archived(tx, PROJECT)? {
         return Ok(None);
@@ -413,14 +431,127 @@ impl Store {
             .optional()?;
         let Some(issue) = next else { return Ok(None) };
         let issue = parse_id(&issue)?;
-        Ok(agent_routes::observe(
-            &tx,
-            issue,
-            project,
-            IssueStatus::Ready,
-            &[],
-            &json!({}),
-        )?)
+        let grant_id = Self::actor_grant_id(&tx, self.keys.external_audit_id(), project)?;
+        Self::observe_destination(&tx, issue, project, grant_id)
+    }
+
+    fn actor_grant_id(
+        tx: &Transaction<'_>,
+        configured: Option<Uuid>,
+        project: &str,
+    ) -> Result<Option<Uuid>> {
+        if project == PROJECT {
+            return Ok(None);
+        }
+        Ok(
+            external_project_grants::configured_project_grant(tx, configured, project)?
+                .map(|scope| scope.grant.grant_id),
+        )
+    }
+
+    fn observe_destination(
+        tx: &Transaction<'_>,
+        issue: Uuid,
+        project: &str,
+        grant_id: Option<Uuid>,
+    ) -> Result<Option<Evaluation>> {
+        Ok(
+            agent_routes::observe(tx, issue, project, IssueStatus::Ready, &[], &json!({}))?
+                .map(|work| work.with_grant(grant_id)),
+        )
+    }
+
+    // One project gets one turn per pass, even when an earlier project has
+    // a long ineligible prefix. Bound physical issue rows before readiness.
+    pub(crate) fn next_actor_destination(
+        &mut self,
+        scan: &mut ActorRouteScan,
+    ) -> Result<ActorRouteTurn> {
+        let tx = self.db.transaction()?;
+        let audit = self.keys.external_audit_id();
+        let Some(grant) = external_project_grants::configured_grant(&tx, audit)? else {
+            return Ok(ActorRouteTurn::Done);
+        };
+        if scan.grant_id != Some(grant.grant_id) {
+            *scan = ActorRouteScan {
+                grant_id: Some(grant.grant_id),
+                ..Default::default()
+            };
+        }
+        let project: Option<String> = match grant.scope {
+            external_project_grants::GrantScope::All => tx
+                .query_row(
+                    "SELECT id FROM projects WHERE id>?1 ORDER BY id LIMIT 1",
+                    [&scan.after_project],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            external_project_grants::GrantScope::Selected => tx
+                .query_row(
+                    "SELECT project_id FROM external_project_grant_members
+                 WHERE generation=?1 AND project_id>?2 ORDER BY project_id LIMIT 1",
+                    params![grant.generation, scan.after_project],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            external_project_grants::GrantScope::Revoked => return Ok(ActorRouteTurn::Done),
+        };
+        let Some(project) = project else {
+            if scan.after_issue.values().any(Option::is_some) {
+                scan.after_project.clear();
+                return Ok(ActorRouteTurn::Continue);
+            }
+            return Ok(ActorRouteTurn::Done);
+        };
+        scan.after_project.clone_from(&project);
+        let after = scan.after_issue.entry(project.clone()).or_insert(Some(0));
+        let Some(number) = *after else {
+            return Ok(ActorRouteTurn::Continue);
+        };
+        let Some(grant_id) = Self::actor_grant_id(&tx, audit, &project)? else {
+            *after = None;
+            return Ok(ActorRouteTurn::Continue);
+        };
+        if project_archive::archived(&tx, &project)? {
+            *after = None;
+            return Ok(ActorRouteTurn::Continue);
+        }
+        let mut query = tx.prepare(&format!(
+            "WITH page AS MATERIALIZED (
+                 SELECT id,number FROM issues
+                 WHERE project_id=?1 AND number>?2 ORDER BY number LIMIT ?3
+             )
+             SELECT page.id,page.number,EXISTS(
+                 SELECT 1 FROM issues i JOIN current_workflow_states s
+                   ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+                 JOIN routing_policy p ON p.singleton=1
+                 LEFT JOIN agent_routes r ON r.issue_id=i.id
+                 WHERE i.id=page.id AND {} AND p.source IS NOT NULL AND (
+                    r.issue_id IS NULL OR
+                    (r.issue_version,r.state_entry_version,r.project_id,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
+                      IS NOT (i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,s.revision,p.revision))
+             )
+             FROM page ORDER BY page.number",
+            ready_predicate()
+        ))?;
+        let mut rows = query.query(params![project, number, ACTOR_ROUTE_PAGE])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            *after = Some(row.get(1)?);
+            if row.get::<_, bool>(2)? {
+                let issue = parse_id(&row.get::<_, String>(0)?)?;
+                let work = Self::observe_destination(&tx, issue, &project, Some(grant_id))?;
+                return Ok(match work {
+                    Some(work) => ActorRouteTurn::Evaluate(project, Box::new(work)),
+                    None => ActorRouteTurn::Continue,
+                });
+            }
+        }
+        if count < ACTOR_ROUTE_PAGE {
+            *after = None;
+        }
+        Ok(ActorRouteTurn::Continue)
     }
 
     pub(crate) fn publish_destination(
@@ -428,18 +559,15 @@ impl Store {
         project: &str,
         evaluated: Evaluated,
     ) -> Result<()> {
-        // A held observation completes the scan without creating actor membership
-        // that withdrawal triggers would later treat as an actor exit.
-        let evaluated = if project == PROJECT {
-            evaluated
-        } else {
-            evaluated.hold_external_actor()
-        };
         let issue = evaluated.issue();
         let tx = self.db.transaction()?;
         if project_archive::archived(&tx, project)? {
             return Ok(());
         }
+        let grant_id = Self::actor_grant_id(&tx, self.keys.external_audit_id(), project)?;
+        let Some(evaluated) = evaluated.qualify_actor(PROJECT, ACTOR_NAME, grant_id) else {
+            return Ok(());
+        };
         if let Published::Current(Some(change)) =
             agent_routes::publish(&tx, project, route_status(&tx, issue)?, evaluated)?
         {
@@ -1505,6 +1633,364 @@ destination := {{"kind":"agent"}} if input.issue.task != "shared state and issue
             |row| row.get(0),
         )?;
         assert_eq!(actor_events, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_actor_routing_fences_publication_and_captured_activity() -> anyhow::Result<()> {
+        use external_project_grants::GrantRequest;
+        const USER: &str = "test-user";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let create = |store: &mut Store, project: &str| -> anyhow::Result<Uuid> {
+            store.owner_create_project(
+                USER,
+                crate::project_pause::CreateProject {
+                    id: project.into(),
+                    name: project.into(),
+                    workflow_id: definitions::STARTER_WORKFLOW,
+                    workflow_revision: WORKFLOW_REVISION,
+                },
+            )?;
+            let issue = Uuid::new_v4();
+            store.db.execute(
+                "INSERT INTO issues(project_id,number,id,task) VALUES (?,1,?,'named')",
+                params![project, issue.to_string()],
+            )?;
+            Ok(issue)
+        };
+        let issue = create(&mut store, "ops")?;
+        let foreign = create(&mut store, "ungranted")?;
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task) VALUES ('ops',2,?,'wildcard')",
+            [Uuid::new_v4().to_string()],
+        )?;
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "named"
+destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
+"#
+                .into(),
+            },
+        )?;
+        let drain = |store: &mut Store| -> anyhow::Result<()> {
+            let mut scan = ActorRouteScan::default();
+            for _ in 0..24 {
+                match store.next_actor_destination(&mut scan)? {
+                    ActorRouteTurn::Done => return Ok(()),
+                    ActorRouteTurn::Continue => (),
+                    ActorRouteTurn::Evaluate(project, work) => {
+                        store.publish_destination(&project, work.evaluate().unwrap())?;
+                    }
+                }
+            }
+            anyhow::bail!("fixture scan did not finish")
+        };
+        let route = |store: &Store, issue: Uuid| -> rusqlite::Result<Option<(String, String)>> {
+            store
+                .db
+                .query_row(
+                    "SELECT decision_id,grant_id FROM agent_routes WHERE issue_id=?",
+                    [issue.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+        };
+
+        assert_eq!(store.dispatch_projects(), [PROJECT]);
+        let original = store
+            .set_external_project_grant(USER, 0, GrantRequest::Selected(&["ops".into()]))?
+            .unwrap();
+        let mut scan = ActorRouteScan::default();
+        let ActorRouteTurn::Evaluate(_, stale) = store.next_actor_destination(&mut scan)? else {
+            anyhow::bail!("missing initial evaluation");
+        };
+        let stale = stale.evaluate().unwrap();
+        drain(&mut store)?;
+        let first = route(&store, issue)?.unwrap();
+        assert_eq!(first.1, original.grant_id.to_string());
+        assert!(route(&store, foreign)?.is_none());
+        assert_eq!(
+            store.db.query_row(
+                "SELECT outcome FROM agent_routes JOIN issues ON issue_id=id WHERE task='wildcard'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?,
+            "actor_pickup_unsupported"
+        );
+
+        let capture = |store: &Store, issue: Uuid| -> anyhow::Result<Option<String>> {
+            store.db.execute(
+                "INSERT INTO activity(kind,actor,issue_id,issue_version,workflow_state)
+                 SELECT 'comment_added','user',id,version,workflow_state FROM issues WHERE id=?",
+                [issue.to_string()],
+            )?;
+            Ok(store.db.query_row(
+                "SELECT route_actor FROM activity WHERE sequence=?",
+                [store.db.last_insert_rowid()],
+                |row| row.get(0),
+            )?)
+        };
+        let project_event = |store: &Store, issue: Uuid| -> anyhow::Result<Option<String>> {
+            capture(store, foreign)?;
+            let sequence = store.db.last_insert_rowid();
+            store.db.execute(
+                "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
+                 SELECT ?1,id,'blocker_changed',workflow_state,version FROM issues WHERE id=?2",
+                params![sequence, issue.to_string()],
+            )?;
+            Ok(store.db.query_row(
+                "SELECT route_actor FROM route_activity_related WHERE sequence=? AND issue_id=?",
+                params![sequence, issue.to_string()], |row| row.get(0),
+            ).optional()?)
+        };
+        assert_eq!(capture(&store, issue)?.as_deref(), Some(ACTOR_NAME));
+        let original_event = store.db.last_insert_rowid();
+        assert!(capture(&store, foreign)?.is_none());
+        assert_eq!(project_event(&store, issue)?.as_deref(), Some(ACTOR_NAME));
+        assert!(
+            store
+                .open_actor_activity("ext_test", true, None, None)?
+                .issues
+                .is_empty()
+        );
+
+        store.set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
+        assert!(route(&store, issue)?.is_none());
+        assert!(capture(&store, issue)?.is_none());
+        assert!(project_event(&store, issue)?.is_none());
+        let tx = store.db.unchecked_transaction()?;
+        assert_eq!(
+            agent_routes::check(&tx, issue, "ops", IssueStatus::Ready, parse_id(&first.0)?)?,
+            None
+        );
+        tx.commit()?;
+        let regrant = store
+            .set_external_project_grant(USER, 2, GrantRequest::All)?
+            .unwrap();
+        store.publish_destination("ops", stale)?;
+        assert!(route(&store, issue)?.is_none());
+
+        let later = create(&mut store, "later")?;
+        assert!(matches!(
+            store.next_actor_destination(&mut scan)?,
+            ActorRouteTurn::Continue
+        ));
+        assert_eq!(scan.grant_id, Some(regrant.grant_id));
+        drain(&mut store)?;
+        let fresh = route(&store, issue)?.unwrap();
+        assert_eq!(fresh.1, regrant.grant_id.to_string());
+        assert_ne!(fresh.0, first.0);
+        assert_eq!(
+            route(&store, later)?.unwrap().1,
+            regrant.grant_id.to_string()
+        );
+        assert_eq!(
+            route(&store, foreign)?.unwrap().1,
+            regrant.grant_id.to_string()
+        );
+        assert_eq!(capture(&store, issue)?.as_deref(), Some(ACTOR_NAME));
+        assert_eq!(
+            store.db.query_row(
+                "SELECT route_actor FROM activity WHERE sequence=?",
+                [original_event],
+                |row| row.get::<_, String>(0),
+            )?,
+            ACTOR_NAME
+        );
+        assert_eq!(store.db.query_row(
+            "SELECT group_concat(kind, ',') FROM (
+                SELECT kind FROM activity WHERE issue_id=? AND kind IN ('route_entered','route_exited')
+                ORDER BY sequence
+             )", [issue.to_string()], |row| row.get::<_, String>(0),
+        )?, "route_entered,route_entered");
+        assert_eq!(store.dispatch_projects(), [PROJECT]);
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_actor_publication_rejects_restored_generation_reuse() -> anyhow::Result<()> {
+        use crate::backup;
+        use external_project_grants::GrantRequest;
+        const USER: &str = "test-user";
+        const SIBLING: &str = "ops";
+        let fixture = recovery_tests::Fixture::new();
+        let scratch = tempfile::tempdir()?;
+        let bundle = scratch.path().join("bundle");
+        let restored = scratch.path().join("restored");
+        let reference = schema_reference()?;
+        let mut store = fixture.open();
+        store.owner_create_project(
+            USER,
+            crate::project_pause::CreateProject {
+                id: SIBLING.into(),
+                name: "Operations".into(),
+                workflow_id: definitions::STARTER_WORKFLOW,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        store.create_in_project(
+            SIBLING,
+            CreateIssue {
+                task: "Same issue and policy across restores".into(),
+                request_id: Uuid::new_v4(),
+                workflow_revision: None,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?;
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        store.set_external_project_grant(USER, 0, GrantRequest::All)?;
+        let before = store
+            .next_destination(SIBLING)?
+            .unwrap()
+            .evaluate()
+            .unwrap();
+        store.publish_destination(SIBLING, before)?;
+        drop(store);
+        backup::backup(&fixture.path(), &bundle, &reference)?;
+
+        let mut source = fixture.open();
+        source.set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
+        let source_grant = source
+            .set_external_project_grant(USER, 2, GrantRequest::All)?
+            .unwrap();
+        let stale = source
+            .next_destination(SIBLING)?
+            .unwrap()
+            .evaluate()
+            .unwrap();
+        let issue = stale.issue();
+        let route_inputs = |store: &Store| -> rusqlite::Result<String> {
+            store.db.query_row(
+                "SELECT json_array(i.version,i.state_entry_version,i.project_id,i.workflow_id,
+                                   i.workflow_state,h.revision,p.revision)
+                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                 JOIN routing_policy p ON p.singleton=1 WHERE i.id=?",
+                [issue.to_string()],
+                |row| row.get(0),
+            )
+        };
+        let source_inputs = route_inputs(&source)?;
+        drop(source);
+
+        let report = backup::restore(&bundle, &restored, &reference)?;
+        let database = restored.join("shunt.sqlite");
+        let mut store = fixture.open_path(&database);
+        store.activate_restored(USER, report.restore.unwrap().restore_id, true)?;
+        let grant = store
+            .set_external_project_grant(USER, 2, GrantRequest::All)?
+            .unwrap();
+        assert_eq!(grant.generation, source_grant.generation);
+        assert_eq!(grant.key_audit_id, source_grant.key_audit_id);
+        assert_ne!(grant.grant_id, source_grant.grant_id);
+        assert_eq!(route_inputs(&store)?, source_inputs);
+
+        let high_water = activity::high_water(&store.db)?;
+        store.publish_destination(SIBLING, stale)?;
+        assert_eq!(activity::high_water(&store.db)?, high_water);
+        let route_id = |store: &Store| -> rusqlite::Result<Option<String>> {
+            store
+                .db
+                .query_row(
+                    "SELECT grant_id FROM agent_routes WHERE issue_id=?",
+                    [issue.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+        };
+        assert_eq!(route_id(&store)?, None);
+        let fresh = store
+            .next_destination(SIBLING)?
+            .unwrap()
+            .evaluate()
+            .unwrap();
+        assert_eq!(fresh.issue(), issue);
+        store.publish_destination(SIBLING, fresh)?;
+        assert_eq!(route_id(&store)?, Some(grant.grant_id.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_actor_scan_bounds_sparse_turn_and_advances_other_project() -> anyhow::Result<()> {
+        use external_project_grants::GrantRequest;
+        const USER: &str = "test-user";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        for project in ["a-sparse", "z-ready"] {
+            store.owner_create_project(
+                USER,
+                crate::project_pause::CreateProject {
+                    id: project.into(),
+                    name: project.into(),
+                    workflow_id: definitions::STARTER_WORKFLOW,
+                    workflow_revision: WORKFLOW_REVISION,
+                },
+            )?;
+        }
+        store.set_external_project_grant(
+            USER,
+            0,
+            GrantRequest::Selected(&["a-sparse".into(), "z-ready".into()]),
+        )?;
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        let sparse = Uuid::new_v4();
+        let ready = Uuid::new_v4();
+        store.db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<8192)
+             INSERT INTO issues(project_id,number,id,task,strikes)
+             SELECT 'a-sparse',i,printf('sparse-%d',i),'held',? FROM n",
+            [STALL_LIMIT],
+        )?;
+        store.db.execute(
+            "INSERT INTO issues(project_id,number,id,task)
+             VALUES ('a-sparse',8193,?1,'match'),('z-ready',1,?2,'match')",
+            params![sparse.to_string(), ready.to_string()],
+        )?;
+        let mut scan = ActorRouteScan::default();
+        assert!(matches!(
+            store.next_actor_destination(&mut scan)?,
+            ActorRouteTurn::Continue
+        ));
+        assert_eq!(scan.after_issue["a-sparse"], Some(ACTOR_ROUTE_PAGE as i64));
+        let ActorRouteTurn::Evaluate(_, work) = store.next_actor_destination(&mut scan)? else {
+            anyhow::bail!("later project lost its turn");
+        };
+        assert_eq!(work.evaluate().unwrap().issue(), ready);
+        let mut found = false;
+        for _ in 0..(8192 / ACTOR_ROUTE_PAGE + 1) * 3 {
+            let turn = store.next_actor_destination(&mut scan)?;
+            assert!(!matches!(turn, ActorRouteTurn::Done));
+            if let ActorRouteTurn::Evaluate(project, work) = turn {
+                assert_eq!(project, "a-sparse");
+                assert_eq!(work.evaluate().unwrap().issue(), sparse);
+                found = true;
+                break;
+            }
+        }
+        assert!(found);
         Ok(())
     }
 

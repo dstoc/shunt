@@ -53,34 +53,66 @@ BEGIN
     DELETE FROM agent_routes WHERE project_id=NEW.id;
 END;
 
+-- Every new grant generation ends the previous qualified subscription. Drop
+-- its decisions without attributing old-generation exits to the new one.
+CREATE TRIGGER withdraw_grant_routes AFTER INSERT ON external_project_grants
+BEGIN
+    DELETE FROM agent_routes WHERE grant_id IS NOT NULL
+        OR (NEW.scope='all' AND outcome='actor_pickup_unsupported');
+END;
+
+-- An explicit grant writes members after its generation row. Reconsider
+-- held destinations only in newly granted projects.
+CREATE TRIGGER reconsider_selected_actor_routes AFTER INSERT ON external_project_grant_members
+WHEN NEW.generation=(SELECT max(generation) FROM external_project_grants)
+BEGIN
+    DELETE FROM agent_routes WHERE project_id=NEW.project_id
+        AND outcome='actor_pickup_unsupported';
+END;
+
 -- Capture the actor at emission time so historical replay never joins a newer route.
 CREATE TRIGGER capture_activity_route_actor AFTER INSERT ON activity
 WHEN NEW.route_actor IS NULL AND NEW.issue_id IS NOT NULL
   AND NEW.kind NOT IN ('route_entered','route_exited')
 BEGIN
     UPDATE activity SET route_actor=(
-        SELECT route_actor FROM current_actor_routes
+        SELECT route_actor FROM actor_route_projection
         WHERE issue_id=NEW.issue_id AND version=NEW.issue_version AND workflow_state IS NEW.workflow_state
     ) WHERE sequence=NEW.sequence;
 END;
 
 -- The live queue and activity capture share the same freshness checks.
-CREATE VIEW current_actor_routes AS
-SELECT i.id AS issue_id,i.number,h.revision,i.workflow_state,i.state_entry_version,i.version,
+CREATE VIEW actor_route_projection AS
+SELECT i.project_id,i.id AS issue_id,i.number,h.revision,i.workflow_state,i.state_entry_version,i.version,
        CASE r.outcome WHEN 'external_actor' THEN r.target WHEN 'any_actor' THEN 'tracer' END AS route_actor
 FROM agent_routes r JOIN issues i ON i.id=r.issue_id
-JOIN configured_project project ON project.id=i.project_id AND project.id=r.project_id
-JOIN projects metadata ON metadata.id=project.id AND metadata.archived=0
+JOIN projects metadata ON metadata.id=i.project_id AND metadata.archived=0
 JOIN workflow_heads h ON h.id=i.workflow_id
 JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
 JOIN routing_policy p ON p.singleton=1
-WHERE p.source IS NOT NULL
+WHERE p.source IS NOT NULL AND r.project_id=i.project_id
+  AND (EXISTS(SELECT 1 FROM configured_project project WHERE project.id=i.project_id)
+       OR EXISTS(SELECT 1 FROM current_qualified_route_grants grant_route
+                 WHERE grant_route.issue_id=r.issue_id))
   AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
     =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
   AND r.outcome IN ('external_actor','any_actor')
   AND s.kind='active' AND i.duplicate_of IS NULL
   AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
   AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn);
+
+-- The configured-project subscription remains independent of qualified grants.
+CREATE VIEW current_actor_routes AS
+SELECT r.* FROM actor_route_projection r JOIN configured_project p ON p.id=r.project_id;
+
+CREATE VIEW current_qualified_route_grants AS
+SELECT r.issue_id FROM agent_routes r
+JOIN external_project_grants g ON g.grant_id=r.grant_id
+WHERE g.generation=(SELECT max(generation) FROM external_project_grants)
+  AND NOT EXISTS(SELECT 1 FROM restore_control WHERE restore_id IS NOT NULL)
+  AND (g.scope='all' OR (g.scope='selected' AND EXISTS(
+       SELECT 1 FROM external_project_grant_members m
+       WHERE (m.generation,m.project_id)=(g.generation,r.project_id))));
 
 -- Related issues can target a different actor from the primary issue. Record
 -- only their own current attribution and retain the original activity sequence.
@@ -95,6 +127,6 @@ CREATE TABLE route_activity_related (
 CREATE TRIGGER capture_related_route_actor AFTER INSERT ON activity_related
 BEGIN
     INSERT INTO route_activity_related(issue_id,sequence,route_actor)
-    SELECT NEW.issue_id,NEW.sequence,route_actor FROM current_actor_routes
+    SELECT NEW.issue_id,NEW.sequence,route_actor FROM actor_route_projection
     WHERE issue_id=NEW.issue_id AND version=NEW.issue_version AND workflow_state IS NEW.workflow_state;
 END;

@@ -366,11 +366,15 @@ impl App {
     }
 
     async fn dispatch_ready(&self) -> Result<(), ApiError> {
-        while self.dispatch_round().await? {}
+        let mut actor_scan = crate::store::agent_work::ActorRouteScan::default();
+        while self.dispatch_round(&mut actor_scan).await? {}
         Ok(())
     }
 
-    async fn dispatch_round(&self) -> Result<bool, ApiError> {
+    async fn dispatch_round(
+        &self,
+        actor_scan: &mut crate::store::agent_work::ActorRouteScan,
+    ) -> Result<bool, ApiError> {
         let mut worked = false;
         for project in self.db(|db| Ok(db.dispatch_projects())).await? {
             if self.stopped.is_stopped() {
@@ -382,24 +386,52 @@ impl App {
             else {
                 continue;
             };
-            let result = tokio::task::spawn_blocking(move || work.evaluate())
-                .await
-                .map_err(|_| ApiError::Internal)?
-                .ok_or(ApiError::Busy)?;
-            let stopped = self.stopped.clone();
-            self.db(move |db| {
-                if stopped.is_stopped() {
-                    return Ok(());
-                }
-                db.publish_destination(&project, result)
+            self.evaluate_destination(project, work).await?;
+            worked = true;
+        }
+        if self.stopped.is_stopped() {
+            return Ok(false);
+        }
+        let mut scan = std::mem::take(actor_scan);
+        let (scan, turn) = self
+            .db(move |db| {
+                let turn = db.next_actor_destination(&mut scan)?;
+                Ok((scan, turn))
             })
             .await?;
-            worked = true;
+        *actor_scan = scan;
+        use crate::store::agent_work::ActorRouteTurn;
+        match turn {
+            ActorRouteTurn::Done => (),
+            ActorRouteTurn::Continue => worked = true,
+            ActorRouteTurn::Evaluate(project, work) => {
+                self.evaluate_destination(project, *work).await?;
+                worked = true;
+            }
         }
         // Coalesce progress once per round. A declared sibling gets a turn
         // even while the configured project keeps producing new work.
         self.delivery.send_replace(Delivery::Ready);
         Ok(worked)
+    }
+
+    async fn evaluate_destination(
+        &self,
+        project: String,
+        work: crate::store::agent_routes::Evaluation,
+    ) -> Result<(), ApiError> {
+        let result = tokio::task::spawn_blocking(move || work.evaluate())
+            .await
+            .map_err(|_| ApiError::Internal)?
+            .ok_or(ApiError::Busy)?;
+        let stopped = self.stopped.clone();
+        self.db(move |db| {
+            if stopped.is_stopped() {
+                return Ok(());
+            }
+            db.publish_destination(&project, result)
+        })
+        .await
     }
 
     // A request may disappear after SQLite commits. Wake from the same
@@ -1220,6 +1252,80 @@ mod tests {
     use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 
     #[tokio::test]
+    async fn routing_round_evaluates_granted_sibling_without_runner() -> anyhow::Result<()> {
+        const OWNER: &str = "test-user";
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("shunt.sqlite");
+        let mut store = Store::open(
+            &db,
+            crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("ext_test"))?,
+            Err("fixture has no runner repository".into()),
+            String::new(),
+            None,
+        )?;
+        let workflow = Uuid::parse_str(&store.project_pickup(OWNER, None)?.default_workflow_id)?;
+        use crate::store::external_project_grants::GrantRequest;
+        let grant = store
+            .set_external_project_grant(OWNER, 0, GrantRequest::All)?
+            .unwrap();
+        store.owner_create_project(
+            OWNER,
+            crate::project_pause::CreateProject {
+                id: "ops".into(),
+                name: "Operations".into(),
+                workflow_id: workflow,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )?;
+        store.create_in_project(
+            "ops",
+            CreateIssue {
+                task: "new sibling".into(),
+                request_id: Uuid::new_v4(),
+                workflow_revision: None,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?;
+        store.install_destination(
+            OWNER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        let (_shutdown, stopped) = watch::channel(());
+        let (delivery, _) = watch::channel(Delivery::Ready);
+        let (wake, _) = watch::channel(());
+        let app = App {
+            store: Arc::new(Mutex::new(store)),
+            repository_lookups: Arc::new(Semaphore::new(1)),
+            stopped: Stopped(stopped),
+            wake,
+            delivery,
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.dispatch_ready())
+            .await?
+            .map_err(|_| anyhow::anyhow!("dispatch rejected the grant"))?;
+        assert_eq!(app.store.lock().unwrap().dispatch_projects(), ["default"]);
+        drop(app);
+        let route: (String, String, String) = rusqlite::Connection::open(db)?.query_row(
+            "SELECT project_id,target,grant_id FROM agent_routes",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(
+            route,
+            ("ops".into(), "tracer".into(), grant.grant_id.to_string())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn routing_round_publishes_sibling_readiness_before_default_backlog_drains() {
         const OWNER: &str = "test-user";
         const RUNNER: &str = "test-runner";
@@ -1326,7 +1432,12 @@ destination := {"kind":"agent"}
             wake,
             delivery,
         };
-        assert!(app.dispatch_round().await.ok().unwrap());
+        assert!(
+            app.dispatch_round(&mut Default::default())
+                .await
+                .ok()
+                .unwrap()
+        );
         assert!(ready.has_changed().unwrap());
         {
             let mut store = app.store.lock().unwrap();

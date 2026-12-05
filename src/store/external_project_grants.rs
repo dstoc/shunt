@@ -248,15 +248,29 @@ pub(crate) fn explicit_grant(
     if actor != ACTOR_NAME || !keys.external(key) {
         return Err(Error::Unauthorized);
     }
+    configured_project_grant(db, keys.external_audit_id(), project)
+}
+
+// Shared by authenticated requests and the trusted scheduler. The caller
+// provides the audit identity from the current instance configuration.
+pub(super) fn configured_grant(
+    db: &Connection,
+    configured: Option<Uuid>,
+) -> Result<Option<GrantObservation>> {
     if restore::identity(db)?.is_some() {
         return Ok(None);
     }
-    let Some(grant) = latest(db)?.filter(|grant| grant.scope.active()) else {
+    Ok(latest(db)?.filter(|grant| grant.scope.active() && configured == Some(grant.key_audit_id)))
+}
+
+pub(super) fn configured_project_grant(
+    db: &Connection,
+    configured: Option<Uuid>,
+    project: &str,
+) -> Result<Option<ProjectGrant>> {
+    let Some(grant) = configured_grant(db, configured)? else {
         return Ok(None);
     };
-    if keys.external_audit_id() != Some(grant.key_audit_id) {
-        return Ok(None);
-    }
     let creation: Option<i64> = db
         .query_row(
             "SELECT a.sequence FROM projects p JOIN activity a ON a.project_id=p.id

@@ -76,6 +76,7 @@ enum Outcome {
 pub(crate) struct Evaluation {
     issue: Uuid,
     observed: Observation,
+    grant_id: Option<Uuid>,
     source: String,
     input: Vec<u8>,
 }
@@ -83,6 +84,7 @@ pub(crate) struct Evaluation {
 pub(crate) struct Evaluated {
     issue: Uuid,
     observed: Observation,
+    grant_id: Option<Uuid>,
     outcome: Outcome,
 }
 
@@ -91,17 +93,33 @@ impl Evaluated {
         self.issue
     }
 
-    pub(crate) fn targets_external_actor(&self) -> bool {
-        matches!(
-            self.outcome,
-            Outcome::Destination(Destination::ExternalActor { .. } | Destination::AnyActor)
-        )
-    }
-    pub(crate) fn hold_external_actor(mut self) -> Self {
-        if self.targets_external_actor() {
-            self.outcome = Outcome::Held(Hold::ActorPickupUnsupported);
+    pub(crate) fn qualify_actor(
+        mut self,
+        configured_project: &str,
+        actor_name: &str,
+        grant_id: Option<Uuid>,
+    ) -> Option<Self> {
+        if self.observed.project_id != configured_project {
+            match &self.outcome {
+                Outcome::Destination(Destination::ExternalActor { actor })
+                    if actor == actor_name =>
+                {
+                    if self.grant_id != grant_id {
+                        return None;
+                    }
+                    if grant_id.is_some() {
+                        return Some(self);
+                    }
+                    self.outcome = Outcome::Held(Hold::ActorPickupUnsupported);
+                }
+                Outcome::Destination(Destination::ExternalActor { .. } | Destination::AnyActor) => {
+                    self.outcome = Outcome::Held(Hold::ActorPickupUnsupported);
+                }
+                _ => (),
+            }
         }
-        self
+        self.grant_id = None;
+        Some(self)
     }
 }
 
@@ -136,12 +154,18 @@ pub(crate) fn observe(
     Ok(Some(Evaluation {
         issue,
         observed,
+        grant_id: None,
         source,
         input: input.to_string().into_bytes(),
     }))
 }
 
 impl Evaluation {
+    pub(crate) fn with_grant(mut self, grant_id: Option<Uuid>) -> Self {
+        self.grant_id = grant_id;
+        self
+    }
+
     /// Busy leaves the existing projection alone. The caller can reschedule.
     pub(crate) fn evaluate(self) -> Option<Evaluated> {
         let outcome = match evaluate_destination(&self.source, &self.input) {
@@ -155,6 +179,7 @@ impl Evaluation {
         Some(Evaluated {
             issue: self.issue,
             observed: self.observed,
+            grant_id: self.grant_id,
             outcome,
         })
     }
@@ -163,13 +188,14 @@ impl Evaluation {
 struct Stored {
     observed: Observation,
     decision: Uuid,
+    grant_id: Option<Uuid>,
     outcome: Outcome,
 }
 
 fn stored(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Stored>> {
     tx.query_row(
         "SELECT issue_version,state_entry_version,project_id,workflow_id,state_id,workflow_revision,
-                policy_revision,decision_id,outcome,target
+                policy_revision,decision_id,outcome,target,grant_id
          FROM agent_routes WHERE issue_id=?",
         [issue.to_string()],
         |row| {
@@ -188,7 +214,8 @@ fn stored(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Stored>> {
                 "actor_pickup_unsupported" => Outcome::Held(Hold::ActorPickupUnsupported),
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
-            Ok(Stored { observed: observation(row)?, decision, outcome })
+            Ok(Stored { observed: observation(row)?, decision, outcome, grant_id: row.get::<_, Option<String>>(10)?
+                .map(|id| id.parse().map_err(|_| rusqlite::Error::InvalidQuery)).transpose()? })
         },
     )
     .optional()
@@ -241,6 +268,7 @@ pub(crate) fn publish(
     let Evaluated {
         issue,
         observed,
+        grant_id,
         outcome,
     } = evaluated;
     if status != IssueStatus::Ready
@@ -250,10 +278,9 @@ pub(crate) fn publish(
     }
 
     let previous = stored(tx, issue)?;
-    if previous
-        .as_ref()
-        .is_some_and(|row| row.observed == observed && row.outcome == outcome)
-    {
+    if previous.as_ref().is_some_and(|row| {
+        row.observed == observed && row.outcome == outcome && row.grant_id == grant_id
+    }) {
         return Ok(Published::Current(None));
     }
 
@@ -276,21 +303,23 @@ pub(crate) fn publish(
     };
     let decision = Uuid::new_v4();
     tx.execute(
-        "INSERT INTO agent_routes VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO agent_routes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(issue_id) DO UPDATE SET
              issue_version=excluded.issue_version,state_entry_version=excluded.state_entry_version,
              project_id=excluded.project_id,workflow_id=excluded.workflow_id,state_id=excluded.state_id,
              workflow_revision=excluded.workflow_revision,policy_revision=excluded.policy_revision,
-             decision_id=excluded.decision_id,outcome=excluded.outcome,target=excluded.target",
+             decision_id=excluded.decision_id,outcome=excluded.outcome,target=excluded.target,
+             grant_id=excluded.grant_id",
         params![
             issue.to_string(), observed.issue_version, observed.state_entry_version, observed.project_id,
             observed.workflow_id, observed.state_id, observed.workflow_revision, observed.policy_revision,
-            decision.to_string(), kind, target,
+            decision.to_string(), kind, target, grant_id.map(|id| id.to_string()),
         ],
     )?;
     let next = Stored {
         observed,
         decision,
+        grant_id,
         outcome,
     };
     Ok(Published::Current(change(
@@ -325,6 +354,15 @@ pub(crate) fn inspect(
     let Some(route) = stored(tx, issue)?.filter(|row| row.observed == current) else {
         return Ok(RouteView::Held(Hold::Pending));
     };
+    if route.grant_id.is_some()
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM current_qualified_route_grants WHERE issue_id=?)",
+            [issue.to_string()],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(RouteView::Held(Hold::Pending));
+    }
     match route.outcome {
         Outcome::Destination(destination) => Ok(RouteView::Routed {
             decision: route.decision,
