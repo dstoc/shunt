@@ -20,10 +20,10 @@ use crate::{
     project_pause::{ProjectPage, ProjectRecord, ProjectView},
     server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
-        IssueUsage,
+        IssueRunHistory, IssueUsage, OwnerIssueDetail,
         agent_settings::Setting,
         agent_work::Candidate,
-        agents::ActionReceipt,
+        agents::{ActionReceipt, AgentHistory},
         context::{ContextItemRecord, ContextRevisionReceipt, owner::ContextPage},
         issues::AgentIssueView,
         journals::{JournalVersionRecord, JournalWriteReceipt, LiveJournal, owner::JournalPage},
@@ -401,6 +401,20 @@ fn claim_json_help() -> String {
     )
 }
 
+fn owner_show_help(command: Command) -> Command {
+    let config = json_config();
+    let mut types = Definitions::new(&config);
+    types.visit::<OwnerIssueDetail>();
+    types.visit::<IssueRunHistory>();
+    with_json_help(
+        command,
+        format!(
+            "JSON Output\nWithout --run, returns OwnerIssueDetail.\nWith --run, returns IssueRunHistory for a run that claimed this issue.\n\n{}",
+            types.take(),
+        ),
+    )
+}
+
 fn issue_output_help(command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run};
 
@@ -454,6 +468,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nhas_hidden_blocker appears when a blocker or its canonical issue\nis outside the run's project.",
             None,
         ),
+        ("show", Owner) => owner_show_help(command),
         ("show", Run) => typed_help::<AgentIssueView>(
             command,
             "JSON Output\nThe state entry fields are null if the issue has no entry.",
@@ -485,7 +500,18 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
             sub.hide(!visible)
         })
         .mut_subcommand("agent", |sub| {
-            sub.mut_subcommands(|verb| verb.hide(kind != Owner))
+            sub.mut_subcommands(|verb| {
+                let verb = verb.hide(kind != Owner);
+                if kind == Owner && verb.get_name() == "history" {
+                    typed_help::<AgentHistory>(
+                        verb,
+                        "JSON Output\nRecorded settlement usage includes the raw reporter payload.",
+                        None,
+                    )
+                } else {
+                    verb
+                }
+            })
         })
         .mut_subcommand("workflow", |sub| {
             sub.mut_subcommands(|verb| {

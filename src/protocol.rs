@@ -117,7 +117,7 @@ pub struct Assignment {
     pub effort: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ts_rs::TS)]
 pub struct Repository {
     pub path: PathBuf,
     pub revision: String,
@@ -218,7 +218,7 @@ pub struct ClaimWorkflow {
     pub task: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct PromptVersion {
     pub item: Uuid,
     pub revision: i64,
@@ -245,13 +245,15 @@ pub struct JournalAppend {
     pub body: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Launch {
     /// Scoped prompt revisions in the order used to build guidance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub prompt_versions: Option<Vec<PromptVersion>>,
     /// Journal bodies through this revision are available on the run journal route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub journal_revision: Option<i64>,
     pub issue_id: Uuid,
     pub task: String,
@@ -261,6 +263,7 @@ pub struct Launch {
     pub workflow_revision: u32,
     /// Older fixed assignments predate policy revisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub policy_revision: Option<i64>,
     pub guidance: String,
     pub model: String,
@@ -274,7 +277,7 @@ pub struct Start {
     pub execution_id: Uuid,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputStream {
     Stdout,
@@ -289,7 +292,7 @@ pub struct ExecutionReport<T> {
     pub report: T,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub struct LogChunk {
     pub sequence: u32,
@@ -298,7 +301,7 @@ pub struct LogChunk {
     pub truncated: bool,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcessResult {
     Exited {
@@ -321,7 +324,7 @@ pub struct Finish {
     pub usage: Option<Value>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Receipt {
     pub run_id: Uuid,
     pub process: ProcessResult,
@@ -329,7 +332,7 @@ pub struct Receipt {
     pub usage: Option<Usage>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ts_rs::TS)]
 pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
