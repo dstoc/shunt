@@ -250,10 +250,14 @@ fn cli(url: &str, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) {
+fn wait_until(condition: impl FnMut() -> bool) {
+    wait_until_named("tracer", condition);
+}
+
+fn wait_until_named(phase: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting for tracer");
+        assert!(Instant::now() < deadline, "timed out waiting for {phase}");
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1180,12 +1184,12 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     );
     let first = cli(&url, &["create", "--task", "survive outage"]);
     let first_id = first["issue_id"].as_str().unwrap();
-    let recorded = |index: &str| {
+    let recorded = |index: &str, phase: &str| {
         let path = invocations.with_extension(index);
-        wait_until(|| path.exists());
+        wait_until_named(phase, || path.exists());
         fs::read_to_string(path).unwrap().trim().to_owned()
     };
-    let first_run = recorded("0");
+    let first_run = recorded("0", "the first claim marker before the outage");
     let running = cli(&url, &["show", first_id]);
     assert_eq!(
         running["workflow_state"],
@@ -1201,14 +1205,17 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     assert!(cli(&url, &["show", second_id])["claim"].is_null());
     drop(server);
     fs::write(&gate, "").unwrap();
-    wait_until(|| done.exists());
+    wait_until_named(
+        "the first command exit marker while the server is down",
+        || done.exists(),
+    );
     // With loopback disconnected the original four sends exhausted their
     // 100/200/400 ms backoffs in under one second.
     thread::sleep(Duration::from_secs(2));
     fs::write(&usage, r#"{"input_tokens":19}"#).unwrap();
     let (_server, restarted) = f.server_at("", url.strip_prefix("http://").unwrap());
     assert_eq!(restarted, url);
-    let second_run = recorded("-1");
+    let second_run = recorded("-1", "the second claim marker after server restart");
     assert_ne!(first_run, second_run);
     // Existing claims can finish with routing disabled. Prevent a third
     // launch that would otherwise be eligible after the second stall.
@@ -1217,15 +1224,18 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
         .json(&json!({"base_revision":2,"source":"package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"}"}))
         .send().unwrap().error_for_status().unwrap();
     fs::write(&next_gate, "").unwrap();
-    let settled = |run: &str| {
-        wait_until(|| {
+    let settled = |run: &str, phase: &str| {
+        wait_until_named(phase, || {
             let history = agent_history(&url, run);
             history["settlement"].is_object() && history["stop_pending"] == false
         });
         agent_history(&url, run)
     };
-    let first = settled(&first_run);
-    let second = settled(&second_run);
+    let first = settled(&first_run, "settlement and verified stop of the first run");
+    let second = settled(
+        &second_run,
+        "settlement and verified stop of the second run",
+    );
     assert_eq!(first["claims"][0]["issue_id"], first_id);
     assert_eq!(second["claims"][0]["issue_id"], second_id);
     assert_eq!(first["settlement"]["usage"]["input_tokens"], 11);
