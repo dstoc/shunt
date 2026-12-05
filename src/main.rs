@@ -112,9 +112,9 @@ enum Command {
     Runner(client::RunnerConfig),
     /// Receive one assignment on stdin and execute it.
     Execute(executor::CommandConfig),
-    /// Inspect and manage workflow state and definitions.
+    /// Follow workflow activity or manage workflow definitions.
     ///
-    /// Inspect accepts an owner or integration key. Use an integration key for watch, and an owner key for definition commands.
+    /// Use an integration key for watch and an owner key for definition commands.
     Workflow {
         #[command(subcommand)]
         command: Workflow,
@@ -153,8 +153,6 @@ enum Workflow {
     },
     /// Follow one issue as newline-delimited JSON.
     Watch(workflow_watch::Watch),
-    /// Show an issue’s workflow and route.
-    Inspect { id: Uuid },
 }
 
 #[derive(Subcommand)]
@@ -251,15 +249,14 @@ enum Issue {
         #[arg(long, default_value_t=Uuid::new_v4())]
         request_id: Uuid,
     },
-    /// Show the task and available actions for a claimed issue.
-    #[command(hide = true)]
+    /// Show the issue workflow and actions for the current credential.
     Actions {
         /// Issue UUID.
         issue: Uuid,
     },
     /// Take a workflow action as an admitted agent or an integration.
     ///
-    /// Read the current versions with issue actions (run key) or workflow inspect (integration key).
+    /// Read the current versions with issue actions.
     #[command(hide = true)]
     Transition {
         /// Issue UUID.
@@ -567,17 +564,12 @@ fn main() -> Result<()> {
         Command::Workflow {
             command: Workflow::Definition { command },
         } => command.run(&cli.server),
-        Command::Workflow { command } => {
+        Command::Workflow {
+            command: Workflow::Watch(watch),
+        } => {
             let api = client::Api::new(&cli.server)?;
             let key = crate::api_key::read()?;
-            let bytes = match command {
-                Workflow::Watch(watch) => return watch.run(&api, &key),
-                Workflow::Definition { .. } => unreachable!(),
-                Workflow::Inspect { id } => {
-                    client::request(api.get(&format!("/v1/issues/{id}/workflow"), &key))?
-                }
-            };
-            print_json(&bytes)
+            watch.run(&api, &key)
         }
         Command::Issue {
             command:
@@ -623,10 +615,16 @@ fn main() -> Result<()> {
                     ))?);
                 }
                 Issue::Actions { issue } => {
-                    let (run, execution_id, key) = require_agent_work_credentials()?;
-                    return print_json(&client::request_action(
-                        api.get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
-                            .query(&[("execution_id", execution_id)]),
+                    if agent_issue_selected() {
+                        let (run, execution_id, key) = require_agent_work_credentials()?;
+                        return print_json(&client::request_action(
+                            api.get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
+                                .query(&[("execution_id", execution_id)]),
+                        )?);
+                    }
+                    let key = api_key::read()?;
+                    return print_json(&client::request(
+                        api.get(&format!("/v1/issues/{issue}/workflow"), &key),
                     )?);
                 }
                 Issue::Transition {

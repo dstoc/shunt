@@ -282,7 +282,7 @@ fn installed_command_acceptance() {
             && event["issue_version"] == uploaded_version
     });
     drop(queue);
-    let observed = read_json(call(&url, EXTERNAL, &["workflow", "inspect", id]));
+    let observed = read_json(call(&url, EXTERNAL, &["issue", "actions", id]));
     assert_eq!(observed["version"], uploaded_version);
     let revision = observed["workflow_revision"].to_string();
     assert!(observed["route_decision"].is_string());

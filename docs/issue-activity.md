@@ -1,12 +1,12 @@
 # Follow one issue's activity
 
-An external actor can follow one issue in the server's configured project. Supply its UUID in `GET /v1/issues/{id}/activity` and use the same external credential as for `shunt workflow inspect`. An issue outside the configured project returns the same HTTP 404 as an unknown issue. [Local tracer setup](local-tracer.md)
+An external actor can follow one issue in the server's configured project. Supply its UUID in `GET /v1/issues/{id}/activity` and use the same external credential as for `shunt issue actions`. An issue outside the configured project returns the same HTTP 404 as an unknown issue. [Local tracer setup](local-tracer.md)
 
 Use the issue UUID from `shunt issue list --json` or `shunt issue create`. With the server running, use the external actor key to read the current workflow state UUID and follow that state. Omit `--state` to follow the issue across states, including an issue with a null `workflow_state`. Stop the command with Ctrl-C.
 
 ```bash
 state_id=$(
-    SHUNT_API_KEY="$external_key" "$bin" --server "$url" workflow inspect "$id" |
+    SHUNT_API_KEY="$external_key" "$bin" --server "$url" issue actions "$id" |
         jq -er .workflow_state
 )
 SHUNT_API_KEY="$external_key" "$bin" --server "$url" workflow watch "$id" \
