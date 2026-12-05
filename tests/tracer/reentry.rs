@@ -324,6 +324,18 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let (stream, assignment) = launch_fixture(&url);
     let run = Agent::registered(&assignment);
     assert_eq!(run.start(&url).status(), 204);
+    // Owner activity may interleave after admission and before the claim opens.
+    let interleaved = cli(
+        &url,
+        &[
+            "comment",
+            &issue,
+            "--base-version",
+            &version(&url, &issue).to_string(),
+            "--body",
+            "owner note before claim",
+        ],
+    );
     let queue: Vec<Value> = run
         .queue(&url, &run.key)
         .error_for_status()
@@ -519,6 +531,17 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     }
     let image = bundle.join("shunt.sqlite");
     let mut db = Connection::open(&image).unwrap();
+    let ordered: bool = db
+        .query_row(
+            "SELECT start.sequence < ?3 AND ?3 < claim.sequence
+             FROM activity start JOIN activity claim ON claim.run_id=start.run_id
+             WHERE start.kind='agent_started' AND start.run_id=?1
+               AND claim.kind='issue_claimed' AND claim.claim_id=?2",
+            rusqlite::params![run.id, old_claim, interleaved["sequence"].as_i64().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(ordered);
     let (actor, published_run, published_claim, published_entry, bytes): (
         String,
         String,
@@ -601,6 +624,16 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert!(!refused.exists());
     f.db = restored.join("shunt.sqlite");
     let (_server, url) = f.server("");
+    let downloaded = http()
+        .get(format!("{url}/v1/issues/{issue}/artifacts/{old_proof}"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .unwrap();
+    assert_eq!(downloaded.as_ref(), b"claim-owned evidence");
     let denied = upload(&url);
     assert!(!denied.status.success() && denied.stdout.is_empty());
     let mut stream = availability_stream(&url, WAIT);

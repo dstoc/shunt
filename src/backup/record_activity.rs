@@ -160,10 +160,16 @@ const CLAIM_LIFETIMES: &str = "
                AND a.run_id=c.run_id AND a.issue_id=c.issue_id
              GROUP BY a.claim_id";
 
+const TYPED_AGENT_STARTS: &str = "
+    SELECT run_id,min(sequence) AS sequence,min(timestamp) AS timestamp
+    FROM activity WHERE kind='agent_started' AND run_id IS NOT NULL
+    GROUP BY run_id HAVING count(*)=1
+      AND count(*) FILTER (WHERE actor=run_id AND issue_id IS NULL AND claim_id IS NULL)=1";
+
 pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
     let consistent: bool = db.query_row(
         &format!(
-            "WITH lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES})
+            "WITH lifetimes AS MATERIALIZED ({CLAIM_LIFETIMES}), starts AS ({TYPED_AGENT_STARTS})
              SELECT NOT EXISTS (
                  SELECT 1 FROM artifact_versions v
                  JOIN issues i ON i.id=v.issue
@@ -171,6 +177,8 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
                  LEFT JOIN claims c ON c.id=a.claim_id
                  LEFT JOIN runs r ON r.id=a.run_id
                  LEFT JOIN lifetimes l ON l.claim_id=c.id
+                 LEFT JOIN starts s ON s.run_id=r.id
+                 LEFT JOIN workflow_definitions published ON published.revision=a.definition_revision
                  WHERE v.request_id IS NOT NULL AND (
                      a.kind IS NOT 'artifact_published' OR a.issue_id IS NOT v.issue
                      OR a.issue_version IS NOT v.base_version+1 OR a.issue_version>i.version
@@ -179,15 +187,11 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
                      ELSE (
                          a.actor IS r.id AND c.run_id IS r.id AND c.issue_id IS v.issue
                          AND r.issue_id IS NULL AND r.execution_id IS NOT NULL
-                         AND r.agent_project IS i.project_id AND r.agent_workflow IS i.workflow_id
+                         AND r.agent_project IS i.project_id
+                         AND published.workflow_id IS r.agent_workflow AND a.workflow_state IS r.agent_state
                          AND c.observed_version<=v.base_version AND c.state_entry=v.state_entry_version
                          AND l.starts=1 AND l.opened<a.sequence
-                         AND l.opened>(
-                             SELECT CASE WHEN kind='agent_started' AND run_id=r.id AND actor=r.id
-                                 AND issue_id IS NULL AND claim_id IS NULL THEN sequence END
-                             FROM activity WHERE sequence>r.agent_activity_cutoff
-                             ORDER BY sequence LIMIT 1
-                         )
+                         AND s.sequence>r.agent_activity_cutoff AND s.sequence<l.opened
                          AND (r.settlement_sequence IS NULL OR a.sequence<r.settlement_sequence)
                          AND ((c.outcome IS NULL AND l.ends=0) OR (l.ends=1 AND l.closed>a.sequence))
                          AND v.state_entry_version=(
@@ -326,20 +330,15 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
     use crate::store::agents::AgentLaunch;
     use shunt::context::parse_canonical_uuid;
 
-    let mut runs = db.prepare(
-        "WITH starts AS (
-            SELECT run_id,min(sequence) AS sequence,min(timestamp) AS timestamp
-            FROM activity WHERE kind='agent_started' AND run_id IS NOT NULL
-            GROUP BY run_id HAVING count(*)=1
-              AND count(*) FILTER (WHERE actor=run_id AND issue_id IS NULL AND claim_id IS NULL)=1
-         )
+    let mut runs = db.prepare(&format!(
+        "WITH starts AS ({TYPED_AGENT_STARTS})
          SELECT r.agent_workflow,r.agent_state,r.launch,r.execution_id IS NOT NULL,r.id,
                 r.agent_activity_cutoff,s.timestamp,
                 CASE WHEN s.sequence IS NOT NULL THEN coalesce(
                    (SELECT max(sequence) FROM activity WHERE sequence<s.sequence),0
                 ) END
-         FROM runs r LEFT JOIN starts s ON s.run_id=r.id WHERE r.issue_id IS NULL",
-    )?;
+         FROM runs r LEFT JOIN starts s ON s.run_id=r.id WHERE r.issue_id IS NULL"
+    ))?;
     // The workflow head can advance after registration or admission. Resolve
     // the scope against the archived definition identified by the launch.
     let mut scope = db.prepare(
