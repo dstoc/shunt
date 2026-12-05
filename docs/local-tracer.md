@@ -352,8 +352,8 @@ The daemon uses its runner key to open `POST /v1/work-availability` with a full 
 
 The response header `Shunt-Runner-Generation` identifies the active connection. A new connection supersedes it. Use the runner key and `PUT /v1/runner/declarations/{generation}` to replace the declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. A group with a reservation must retain its ID even if its pairs are withdrawn.
 
-1. The stream indicates work availability for a workflow state. No issue is reserved at this point.
-2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration reserves the single runner slot and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry with the same request ID and workflow state returns the same live run.
+1. Each availability frame contains `generation`, `project_id`, `workflow`, and `state`. Only the configured project offers work. No issue is reserved at this point.
+2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration reserves the single runner slot and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
 3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
 4. The admitted command reads `agent queue`, chooses a candidate, and sends the complete candidate to `agent claim --candidate`. The server checks the current issue, entry, and route. Use the same request ID and candidate to retry a claim after a lost response. A stale candidate requires a fresh queue read. An agent can hold multiple claims on the one runner slot.
 
