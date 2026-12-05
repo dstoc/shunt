@@ -989,7 +989,7 @@ mod tests {
                 usage: None,
             },
         )?;
-        assert_eq!(store.agent_history(USER, run)?["stop_pending"], true);
+        assert_eq!(json!(store.agent_history(USER, run)?)["stop_pending"], true);
         assert_eq!(store.owner_workflow(USER, workflow, None)?, published);
         retire(&mut store)?;
 
@@ -1063,7 +1063,7 @@ mod tests {
         let mut restored_store = fixture.open_path(&restored_db);
         check_retired(&mut restored_store)?;
         assert_eq!(
-            restored_store.agent_history(USER, run)?["stop_pending"],
+            json!(restored_store.agent_history(USER, run)?)["stop_pending"],
             true
         );
         restored_store.ownership(
@@ -1075,7 +1075,7 @@ mod tests {
             },
         )?;
         assert_eq!(
-            restored_store.agent_history(USER, run)?["stop_pending"],
+            json!(restored_store.agent_history(USER, run)?)["stop_pending"],
             false
         );
         drop(restored_store);

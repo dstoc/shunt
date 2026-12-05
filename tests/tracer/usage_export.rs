@@ -320,7 +320,41 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     let key = offer["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     let path = format!("{url}/v1/runs/{run}");
-    assert_eq!(agent_history(&url, run)["project_id"], "default");
+    let history_wire = |url: &str| {
+        http()
+            .get(format!("{url}/v1/agents/{run}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .unwrap()
+    };
+    let assigned = json!({
+        "run_id": run,
+        "project_id": "default",
+        "workflow": "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+        "workflow_revision": shunt::workflow::WORKFLOW_REVISION,
+        "state": shunt::workflow::WorkflowStateId::IMPLEMENT,
+        "activity_cutoff": null,
+        "phase": "assigned",
+        "launch_context": null,
+        "admitted_at": null,
+        "repository": {"path": f.repo, "revision": "main", "commit": f.revision},
+        "repository_context": null,
+        "runner": "runner",
+        "model": offer["model"],
+        "effort": offer["effort"],
+        "usage_scope": "agent_run",
+        "claims": [],
+        "logs": [],
+        "settlement": null,
+        "recovery": null,
+        "stop_pending": false,
+        "settlement_sequence": null
+    });
+    assert_eq!(history_wire(&url), assigned.to_string());
     post(
         &format!("{path}/start"),
         key,
@@ -333,7 +367,12 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     let second_claim = claim_fixture(&url, run, key, execution);
     assert_ne!(first_claim, second_claim);
     let history = agent_history(&url, run);
-    assert_eq!(history["claims"].as_array().unwrap().len(), 2);
+    let mut claimed = [(&first, &first_claim), (&second, &second_claim)];
+    claimed.sort_unstable_by_key(|(issue, _)| issue.as_str());
+    let claims = claimed.map(|(issue, id)| {
+        json!({"id":id,"issue_id":issue,"state_entry":1,"outcome":null,"handoff":null})
+    });
+    assert_eq!(history["claims"], json!(claims));
     assert_eq!(history["phase"], "running");
     assert_eq!(history["project_id"], "default");
     for unauthorized in [RUNNER, EXTERNAL, key] {
@@ -353,6 +392,14 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         }
     }
 
+    let issue_history = |url: &str, issue: &str| {
+        http()
+            .get(format!("{url}/v1/issues/{issue}/runs/{run}"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(issue_history(&url, &third).status(), 404);
     let inspect = |url: &str, issue: &str, key| {
         http()
             .get(format!("{url}/v1/issues/{issue}/runs/{run}/usage"))
@@ -372,7 +419,8 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     let report = json!({"execution_id":execution,"report":{
         "process":{"status":"exited","code":7,"revision":"fixture"},
         "usage":{"input_tokens":41,"output_tokens":0,"cache_write_tokens":-1,
-                 "effort_applied":false,"scope":"provider-thread-total"}
+                 "effort_applied":false,"scope":"provider-thread-total",
+                 "reporter_fixture":{"extra":[null,42,{"detail":true}]}}
     }});
     let finish = |url: &str| post(&format!("{url}/v1/runs/{run}/finish"), key, report.clone());
     let receipt: Value = finish(&url).error_for_status().unwrap().json().unwrap();
@@ -383,6 +431,9 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     assert_eq!(receipt["usage"]["cache_write_tokens"], Value::Null);
     assert_eq!(receipt["usage"]["raw"]["cache_write_tokens"], -1);
     assert_eq!(receipt["usage"]["effort_applied"], false);
+    assert_eq!(receipt["usage"]["raw"], report["report"]["usage"]);
+    let before_stop_wire = history_wire(&url);
+    assert_eq!(before_stop_wire, before_stop.to_string());
     let expected = window(&url);
     let item = &expected["items"][0];
     assert_eq!(expected["items"].as_array().unwrap().len(), 1);
@@ -404,8 +455,16 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         assert_eq!(usage["usage_scope"], "agent_run");
         assert_eq!(usage["phase"], "settled");
         assert_eq!(usage["usage"], receipt["usage"]);
-        let detail = cli(url, &["show", issue, "--run", run]);
-        assert_eq!(detail["run"], history);
+        let detail = json!({"issue_id": issue, "run": history});
+        assert_eq!(cli(url, &["show", issue, "--run", run]), detail);
+        assert_eq!(
+            issue_history(url, issue)
+                .error_for_status()
+                .unwrap()
+                .text()
+                .unwrap(),
+            detail.to_string()
+        );
         let view = cli(url, &["show", issue]);
         assert_eq!(view["recent_claims"][0]["run_id"], run);
         assert_eq!(view["recent_claims"][0]["outcome"], "stalled");
@@ -433,7 +492,8 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
             .unwrap(),
         receipt
     );
-    assert_eq!(agent_history(&url, run), before_stop);
+    assert_eq!(history_wire(&url), before_stop_wire);
+    assert_eq!(issue_history(&url, &third).status(), 404);
     scope(&url, &first);
     scope(&url, &second);
     stop(&url, run, &Uuid::new_v4().to_string());

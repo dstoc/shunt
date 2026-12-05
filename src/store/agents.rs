@@ -24,6 +24,40 @@ pub(crate) struct RepositoryContext {
     pub checkout_dir: String,
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct AgentHistory {
+    run_id: Uuid,
+    project_id: String,
+    workflow: String,
+    workflow_revision: u32,
+    state: String,
+    activity_cutoff: Option<i64>,
+    phase: &'static str,
+    launch_context: Option<ResolvedLaunchContext>,
+    admitted_at: Option<i64>,
+    repository: Option<Repository>,
+    repository_context: Option<RepositoryContext>,
+    runner: String,
+    model: String,
+    effort: String,
+    usage_scope: &'static str,
+    claims: Vec<HistoryClaim>,
+    logs: Vec<LogChunk>,
+    settlement: Option<Receipt>,
+    recovery: Option<String>,
+    stop_pending: bool,
+    settlement_sequence: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+struct HistoryClaim {
+    id: String,
+    issue_id: String,
+    state_entry: i64,
+    outcome: Option<String>,
+    handoff: Option<Handoff>,
+}
+
 impl AgentLaunch {
     fn with_repository(self, repository: Repository) -> AgentLaunch<Repository> {
         AgentLaunch {
@@ -1227,7 +1261,7 @@ impl Store {
         })
     }
 
-    pub(crate) fn agent_history(&self, user: &str, run: Uuid) -> Result<Value> {
+    pub(crate) fn agent_history(&self, user: &str, run: Uuid) -> Result<AgentHistory> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
@@ -1280,11 +1314,13 @@ impl Store {
                     proposals::decode_handoff(base_version, &row.get::<_, String>(5)?)
                 })
                 .transpose()?;
-            claims.push(json!({
-                "id":row.get::<_,String>(0)?, "issue_id":row.get::<_,String>(1)?,
-                "state_entry":row.get::<_,i64>(2)?, "outcome":row.get::<_,Option<String>>(3)?,
-                "handoff":handoff,
-            }));
+            claims.push(HistoryClaim {
+                id: row.get(0)?,
+                issue_id: row.get(1)?,
+                state_entry: row.get(2)?,
+                outcome: row.get(3)?,
+                handoff,
+            });
         }
         let logs = self
             .db
@@ -1298,15 +1334,29 @@ impl Store {
             .as_deref()
             .map(serde_json::from_str::<Receipt>)
             .transpose()?;
-        Ok(json!({
-            "run_id":run, "project_id":project_id, "workflow":workflow, "workflow_revision":workflow_revision, "state":state, "activity_cutoff":cutoff,
-            "phase":run_phase(receipt.is_some() || recovery.is_some(), admitted),
-            "launch_context":launch_context,"admitted_at":launch.admitted_at,
-            "repository":launch.repository,"repository_context":launch.repository_context,
-            "runner":runner, "model":model, "effort":effort, "usage_scope":"agent_run",
-            "claims":claims, "logs":logs, "settlement":receipt, "recovery":recovery,
-            "stop_pending":stop, "settlement_sequence":sequence,
-        }))
+        Ok(AgentHistory {
+            run_id: run,
+            project_id,
+            workflow,
+            workflow_revision,
+            state,
+            activity_cutoff: cutoff,
+            phase: run_phase(receipt.is_some() || recovery.is_some(), admitted),
+            launch_context,
+            admitted_at: launch.admitted_at,
+            repository: launch.repository,
+            repository_context: launch.repository_context,
+            runner,
+            model,
+            effort,
+            usage_scope: "agent_run",
+            claims,
+            logs,
+            settlement: receipt,
+            recovery,
+            stop_pending: stop,
+            settlement_sequence: sequence,
+        })
     }
 }
 
