@@ -7,6 +7,7 @@ mod guidance;
 mod health;
 mod issues;
 mod journals;
+mod owner_activation;
 mod owner_projects;
 mod usage_export;
 
@@ -178,6 +179,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
         .merge(owner_projects::routes())
+        .merge(owner_activation::routes())
         .route("/v1/issues", get(issues::list).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))

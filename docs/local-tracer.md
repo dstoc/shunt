@@ -230,7 +230,7 @@ Post to `/v1/agents/{id}/claims/{claim}/action` with `execution_id`, the named `
 
 A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication can be a file or folder and must match the configured kind when specified. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
 
-Owner and external workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
+External workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
 
 For a ready issue routed to the external actor, use `SHUNT_EXTERNAL_KEY`. Read `workflow inspect "$id"` and pass that observation to `workflow take`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
@@ -245,7 +245,18 @@ actor take "$id" "$action" \
 
 The HTTP form uses the same observations with `POST /v1/issues/{id}/workflow/{action}`. On HTTP 409, inspect again before deciding whether to take the action.
 
-Backlog and terminal issues stay outside normal route queues. A configured `User` action can move either entry to an active state. The direct-user form is API-only. Use the user key with `GET /v1/issues/{id}/workflow` to observe the current actions, issue version, and workflow revision. Post the action to `/v1/issues/{id}/workflow/{action}` with `base_version`, `workflow_revision`, and `evidence_version` when required. Omit `route_decision` and `state_entry_version` from this body. The new state can then enter a route queue. Reopening can block dependent issues again.
+Backlog and terminal issues stay outside normal route queues. Use the direct user key and a configured owner action to activate a backlog entry. Use a project-qualified issue reference for a sibling project.
+
+```sh
+shunt issue workflow 'Ops / Night/1'
+shunt issue activate 'Ops / Night/1' activate-open --base-version "$version" --workflow-revision "$revision"
+```
+
+Use the observed version and revision. Copy the exact action slug from `available_actions`. Slugs use lowercase ASCII letters, digits, underscores, and hyphens. For a gated action, pass one `--evidence-version UUID` per gate in definition order. An activation that lacks required evidence remains blocked.
+
+The owner activation API reads `GET /v1/issues/{id}/activation` or `GET /v1/projects/{project}/issues/{id}/activation`. Post to the same path with `/{action}` appended and supply `base_version`, `workflow_revision`, and optional `evidence_versions`. The qualified path uses a stable project ID.
+
+Configured-project terminal reopening continues to use the direct-user `GET /v1/issues/{id}/workflow` and `POST /v1/issues/{id}/workflow/{action}` API, with the same version and evidence fields. Reopening can block dependent issues again.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 

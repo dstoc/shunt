@@ -315,6 +315,53 @@ fn assert_legacy_recovery_is_excluded_from_agent_export(s: &Store, run: Uuid) {
 }
 
 #[test]
+fn refused_backlog_activation_leaves_recovery_to_legacy_lifecycle_or_tick() {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let id = issue(&mut store);
+    store
+        .owner_create_project(
+            USER,
+            crate::project_pause::CreateProject {
+                id: "ops".into(),
+                name: "Operations".into(),
+                workflow_id: definitions::STARTER_WORKFLOW,
+                workflow_revision: WORKFLOW_REVISION,
+            },
+        )
+        .unwrap();
+    claim(&mut store);
+    let version = store.show(USER, id).unwrap()["version"].as_i64().unwrap();
+    let observation = || LifecycleAction {
+        base_version: version,
+        workflow_revision: WORKFLOW_REVISION,
+        evidence_versions: Vec::new(),
+    };
+
+    fixture.at(300);
+    assert!(matches!(
+        store.activate_backlog(id, USER, Some("ops"), "complete", observation()),
+        Err(Error::Missing)
+    ));
+    assert_eq!(events(&store, "run_finished"), 0);
+    assert!(matches!(
+        store.activate_backlog(id, USER, None, "complete", observation()),
+        Err(Error::Conflict("activation requires a backlog entry"))
+    ));
+    assert_eq!(events(&store, "run_finished"), 0);
+
+    assert!(matches!(
+        store.lifecycle_action(id, USER, "complete", observation()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(events(&store, "run_finished"), 1);
+    assert_eq!(
+        store.show(USER, id).unwrap()["run"]["recovery"],
+        "launch_timeout"
+    );
+}
+
+#[test]
 fn unacknowledged_deadline_and_backoff_are_durable() {
     let f = Fixture::new();
     let mut s = f.open();
