@@ -432,8 +432,8 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         assert_eq!(agent_history(&url, &agent.id)["stop_pending"], true);
         for (path, body) in [
             (
-                format!("{url}/v1/agents/{}/claims/{claim}/proposals", agent.id),
-                json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"late proposal","blocks_parent":false}),
+                super::quarantine::proposal_path(&url, &agent.id, &issue),
+                json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"late proposal","blocks_parent":false,"parent_base_version":running["version"]}),
             ),
             (
                 format!("{url}/v1/agents/{}/issues/{issue}/handoff", agent.id),

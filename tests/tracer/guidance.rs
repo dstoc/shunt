@@ -626,7 +626,7 @@ state"
 
 #[test]
 fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_named_states() {
-    use super::quarantine::run_cli;
+    use super::quarantine::proposal_command;
     use super::transitions::{actor_write, observed};
 
     let f = Fixture::new();
@@ -723,7 +723,7 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         first_launch["context"]["instructions"],
         "base\n\nshared context\n\nimported A"
     );
-    let claim = claim_fixture(&url, run, key, execution);
+    claim_fixture(&url, run, key, execution);
     let journal = format!("{url}/v1/agents/{run}/journal");
     assert_eq!(
         ok(post(
@@ -733,21 +733,17 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         ))["version"],
         1
     );
-    let child = run_cli(
-        &url,
-        key,
-        &[
-            "propose",
-            run,
-            "--claim-id",
-            &claim,
-            "--execution-id",
-            &execution_text,
-            "--task",
-            "proposed prerequisite",
-            "--blocks-parent",
-        ],
+    let version = cli(&url, &["show", issue])["version"].to_string();
+    let output = proposal_command(&url, key, run, &execution_text, issue, &version)
+        .args(["--task", "proposed prerequisite", "--blocks-parent"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let child: Value = serde_json::from_slice(&output.stdout).unwrap();
     let child = child["issue_id"].as_str().unwrap();
     let parent = cli(&url, &["show", issue]);
     let receipt = super::quarantine::handoff_cli(

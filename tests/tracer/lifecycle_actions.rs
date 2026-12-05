@@ -550,9 +550,9 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
             revision=$(printf '%s' "$observed" | jq -er .workflow_revision)
             agent transition "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
         }
-        parent_claim=$(agent claim --candidate "$(candidate "$2")" | jq -er .)
-        child=$("$SHUNT_AGENT_CLI" run propose "$SHUNT_AGENT_RUN" --claim-id "$parent_claim" \
-            --execution-id "$SHUNT_AGENT_EXECUTION" --requested-state "$3" \
+        agent claim --candidate "$(candidate "$2")" >/dev/null
+        version=$(agent actions "$2" | jq -er .version)
+        child=$(agent create --parent "$2" --base-version "$version" --requested-state "$3" \
             --task 'child needs evidence' | jq -er .issue_id)
         complete "$2"
         printf '%s\n' "$child" > "$1/proposed.tmp"

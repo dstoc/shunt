@@ -54,10 +54,11 @@ pub struct Created {
     pub issue_id: Uuid,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeChild {
     pub execution_id: Uuid,
+    pub parent_base_version: i64,
     pub request_id: Uuid,
     pub task: String,
     pub requested_state: Option<WorkflowStateId>,

@@ -456,7 +456,7 @@ mod tests {
         let key = store.keys.issue(run);
         let execution = Uuid::new_v4();
         store.admit_agent(run, &key, execution, |_| Ok(())).unwrap();
-        let claim = store
+        store
             .claim_issue(
                 run,
                 &key,
@@ -473,15 +473,22 @@ mod tests {
             .unwrap();
         let request_id = Uuid::new_v4();
         let body = || ProposeChild {
+            parent_base_version: 1,
             execution_id: execution,
             request_id,
             task: "scoped child".into(),
             requested_state: None,
             blocks_parent: true,
         };
-        let child = store.propose(run, &key, claim, body()).unwrap().issue_id;
+        let child = store
+            .propose(run, &key, sibling_first, body())
+            .unwrap()
+            .issue_id;
         assert_eq!(
-            store.propose(run, &key, claim, body()).unwrap().issue_id,
+            store
+                .propose(run, &key, sibling_first, body())
+                .unwrap()
+                .issue_id,
             child
         );
         let lookup = page(&store, sibling, json!({"number":3})).unwrap();
