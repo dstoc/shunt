@@ -9,8 +9,11 @@ fn launch(store: &mut Store) -> (Uuid, String, Uuid) {
         .register_agent(
             RUNNER,
             request,
-            &definitions::STARTER_WORKFLOW.to_string(),
-            WorkflowStateId::IMPLEMENT.as_str(),
+            (
+                agent_work::PROJECT,
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str(),
+            ),
             "local",
             |_| Ok(()),
         )
@@ -20,8 +23,11 @@ fn launch(store: &mut Store) -> (Uuid, String, Uuid) {
             .register_agent(
                 RUNNER,
                 request,
-                &definitions::STARTER_WORKFLOW.to_string(),
-                WorkflowStateId::IMPLEMENT.as_str(),
+                (
+                    agent_work::PROJECT,
+                    &definitions::STARTER_WORKFLOW.to_string(),
+                    WorkflowStateId::IMPLEMENT.as_str()
+                ),
                 "local",
                 |_| panic!("replay reevaluated")
             )
@@ -32,8 +38,11 @@ fn launch(store: &mut Store) -> (Uuid, String, Uuid) {
         store.register_agent(
             RUNNER,
             request,
-            &definitions::STARTER_WORKFLOW.to_string(),
-            WorkflowStateId::DONE.as_str(),
+            (
+                agent_work::PROJECT,
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::DONE.as_str()
+            ),
             "local",
             |_| Ok(())
         ),
@@ -384,8 +393,11 @@ fn one_agent_slot_and_one_claim_winner_under_concurrent_attempts() {
         store.register_agent(
             RUNNER,
             Uuid::new_v4(),
-            &definitions::STARTER_WORKFLOW.to_string(),
-            WorkflowStateId::IMPLEMENT.as_str(),
+            (
+                agent_work::PROJECT,
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str()
+            ),
             "local",
             |_| Ok(())
         ),
@@ -941,8 +953,11 @@ fn finish_transaction_replays_exactly_and_holds_the_slot_until_verified_stop() {
         store.register_agent(
             RUNNER,
             Uuid::new_v4(),
-            &definitions::STARTER_WORKFLOW.to_string(),
-            WorkflowStateId::IMPLEMENT.as_str(),
+            (
+                agent_work::PROJECT,
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str()
+            ),
             "local",
             |_| Ok(())
         ),
@@ -1243,19 +1258,7 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
          VALUES(?,?,'active','Move destination',2)",
         params![WORKFLOW_REVISION, target.to_string()],
     )?;
-    let run = store.register_agent(
-        RUNNER,
-        Uuid::new_v4(),
-        &workflow,
-        WorkflowStateId::IMPLEMENT.as_str(),
-        "local",
-        |_| Ok(()),
-    )?;
-    // The public adapter only registers for default. Seed the sibling scope before admission.
-    store.db.execute(
-        "UPDATE runs SET agent_project=? WHERE id=?",
-        params![SIBLING, run.to_string()],
-    )?;
+    let run = recovery_tests::register_fixture_sibling(&fixture, &mut store, SIBLING, &workflow)?;
     let key = store.keys.issue(run);
     let execution = Uuid::new_v4();
     store.admit_agent(run, &key, execution, |_| Ok(()))?;

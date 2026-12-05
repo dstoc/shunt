@@ -448,24 +448,9 @@ mod tests {
             assert_eq!(continued.items[0].issue_id, second.to_string());
         }
 
-        let run = store
-            .register_agent(
-                "test-runner",
-                Uuid::new_v4(),
-                &workflow,
-                WorkflowStateId::IMPLEMENT.as_str(),
-                "local",
-                |_| Ok(()),
-            )
-            .unwrap();
-        // Seed the run scope before admission. The public runner adapter still selects default.
-        store
-            .db
-            .execute(
-                "UPDATE runs SET agent_project=? WHERE id=?",
-                params![sibling, run.to_string()],
-            )
-            .unwrap();
+        let run =
+            recovery_tests::register_fixture_sibling(&fixture, &mut store, sibling, &workflow)
+                .unwrap();
         let key = store.keys.issue(run);
         let execution = Uuid::new_v4();
         store.admit_agent(run, &key, execution, |_| Ok(())).unwrap();

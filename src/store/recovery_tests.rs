@@ -57,6 +57,80 @@ impl Fixture {
     }
 }
 
+/// A disposable local repository used by private sibling claim fixtures.
+pub(super) fn local_git_fixture(fixture: &Fixture) -> std::path::PathBuf {
+    use std::process::Command;
+
+    let path = fixture.dir.path().join("fixture-repository");
+    std::fs::create_dir(&path).unwrap();
+    for args in [
+        vec!["init", "--initial-branch=main"],
+        vec!["commit", "--allow-empty", "-m", "fixture checkout"],
+    ] {
+        let output = Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(&path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+    }
+    path
+}
+
+pub(super) fn repository_fixture_item(
+    project: &str,
+    path: &Path,
+    reference: Option<&str>,
+) -> context::UpsertContextItem {
+    use shunt::context::{ContextPayload, ContextScope, RepositorySpec};
+
+    context::UpsertContextItem {
+        item_id: Uuid::new_v4(),
+        base_revision: 0,
+        scope: ContextScope::Project {
+            project_id: project.into(),
+        },
+        position: 0,
+        name: "fixture-repository".into(),
+        payload: ContextPayload::Repository(RepositorySpec {
+            source: path.to_str().unwrap().into(),
+            reference: reference.map(str::to_owned),
+            checkout_dir: "workspace".into(),
+        }),
+    }
+}
+
+pub(super) fn register_fixture_sibling(
+    fixture: &Fixture,
+    store: &mut Store,
+    project: &str,
+    workflow: &str,
+) -> Result<Uuid> {
+    let path = local_git_fixture(fixture);
+    store.owner_context_put(
+        USER,
+        Some(project),
+        repository_fixture_item(project, &path, Some("main")),
+    )?;
+    store.register_agent(
+        RUNNER,
+        Uuid::new_v4(),
+        (project, workflow, WorkflowStateId::IMPLEMENT.as_str()),
+        "local",
+        |_| Ok(()),
+    )
+}
+
 pub(super) fn issue(s: &mut Store) -> Uuid {
     s.create(
         USER,
@@ -765,8 +839,11 @@ fn register_proposal_agent(s: &mut Store) -> (Uuid, String) {
         .register_agent(
             RUNNER,
             Uuid::new_v4(),
-            &definitions::STARTER_WORKFLOW.to_string(),
-            WorkflowStateId::IMPLEMENT.as_str(),
+            (
+                agent_work::PROJECT,
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str(),
+            ),
             "local",
             |_| Ok(()),
         )
@@ -840,8 +917,11 @@ fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
         s.register_agent(
             RUNNER,
             Uuid::new_v4(),
-            &definitions::STARTER_WORKFLOW.to_string(),
-            WorkflowStateId::IMPLEMENT.as_str(),
+            (
+                agent_work::PROJECT,
+                &definitions::STARTER_WORKFLOW.to_string(),
+                WorkflowStateId::IMPLEMENT.as_str()
+            ),
             "local",
             |_| Ok(())
         )

@@ -418,8 +418,7 @@ impl Store {
         let run = self.register_agent(
             key,
             body.request,
-            &workflow,
-            &state,
+            (PROJECT, &workflow, &state),
             &group,
             |(tx, project)| {
                 project_pause::allow_pickup(tx)?;
@@ -449,7 +448,7 @@ impl Store {
     ) -> Result<()> {
         let connection = self.connection.clone();
         let id = plan.run.to_string();
-        self.finish_agent_admission(plan, key, repository, |tx| {
+        self.finish_agent_admission(plan, key, repository, Some(PROJECT), |tx| {
             project_pause::allow_pickup(tx)?;
             if !dispatch::pending_can_start(tx, &connection, &id)? {
                 return Err(Error::CapabilityUnavailable);
@@ -473,7 +472,9 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn admit_registered(&mut self, id: Uuid, key: &str, execution: Uuid) -> Result<()> {
-        if let agents::Admission::Pending(plan) = self.plan_agent_admission(id, key, execution)? {
+        if let agents::Admission::Pending(plan) =
+            self.plan_registered_admission(id, key, execution)?
+        {
             let repository = plan.resolve_repository();
             self.finish_registered_admission(*plan, key, repository)?;
         }
@@ -762,6 +763,16 @@ mod tests {
         };
         let assignment = store.register_available(RUNNER, registration.clone())?;
         let run = assignment.run_id.to_string();
+        let execution = Uuid::new_v4();
+        let public_plan = |store: &mut Store| {
+            store.plan_registered_admission(assignment.run_id, &assignment.run_key, execution)
+        };
+        let agents::Admission::Pending(before_change) = public_plan(&mut store)? else {
+            anyhow::bail!("expected a configured reservation");
+        };
+        let agents::Admission::Pending(losing_start) = public_plan(&mut store)? else {
+            anyhow::bail!("expected a second plan for the configured reservation");
+        };
 
         // Only the internal fixture can seed a sibling project. The public adapter
         // continues to authenticate and register for the configured default.
@@ -786,9 +797,11 @@ mod tests {
         assert_eq!(replay.run_id, assignment.run_id);
         assert!(replay.run_key == assignment.run_key);
 
-        store
-            .db
-            .execute("UPDATE runs SET agent_project='sibling' WHERE id=?", [&run])?;
+        // Keep the original request identity, with the sibling pending launch shape.
+        store.db.execute(
+            "UPDATE runs SET agent_project='sibling',launch=json_remove(launch,'$.repository') WHERE id=?",
+            [&run],
+        )?;
         let before = |store: &Store| -> rusqlite::Result<(i64, i64, String, Option<String>)> {
             store.db.query_row(
                 "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM activity),
@@ -807,8 +820,32 @@ mod tests {
         ));
         assert_eq!(before(&store)?, registered);
 
-        let execution = Uuid::new_v4();
-        store.admit_registered(assignment.run_id, &assignment.run_key, execution)?;
+        assert!(matches!(public_plan(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(
+            store.finish_registered_admission(*before_change, &assignment.run_key, Ok(None)),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(before(&store)?, registered);
+        let path = recovery_tests::local_git_fixture(&fixture);
+        store.owner_context_put(
+            "test-user",
+            Some("sibling"),
+            recovery_tests::repository_fixture_item("sibling", &path, Some("main")),
+        )?;
+        assert!(matches!(public_plan(&mut store), Err(Error::Unauthorized)));
+        store.admit_agent(
+            assignment.run_id,
+            &assignment.run_key,
+            execution,
+            |_| Ok(()),
+        )?;
+        let admitted = before(&store)?;
+        assert!(matches!(public_plan(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(
+            store.finish_registered_admission(*losing_start, &assignment.run_key, Ok(None)),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(before(&store)?, admitted);
         let candidates =
             store.agent_candidates(&assignment.run_key, assignment.run_id, execution)?;
         assert_eq!(candidates.len(), 1);
