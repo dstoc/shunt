@@ -426,6 +426,21 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(projected["actor"], "run");
     assert!(projected["run_id"].is_null());
     assert!(projected["claim_id"].is_null());
+
+    // Replay the publication alone, before the live claim submits to Check.
+    let sequence = projected["sequence"].as_i64().unwrap();
+    let mut queue = activity::stream(&format!(
+        "{url}/v1/activity?after={}&history_through={sequence}",
+        sequence - 1
+    ));
+    let opened = frame(&mut queue);
+    assert_eq!(opened["type"], "opened");
+    assert!(opened["high_water"].as_i64().unwrap() >= sequence);
+    assert_eq!(
+        frame(&mut queue),
+        json!({"type":"checkpoint","phase":"replay","through":sequence})
+    );
+    drop(queue);
     let current_revision = edit(&mut spec, "edited after the file publication");
     assert!(current_revision > publication_revision);
     let submit_body = json!({"execution_id":run.execution,"action":"submit",
