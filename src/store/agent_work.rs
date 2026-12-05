@@ -26,6 +26,7 @@ pub(crate) struct Candidate {
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Availability {
     pub generation: Uuid,
+    pub project_id: String,
     pub workflow: String,
     pub state: String,
 }
@@ -270,13 +271,14 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(tx.query_row(
-            "SELECT workflow_id, workflow_state FROM issues WHERE id=?",
+            "SELECT project_id, workflow_id, workflow_state FROM issues WHERE id=?",
             [next.issue.to_string()],
             |row| {
                 Ok(Availability {
                     generation,
-                    workflow: row.get(0)?,
-                    state: row.get(1)?,
+                    project_id: row.get(0)?,
+                    workflow: row.get(1)?,
+                    state: row.get(2)?,
                 })
             },
         )?))
@@ -286,11 +288,19 @@ impl Store {
         self.runner(key)?;
         let Availability {
             generation,
+            project_id,
             workflow,
             state,
         } = body.available;
         if !self.active_generation(generation) {
             return Err(Error::CapabilityUnavailable);
+        }
+        // The registration transaction uses this same configured project for
+        // both fresh work and the comparison with an existing run.
+        if project_id != PROJECT {
+            return Err(Error::Conflict(
+                "offer project is not configured for dispatch",
+            ));
         }
         let group = self
             .connection

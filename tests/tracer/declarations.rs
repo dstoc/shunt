@@ -150,18 +150,42 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     let g1 = generation(first.get_ref());
     let mut available = frame(&mut first);
     assert_eq!(available["generation"], g1.to_string());
+    assert_eq!(available["project_id"], "default");
     assert!(available.get("run_key").is_none());
+    quarantine::post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"sibling","name":"Sibling","workflow_id":available["workflow"],
+            "workflow_revision":shunt::workflow::WORKFLOW_REVISION}),
+    )
+    .error_for_status()
+    .unwrap();
+    quarantine::post(
+        &format!("{url}/v1/projects/sibling/issues"),
+        USER,
+        json!({"task":"sibling work","request_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap();
+
     let request = Uuid::new_v4();
+    let mut sibling_offer = available.clone();
+    sibling_offer["project_id"] = json!("sibling");
+    assert_eq!(register(&url, request, &sibling_offer).status(), 409);
     let original: Value = register(&url, request, &available)
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
+    assert_eq!(original.as_object().unwrap().len(), 4);
     assert_eq!(original["model"], "local-command");
     assert_eq!(original["effort"], "fixed");
     let key = original["run_key"].as_str().unwrap();
     let run = original["run_id"].as_str().unwrap();
-    assert_eq!(agent_history(&url, run)["claims"], json!([]));
+    let history = agent_history(&url, run);
+    assert_eq!(history["project_id"], available["project_id"]);
+    assert_eq!(history["claims"], json!([]));
+    assert_eq!(register(&url, request, &sibling_offer).status(), 409);
     let owner = Uuid::new_v4();
     let start = |url: &str, execution_id| {
         http()
@@ -220,6 +244,7 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
         204
     );
     assert_eq!(replace(&url, RUNNER, g2, &withdrawn), 409);
+    assert_eq!(register(&url, request, &available).status(), 503);
     available["generation"] = json!(g2);
     assert_eq!(
         register(&url, request, &available)
@@ -232,7 +257,7 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     assert_eq!(register(&url, Uuid::new_v4(), &available).status(), 409);
     drop(server);
 
-    let (_server, url) = f.server("changed guidance");
+    let (server, url) = f.server("changed guidance");
     assert_eq!(start(&url, owner), 503);
     assert_eq!(
         replace(&url, RUNNER, g2, &declaration(3, "shared", &pairs)),
@@ -271,6 +296,21 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     assert_eq!(start(&url, Uuid::new_v4()), 403);
     assert_eq!(agent_history(&url, run)["stop_pending"], true);
     assert!(cli(&url, &["show", created["issue_id"].as_str().unwrap()])["claim"].is_null());
+    drop(restored);
+    activity::stop_activity_server(server);
+    let db = rusqlite::Connection::open(&f.db).unwrap();
+    let (runs, registrations, same_scope): (i64, i64, bool) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM runs),
+                    (SELECT count(*) FROM activity WHERE kind='agent_registered'),
+                    EXISTS(SELECT 1 FROM issues i JOIN issues sibling
+                        USING(number,workflow_id,workflow_state)
+                        WHERE i.project_id='default' AND sibling.project_id='sibling')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((runs, registrations, same_scope), (1, 1, true));
 }
 
 // Accept the first candidate, then release it through the ordinary CLI.
