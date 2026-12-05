@@ -652,15 +652,18 @@ async fn set_project_pickup(
 
 async fn set_project_default_workflow(
     State(app): State<App>,
+    project: Option<Path<String>>,
     h: HeaderMap,
     Json(body): Json<crate::project_pause::SetDefaultWorkflow>,
 ) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
     let key = bearer(&h)?;
+    let project = project.map(|Path(project)| project);
     let wake = app.wake.clone();
     Ok(Json(
         app.db(move |db| {
-            let (control, changed) = db.set_project_default_workflow(&key, body)?;
-            if changed {
+            let (control, changed) =
+                db.set_project_default_workflow(&key, project.as_deref(), body)?;
+            if changed && control.agent_pickup_supported {
                 wake.send_replace(());
             }
             Ok(control)
