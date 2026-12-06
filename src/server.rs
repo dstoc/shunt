@@ -122,13 +122,13 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             get(guidance::prompt).put(guidance::edit),
         )
         .route(
-            "/v1/journals/by-state/{state}",
+            "/v1/projects/{project}/states/{state}/journal",
             get(journals::show)
                 .post(journals::append)
                 .put(journals::rewrite),
         )
         .route(
-            "/v1/journals/by-state/{state}/versions",
+            "/v1/projects/{project}/states/{state}/journal/versions",
             get(journals::history),
         )
         .route("/v1/journals/{revision}/{state}", get(guidance::owner))

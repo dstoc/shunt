@@ -2871,3 +2871,111 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn scoped_journal_commands_use_exactly_one_project_state_request() {
+    const OWNER: &str = "sk-shu-fixture-only";
+    const STATE: &str = "a0a796bf-19d7-4275-bda4-603ba52abec6";
+    const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, bytes: axum::body::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    assert_eq!(headers["authorization"], format!("Bearer {OWNER}"));
+                    let body = (!bytes.is_empty())
+                        .then(|| serde_json::from_slice::<Value>(&bytes).unwrap());
+                    sent.send((method, uri.to_string(), body)).unwrap();
+                    Json(json!({"ok":true}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let entry = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(entry.path(), "journal text").unwrap();
+    let file = entry.path().to_str().unwrap();
+    let run = |project: Option<&str>, args: &[&str]| {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", OWNER)
+            .env("SHUNT_SERVER", &origin);
+        if let Some(project) = project {
+            command
+                .env("SHUNT_PROJECT", "ignored-by-flag")
+                .args(["--project", project]);
+        }
+        command
+            .args(["journal", args[0], "--state", STATE])
+            .args(&args[1..]);
+        command
+    };
+    let path = |project| format!("/v1/projects/{project}/states/{STATE}/journal");
+    let explicit = path("ops");
+    let from_env = path("from-env");
+    let calls: &[(&[&str], Method, &str, Option<Value>)] = &[
+        (&["show"], Method::GET, &from_env, None),
+        (
+            &["show", "--version", "2"],
+            Method::GET,
+            &format!("{explicit}?version=2"),
+            None,
+        ),
+        (
+            &["history", "--cursor", "some:cursor"],
+            Method::GET,
+            &format!("{explicit}/versions?cursor=some%3Acursor"),
+            None,
+        ),
+        (
+            &["append", "--request-id", ID, "--file", file],
+            Method::POST,
+            &explicit,
+            Some(json!({"request_id":ID,"entry":"journal text"})),
+        ),
+        (
+            &[
+                "rewrite",
+                "--request-id",
+                ID,
+                "--base-version",
+                "2",
+                "--file",
+                file,
+            ],
+            Method::PUT,
+            &explicit,
+            Some(json!({"request_id":ID,"base_version":2,"body":"journal text"})),
+        ),
+    ];
+    for (n, (args, method, expected_path, body)) in calls.iter().enumerate() {
+        let mut command = run((n != 0).then_some("ops"), args);
+        if n == 0 {
+            command.env("SHUNT_PROJECT", "from-env");
+        }
+        assert_eq!(
+            parse_report(bounded_output(command).await),
+            json!({"ok":true})
+        );
+        assert_eq!(
+            &seen.try_recv().unwrap(),
+            &(method.clone(), (*expected_path).to_owned(), body.clone())
+        );
+        assert!(seen.try_recv().is_err(), "journal made an extra request");
+    }
+    for project in [None, Some("auto"), Some("ops/other")] {
+        assert!(
+            !bounded_output(run(project, &["show"]))
+                .await
+                .status
+                .success()
+        );
+        assert!(seen.try_recv().is_err(), "invalid scope reached the server");
+    }
+    server.abort();
+}
