@@ -1392,9 +1392,14 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     assert!(moved["run_id"].is_null());
     drop(source);
 
-    let entered = frame(&mut queue);
-    assert_eq!(entered["event"]["issue_id"], issue);
-    assert_eq!(entered["event"]["membership"], "entered");
+    let entered = loop {
+        let next = frame(&mut queue);
+        if next["event"]["issue_id"] == issue && next["event"]["membership"] == "entered" {
+            break next;
+        }
+        assert_ne!(next["type"], "eof");
+    };
+    assert_eq!(entered["event"]["kind"], "route_entered");
     let observed = observed(&url, &issue);
     assert_eq!(observed["version"], base + 1);
     assert_eq!(observed["state_entry_version"], base + 1);
@@ -1504,7 +1509,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
 
     drop(stream);
     f.db = super::restore::restore_copy(&f, process).join("shunt.sqlite");
-    let (_server, restored) = f.server("");
+    let (server, restored) = f.server("");
     let restored_view = show(&restored, &issue);
     assert_eq!(&restored_view["transition_evidence"], pin);
     assert_eq!(
@@ -1513,16 +1518,25 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     );
     assert_eq!(show(&restored, &issue), restored_view);
     assert_eq!(agent_history(&restored, &agent.id)["stop_pending"], true);
-    let moves: Vec<_> = issue_activity(&restored, &issue, 0)
-        .into_iter()
-        .filter(|row| row["kind"] == "issue_directly_moved")
-        .collect();
+    super::restore::stop_server(server);
+    let db = Connection::open(&f.db).unwrap();
+    let mut history = db
+        .prepare(
+            "SELECT from_state,workflow_state FROM activity
+        WHERE issue_id=?1 AND kind='issue_directly_moved' ORDER BY sequence",
+        )
+        .unwrap();
+    let moves = history
+        .query_map([&issue], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
     assert_eq!(moves.len(), 3);
-    assert_eq!(moves[0]["from_state"], BUILD);
-    assert_eq!(moves[1]["from_state"], CHECK);
-    assert_eq!(moves[1]["workflow_state"], BUILD);
-    assert_eq!(moves[2]["from_state"], CHECK);
-    assert_eq!(moves[2]["workflow_state"], BUILD);
+    assert_eq!(moves[0].0, BUILD);
+    assert_eq!(moves[1], (CHECK.into(), BUILD.into()));
+    assert_eq!(moves[2], (CHECK.into(), BUILD.into()));
 }
 
 #[test]
@@ -2161,18 +2175,20 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     assert_eq!(reaffirm(&restored_url, USER, &fresh).status(), 500);
     assert_eq!(version(&restored_url, &issue), base + 4);
     assert_eq!(
-        issue_activity(&restored_url, &issue, 0)
-            .iter()
-            .filter(|event| event["kind"] == "artifact_reaffirmed")
-            .count(),
-        2
-    );
-    assert_eq!(
         contents(&restored_url, &format!("artifacts/{file_id}")).as_ref(),
         b"unchanged proof"
     );
     shutdown(restored_server);
     let db = Connection::open(&f.db).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM activity WHERE issue_id=?1 AND kind='artifact_reaffirmed'",
+            [&issue],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap(),
+        2
+    );
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM artifact_versions WHERE issue=? AND name='proof'",

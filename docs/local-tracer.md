@@ -40,20 +40,18 @@ git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
     -c commit.gpgsign=false commit -qm fixture
 ```
 
-Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The optional external actor key permits workflow inspection and the action advertised to that actor in this tracer instance. Keep the same values across the restart.
+Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The configured external actor starts without a credential. Register one through the owner CLI to enable its existing workflow inspection, subscriptions, and configured actions. Keep the same values across the restart.
 
-Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. Server provisioning uses the separate variables shown below. Each configured key must have the prefix for its role.
+Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. The server uses the separate bootstrap variables shown below for the owner, runner, and seed. Each bootstrap key must have the prefix for its role.
 
-Settle active runs and verify their stops with the old build before switching. The new build issues prefixed run keys. Configure clients and the server with matching new-format owner, runner, and integration keys. Keep the server seed separate. A bearer with a different prefix is a different integration credential.
+Settle active runs and verify their stops with the old build before switching. The new build issues prefixed run keys. Configure the server and clients with matching owner and runner keys. Keep the server seed separate. `SHUNT_EXTERNAL_KEY` is no longer a server setting. Register the integration credential after starting the server.
 
 ```bash
 user_key=sk-shu-$(openssl rand -hex 32)
 runner_key=sk-shn-$(openssl rand -hex 32)
 seed=$(openssl rand -hex 32)
-external_key=sk-she-$(openssl rand -hex 32)
 start_server() {
     SHUNT_USER_KEY="$user_key" SHUNT_RUNNER_KEY="$runner_key" SHUNT_SERVER_SEED="$seed" \
-        SHUNT_EXTERNAL_KEY="$external_key" \
         "$bin" serve --listen "$1" --database "$work/shunt.db" > "$work/address" &
     server_pid=$!
     for ((i=0; i<100; i++)); do
@@ -65,6 +63,26 @@ start_server() {
 touch "$work/address"
 start_server 127.0.0.1:0
 ```
+
+## Manage the integration credential
+
+With the direct owner key, inspect the configured integration and register its credential at the observed state. The server generates the bearer and returns it once. Use a new output path in a private directory. The CLI creates the file with mode 0600 and prints only public status, never the bearer.
+
+```bash
+owner_key_command() {
+    SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" integration key "$@"
+}
+observed=$(owner_key_command show)
+owner_key_command register \
+    --base-generation "$(jq -er .version.generation <<<"$observed")" \
+    --base-state-id "$(jq -er .version.state_id <<<"$observed")" \
+    --base-credential-id none --key-out "$work/integration-key"
+read -r external_key < "$work/integration-key"
+```
+
+To rotate or revoke an active credential, read `show` again and pass the observed generation, state ID, and credential ID. Rotate uses a new private `--key-out` file and preserves the integration's identity and existing explicit grants. The old bearer and its qualified stream cursor stop working; reconnect with a fresh snapshot. Revoke ends access and retires any scoped grant. Registering again does not regrant sibling access.
+
+An interrupted command may leave an empty private output file even though the server committed the change. Inspect `show` before retrying. If the server already changed the credential, explicitly rotate again using the fresh observation and a new output path. The lost bearer cannot be recovered. Changing the server seed also invalidates the existing integration bearer; issue a new credential through the owner CLI.
 
 ## Run one issue
 
@@ -344,7 +362,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 57 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 58 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Pause runner pickup
 

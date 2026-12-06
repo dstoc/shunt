@@ -139,6 +139,7 @@ async fn subscribe(
     };
 
     let stopped = app.stopped.clone();
+    let mut wake = app.wake.subscribe();
     let stream = async_stream::stream! {
         let _permit = permit;
         if let Some((event, token)) = initial {
@@ -171,7 +172,10 @@ async fn subscribe(
                     position = page.position;
                     yield Ok(event);
                 }
-                Ok(None) => tokio::time::sleep(IDLE_POLL).await,
+                Ok(None) => tokio::select! {
+                    _ = wake.changed() => {},
+                    _ = tokio::time::sleep(IDLE_POLL) => {},
+                },
                 Err(_) => break,
             }
         }

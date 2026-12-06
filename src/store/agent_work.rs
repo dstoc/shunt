@@ -448,20 +448,16 @@ impl Store {
             .optional()?;
         let Some(issue) = next else { return Ok(None) };
         let issue = parse_id(&issue)?;
-        let grant_id = Self::actor_grant_id(&tx, self.keys.external_audit_id(), project)?;
+        let grant_id = Self::actor_grant_id(&tx, project)?;
         Self::observe_destination(&tx, issue, project, grant_id)
     }
 
-    fn actor_grant_id(
-        tx: &Transaction<'_>,
-        configured: Option<Uuid>,
-        project: &str,
-    ) -> Result<Option<Uuid>> {
+    fn actor_grant_id(tx: &Transaction<'_>, project: &str) -> Result<Option<Uuid>> {
         if project == PROJECT {
             return Ok(None);
         }
         Ok(
-            external_project_grants::configured_project_grant(tx, configured, project)?
+            external_project_grants::configured_project_grant(tx, project)?
                 .map(|scope| scope.grant.grant_id),
         )
     }
@@ -485,8 +481,7 @@ impl Store {
         scan: &mut ActorRouteScan,
     ) -> Result<ActorRouteTurn> {
         let tx = self.db.transaction()?;
-        let audit = self.keys.external_audit_id();
-        let Some(grant) = external_project_grants::configured_grant(&tx, audit)? else {
+        let Some(grant) = external_project_grants::configured_grant(&tx)? else {
             return Ok(ActorRouteTurn::Done);
         };
         if scan.grant_id != Some(grant.grant_id) {
@@ -540,7 +535,7 @@ impl Store {
         let Some(page) = position else {
             return Ok(ActorRouteTurn::Continue);
         };
-        let Some(grant_id) = Self::actor_grant_id(&tx, audit, &project)? else {
+        let Some(grant_id) = Self::actor_grant_id(&tx, &project)? else {
             *position = None;
             return Ok(ActorRouteTurn::Continue);
         };
@@ -596,7 +591,7 @@ impl Store {
         if project_archive::archived(&tx, project)? {
             return Ok(());
         }
-        let grant_id = Self::actor_grant_id(&tx, self.keys.external_audit_id(), project)?;
+        let grant_id = Self::actor_grant_id(&tx, project)?;
         let Some(evaluated) = evaluated.qualify_actor(PROJECT, ACTOR_NAME, grant_id) else {
             return Ok(());
         };
@@ -2041,6 +2036,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let database = restored.join("shunt.sqlite");
         let mut store = fixture.open_path(&database);
         store.activate_restored(USER, report.restore.unwrap().restore_id, true)?;
+        store.fixture_register_integration(USER)?;
         let grant = store
             .fixture_set_external_project_grant(USER, 2, GrantRequest::All)?
             .unwrap();

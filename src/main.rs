@@ -8,6 +8,7 @@ mod cli_help;
 mod client;
 mod executor;
 mod integration_grant;
+mod integration_key;
 mod issue_comments;
 mod issue_edit;
 mod issue_list;

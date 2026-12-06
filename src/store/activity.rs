@@ -5,6 +5,7 @@ use shunt::activity::IssueQuery;
 const PAGE_ROWS: i64 = 64;
 
 pub struct Subscription {
+    pub(crate) principal: integration_keys::Principal,
     query: IssueQuery,
     pub high_water: i64,
     pub issue: Option<WorkflowView>,
@@ -33,10 +34,9 @@ pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &st
 
 impl Store {
     pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
-        if !self.keys.external(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self.db.transaction()?;
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
         let issue_id = query.issue_id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
         let mut view = transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::External)?;
@@ -49,6 +49,7 @@ impl Store {
             .then_some(view);
         tx.commit()?;
         Ok(Subscription {
+            principal,
             query,
             high_water,
             issue,
@@ -80,6 +81,7 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<Page> {
+        self.check_integration_subscription(subscription.principal)?;
         let query = &subscription.query;
         let through = self.activity_page_end(after, ceiling)?;
         if through == after {

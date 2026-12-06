@@ -124,6 +124,10 @@ async fn subscribe_feed(
         Feed::Issue(subscription) => subscription.high_water,
         Feed::Actor(subscription) => subscription.high_water,
     };
+    let principal = match subscription.as_ref() {
+        Feed::Issue(s) => s.principal,
+        Feed::Actor(s) => s.principal,
+    };
     let history_end = options.history_through.unwrap_or(high_water);
     let history_requested = options.after.is_some()
         || options.since.is_some()
@@ -148,6 +152,7 @@ async fn subscribe_feed(
     }
 
     let stopped = app.stopped.clone();
+    let mut wake = app.wake.subscribe();
     let stream = async_stream::stream! {
         let opened = if options.snapshot {
             let snapshot = match subscription.as_ref() {
@@ -158,7 +163,11 @@ async fn subscribe_feed(
         } else {
             Frame::Opened { high_water }
         };
-        yield sse_frame(opened);
+        let opened = sse_frame(opened);
+        if app.db(move |db| db.check_integration_subscription(principal)).await.is_err() {
+            return;
+        }
+        yield opened;
         let mut partial=None;
         loop {
             // The connection's replay ends at its opening high water. The original
@@ -191,9 +200,10 @@ async fn subscribe_feed(
                     }
                 }
             }).await;
-            let Ok((events,through,more)) = result else {
-                yield Err(std::io::Error::other("activity read failed"));
-                break;
+            let (events, through, more) = match result {
+                Ok(result) => result,
+                Err(ApiError::Domain(Error::Unauthorized)) => break,
+                Err(_) => { yield Err(std::io::Error::other("activity read failed")); break; }
             };
             let phase = if replay { Phase::Replay } else { Phase::Tail };
             for activity in events {
@@ -201,7 +211,11 @@ async fn subscribe_feed(
                     Phase::Replay => Frame::Replay { event: activity },
                     Phase::Tail => Frame::Tail { event: activity },
                 };
-                yield sse_frame(message);
+                let encoded = sse_frame(message);
+                if app.db(move |db| db.check_integration_subscription(principal)).await.is_err() {
+                    return;
+                }
+                yield encoded;
             }
             if let Some(more)=more {
                 partial=Some(more);
@@ -209,9 +223,16 @@ async fn subscribe_feed(
             }
             if through > cursor {
                 cursor = through;
-                yield sse_frame(Frame::Checkpoint { phase, through: cursor });
+                let checkpoint = sse_frame(Frame::Checkpoint { phase, through: cursor });
+                if app.db(move |db| db.check_integration_subscription(principal)).await.is_err() {
+                    return;
+                }
+                yield checkpoint;
             } else {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                tokio::select! {
+                    _ = wake.changed() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+                }
             }
         }
     };

@@ -356,13 +356,24 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
             .await
             .is_ok()
     );
+    let fresh = app
+        .db(|db| db.fixture_register_integration(OWNER))
+        .await
+        .ok()
+        .expect("register new credential after restore");
     assert!(
         app.db(|db| db.fixture_set_external_project_grant(OWNER, 2, GrantRequest::All))
             .await
             .is_ok()
     );
     assert_eq!(
-        restore_get().send().await?.status(),
+        client
+            .get(format!("{restored_url}/v1/projects/ops/activity"))
+            .bearer_auth(&fresh)
+            .header("last-event-id", &initial)
+            .send()
+            .await?
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
     restored_server.abort();

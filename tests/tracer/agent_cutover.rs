@@ -797,22 +797,29 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id ==
     );
 
     fixture.db = super::restore::restore_copy(&fixture, server).join("shunt.sqlite");
-    let (_server, restored) = fixture.server("");
+    let (server, restored) = fixture.server("");
     assert_eq!(agent_history(&restored, &run), history);
     assert_eq!(cli(&restored, &["show", &second])["status"], "parked");
     assert_eq!(cli(&restored, &["show", &first])["strikes"], 0);
-    let events = issue_activity(&restored, &first, 0);
-    let resumed: Vec<_> = events
-        .iter()
-        .filter(|event| event["kind"] == "issue_retry_resumed")
-        .collect();
-    assert_eq!(resumed.len(), 1);
-    assert_eq!(resumed[0]["issue_version"], version + 1);
-    assert_eq!(resumed[0]["actor"], "user");
-    assert!(
-        issue_activity(&restored, &second, 0)
-            .iter()
-            .all(|event| event["kind"] != "issue_retry_resumed")
-    );
     assert_no_available_work(&restored);
+    super::restore::stop_server(server);
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT issue_id,issue_version,actor FROM activity
+        WHERE issue_id IN (?1,?2) AND kind='issue_retry_resumed' ORDER BY sequence",
+        )
+        .unwrap();
+    let renewed = query
+        .query_map(rusqlite::params![first, second], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(renewed, [(first, version + 1, "user".to_owned())]);
 }

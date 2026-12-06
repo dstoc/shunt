@@ -266,11 +266,28 @@ CREATE VIEW resumable_issues AS
 
 -- Instance activity and issue receipts.
 
+CREATE TABLE integration_key (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL UNIQUE,
+    generation INTEGER NOT NULL CHECK(generation>=0),
+    state_id TEXT NOT NULL UNIQUE,
+    credential_id TEXT REFERENCES integration_key_history(credential_id), verifier BLOB,
+    CHECK((credential_id IS NULL)=(verifier IS NULL)),
+    CHECK(verifier IS NULL OR length(verifier)=32)
+) STRICT;
+
+CREATE TABLE integration_key_history (
+    generation INTEGER PRIMARY KEY CHECK(generation>0),
+    sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    state_id TEXT NOT NULL UNIQUE,
+    credential_id TEXT UNIQUE
+) STRICT;
+
 CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
     kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
     run_id TEXT REFERENCES runs(id), claim_id TEXT REFERENCES claims(id),
     route_actor TEXT,
+    external_credential_id TEXT REFERENCES integration_key_history(credential_id),
     route_project_id TEXT REFERENCES projects(id),
     route_grant_id TEXT REFERENCES external_project_grants(grant_id),
     workflow_state TEXT, issue_version INTEGER, action TEXT,
@@ -323,6 +340,14 @@ CREATE TABLE activity (
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN kind IN ('integration_key_registered','integration_key_rotated','integration_key_revoked','integration_key_restored_inactive') THEN
+            ((actor='user' AND kind<>'integration_key_restored_inactive')
+             OR (actor='server' AND kind='integration_key_restored_inactive'))
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND external_credential_id IS NULL AND definition_revision IS NULL
+            AND route_actor IS NULL AND workflow_state IS NULL AND issue_version IS NULL
+            AND action IS NULL AND from_state IS NULL AND from_entry_version IS NULL
+            AND workflow_revision IS NULL
         WHEN kind IN ('external_project_granted','external_project_revoked') THEN
             (actor='user' OR (actor='server' AND kind='external_project_revoked'))
             AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL

@@ -116,7 +116,11 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
             )
         })
         .mut_subcommand("integration", |integration| {
-            integration.mut_subcommand("grant", |grant| {
+            integration.mut_subcommand("key", |key| {
+                key.mut_subcommands(|sub| typed_help::<crate::integration_key::KeyView>(
+                    sub, "JSON Output\nThe bearer is never written to stdout.", None
+                ))
+            }).mut_subcommand("grant", |grant| {
                 grant.mut_subcommands(|sub| match sub.get_name() {
                     "show" | "set" | "revoke" => typed_help::<GrantView>(
                         sub,
@@ -511,6 +515,11 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                 _ => kind == Owner,
             };
             sub.hide(!visible)
+        })
+        .mut_subcommand("integration", |sub| {
+            sub.mut_subcommand("key", |key| {
+                key.hide(kind != Owner).mut_subcommands(|verb| verb.hide(kind != Owner))
+            })
         })
         .mut_subcommand("runner", |sub| {
             let sub = if kind == Owner {

@@ -18,6 +18,7 @@ pub(crate) mod external_project_grants;
 pub(crate) mod folders;
 pub(crate) mod gates;
 mod guidance;
+pub(crate) mod integration_keys;
 pub(crate) mod issues;
 pub(crate) mod journals;
 #[cfg(test)]
@@ -95,7 +96,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 57;
+pub(crate) const SCHEMA_VERSION: u32 = 58;
 
 #[cfg(test)]
 enum RunAccess {
@@ -257,6 +258,7 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
     tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
     tx.execute("INSERT INTO runner_pickup VALUES (1,0,1)", [])?;
+    integration_keys::seed(tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -331,8 +333,12 @@ impl Store {
         project_pause::verify_pickup_history(&tx)?;
         runner_pickup::verify(&tx)?;
         project_archive::verify(&tx)?;
+        integration_keys::verify(&tx)?;
         external_project_grants::verify(&tx)?;
-        external_project_grants::reconcile_credential(&tx, keys.external_audit_id())?;
+        #[cfg(test)]
+        if let Some(bearer) = keys.fixture_integration() {
+            integration_keys::provision_fixture(&tx, &keys, bearer)?;
+        }
         if let Some(definition) = definition {
             definitions::install(&tx, definition)?;
         }

@@ -26,6 +26,8 @@ mod health;
 mod installed_acceptance;
 #[path = "tracer/integration_grant.rs"]
 mod integration_grant;
+#[path = "tracer/integration_key.rs"]
+mod integration_key;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
 #[path = "tracer/lifecycle_actions.rs"]
@@ -87,7 +89,7 @@ use uuid::Uuid;
 const BIN: &str = env!("CARGO_BIN_EXE_shunt");
 const USER: &str = "sk-shu-synthetic-direct-user-key";
 const RUNNER: &str = "sk-shn-synthetic-tracer-runner-key";
-const EXTERNAL: &str = "sk-she-synthetic-workflow-actor";
+const EXTERNAL: &str = "sk-she-8c02db949e84cfac2bae0e4932beaeb6e65c2ff387127d9372efc03be9fd03b3";
 const SEED: &str = "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71";
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -209,6 +211,19 @@ impl Fixture {
 
     fn server_with_command(
         &self,
+        cmd: Command,
+        guidance: &str,
+        listen: &str,
+        definition: Option<&Path>,
+    ) -> (Process, String) {
+        if !self.db.exists() {
+            self.provision_synthetic_integration();
+        }
+        self.server_unprovisioned_with_command(cmd, guidance, listen, definition)
+    }
+
+    fn server_unprovisioned_with_command(
+        &self,
         mut cmd: Command,
         guidance: &str,
         listen: &str,
@@ -222,7 +237,6 @@ impl Fixture {
             cmd.env("SHUNT_USER_KEY", USER)
                 .env("SHUNT_RUNNER_KEY", RUNNER)
                 .env("SHUNT_SERVER_SEED", SEED)
-                .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
                 .args(["--listen", listen, "--database"])
                 .arg(&self.db)
                 .args(["--guidance", guidance])
@@ -238,6 +252,58 @@ impl Fixture {
             }
         });
         (child, rx.recv_timeout(WAIT).expect("server readiness"))
+    }
+
+    // Most unrelated tracers use one known test bearer. Register normally to
+    // establish real lifecycle metadata, then replace only its verifier in the
+    // isolated, stopped fixture. Restored or existing DBs are never reprovisioned.
+    fn provision_synthetic_integration(&self) {
+        let (mut server, url) =
+            self.server_unprovisioned_with_command(command(), "", "127.0.0.1:0", None);
+        let observed: Value = http()
+            .get(format!("{url}/v1/integration/key"))
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        let provisioned: Value = http()
+            .put(format!("{url}/v1/integration/key"))
+            .bearer_auth(USER)
+            .json(&json!({"operation":"register","expected":observed["version"]}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&server.0),
+            rustix::process::Signal::TERM,
+        )
+        .unwrap();
+        assert!(server.wait_for_exit().success());
+        let integration = Uuid::parse_str(provisioned["integration_id"].as_str().unwrap()).unwrap();
+        let credential =
+            Uuid::parse_str(provisioned["version"]["credential_id"].as_str().unwrap()).unwrap();
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &hex::decode(SEED).unwrap());
+        let mut digest = ring::hmac::Context::with_key(&key);
+        digest.update(b"shunt/integration-verifier/v1\0");
+        digest.update(integration.as_bytes());
+        digest.update(credential.as_bytes());
+        digest.update(EXTERNAL.as_bytes());
+        assert_eq!(
+            Connection::open(&self.db)
+                .unwrap()
+                .execute(
+                    "UPDATE integration_key SET verifier=?1 WHERE singleton=1 AND credential_id=?2",
+                    rusqlite::params![digest.sign().as_ref(), credential.to_string()],
+                )
+                .unwrap(),
+            1
+        );
     }
 }
 
@@ -1490,11 +1556,6 @@ fn server_rejects_untyped_or_wrong_kind_provisioning_without_echoing_keys() {
     for (name, prefix, wrong_kind) in [
         ("SHUNT_USER_KEY", "sk-shu-", "sk-shn-synthetic-wrong-kind"),
         ("SHUNT_RUNNER_KEY", "sk-shn-", "sk-shr-synthetic-wrong-kind"),
-        (
-            "SHUNT_EXTERNAL_KEY",
-            "sk-she-",
-            "sk-shu-synthetic-wrong-kind",
-        ),
     ] {
         for value in [
             "synthetic-no-prefix",
@@ -1507,7 +1568,6 @@ fn server_rejects_untyped_or_wrong_kind_provisioning_without_echoing_keys() {
                     .env("SHUNT_SERVER_SEED", SEED)
                     .env("SHUNT_USER_KEY", USER)
                     .env("SHUNT_RUNNER_KEY", RUNNER)
-                    .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
                     .env(name, value)
                     .args(["serve", "--listen", "127.0.0.1:0", "--database"])
                     .arg(&fixture.db)

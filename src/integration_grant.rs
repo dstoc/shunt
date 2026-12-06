@@ -52,6 +52,11 @@ pub(crate) enum DesiredGrant {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Manage the configured integration credential.
+    Key {
+        #[command(subcommand)]
+        command: crate::integration_key::Command,
+    },
     /// Manage explicit project access for the configured integration.
     Grant {
         #[command(subcommand)]
@@ -117,7 +122,10 @@ impl Command {
 
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
-        let Self::Grant { command } = self;
+        let command = match self {
+            Self::Grant { command } => command,
+            Self::Key { command } => return command.run(endpoint),
+        };
         let request = match command {
             Grant::Show => api.get(PATH, &key),
             Grant::Set {
