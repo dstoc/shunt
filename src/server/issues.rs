@@ -47,9 +47,15 @@ pub(super) async fn edit_with_scope(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct MovePath {
+    project: Option<String>,
+    id: Uuid,
+}
+
 pub(super) async fn move_issue(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path(MovePath { project, id }): Path<MovePath>,
     headers: HeaderMap,
     body: Result<Json<DirectMove>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
@@ -57,7 +63,8 @@ pub(super) async fn move_issue(
     let body = body
         .map(|Json(body)| body)
         .map_err(|_| Error::Invalid("invalid issue move"));
-    app.change(move |db| db.move_issue(&key, id, body?)).await?;
+    app.change(move |db| db.move_issue(&key, project.as_deref(), id, body?))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

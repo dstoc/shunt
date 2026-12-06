@@ -1457,3 +1457,154 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         stop(&url, id, &execution.to_string());
     }
 }
+
+#[test]
+fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let project = owner(&url, &["project", "show"]);
+    let workflow = project["default_workflow_id"].as_str().unwrap();
+    let mut definition = owner(&url, &["workflow", "definition", "show", workflow]);
+    let active = WorkflowStateId::IMPLEMENT.as_str();
+    let destination = Uuid::new_v4().to_string();
+    definition["states"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":destination,"name":"Check","position":2,"category":"active"}));
+    let revision: Value = http()
+        .put(format!("{url}/v1/workflows/{workflow}"))
+        .bearer_auth(USER)
+        .json(&definition)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let revision = revision["revision"].as_i64().unwrap();
+    owner(
+        &url,
+        &[
+            "project",
+            "create",
+            "ops",
+            "--name",
+            "Ops Team",
+            "--workflow-id",
+            workflow,
+            "--workflow-revision",
+            &revision.to_string(),
+        ],
+    );
+    allow_sibling_fixed_pair(&url);
+    let context = format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4());
+    http().put(context).bearer_auth(USER)
+        .json(&json!({"base_revision":0,"item":{
+            "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"repo",
+            "payload":{"kind":"repository","source":fixture.repo,"reference":"HEAD","checkout_dir":"ops"}
+        }})).send().unwrap().error_for_status().unwrap();
+    for project in ["default", "ops"] {
+        owner(
+            &url,
+            &["--project", project, "issue", "create", "--task", project],
+        );
+    }
+    declarations::install_agent_policy(&url);
+    let declaration =
+        serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{active}").parse().unwrap(),
+        ])))
+        .unwrap();
+    let mut work = BufReader::new(
+        connect_work(&url, RUNNER, &declaration, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let offer = frame(&mut work);
+    assert_eq!(offer["project_id"], "ops");
+    let run: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let id = run["run_id"].as_str().unwrap();
+    let key = run["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    post(
+        &format!("{url}/v1/runs/{id}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let claim = declarations::claim_fixture(&url, id, key, execution);
+
+    let show = |reference: &str| cli(&url, &["show", reference]);
+    let before = show("ops/1");
+    let default = show("default/1");
+    assert_ne!(before["issue_id"], default["issue_id"]);
+    assert_eq!(before["claim"]["id"], claim);
+    let issue = before["issue_id"].as_str().unwrap();
+    let base = before["version"].as_i64().unwrap();
+    let qualified = format!("{url}/v1/projects/ops/issues/{issue}/move");
+    let move_body = |base, revision| json!({"state":destination,"base_version":base,"workflow_revision":revision});
+    for denied in [EXTERNAL, RUNNER, key] {
+        assert_eq!(
+            post(&qualified, denied, move_body(base, revision)).status(),
+            403
+        );
+    }
+    let wrong = format!("{url}/v1/projects/default/issues/{issue}/move");
+    assert_eq!(post(&wrong, USER, move_body(base, revision)).status(), 404);
+    let legacy = format!("{url}/v1/issues/{issue}/move");
+    assert_eq!(post(&legacy, USER, move_body(base, revision)).status(), 404);
+    for (base, revision) in [(base - 1, revision), (base, revision - 1)] {
+        assert_eq!(
+            post(&qualified, USER, move_body(base, revision)).status(),
+            409
+        );
+    }
+    assert_eq!(show("ops/1"), before);
+
+    let move_cli = |ambient: &str, reference: &str, state: &str, version: i64| {
+        let output = command()
+            .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_PROJECT", ambient)
+            .args([
+                "issue",
+                "move",
+                reference,
+                "--state",
+                state,
+                "--base-version",
+                &version.to_string(),
+                "--workflow-revision",
+                &revision.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    move_cli("default", "Ops Team/1", &destination, base);
+    let moved = show("ops/1");
+    assert_eq!(moved["version"], base + 1);
+    assert_eq!(moved["state_entry_version"], base + 1);
+    assert_eq!(moved["workflow_state"], destination);
+    assert_eq!(moved["strikes"], before["strikes"]);
+    assert_eq!(moved["blockers"], before["blockers"]);
+    assert!(moved["claim"].is_null());
+    let history = agent_history(&url, id);
+    assert_eq!(history["claims"][0]["id"], claim);
+    assert_eq!(history["claims"][0]["outcome"], "revoked");
+    assert_eq!(history["stop_pending"], true);
+    assert!(history["settlement"].is_null());
+
+    move_cli("Ops Team", "1", active, base + 1);
+    let returned = show("ops/1");
+    assert_eq!(returned["workflow_state"], active);
+    assert_eq!(returned["state_entry_version"], base + 2);
+    assert!(returned["claim"].is_null());
+    assert_eq!(agent_history(&url, id), history);
+    assert_eq!(show("default/1"), default);
+}

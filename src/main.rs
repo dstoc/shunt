@@ -312,6 +312,7 @@ enum Issue {
     },
     /// Move an issue to another active state in its workflow.
     Move {
+        /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
         #[arg(long)]
         state: Uuid,
@@ -789,9 +790,9 @@ fn main() -> Result<()> {
                     base_version,
                     workflow_revision,
                 } => {
-                    let id = project.resolve(&id)?;
+                    let path = project.owner_issue_path(&id)?;
                     client::request(api.post(
-                        &format!("/v1/issues/{id}/move"),
+                        &format!("{path}/move"),
                         &key,
                         &DirectMove {
                             state,
@@ -799,9 +800,7 @@ fn main() -> Result<()> {
                             workflow_revision,
                         },
                     ))
-                    .with_context(|| {
-                        format!("move failed. Inspect with `shunt issue show {id}`")
-                    })?;
+                    .context("move failed. Inspect with `shunt issue show` using the same issue reference")?;
                     return Ok(());
                 }
                 Issue::Resume { id, base_version } => {

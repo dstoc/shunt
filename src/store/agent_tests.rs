@@ -1302,6 +1302,7 @@ fn owner_revocation_during_grace(destination: Option<Uuid>) {
             store
                 .move_issue(
                     USER,
+                    None,
                     issues[0],
                     DirectMove {
                         state,
@@ -2096,7 +2097,7 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
     let reject_foreign_and_missing = |store: &mut Store| {
         for id in [moved, Uuid::nil()] {
             assert!(matches!(
-                store.move_issue(USER, id, movement()),
+                store.move_issue(USER, None, id, movement()),
                 Err(Error::Missing)
             ));
         }
@@ -2115,7 +2116,7 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
     )?;
     reject_foreign_and_missing(&mut store);
     assert!(matches!(
-        store.move_issue(USER, local, movement()),
+        store.move_issue(USER, None, local, movement()),
         Err(Error::Conflict("dispatch held after restore"))
     ));
     assert!(matches!(
@@ -2174,7 +2175,7 @@ fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
         base_version: 1,
         workflow_revision: WORKFLOW_REVISION,
     };
-    assert!(store.move_issue("test-user", moved, body()).is_err());
+    assert!(store.move_issue("test-user", None, moved, body()).is_err());
     assert_eq!(store.show("test-user", moved).unwrap(), before);
     assert_eq!(
         count(
@@ -2192,8 +2193,8 @@ fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
     );
 
     store.db.execute_batch("DROP TRIGGER fail_move").unwrap();
-    store.move_issue("test-user", moved, body()).unwrap();
-    store.move_issue("test-user", parked, body()).unwrap();
+    store.move_issue("test-user", None, moved, body()).unwrap();
+    store.move_issue("test-user", None, parked, body()).unwrap();
     let after = store.show("test-user", moved).unwrap();
     assert_eq!(after["status"], "blocked");
     assert_eq!(after["blockers"], before["blockers"]);
@@ -2240,6 +2241,7 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
     store
         .move_issue(
             "test-user",
+            None,
             id,
             DirectMove {
                 state: target,
