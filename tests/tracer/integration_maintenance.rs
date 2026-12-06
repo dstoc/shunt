@@ -116,10 +116,15 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     for path in [context, &journal] {
         assert_eq!(get(&actor, path).status(), 403);
     }
-    let selected = |context, journal| json!({"scope":"selected","project_ids":["default"],"edit_context":context,"edit_journal":journal});
+    let selected = |context, journal| {
+        let capabilities: Vec<_> = [(context, "manage-context"), (journal, "manage-journals")]
+            .into_iter()
+            .filter_map(|(include, capability): (bool, _)| include.then_some(capability))
+            .collect();
+        json!({"scope":"selected","project_ids":["default"],"capabilities":capabilities})
+    };
     let context_only = grant(selected(true, false));
-    assert_eq!(context_only["edit_context"], true);
-    assert_eq!(context_only["edit_journal"], false);
+    assert_eq!(context_only["capabilities"], json!(["manage-context"]));
     assert_eq!(get(&actor, &journal).status(), 403);
     assert_eq!(
         send(&actor, Method::POST, &journal, append.clone()).status(),
@@ -293,7 +298,7 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
         3
     );
 
-    grant(json!({"scope":"all","edit_journal":true}));
+    grant(json!({"scope":"all","capabilities":["manage-journals"]}));
     create_project("later");
     let later = format!("/v1/projects/later/states/{state}/journal");
     assert_eq!(

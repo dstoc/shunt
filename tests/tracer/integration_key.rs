@@ -69,7 +69,7 @@ pub(super) fn grant_projects(url: &str, projects: &[&str]) -> Value {
     grant_actor_projects(url, "tracer", projects)
 }
 
-fn grant_actor_projects(url: &str, actor: &str, projects: &[&str]) -> Value {
+pub(super) fn grant_actor_projects(url: &str, actor: &str, projects: &[&str]) -> Value {
     let path = format!("/v1/integrations/{actor}/grant");
     let current: Value = get(url, &path, USER)
         .error_for_status()
@@ -532,14 +532,7 @@ fn named_integrations_isolate_grants_and_share_only_eligible_routes() {
     let ops = cli_post_project(&url);
     let ci_grant = grant_actor_projects(&url, "ci", &["default", ops]);
     let review_grant = grant_actor_projects(&url, "review", &["default"]);
-    assert_eq!(
-        ci_grant["version"]["generation"],
-        review_grant["version"]["generation"]
-    );
-    assert_ne!(
-        ci_grant["version"]["grant_id"],
-        review_grant["version"]["grant_id"]
-    );
+    assert_ne!(ci_grant["version"], review_grant["version"]);
     let ops_activity = format!("/v1/projects/{ops}/activity");
     assert_eq!(get(&url, &ops_activity, &review).status(), 403);
 

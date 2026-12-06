@@ -1,5 +1,18 @@
 use super::*;
 
+// Only historical-audit assertions need the internal identifier. CLI and API
+// requests pass the returned version back unchanged.
+pub(super) fn grant_audit_id(view: &Value) -> &str {
+    let id = view["version"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('.')
+        .unwrap()
+        .1;
+    assert!(Uuid::parse_str(id).is_ok());
+    id
+}
+
 #[test]
 fn owner_manages_named_integration_grant_with_observed_version() {
     let fixture = Fixture::new();
@@ -76,11 +89,10 @@ fn owner_manages_named_integration_grant_with_observed_version() {
 
     let empty = cli_view(&["show"]);
     let zero = &empty["version"];
-    let binding = zero["binding"].as_str().unwrap();
-    assert!(Uuid::parse_str(binding).is_ok());
+    let empty_token = zero.as_str().unwrap();
     assert_eq!(
         empty,
-        json!({"scope":"none","project_ids":[],"direct_move":false,"create_issue":false,"review_proposals":false,"edit_context":false,"edit_journal":false,"version":{"generation":0,"grant_id":null,"binding":binding}})
+        json!({"scope":"none","project_ids":[],"capabilities":[],"version":zero})
     );
     for key in [
         RUNNER,
@@ -93,21 +105,11 @@ fn owner_manages_named_integration_grant_with_observed_version() {
     }
     assert_eq!(get(USER).status(), 200);
     assert_eq!(
-        put(
-            USER,
-            &json!({"generation":0,"binding":binding}),
-            json!({"scope":"all"})
-        )
-        .status(),
+        put(USER, &json!({"generation":0}), json!({"scope":"all"})).status(),
         422
     );
     assert_eq!(
-        put(
-            USER,
-            &json!({"generation":0,"grant_id":null}),
-            json!({"scope":"all"})
-        )
-        .status(),
+        put(USER, &json!("invalid"), json!({"scope":"all"})).status(),
         422
     );
     assert_eq!(
@@ -127,18 +129,7 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         .status(),
         404
     );
-    assert_eq!(
-        cli_view(&[
-            "revoke",
-            "--base-binding",
-            binding,
-            "--base-generation",
-            "0",
-            "--base-grant-id",
-            "none"
-        ]),
-        empty
-    );
+    assert_eq!(cli_view(&["revoke", "--base-version", empty_token]), empty);
 
     let project = |args: &[&str]| {
         let out = command()
@@ -171,77 +162,51 @@ fn owner_manages_named_integration_grant_with_observed_version() {
     create("peer", "Peer");
     assert_eq!(qualified_access("ops"), 403);
 
-    let selected = cli_view(&[
-        "set",
-        "ops",
-        "default",
-        "--base-binding",
-        binding,
-        "--base-generation",
-        "0",
-        "--base-grant-id",
-        "none",
-    ]);
+    let selected = cli_view(&["set", "ops", "default", "--base-version", empty_token]);
     let one = &selected["version"];
-    assert_eq!(one["generation"], 1);
-    let id = one["grant_id"].as_str().unwrap();
-    assert!(Uuid::parse_str(id).is_ok());
+    assert_ne!(one, zero);
+    let id = grant_audit_id(&selected);
     assert_eq!(
         selected,
-        json!({"scope":"selected","project_ids":["default","ops"],"direct_move":false,"create_issue":false,"review_proposals":false,"edit_context":false,"edit_journal":false,"version":one})
+        json!({"scope":"selected","project_ids":["default","ops"],"capabilities":[],"version":one})
     );
     assert_eq!(read(get(USER)), selected);
     assert_eq!(qualified_access("ops"), 200);
     assert_eq!(qualified_access("peer"), 403);
 
     let same = || json!({"scope":"selected","project_ids":["ops","default"]});
+    let other_path = fixture.root.path().join("other-actor.key");
+    super::integration_key::register_actor(&url, "other", &other_path);
+    let other_grant = super::integration_key::grant_actor_projects(&url, "other", &["default"]);
+    let original = one.as_str().unwrap();
     for stale in [
         zero.clone(),
-        json!({"generation":1,"grant_id":null,"binding":binding}),
-        json!({"generation":1,"grant_id":Uuid::nil(),"binding":binding}),
-        json!({"generation":0,"grant_id":id,"binding":binding}),
-        json!({"generation":1,"grant_id":id,"binding":Uuid::nil()}),
+        other_grant["version"].clone(),
+        json!(original.strip_suffix(id).unwrap().to_owned() + &Uuid::nil().to_string()),
+        json!(original.replacen(".1.", ".2.", 1)),
     ] {
         assert_eq!(put(USER, &stale, same()).status(), 409);
         assert_eq!(put(USER, &stale, json!({"scope":"revoked"})).status(), 409);
     }
     assert_eq!(read(put(USER, one, same())), selected);
 
-    let all = cli_view(&[
-        "set",
-        "--all",
-        "--base-binding",
-        binding,
-        "--base-generation",
-        "1",
-        "--base-grant-id",
-        id,
-    ]);
+    let all = cli_view(&["set", "--all", "--base-version", one.as_str().unwrap()]);
     let two = &all["version"];
-    let id = two["grant_id"].as_str().unwrap();
-    assert_eq!(two["generation"], 2);
+    assert_ne!(two, one);
     assert_eq!(
         all,
-        json!({"scope":"all","project_ids":[],"direct_move":false,"create_issue":false,"review_proposals":false,"edit_context":false,"edit_journal":false,"version":two})
+        json!({"scope":"all","project_ids":[],"capabilities":[],"version":two})
     );
     assert_eq!(read(put(USER, two, json!({"scope":"all"}))), all);
     create("future", "Future");
     assert_eq!(qualified_access("future"), 200);
 
-    let revoked = cli_view(&[
-        "revoke",
-        "--base-binding",
-        binding,
-        "--base-generation",
-        "2",
-        "--base-grant-id",
-        id,
-    ]);
+    let revoked = cli_view(&["revoke", "--base-version", two.as_str().unwrap()]);
     let three = &revoked["version"];
-    assert_eq!(three["generation"], 3);
+    assert_ne!(three, two);
     assert_eq!(
         revoked,
-        json!({"scope":"revoked","project_ids":[],"direct_move":false,"create_issue":false,"review_proposals":false,"edit_context":false,"edit_journal":false,"version":three})
+        json!({"scope":"revoked","project_ids":[],"capabilities":[],"version":three})
     );
     assert_eq!(put(USER, two, json!({"scope":"revoked"})).status(), 409);
     assert_eq!(read(put(USER, three, json!({"scope":"revoked"}))), revoked);
@@ -259,5 +224,5 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         403
     );
     drop(server);
-    assert_eq!(grant_events(), 3);
+    assert_eq!(grant_events(), 4);
 }

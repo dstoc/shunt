@@ -53,7 +53,7 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     assert_eq!(create(CREATE, EXTERNAL, original.clone()).status(), 403);
 
     let baseline = ok(read(&url, USER, GRANT));
-    assert_eq!(baseline["create_issue"], false);
+    assert_eq!(baseline["capabilities"], json!([]));
     let version = &baseline["version"];
     let grant = json_output(invoke(
         &url,
@@ -64,17 +64,13 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
             "set",
             "tracer",
             "default",
-            "--create-issue",
-            "--base-binding",
-            version["binding"].as_str().unwrap(),
-            "--base-generation",
-            &version["generation"].to_string(),
-            "--base-grant-id",
-            version["grant_id"].as_str().unwrap(),
+            "--capability",
+            "create-issue",
+            "--base-version",
+            version.as_str().unwrap(),
         ],
     ));
-    assert_eq!(grant["create_issue"], true);
-    assert_eq!(grant["direct_move"], false);
+    assert_eq!(grant["capabilities"], json!(["create-issue"]));
     let grant_update = |expected: &Value, capabilities: Value| {
         patch(
             &url,
@@ -245,7 +241,7 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     let moved_grant = ok(grant_update(
         &grant["version"],
         json!({
-            "scope":"selected","project_ids":["ops"],"create_issue":true
+            "scope":"selected","project_ids":["ops"],"capabilities":["create-issue"]
         }),
     ));
     assert_eq!(create(CREATE, active, replay.clone()).status(), 403);
@@ -275,7 +271,7 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         &moved_grant["version"],
         json!({"scope":"revoked"}),
     ));
-    assert_eq!(revoked["create_issue"], false);
+    assert_eq!(revoked["capabilities"], json!([]));
     assert_eq!(
         create(sibling, active, shared_request.clone()).status(),
         403
@@ -322,7 +318,7 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
             (
                 "external:tracer".into(),
                 key.as_str().unwrap().into(),
-                grant["version"]["grant_id"].as_str().unwrap().into(),
+                super::integration_grant::grant_audit_id(grant).into(),
                 expected_consent.map(str::to_owned)
             )
         );
@@ -332,7 +328,7 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         database
             .execute(
                 "UPDATE external_issue_create_audit SET grant_id=? WHERE issue_id=?",
-                [revoked["version"]["grant_id"].as_str().unwrap(), issue],
+                [super::integration_grant::grant_audit_id(&revoked), issue],
             )
             .unwrap(),
         1
@@ -364,7 +360,7 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
         Method::PUT,
         json!({
             "expected":baseline["version"],
-            "grant":{"scope":"selected","project_ids":["default"],"create_issue":true}
+            "grant":{"scope":"selected","project_ids":["default"],"capabilities":["create-issue"]}
         }),
     ));
     let created = ok(post(

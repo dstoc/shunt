@@ -92,9 +92,7 @@ owner_grant_command() {
 }
 observed=$(owner_grant_command show tracer)
 owner_grant_command set tracer default \
-    --base-binding "$(jq -er .version.binding <<<"$observed")" \
-    --base-generation "$(jq -er .version.generation <<<"$observed")" \
-    --base-grant-id "$(jq -r '.version.grant_id // "none"' <<<"$observed")"
+    --base-version "$(jq -er .version <<<"$observed")"
 ```
 
 To rotate or revoke an active credential, use `integration key show tracer`
@@ -591,7 +589,7 @@ Each child starts in quarantine. A member or an explicitly authorized integratio
 issue "$decision" "$child" --base-version "$child_version"
 ```
 
-Use `PROJECT/NUMBER` or select a project for a UUID. The configured-project HTTP form `POST /v1/issues/{id}/review` remains direct-user only. `POST /v1/projects/{project}/issues/{id}/review` also accepts an integration with `review_proposals` in that project. Both take `decision` and `base_version`.
+Use `PROJECT/NUMBER` or select a project for a UUID. The configured-project HTTP form `POST /v1/issues/{id}/review` remains direct-user only. `POST /v1/projects/{project}/issues/{id}/review` also accepts an integration with `review-proposals` in that project. Both take `decision` and `base_version`.
 
 Approval starts the proposal’s first workflow entry in the current initial state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field still describes the canonical issue’s workflow. Review records the direct user or named integration and does not change execution consent. A second decision returns HTTP 409.
 
@@ -702,43 +700,46 @@ Use the owner key to manage one named actor's explicit project grant:
 
 ```sh
 shunt integration grant show tracer
-shunt integration grant set tracer ops --base-binding BINDING --base-generation GENERATION --base-grant-id GRANT_ID
-shunt integration grant set tracer --all --base-binding BINDING --base-generation GENERATION --base-grant-id GRANT_ID
-shunt integration grant revoke tracer --base-binding BINDING --base-generation GENERATION --base-grant-id GRANT_ID
+shunt integration grant set tracer ops --capability direct-move --base-version VERSION
+shunt integration grant set tracer --all --base-version VERSION
+shunt integration grant revoke tracer --base-version VERSION
 ```
 
-Read all three version fields from `show`. Before the first grant, the
-generation is 0 and the grant ID is null; pass `none` for that ID. The binding
-prevents an observation from another actor or from before restore authorizing
-a change. A replacement grant fences existing streams. Reconnect with a fresh
-snapshot.
+Copy the current `version` from `show` before each change. Pass it unchanged as
+`--base-version`, including for the first grant. A version is specific to the
+actor and restore epoch; it is not a credential. Replacing a grant fences
+existing streams. Reconnect with a fresh snapshot.
 
 An explicit list grants only the selected project IDs, including `default`
-only when listed. `--all` includes projects created later. Add `--direct-move`
-only if the actor should be able to bypass workflow actions and directly move
-issues in that scope. Replacing the grant without the flag removes that
-capability. Revocation ends all project access without changing the credential.
-Restore withdraws every grant.
+only when listed. `--all` includes projects created later, within this
+instance. Repeat `--capability` for each optional permission. The available
+values are `create-issue`, `direct-move`, `manage-context`, `manage-journals`,
+and `review-proposals`. Only grant `direct-move` if the actor should bypass
+configured workflow actions. A set replaces both project scope and the
+capabilities; the set is empty if omitted. Revocation ends project access
+without changing the credential. Restore withdraws every grant.
 
 `GET /v1/integrations/{actor}/grant` returns the current scope, sorted project
-IDs, and version. Use that version as `expected` in the matching `PUT`. Supply
-scope `selected` with project IDs, or scope `all` or `revoked` without project IDs. For an active scope, `direct_move`, `create_issue`, and `review_proposals` default to false.
+IDs, capabilities, and opaque version. Use the version string as `expected`
+in the matching `PUT`. Supply scope `selected` with project IDs, or scope
+`all` or `revoked` without project IDs. Use a `capabilities` array for
+`selected` and `all`; omit it for an empty set and with `revoked`.
 
 ### Review proposals with an integration
 
-Add `--review-proposals` to `integration grant set ACTOR PROJECT` with the observed grant version to permit approvals and rejections in the selected scope. The grant and the actor’s name alone do not enable review. This grants decision authority, not a supervisor inbox. The caller must obtain the issue reference and version through an authorized source. Replacing the grant without the flag removes review authority. The flag does not allow issue creation, direct moves, ordinary workflow transitions, or changes to runner consent.
+Add `--capability review-proposals` to `integration grant set ACTOR PROJECT` with the observed grant version to permit approvals and rejections in the selected scope. The grant and the actor’s name alone do not enable review. This grants decision authority, not a supervisor inbox. The caller must obtain the issue reference and version through an authorized source. Replacing the grant without the capability removes review authority. The capability does not allow issue creation, direct moves, ordinary workflow transitions, or changes to runner consent.
 
 ### Maintain project context and journals with an integration
 
-Add `--edit-context` or `--edit-journal` to `integration grant set` with the observed grant version. Each flag grants read and write access to that resource only, in the granted projects. Both are off by default. Replacing the grant without a flag removes that capability.
+Add `--capability manage-context` or `--capability manage-journals` to `integration grant set` with the observed grant version. Each capability grants read and write access to that resource only, in the granted projects. Both are off by default. Replacing the grant without a capability removes it.
 
-Use the ordinary `context` and `journal` commands with an explicit project ID. With `--edit-context`, listing and revision reads include only items in that project. Writes cannot take over an item in another scope or move it into or out of the project. Neither flag grants access to instance-wide context, including historical revisions.
+Use the ordinary `context` and `journal` commands with an explicit project ID. With `--capability manage-context`, listing and revision reads include only items in that project. Writes cannot take over an item in another scope or move it into or out of the project. Neither capability grants access to instance-wide context, including historical revisions.
 
-With `--edit-journal`, append and rewrite retain the named integration as author. An exact retry can recover the receipt after key rotation if the original grant is still current. Replacing or revoking the grant ends that retry authority. Archived projects reject new writes, and restore disables integration credentials and withdraws their grants.
+With `--capability manage-journals`, append and rewrite retain the named integration as author. An exact retry can recover the receipt after key rotation if the original grant is still current. Replacing or revoking the grant ends that retry authority. Archived projects reject new writes, and restore disables integration credentials and withdraws their grants.
 
 ### Create issues with an integration
 
-Add `--create-issue` when setting a grant to allow that actor to create ordinary issues in the granted scope. The flag does not allow direct moves, changes to personal runner consent, or quarantine approval. Replacing the grant without `--create-issue` removes creation authority.
+Add `--capability create-issue` when setting a grant to allow that actor to create ordinary issues in the granted scope. The capability does not allow direct moves, changes to personal runner consent, or quarantine approval. Replacing the grant without `--capability create-issue` removes creation authority.
 
 ```sh
 shunt --project ops issue create --title "Check the scheduled build" --blocked-by ops/42

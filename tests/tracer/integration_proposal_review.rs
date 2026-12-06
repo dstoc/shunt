@@ -75,7 +75,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         &fixture.root.path().join("synthetic-supervisor"),
     );
     let initial = read(&url, GRANT);
-    assert_eq!(initial["review_proposals"], false);
+    assert_eq!(initial["capabilities"], json!([]));
     let change_grant = |expected: &Value, grant: Value| {
         ok(request(
             &url,
@@ -118,7 +118,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     let create_only = change_grant(
         &initial["version"],
         json!({
-            "scope":"selected","project_ids":["default"],"create_issue":true
+            "scope":"selected","project_ids":["default"],"capabilities":["create-issue"]
         }),
     );
     assert_eq!(
@@ -128,12 +128,10 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     let allowed = change_grant(
         &create_only["version"],
         json!({
-            "scope":"selected","project_ids":["default"],"review_proposals":true
+            "scope":"selected","project_ids":["default"],"capabilities":["review-proposals"]
         }),
     );
-    assert_eq!(allowed["review_proposals"], true);
-    assert_eq!(allowed["create_issue"], false);
-    assert_eq!(allowed["direct_move"], false);
+    assert_eq!(allowed["capabilities"], json!(["review-proposals"]));
     for key in [RUNNER, agent.key()] {
         assert_eq!(review(&url, &path(&approved), key, "approve", 1), 403);
     }
@@ -249,7 +247,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     let active = rotated["bearer"].as_str().unwrap();
     let wildcard = change_grant(
         &allowed["version"],
-        json!({"scope":"all","review_proposals":true}),
+        json!({"scope":"all","capabilities":["review-proposals"]}),
     );
     assert_eq!(
         review(&url, &path(&rejected), &supervisor, "reject", 1),
@@ -310,7 +308,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     assert_eq!(advanced["state_entry_version"], 3);
 
     let withdrawn = change_grant(&wildcard["version"], json!({"scope":"revoked"}));
-    assert_eq!(withdrawn["review_proposals"], false);
+    assert_eq!(withdrawn["capabilities"], json!([]));
     assert_eq!(review(&url, &path(&pending), active, "approve", 1), 403);
     assert_eq!(show(&pending)["status"], "quarantined");
     agent.finish(&url, 0);
@@ -366,7 +364,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
                 kind.into(),
                 "external:supervisor".into(),
                 key.as_str().unwrap().into(),
-                grant["version"]["grant_id"].as_str().unwrap().into(),
+                super::integration_grant::grant_audit_id(grant).into(),
                 publication["revision"].as_i64().unwrap(),
             )
         );

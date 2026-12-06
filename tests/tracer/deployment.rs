@@ -660,7 +660,7 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
         );
         let grant = json_response(get(&format!("{base}/grant"), owner));
         http().put(format!("{base}/grant")).bearer_auth(owner)
-            .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default"],"edit_context":true,"edit_journal":true}}))
+            .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default"],"capabilities":["manage-context","manage-journals"]}}))
             .send().unwrap().error_for_status().unwrap();
         registered["bearer"].as_str().unwrap().to_owned()
     };

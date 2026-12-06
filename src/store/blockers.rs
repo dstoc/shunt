@@ -453,7 +453,12 @@ impl Store {
                         integration_keys::Proof::Bearer(key),
                     )?;
                     let scope = external_project_grants::project_grant_for(tx, principal, project)?
-                        .filter(|scope| scope.grant.create_issue)
+                        .filter(|scope| {
+                            scope
+                                .grant
+                                .capabilities
+                                .contains(&crate::integration_grant::Capability::CreateIssue)
+                        })
                         .ok_or(Error::Unauthorized)?;
                     let name = integration_keys::actor_name(tx, principal.integration)?;
                     Ok(IssueCreator::External {

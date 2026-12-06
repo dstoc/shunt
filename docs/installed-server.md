@@ -154,15 +154,14 @@ deployed integration.
 shunt integration key register ci --key-out ci.key
 shunt integration key show ci
 shunt integration grant show ci
-shunt integration grant set ci ops --base-binding BINDING --base-generation 0 --base-grant-id none
+shunt integration grant set ci ops --base-version VERSION
 ```
 
 Registration creates the actor's key, not its project grant. The CLI writes
 the bearer to a new private file and omits it from JSON output. Configure the
-external service with that actor's credential. Use the binding, generation, and
-grant ID returned by `grant show` when replacing or revoking access. The command
-above assumes a new grant. Pass `--all` instead of project IDs to also grant
-access to projects created later.
+external service with that actor's credential. Pass the current `version` from
+`grant show` as `--base-version` when setting or revoking access. Pass `--all`
+instead of project IDs to also grant access to projects created later.
 
 To rotate or revoke a credential, read `key show ACTOR` and supply its
 `--base-generation`, `--base-state-id`, and `--base-credential-id` (use

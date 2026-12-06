@@ -1,6 +1,8 @@
 //! Owner management of a named integration's project access.
 
-use clap::{Args, Subcommand};
+use std::{collections::BTreeSet, fmt, str::FromStr};
+
+use clap::{Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -10,14 +12,93 @@ pub(crate) const PATH: &str = "/v1/integrations/{actor}/grant";
 pub(crate) const MAX_PROJECTS: usize = 32;
 pub(crate) const MAX_BODY: usize = 4096;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ts_rs::TS, ValueEnum,
+)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Capability {
+    /// Create issues in granted projects.
+    CreateIssue,
+    /// Move issues without taking a configured transition.
+    DirectMove,
+    /// Read and edit project context.
+    ManageContext,
+    /// Read and edit project journals.
+    ManageJournals,
+    /// Approve or reject quarantined issues.
+    ReviewProposals,
+}
+
+pub(crate) type Capabilities = BTreeSet<Capability>;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub(crate) struct GrantVersion {
     pub binding: Uuid,
     pub generation: i64,
-    // Require the field even when it is explicitly null.
-    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub grant_id: Option<Uuid>,
+}
+
+impl fmt::Display for GrantVersion {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "v1.{}.{}.", self.binding, self.generation)?;
+        match self.grant_id {
+            Some(id) => write!(out, "{id}"),
+            None => out.write_str("-"),
+        }
+    }
+}
+
+impl FromStr for GrantVersion {
+    type Err = &'static str;
+
+    fn from_str(encoded: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "invalid grant version; copy the version from integration grant show";
+        // Prefix, two hyphenated UUIDs, separators, and an i64 decimal.
+        if encoded.len() > 96 {
+            return Err(INVALID);
+        }
+        let mut parts = encoded.split('.');
+        let (Some("v1"), Some(binding), Some(generation), Some(grant_id), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(INVALID);
+        };
+        let version = Self {
+            binding: binding.parse().map_err(|_| INVALID)?,
+            generation: generation.parse().map_err(|_| INVALID)?,
+            grant_id: if grant_id == "-" {
+                None
+            } else {
+                Some(grant_id.parse().map_err(|_| INVALID)?)
+            },
+        };
+        if version.generation < 0
+            || (version.generation == 0) != version.grant_id.is_none()
+            || version.to_string() != encoded
+        {
+            return Err(INVALID);
+        }
+        Ok(version)
+    }
+}
+
+impl TryFrom<String> for GrantVersion {
+    type Error = &'static str;
+
+    fn try_from(encoded: String) -> Result<Self, Self::Error> {
+        encoded.parse()
+    }
+}
+
+impl From<GrantVersion> for String {
+    fn from(version: GrantVersion) -> Self {
+        version.to_string()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ts_rs::TS)]
@@ -33,11 +114,8 @@ pub(crate) enum Scope {
 pub(crate) struct GrantView {
     pub scope: Scope,
     pub project_ids: Vec<String>,
-    pub direct_move: bool,
-    pub create_issue: bool,
-    pub review_proposals: bool,
-    pub edit_context: bool,
-    pub edit_journal: bool,
+    pub capabilities: Capabilities,
+    #[ts(type = "string")]
     pub version: GrantVersion,
 }
 
@@ -53,34 +131,14 @@ pub(crate) struct Update {
 pub(crate) enum DesiredGrant {
     Selected {
         project_ids: Vec<String>,
-        #[serde(default, skip_serializing_if = "is_false")]
-        direct_move: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        create_issue: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        review_proposals: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        edit_context: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        edit_journal: bool,
+        #[serde(default)]
+        capabilities: Capabilities,
     },
     All {
-        #[serde(default, skip_serializing_if = "is_false")]
-        direct_move: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        create_issue: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        review_proposals: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        edit_context: bool,
-        #[serde(default, skip_serializing_if = "is_false")]
-        edit_journal: bool,
+        #[serde(default)]
+        capabilities: Capabilities,
     },
     Revoked {},
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
 }
 
 #[derive(Subcommand)]
@@ -114,65 +172,21 @@ pub(crate) enum Grant {
         /// Grant access to all projects, including future projects.
         #[arg(long)]
         all: bool,
-        /// Allow direct moves in the granted projects.
+        /// Additional access to grant. Repeat to include multiple capabilities.
+        #[arg(long = "capability", value_enum)]
+        capabilities: Vec<Capability>,
+        /// Version token from integration grant show.
         #[arg(long)]
-        direct_move: bool,
-        /// Allow issue creation in the granted projects.
-        #[arg(long)]
-        create_issue: bool,
-        /// Allow approval and rejection of quarantined issues.
-        #[arg(long)]
-        review_proposals: bool,
-        /// Allow reading and editing context in the granted projects.
-        #[arg(long)]
-        edit_context: bool,
-        /// Allow reading and editing journals in the granted projects.
-        #[arg(long)]
-        edit_journal: bool,
-        #[command(flatten)]
-        base: Observed,
+        base_version: GrantVersion,
     },
     /// Revoke explicit project access.
     Revoke {
         /// External actor name.
         actor: ActorName,
-        #[command(flatten)]
-        base: Observed,
+        /// Version token from integration grant show.
+        #[arg(long)]
+        base_version: GrantVersion,
     },
-}
-
-#[derive(Args)]
-pub(crate) struct Observed {
-    /// Binding from integration grant show.
-    #[arg(long)]
-    base_binding: Uuid,
-    /// Generation from integration grant show.
-    #[arg(long)]
-    base_generation: i64,
-    /// Grant UUID from integration grant show, or "none" for null.
-    #[arg(long, value_name = "UUID|none", value_parser = parse_grant_id)]
-    base_grant_id: BaseGrantId,
-}
-
-#[derive(Clone)]
-struct BaseGrantId(Option<Uuid>);
-
-fn parse_grant_id(value: &str) -> Result<BaseGrantId, String> {
-    if value == "none" {
-        return Ok(BaseGrantId(None));
-    }
-    let id = Uuid::parse_str(value).map_err(|_| "expected a grant UUID or none".to_owned())?;
-    Ok(BaseGrantId(Some(id)))
-}
-
-impl From<Observed> for GrantVersion {
-    fn from(base: Observed) -> Self {
-        Self {
-            binding: base.base_binding,
-            generation: base.base_generation,
-            grant_id: base.base_grant_id.0,
-        }
-    }
 }
 
 impl Command {
@@ -191,47 +205,36 @@ impl Command {
                 actor,
                 projects,
                 all,
-                direct_move,
-                create_issue,
-                review_proposals,
-                edit_context,
-                edit_journal,
-                base,
+                capabilities,
+                base_version,
             } => {
+                let capabilities = capabilities.into_iter().collect();
                 let grant = if all {
-                    DesiredGrant::All {
-                        direct_move,
-                        create_issue,
-                        review_proposals,
-                        edit_context,
-                        edit_journal,
-                    }
+                    DesiredGrant::All { capabilities }
                 } else {
                     for id in &projects {
                         explicit_project_id(id)?;
                     }
-                    let project_ids = projects;
                     DesiredGrant::Selected {
-                        project_ids,
-                        direct_move,
-                        create_issue,
-                        review_proposals,
-                        edit_context,
-                        edit_journal,
+                        project_ids: projects,
+                        capabilities,
                     }
                 };
                 (
                     actor,
                     Some(Update {
-                        expected: base.into(),
+                        expected: base_version,
                         grant,
                     }),
                 )
             }
-            Grant::Revoke { actor, base } => (
+            Grant::Revoke {
+                actor,
+                base_version,
+            } => (
                 actor,
                 Some(Update {
-                    expected: base.into(),
+                    expected: base_version,
                     grant: DesiredGrant::Revoked {},
                 }),
             ),
@@ -242,5 +245,69 @@ impl Command {
             Some(update) => api.request(Method::PUT, &path, &key).json(&update),
         };
         print_json(&client::request_bounded(request, MAX_BODY as u64)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_version_is_one_canonical_lossless_token() {
+        let binding = Uuid::parse_str("06a301be-af70-46dd-827f-c310c6cf5044").unwrap();
+        let grant_id = Uuid::parse_str("c5edb15d-4d40-4252-a945-fe64a4ebf971").unwrap();
+        for (generation, grant_id) in [(0, None), (1, Some(grant_id)), (i64::MAX, Some(grant_id))] {
+            let version = GrantVersion {
+                binding,
+                generation,
+                grant_id,
+            };
+            let token = version.to_string();
+            assert_eq!(token.parse::<GrantVersion>(), Ok(version));
+            let wire = serde_json::to_value(version).unwrap();
+            assert_eq!(wire, token);
+            assert_eq!(
+                serde_json::from_value::<GrantVersion>(wire).unwrap(),
+                version
+            );
+        }
+        for bad in [
+            format!("v2.{binding}.1.{grant_id}"),
+            format!("v1.{binding}.0.{grant_id}"),
+            format!("v1.{binding}.1.-"),
+            format!("v1.{binding}.-1.{grant_id}"),
+            format!("v1.{binding}.+1.{grant_id}"),
+            format!("v1.{binding}.01.{grant_id}"),
+            format!("v1.{}.1.{grant_id}", binding.simple()),
+            format!("v1.{binding}.1.{grant_id}."),
+            format!("v1.{binding}.1.{}", grant_id.to_string().to_uppercase()),
+            "x".repeat(97),
+        ] {
+            assert!(bad.parse::<GrantVersion>().is_err(), "{bad}");
+            assert!(serde_json::from_value::<GrantVersion>(serde_json::json!(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn grant_capabilities_are_an_exhaustive_set() {
+        let grant: DesiredGrant = serde_json::from_str(
+            r#"{"scope":"all","capabilities":["review-proposals","create-issue","review-proposals"]}"#,
+        ).unwrap();
+        assert_eq!(
+            serde_json::to_value(grant).unwrap(),
+            serde_json::json!({"scope":"all","capabilities":["create-issue","review-proposals"]}),
+        );
+        let grant: DesiredGrant = serde_json::from_str(r#"{"scope":"all"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(grant).unwrap(),
+            serde_json::json!({"scope":"all","capabilities":[]}),
+        );
+        for invalid in [
+            r#"{"scope":"all","capabilities":["invalid"]}"#,
+            r#"{"scope":"all","create_issue":true}"#,
+            r#"{"scope":"revoked","capabilities":["create-issue"]}"#,
+        ] {
+            assert!(serde_json::from_str::<DesiredGrant>(invalid).is_err());
+        }
     }
 }
