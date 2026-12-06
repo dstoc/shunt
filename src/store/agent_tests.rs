@@ -2039,7 +2039,7 @@ fn registered_agent_waits_for_a_current_route_and_matching_capability_before_adm
 }
 
 #[test]
-fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Result<()> {
+fn legacy_direct_move_and_resume_are_configured_only() -> anyhow::Result<()> {
     const USER: &str = "test-user";
     const SIBLING: &str = "sibling";
 
@@ -2103,13 +2103,19 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
         }
         for id in [parked, Uuid::nil()] {
             assert!(matches!(
-                store.resume_issue(USER, id, 1),
+                store.resume_issue(USER, None, id, 1),
                 Err(Error::Missing)
             ));
         }
     };
 
     reject_foreign_and_missing(&mut store);
+    for project in [agent_work::PROJECT, "missing"] {
+        assert!(matches!(
+            store.resume_issue(USER, Some(project), parked, 1),
+            Err(Error::Missing)
+        ));
+    }
     store.db.execute(
         "UPDATE restore_control SET restore_id=?",
         [Uuid::new_v4().to_string()],
@@ -2120,9 +2126,19 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
         Err(Error::Conflict("dispatch held after restore"))
     ));
     assert!(matches!(
-        store.resume_issue(USER, local, 1),
+        store.resume_issue(USER, None, local, 1),
         Err(Error::Conflict("dispatch held after restore"))
     ));
+    assert!(matches!(
+        store.resume_issue(USER, Some(SIBLING), parked, 1),
+        Err(Error::Conflict("dispatch held after restore"))
+    ));
+    for foreign in [local, Uuid::nil()] {
+        assert!(matches!(
+            store.resume_issue(USER, Some(SIBLING), foreign, 1),
+            Err(Error::Missing)
+        ));
+    }
     assert_eq!(snapshot(&store)?, before);
     Ok(())
 }

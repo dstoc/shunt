@@ -48,14 +48,14 @@ pub(super) async fn edit_with_scope(
 }
 
 #[derive(serde::Deserialize)]
-pub(super) struct MovePath {
+pub(super) struct OwnerIssuePath {
     project: Option<String>,
     id: Uuid,
 }
 
 pub(super) async fn move_issue(
     State(app): State<App>,
-    Path(MovePath { project, id }): Path<MovePath>,
+    Path(OwnerIssuePath { project, id }): Path<OwnerIssuePath>,
     headers: HeaderMap,
     body: Result<Json<DirectMove>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -103,15 +103,28 @@ pub(super) struct ResumeIssue {
 
 pub(super) async fn resume(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path(OwnerIssuePath { project, id }): Path<OwnerIssuePath>,
     headers: HeaderMap,
     body: Result<Json<ResumeIssue>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     let body = body.map_err(|_| Error::Invalid("invalid issue resume"));
-    app.change(move |db| db.resume_issue(&key, id, body?.base_version))
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let path = project
+        .as_ref()
+        .map(|project| format!("/v1/projects/{project}/issues/{id}"));
+    let result = app
+        .change(move |db| db.resume_issue(&key, project.as_deref(), id, body?.base_version))
+        .await;
+    if let (Some(path), Err(ApiError::Domain(Error::Conflict("stale issue version")))) =
+        (path, &result)
+    {
+        return Ok((
+            StatusCode::CONFLICT,
+            format!("stale issue version. Fetch the current issue with GET {path}"),
+        )
+            .into_response());
+    }
+    result.map(|()| StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(serde::Deserialize)]

@@ -34,6 +34,8 @@ mod owner_context;
 mod owner_journal;
 #[path = "tracer/owner_project_context.rs"]
 mod owner_project_context;
+#[path = "tracer/owner_resume.rs"]
+mod owner_resume;
 #[path = "tracer/pending_cancel.rs"]
 mod pending_cancel;
 #[path = "tracer/policy.rs"]

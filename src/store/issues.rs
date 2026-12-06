@@ -53,7 +53,13 @@ impl Store {
         })
     }
 
-    pub(crate) fn resume_issue(&mut self, key: &str, id: Uuid, base_version: i64) -> Result<()> {
+    pub(crate) fn resume_issue(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        id: Uuid,
+        base_version: i64,
+    ) -> Result<()> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
@@ -62,8 +68,9 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         let issue = id.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
-        project_archive::allow_write(&tx, agent_work::PROJECT)?;
+        let project = project.unwrap_or(agent_work::PROJECT);
+        issues::require_project_issue(&tx, project, &issue)?;
+        project_archive::allow_write(&tx, project)?;
         restore::allow_work(&tx)?;
         let version: i64 = tx
             .query_row("SELECT version FROM issues WHERE id=?", [&issue], |r| {

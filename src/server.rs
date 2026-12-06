@@ -195,6 +195,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             post(issues::move_issue),
         )
         .route("/v1/issues/{id}/resume", post(issues::resume))
+        .route(
+            "/v1/projects/{project}/issues/{id}/resume",
+            post(issues::resume),
+        )
         .merge(usage_export::routes())
         .route(
             "/v1/issues/{id}/comments",

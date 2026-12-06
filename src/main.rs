@@ -811,12 +811,19 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Resume { id, base_version } => {
-                    let id = project.resolve(&id)?;
-                    client::request(api.post(
-                        &format!("/v1/issues/{id}/resume"),
+                    let path = project.owner_issue_path(&id)?;
+                    let result = client::request(api.post(
+                        &format!("{path}/resume"),
                         &key,
                         &serde_json::json!({"base_version": base_version}),
-                    ))?;
+                    ));
+                    if path.starts_with("/v1/projects/") {
+                        result.with_context(|| {
+                            format!("resume failed. Fetch the current issue with GET {path}")
+                        })?;
+                    } else {
+                        result?;
+                    }
                     return Ok(());
                 }
                 Issue::Handoff { .. }
