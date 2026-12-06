@@ -523,6 +523,14 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nThe state entry fields are null if the issue has no entry.",
             None,
         ),
+        ("watch", Owner) => command.after_long_help(format!(
+            "JSON Output\nOne object per line. Only issue frames are emitted; queue variants do not apply. A snapshot has a null issue when its state does not match. Save checkpoint.through for --after.\n\n{}",
+            json_types::<WatchFrame<'static>>(None),
+        )),
+        ("watch", Run) => command.mut_args(|arg| {
+            let filtered = matches!(arg.get_id().as_str(), "state" | "kind" | "since" | "until" | "history_through");
+            arg.hide(filtered)
+        }),
         ("usage", Owner) => typed_help::<IssueUsage>(
             command,
             "JSON Output\nusage is null when no report was recorded. A recorded report includes\nmetrics and the raw reporter payload.",
@@ -660,7 +668,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     | "duplicate" => {
                         matches!(kind, Owner | Run)
                     }
-                    "handoff" | "queue" | "claim" | "watch" => kind == Run,
+                    "handoff" | "queue" | "claim" => kind == Run,
+                    "watch" => matches!(kind, Owner | Run),
                     "actions" => matches!(kind, Owner | Run | Integration),
                     "transition" => matches!(kind, Owner | Run | Integration),
                     "move" | "approve" | "reject" => matches!(kind, Owner | Integration),

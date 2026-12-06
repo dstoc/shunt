@@ -2,6 +2,7 @@ use super::*;
 use crate::store::actor_activity::{ActorEvent, ActorIssue};
 use serde::{Deserialize, Serialize};
 use shunt::{activity::IssueQuery, workflow::WorkflowStateId};
+use tokio::sync::OwnedSemaphorePermit;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,7 +24,7 @@ pub(super) async fn subscribe(
     Query(options): Query<Options>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    subscribe_feed(app, key, options, Some(id)).await
+    subscribe_feed(app, key, options, Source::LegacyIssue(id), None).await
 }
 
 pub(super) async fn subscribe_actor(
@@ -32,7 +33,31 @@ pub(super) async fn subscribe_actor(
     Query(options): Query<Options>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    subscribe_feed(app, key, options, None).await
+    subscribe_feed(app, key, options, Source::Actor, None).await
+}
+
+pub(super) async fn subscribe_direct_issue(
+    app: App,
+    key: String,
+    options: Options,
+    project: String,
+    reference: String,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
+    subscribe_feed(
+        app,
+        key,
+        options,
+        Source::DirectIssue { project, reference },
+        Some(permit),
+    )
+    .await
+}
+
+enum Source {
+    LegacyIssue(Uuid),
+    DirectIssue { project: String, reference: String },
+    Actor,
 }
 
 enum Feed {
@@ -105,14 +130,15 @@ async fn subscribe_feed(
     app: App,
     key: String,
     mut options: Options,
-    id: Option<Uuid>,
+    source: Source,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> Result<Response, ApiError> {
     let state = options.state.take();
     let kind = options.kind.take();
     let snapshot = options.snapshot;
     let subscription = Arc::new(
-        app.db(move |db| match id {
-            Some(issue_id) => db
+        app.db(move |db| match source {
+            Source::LegacyIssue(issue_id) => db
                 .open_activity(
                     &key,
                     IssueQuery {
@@ -122,7 +148,10 @@ async fn subscribe_feed(
                     },
                 )
                 .map(Feed::Issue),
-            None => db
+            Source::DirectIssue { project, reference } => db
+                .open_direct_issue_activity(&key, &project, &reference, state, kind)
+                .map(Feed::Issue),
+            Source::Actor => db
                 .open_actor_activity(&key, snapshot, state, kind)
                 .map(Feed::Actor),
         })
@@ -168,6 +197,7 @@ async fn subscribe_feed(
     let stopped = app.stopped.clone();
     let mut wake = app.wake.subscribe();
     let stream = async_stream::stream! {
+        let _permit = permit;
         let opened = if options.snapshot {
             let snapshot = match subscription.as_ref() {
                 Feed::Issue(s) => Snapshot::Issue { issue: &s.issue },

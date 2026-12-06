@@ -63,8 +63,45 @@ pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &st
     Ok(tx.last_insert_rowid())
 }
 
+enum IssueSelection<'a> {
+    Legacy(IssueQuery),
+    Direct {
+        reference: &'a str,
+        state: Option<WorkflowStateId>,
+        kind: Option<String>,
+    },
+}
+
 impl Store {
     pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
+        self.open_issue_activity(key, agent_work::PROJECT, IssueSelection::Legacy(query))
+    }
+
+    pub(crate) fn open_direct_issue_activity(
+        &mut self,
+        key: &str,
+        project: &str,
+        reference: &str,
+        state: Option<WorkflowStateId>,
+        kind: Option<String>,
+    ) -> Result<Subscription> {
+        self.open_issue_activity(
+            key,
+            project,
+            IssueSelection::Direct {
+                reference,
+                state,
+                kind,
+            },
+        )
+    }
+
+    fn open_issue_activity(
+        &mut self,
+        key: &str,
+        project: &str,
+        selection: IssueSelection<'_>,
+    ) -> Result<Subscription> {
         let tx = self.db.transaction()?;
         let mut replay_floor = 0;
         let principal = if execution_access::is_owner(&tx, &self.keys, key)? {
@@ -78,7 +115,7 @@ impl Store {
         } else {
             match member_keys::actor(&tx, &self.keys, key) {
                 Ok((id, locator)) => FeedPrincipal::Member { id, locator },
-                Err(Error::Unauthorized) => {
+                Err(Error::Unauthorized) if matches!(&selection, IssueSelection::Legacy(_)) => {
                     let principal = integration_keys::authorize(
                         &tx,
                         &self.keys,
@@ -99,8 +136,22 @@ impl Store {
                 Err(error) => return Err(error),
             }
         };
+        let query = match selection {
+            IssueSelection::Legacy(query) => {
+                issues::require_project_issue(&tx, project, &query.issue_id.to_string())?;
+                query
+            }
+            IssueSelection::Direct {
+                reference,
+                state,
+                kind,
+            } => IssueQuery {
+                issue_id: issues::resolve_project_path_issue(&tx, project, reference)?,
+                state,
+                kind,
+            },
+        };
         let issue_id = query.issue_id.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
         let mut view = match &principal {
             FeedPrincipal::Owner { .. } | FeedPrincipal::Member { .. } => {
                 transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::User)?
@@ -116,7 +167,7 @@ impl Store {
                 view
             }
         };
-        if project_archive::archived(&tx, agent_work::PROJECT)? {
+        if project_archive::archived(&tx, project)? {
             view.available_actions.clear();
         }
         let high_water = high_water(&tx)?;

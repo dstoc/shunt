@@ -254,7 +254,7 @@ impl WorkflowDefinitionCommand {
 enum Issue {
     /// Follow changes to an issue.
     #[command(hide = true)]
-    Watch(workflow_watch::RunWatch),
+    Watch(workflow_watch::IssueWatch),
     /// Inspect or change your runners' consent for an issue.
     Consent(issue_consent::Cli),
     /// List eligible issues for this execution.
@@ -847,8 +847,21 @@ fn main() -> Result<()> {
                     return print_json(&client::request_action(request)?);
                 }
                 Issue::Watch(watch) => {
-                    let (run, execution, key) = require_agent_work_credentials()?;
-                    return watch.run(&api, (run, execution), &key, cli.project.as_deref());
+                    if agent_issue_selected() {
+                        let (run, execution, key) = require_agent_work_credentials()?;
+                        return watch.run_for_agent(
+                            &api,
+                            (run, execution),
+                            &key,
+                            cli.project.as_deref(),
+                        );
+                    }
+                    let key = api_key::read()?;
+                    anyhow::ensure!(
+                        api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
+                        "issue watch is not available for these credentials"
+                    );
+                    return watch.run_for_user(&api, &key, cli.project.as_deref());
                 }
                 Issue::List(options) if agent_issue_selected() => {
                     anyhow::ensure!(

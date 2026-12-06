@@ -9,7 +9,10 @@ use serde_json::Value;
 use shunt::activity::ACTOR_SNAPSHOT_LIMIT_CONFLICT;
 use uuid::Uuid;
 
-use crate::{client::Api, issue_reference::IssueReference};
+use crate::{
+    client::Api,
+    issue_reference::{ConfiguredProject, IssueReference},
+};
 
 // The server sends one JSON object per SSE frame. Bound the read even if a
 // misconfigured loopback service never terminates a line.
@@ -68,27 +71,57 @@ impl Watch {
     }
 }
 
-#[derive(Args, Serialize)]
-pub(crate) struct RunWatch {
+#[derive(Args)]
+pub(crate) struct IssueWatch {
     /// Issue UUID, project/number, or bare number in scope.
-    #[serde(skip)]
     issue: IssueReference,
     /// Print the current issue before following changes.
     #[arg(long)]
     snapshot: bool,
-    /// Resume after a checkpoint token. Use 0 for all visible history.
+    /// Resume after a checkpoint. Use 0 for all visible history.
     #[arg(long)]
     after: Option<String>,
+    #[command(flatten)]
+    filters: IssueFilters,
 }
 
-impl RunWatch {
-    pub(crate) fn run(
+#[derive(Args, Serialize, Default, PartialEq, Eq)]
+struct IssueFilters {
+    /// Include membership changes for this exact workflow state.
+    #[arg(long)]
+    state: Option<String>,
+    /// Select this activity kind.
+    #[arg(long)]
+    kind: Option<String>,
+    /// Start historical filtering at this inclusive Unix timestamp in seconds.
+    #[arg(long, allow_negative_numbers = true)]
+    since: Option<i64>,
+    /// End historical filtering at this exclusive Unix timestamp in seconds.
+    #[arg(long, allow_negative_numbers = true)]
+    until: Option<i64>,
+    /// Preserve the original opening high water of a time-filtered replay.
+    #[arg(long, allow_negative_numbers = true)]
+    history_through: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Opening<T> {
+    snapshot: bool,
+    after: Option<T>,
+}
+
+impl IssueWatch {
+    pub(crate) fn run_for_agent(
         &self,
         api: &Api,
         actor: (Uuid, Uuid),
         key: &str,
         selected: Option<&str>,
     ) -> Result<()> {
+        ensure!(
+            self.filters == IssueFilters::default(),
+            "state, kind, and time filters are not supported on this issue watch"
+        );
         let (issue, embedded) = self.issue.relation_path_operand();
         let selected = embedded
             .or(selected)
@@ -98,9 +131,39 @@ impl RunWatch {
         open_watch(
             api.get(&path, key)
                 .query(&[("run_id", actor.0), ("execution_id", actor.1)])
-                .query(self),
+                .query(&Opening {
+                    snapshot: self.snapshot,
+                    after: self.after.as_deref(),
+                }),
             false,
             MAX_RUN_LINE,
+        )
+    }
+
+    pub(crate) fn run_for_user(&self, api: &Api, key: &str, selected: Option<&str>) -> Result<()> {
+        let project = ConfiguredProject {
+            api,
+            owner_key: key,
+        };
+        let path = match (&self.issue, selected) {
+            (IssueReference::Id(id), None) => format!("/v1/issues/{id}"),
+            _ => project.owner_scoped_issue_path(&self.issue, selected)?,
+        };
+        let after = self
+            .after
+            .as_deref()
+            .map(str::parse::<i64>)
+            .transpose()
+            .context("--after must be an activity sequence number")?;
+        open_watch(
+            api.get(&format!("{path}/activity"), key)
+                .query(&Opening {
+                    snapshot: self.snapshot,
+                    after,
+                })
+                .query(&self.filters),
+            false,
+            MAX_LINE,
         )
     }
 }
