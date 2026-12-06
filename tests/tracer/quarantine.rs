@@ -577,7 +577,7 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
         &format!("{url}/v1/runs/{run}/finish"),
         key,
         json!({"execution_id":execution,
-            "report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
+            "report":{"process":{"status":"exited","code":0,"checkouts":[{"checkout_dir":"ops","commit":fixture.revision}]}}}),
     )
     .error_for_status()
     .unwrap();

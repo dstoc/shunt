@@ -2566,7 +2566,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         &registration,
         r#"
         jq -e '.context.project_id == "ops"' >/dev/null
-        test "${PWD##*/}" = ops
+        test ! -e .git
         test "$(cat ops/fixture)" = "committed fixture"
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
         "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null

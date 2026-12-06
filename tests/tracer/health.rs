@@ -31,7 +31,7 @@ fn probes_report_api_availability_with_no_runner_or_resolvable_source() {
     let id = issue["issue_id"].as_str().unwrap();
     let held = cli(&url, &["show", id]);
     assert_eq!(held["status"], "ready");
-    assert!(held["hold_reason"].as_str().unwrap().contains("repository"));
+    assert_eq!(held["hold_reason"], "missing_policy");
     assert!(held["claim"].is_null());
     kill_process(Pid::from_child(&server.0), Signal::TERM).unwrap();
     assert!(server.wait_for_exit().success());

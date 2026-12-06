@@ -194,7 +194,7 @@ fn restart_after_discarded_completion_and_finish_replies() {
     };
     let finish = |id, code| {
         json!({"execution_id":id,"report":{"process":{
-        "status":"exited","code":code,"revision":"private-receipt-marker"},"usage":null}})
+        "status":"exited","code":code,"checkouts":[]},"usage":{"reporter_data":{"marker":"private-receipt-marker"}}}})
     };
     let log = |url: &str, execution_id, text| {
         post(
@@ -250,6 +250,10 @@ fn restart_after_discarded_completion_and_finish_replies() {
         .unwrap();
     assert_eq!(receipt, settled["settlement"]);
     assert_eq!(receipt["outcome"], "progress");
+    assert_eq!(
+        receipt["usage"]["raw"]["reporter_data"]["marker"],
+        "private-receipt-marker"
+    );
     for body in [finish(other, 0), finish(owner, 1)] {
         let denied = post(&url, "finish", body);
         assert_eq!(denied.status(), 403);

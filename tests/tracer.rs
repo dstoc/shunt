@@ -967,6 +967,7 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
 
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
+    declare_fixture_repository(&url, &fixture.repo, &fixture.revision, "source");
     install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "keep the frozen commit"]);
     let issue = created["issue_id"].as_str().unwrap();
@@ -1289,11 +1290,12 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
 }
 
 #[test]
-fn settled_history_reopens_when_configured_branch_repository_disappears() {
+fn settled_history_reopens_when_declared_branch_repository_disappears() {
     use declarations::{agent_history, install_agent_policy, launch_fixture};
 
     let f = Fixture::new();
     let (server, url) = f.server("");
+    declare_fixture_repository(&url, &f.repo, "main", "source");
     install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "retain history"]);
     let id = created["issue_id"].as_str().unwrap();
@@ -1329,9 +1331,19 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
     assert_eq!(agent_history(&url, run), history);
     let waiting = cli(&url, &["create", "--task", "hold unresolved repository"]);
     let waiting_id = waiting["issue_id"].as_str().unwrap();
-    let _runner = run_runner(&url, "echo unexpected", &[]);
-    wait_until(|| cli(&url, &["show", waiting_id])["status"] == "repository_unavailable");
-    assert!(cli(&url, &["show", waiting_id])["claim"].is_null());
+    let (_stream, pending) = launch_fixture(&url);
+    let pending_run = pending["run_id"].as_str().unwrap();
+    let start = http()
+        .post(format!("{url}/v1/runs/{pending_run}/start"))
+        .bearer_auth(pending["run_key"].as_str().unwrap())
+        .json(&json!({"execution_id":Uuid::new_v4()}))
+        .send()
+        .unwrap();
+    assert_eq!(start.status(), 409);
+    let held = cli(&url, &["show", waiting_id]);
+    assert_eq!(held["status"], "repository_unavailable");
+    assert!(held["claim"].is_null());
+    assert!(agent_history(&url, pending_run)["admitted_at"].is_null());
 }
 
 #[cfg(target_os = "linux")]
