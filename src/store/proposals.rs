@@ -133,6 +133,7 @@ impl Store {
                 "INSERT INTO proposals(child,creator_run,request_id,initial_task,initial_description,initial_links) VALUES(?,?,?,?,?,?)",
                 params![child, run, request_id, body.title, body.description, relation_intent],
             )?;
+            execution_access::initialize_issue(tx, &child, None)?;
             blockers::insert_create_blockers(tx, &project, &child, &blocked_by, &blocks)?;
             tx.execute(
                 "INSERT INTO activity(kind,actor,issue_id,run_id,issue_version)
@@ -162,10 +163,7 @@ impl Store {
         body: Review,
     ) -> Result<()> {
         let selected = project;
-        let project = match selected {
-            Some(project) => self.owner_registry_project(user, project)?,
-            None => self.owner_issue_project(user, None)?,
-        };
+        let (project, principal) = self.work_project(user, selected)?;
         let tx = self.db.transaction()?;
         let child = child.into().resolve(&tx, selected)?;
         let (version, proposed, prior): (i64, bool, Option<String>) = tx.query_row(
@@ -205,10 +203,10 @@ impl Store {
             }
         };
         tx.execute(
-            "UPDATE proposals SET decision=?,reviewer='user' WHERE child=?",
-            params![decision, child],
+            "UPDATE proposals SET decision=?,reviewer=? WHERE child=?",
+            params![decision, principal.id(), child],
         )?;
-        event(&tx, kind, "user", &child, None)?;
+        event(&tx, kind, principal.id(), &child, None)?;
         let sequence = tx.last_insert_rowid();
         for (dependent, rows) in before {
             if rows != blockers::direct(&tx, &dependent)? {

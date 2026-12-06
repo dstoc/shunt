@@ -98,7 +98,7 @@ impl Store {
         project: Option<&str>,
         after: Option<&str>,
     ) -> Result<ContextPage> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, _) = self.work_project(key, project)?;
         self.context_page(project, after)
     }
 
@@ -163,7 +163,7 @@ impl Store {
         item: Uuid,
         revision: Option<i64>,
     ) -> Result<ContextItemRecord> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, _) = self.work_project(key, project)?;
         get_context_item_scoped(&self.db, item, revision, Some(project))
     }
 
@@ -173,7 +173,7 @@ impl Store {
         project: Option<&str>,
         edit: UpsertContextItem,
     ) -> Result<ContextRevisionReceipt> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, actor) = self.work_project(key, project)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -192,7 +192,7 @@ impl Store {
         if let Some(previous) = previous {
             project_archive::allow_write(&tx, &previous)?;
         }
-        let receipt = upsert_in(&tx, "user", edit)?;
+        let receipt = upsert_in(&tx, actor.id(), edit)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -203,7 +203,7 @@ impl Store {
         project: Option<&str>,
         delete: DeleteContextItem,
     ) -> Result<ContextRevisionReceipt> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, actor) = self.work_project(key, project)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -211,7 +211,7 @@ impl Store {
         if !visible_head_exists(&tx, delete.item_id, project)? {
             return Err(Error::Missing);
         }
-        let receipt = delete_in(&tx, "user", delete, |scope| {
+        let receipt = delete_in(&tx, actor.id(), delete, |scope| {
             live_scope(&tx, project, scope)?;
             if let Some(local) = scope.as_ids().0 {
                 project_archive::allow_write(&tx, local)?;

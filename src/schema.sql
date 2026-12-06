@@ -76,6 +76,23 @@ CREATE TABLE configured_project (
     id TEXT PRIMARY KEY CHECK(id='default') REFERENCES projects(id)
 ) STRICT;
 
+CREATE TABLE instance_users (
+    id TEXT PRIMARY KEY,
+    active INTEGER NOT NULL CHECK(active IN (0,1)),
+    grant_sequence INTEGER UNIQUE REFERENCES activity(sequence),
+    revoke_sequence INTEGER UNIQUE REFERENCES activity(sequence),
+    CHECK ((id='user' AND active=1 AND grant_sequence IS NULL AND revoke_sequence IS NULL)
+      OR (id<>'user' AND grant_sequence IS NOT NULL AND active=(revoke_sequence IS NULL)
+          AND (revoke_sequence IS NULL OR revoke_sequence>grant_sequence)))
+) STRICT;
+
+-- The locator is server-keyed. Neither the bearer nor its fingerprint is stored.
+CREATE TABLE member_credentials (
+    locator BLOB PRIMARY KEY CHECK(length(locator)=32),
+    seed_id TEXT NOT NULL CHECK(length(seed_id)=64),
+    user_id TEXT NOT NULL UNIQUE REFERENCES instance_users(id) CHECK(user_id!='user')
+) STRICT;
+
 CREATE TABLE issues (
     number INTEGER NOT NULL CHECK(number>0),
     id TEXT PRIMARY KEY,
@@ -88,6 +105,8 @@ CREATE TABLE issues (
     manually_parked INTEGER NOT NULL DEFAULT 0 CHECK (manually_parked IN (0,1)),
     workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
+    create_actor TEXT NOT NULL DEFAULT 'user' REFERENCES instance_users(id),
+    initial_runner_user TEXT REFERENCES instance_users(id),
     create_task TEXT,
     create_description TEXT CHECK (create_description IS NULL OR (request_id IS NOT NULL AND length(CAST(create_description AS BLOB))<=8192)),
     initial_links TEXT NOT NULL DEFAULT '[[],[],null]',
@@ -99,6 +118,28 @@ CREATE TABLE issues (
     CHECK((request_id IS NULL) = (create_task IS NULL)),
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
+
+CREATE TABLE issue_runner_opt_ins (
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    user_id TEXT NOT NULL REFERENCES instance_users(id),
+    project_id TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    state_id TEXT,
+    issue_number INTEGER NOT NULL,
+    PRIMARY KEY(issue_id,user_id)
+) STRICT;
+
+CREATE INDEX issue_runner_pickup ON issue_runner_opt_ins
+    (user_id,project_id,workflow_id,state_id,issue_number);
+
+CREATE TRIGGER consent_issue_projection
+AFTER UPDATE OF project_id,workflow_id,workflow_state,number ON issues
+WHEN NEW.project_id IS NOT OLD.project_id OR NEW.workflow_id IS NOT OLD.workflow_id
+  OR NEW.workflow_state IS NOT OLD.workflow_state OR NEW.number IS NOT OLD.number
+BEGIN
+    UPDATE issue_runner_opt_ins SET project_id=NEW.project_id,workflow_id=NEW.workflow_id,
+        state_id=NEW.workflow_state,issue_number=NEW.number WHERE issue_id=NEW.id;
+END;
 
 CREATE TABLE issue_blockers (
     dependent TEXT NOT NULL REFERENCES issues(id),
@@ -135,16 +176,17 @@ CREATE VIEW direct_blockers AS
     FROM issue_blockers b JOIN issue_roots p ON p.id=b.prerequisite JOIN issues root ON root.id=p.canonical
     LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(root.workflow_id,root.workflow_state);
 
--- Independently registered runners owned by the fixed direct owner.
+-- Independently registered runners owned by a direct user.
 CREATE TABLE runners (
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 64),
-    owner TEXT NOT NULL CHECK(owner='user'),
+    name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 64),
+    owner TEXT NOT NULL REFERENCES instance_users(id),
     locator BLOB NOT NULL UNIQUE CHECK(length(locator)=32),
     verifier BLOB NOT NULL CHECK(length(verifier)=32),
     seed_id TEXT NOT NULL CHECK(length(seed_id)=64),
     paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+    UNIQUE(owner,name),
     CHECK (paused=(revision%2=0))
 ) STRICT;
 
@@ -159,6 +201,7 @@ CREATE TABLE runs (
     agent_project TEXT REFERENCES projects(id),
     agent_activity_cutoff INTEGER CHECK(agent_activity_cutoff >= 0),
     runner TEXT NOT NULL REFERENCES runners(id),
+    runner_user TEXT NOT NULL DEFAULT 'user' REFERENCES instance_users(id),
     seed_id TEXT NOT NULL,
     launch TEXT NOT NULL,
     execution_id TEXT,
@@ -255,7 +298,7 @@ CREATE TABLE proposals (
     request_id TEXT NOT NULL, initial_task TEXT NOT NULL,
     initial_description TEXT CHECK (initial_description IS NULL OR length(CAST(initial_description AS BLOB))<=8192),
     initial_links TEXT NOT NULL CHECK (json_valid(initial_links) AND json_type(initial_links)='array'),
-    decision TEXT CHECK(decision IN ('approved','rejected')), reviewer TEXT,
+    decision TEXT CHECK(decision IN ('approved','rejected')), reviewer TEXT REFERENCES instance_users(id),
     CHECK ((decision IS NULL) = (reviewer IS NULL)), UNIQUE(creator_run,request_id)
 ) STRICT;
 
@@ -292,6 +335,7 @@ CREATE TABLE integration_key_history (
 CREATE TABLE activity (
     sequence INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL DEFAULT (unixepoch()),
     kind TEXT NOT NULL, actor TEXT NOT NULL, issue_id TEXT REFERENCES issues(id),
+    member_id TEXT REFERENCES instance_users(id) DEFERRABLE INITIALLY DEFERRED,
     run_id TEXT REFERENCES runs(id), claim_id TEXT REFERENCES claims(id),
     route_actor TEXT,
     external_credential_id TEXT REFERENCES integration_key_history(credential_id),
@@ -306,9 +350,17 @@ CREATE TABLE activity (
     project_default_workflow_revision INTEGER,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
+        WHEN kind IN ('member_granted','member_revoked') THEN
+            member_id IS NOT NULL AND member_id<>'user' AND actor='user'
+            AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND project_id IS NULL AND definition_revision IS NULL
+            AND route_actor IS NULL AND external_credential_id IS NULL
+            AND workflow_state IS NULL AND issue_version IS NULL AND action IS NULL
+            AND from_state IS NULL AND from_entry_version IS NULL AND workflow_revision IS NULL
+        WHEN member_id IS NOT NULL THEN 0
         WHEN project_archive_revision IS NOT NULL OR kind IN ('project_archived','project_unarchived') THEN
             kind IN ('project_archived','project_unarchived') AND project_id IS NOT NULL
-            AND project_archive_revision IS NOT NULL AND project_archive_revision>=2 AND actor='user'
+            AND project_archive_revision IS NOT NULL AND project_archive_revision>=2 AND length(actor)>0
             AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
             AND definition_revision IS NULL AND project_pickup_revision IS NULL
             AND project_default_workflow_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
@@ -318,8 +370,9 @@ CREATE TABLE activity (
             project_id IS NOT NULL AND project_default_workflow_revision IS NOT NULL
             AND (
                 (kind='project_created' AND project_default_workflow_revision=1
-                 AND actor=CASE WHEN project_id='default' THEN 'server' ELSE 'user' END)
-                OR (kind='project_default_workflow_changed' AND project_default_workflow_revision>=2 AND actor='user')
+                 AND ((project_id='default' AND actor='server')
+                      OR (project_id<>'default' AND actor<>'server' AND length(actor)>0)))
+                OR (kind='project_default_workflow_changed' AND project_default_workflow_revision>=2 AND length(actor)>0)
             )
             AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
             AND definition_revision IS NOT NULL AND project_pickup_revision IS NULL
@@ -328,13 +381,13 @@ CREATE TABLE activity (
             AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind='project_agent_pairs_changed' THEN
             project_id IS NOT NULL AND workflow_state IS NOT NULL AND definition_revision IS NOT NULL
-            AND actor='user' AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
+            AND length(actor)>0 AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
             AND project_pickup_revision IS NULL AND project_default_workflow_revision IS NULL
             AND route_actor IS NULL AND issue_version IS NULL AND action IS NULL
             AND from_state IS NULL AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('project_pickup_paused','project_pickup_resumed') THEN
             project_id IS NOT NULL AND project_pickup_revision IS NOT NULL
-            AND project_pickup_revision>=2 AND project_default_workflow_revision IS NULL AND actor='user'
+            AND project_pickup_revision>=2 AND project_default_workflow_revision IS NULL AND length(actor)>0
             AND issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
             AND definition_revision IS NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
@@ -343,7 +396,7 @@ CREATE TABLE activity (
             OR project_default_workflow_revision IS NOT NULL THEN 0
         WHEN kind IN ('workflow_definition_published','workflow_definition_retired') THEN
             issue_id IS NULL AND run_id IS NULL AND claim_id IS NULL
-            AND (actor='user' OR (kind='workflow_definition_published' AND actor='server'))
+            AND (length(actor)>0 AND (actor<>'server' OR kind='workflow_definition_published'))
             AND definition_revision IS NOT NULL AND route_actor IS NULL AND workflow_state IS NULL
             AND issue_version IS NULL AND action IS NULL AND from_state IS NULL
             AND from_entry_version IS NULL AND workflow_revision IS NULL
@@ -364,7 +417,7 @@ CREATE TABLE activity (
         WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
             THEN issue_id IS NULL AND run_id IS NULL
         WHEN kind IN ('issue_manually_parked','issue_manual_park_cleared') THEN
-            issue_id IS NOT NULL AND actor='user' AND issue_version IS NOT NULL AND issue_version>1
+            issue_id IS NOT NULL AND length(actor)>0 AND issue_version IS NOT NULL AND issue_version>1
             AND workflow_state IS NOT NULL AND run_id IS NULL AND claim_id IS NULL AND action IS NULL
         WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
             THEN issue_id IS NULL AND run_id IS NOT NULL
@@ -380,6 +433,7 @@ CREATE TABLE activity (
                           'project_archived','project_unarchived','workflow_definition_retired'))
          OR valid_subject
     ),
+    CHECK ((member_id IS NOT NULL OR kind IN ('member_granted','member_revoked')) = 0 OR valid_subject),
     CHECK ((route_project_id IS NULL AND route_grant_id IS NULL)
         OR (route_project_id IS NOT NULL AND route_project_id<>'default'
             AND route_grant_id IS NOT NULL AND route_actor IS 'tracer' AND issue_id IS NOT NULL)),
@@ -416,8 +470,8 @@ CREATE UNIQUE INDEX project_pickup_activity ON activity(project_id,project_picku
 CREATE UNIQUE INDEX project_default_workflow_activity ON activity(project_id,project_default_workflow_revision)
     WHERE project_default_workflow_revision IS NOT NULL;
 
-CREATE INDEX owner_claim_revocation ON activity(claim_id)
-    WHERE kind='claim_revoked' AND actor='user';
+CREATE INDEX direct_claim_revocation ON activity(claim_id,actor)
+    WHERE kind='claim_revoked';
 
 CREATE UNIQUE INDEX workflow_definition_publication ON activity(definition_revision)
     WHERE kind='workflow_definition_published';
@@ -443,7 +497,7 @@ CREATE INDEX agent_start_activity ON activity(run_id,sequence) WHERE kind='agent
 CREATE INDEX issue_execution_history ON activity(issue_id,sequence)
     WHERE kind IN ('issue_manually_parked','issue_manual_park_cleared');
 
-CREATE INDEX usage_settlement_time ON runs(agent_project,settlement_timestamp,settlement_sequence,id,issue_id)
+CREATE INDEX usage_settlement_time ON runs(agent_project,runner_user,settlement_timestamp,settlement_sequence,id,issue_id)
     WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL;
 
 CREATE TRIGGER capture_activity_definition
@@ -652,3 +706,6 @@ CREATE TABLE journal_versions (
 -- Starter workflow and instance control rows.
 INSERT INTO recovery_clock VALUES (1,0);
 INSERT INTO restore_control VALUES (1,NULL);
+
+CREATE INDEX consent_history ON activity(issue_id,actor,sequence DESC)
+    WHERE kind IN ('issue_runner_opted_in','issue_runner_opted_out');

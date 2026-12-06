@@ -75,9 +75,20 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                 None,
             )
         })
+        .mut_subcommand("member", |member| {
+            member.mut_subcommands(|command| match command.get_name() {
+                "key" => typed_help::<crate::member_enrollment::Fingerprint>(command, "JSON Output", None),
+                "list" => typed_help::<Vec<crate::store::execution_access::Member>>(command, "JSON Output", Some("Members")),
+                "grant" | "revoke" => typed_help::<crate::store::execution_access::Member>(command, "JSON Output", None),
+                _ => command,
+            })
+        })
         .mut_subcommand("issue", |issue| {
             issue
                 .mut_subcommand("list", |list| with_json_help(list, list_json_help()))
+                .mut_subcommand("consent", |consent| {
+                    typed_help::<crate::issue_consent::Consent>(consent,"JSON Output",Some("RunnerConsent"))
+                })
                 .mut_subcommand("claim", |claim| with_json_help(claim, claim_json_help()))
                 .mut_subcommand("queue", |queue| {
                     with_json_help(
@@ -589,9 +600,19 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             sub.mut_subcommands(|verb| {
                 let visible = match verb.get_name() {
                     "definition" => kind == Owner,
+                    "watch" => matches!(kind, Owner | Integration),
                     _ => kind == Integration,
                 };
-                verb.hide(!visible)
+                let verb = verb.hide(!visible);
+                if verb.get_name()=="watch" && kind==Owner {
+                    verb.mut_arg("queue", |arg| arg.hide(true))
+                        .after_long_help(format!(
+                            "NDJSON Output\nEach stdout line is one frame.\nISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\nSave the checkpoint's through value for --after.\n\n{}",
+                            json_types::<WatchFrame<'static>>(None),
+                        ))
+                } else {
+                    verb
+                }
             })
         })
         .mut_subcommand("issue", |sub| {

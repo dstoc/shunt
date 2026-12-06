@@ -78,7 +78,7 @@ END;
 -- Capture the actor at emission time so historical replay never joins a newer route.
 CREATE TRIGGER capture_activity_route_actor AFTER INSERT ON activity
 WHEN NEW.route_actor IS NULL AND NEW.issue_id IS NOT NULL
-  AND NEW.kind NOT IN ('route_entered','route_exited')
+  AND NEW.kind NOT IN ('route_entered','route_exited','issue_runner_opted_in','issue_runner_opted_out')
 BEGIN
     UPDATE activity SET (route_actor,route_project_id,route_grant_id)=(
         SELECT route_actor,CASE WHEN grant_id IS NOT NULL THEN project_id END,grant_id

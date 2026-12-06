@@ -62,3 +62,36 @@ cargo install --locked --path . --root "$prefix"
 ```
 
 Cargo uses the release profile and the pinned native Rust toolchain. Then [run one issue](#run-one-issue) with the installed binary.
+
+## Share an instance
+
+Each member creates their key locally. Share only the printed fingerprint with
+the instance owner, not the key file.
+
+```sh
+shunt member key --key-file "$HOME/.config/shunt/member.key"
+```
+
+The owner grants access using that fingerprint:
+
+```sh
+shunt member grant alice --fingerprint FINGERPRINT
+```
+
+Use the private file's contents as the member's `SHUNT_API_KEY`. Member
+accounts register and control their own runners. Existing issues do not become
+eligible for new members' runners simply because the instance is shared.
+Issues created by a person in a shared instance opt that person's runners in
+by default. Issue approval and runner consent are separate.
+
+```sh
+shunt issue consent ops/42
+shunt issue consent ops/42 --allow --base-version 3
+shunt issue consent ops/42 --deny --base-version 4
+```
+
+Use the version returned by the preceding command or a fresh issue read.
+Withdrawing consent releases that person's active claim, if any, without a
+strike. Membership revocation stops all new work for that member and releases
+their claims. Any already admitted process still owes its runner's verified
+stop report.

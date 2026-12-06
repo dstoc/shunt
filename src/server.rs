@@ -141,6 +141,13 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/restore", get(restore_status).post(activate_restore))
         .route("/v1/policy", get(read_policy).put(replace_policy))
         .route(
+            "/v1/members",
+            get(list_members)
+                .post(grant_member)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route("/v1/members/{id}/revoke", post(revoke_member))
+        .route(
             "/v1/workflows",
             post(create_workflow).layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
@@ -161,6 +168,14 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route(
             "/v1/projects/{project}/issues/{id}/move",
             post(issues::move_issue),
+        )
+        .route(
+            "/v1/issues/{id}/runner-consent",
+            get(issues::consent).put(issues::set_consent),
+        )
+        .route(
+            "/v1/projects/{project}/issues/{id}/runner-consent",
+            get(issues::consent).put(issues::set_consent),
         )
         .route("/v1/issues/{id}/park", post(issues::park))
         .route(
@@ -593,13 +608,7 @@ async fn create(
     let key = bearer(&h)?;
     let project = project.map(|Path(project)| project);
     let result = app
-        .change(move |db| match project {
-            Some(project) => {
-                let project = db.owner_registry_project(&key, &project)?;
-                db.create_with_references(project, req)
-            }
-            None => db.create(&key, None, req),
-        })
+        .change(move |db| db.create(&key, project.as_deref(), req))
         .await?;
     Ok(Json(result))
 }
@@ -1078,6 +1087,37 @@ async fn replace_declaration(
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_members(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<crate::store::execution_access::Member>>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(app.db(move |db| db.list_members(&key)).await?))
+}
+
+async fn grant_member(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<crate::member_enrollment::Grant>,
+) -> Result<Json<crate::store::execution_access::Member>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.grant_member(&key, body.id, &body.fingerprint))
+            .await?,
+    ))
+}
+
+async fn revoke_member(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<crate::store::execution_access::Member>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.revoke_member(&key, id)).await?,
+    ))
 }
 
 async fn list_runners(

@@ -22,17 +22,24 @@ fn verify_settlements(db: &Connection) -> Result<()> {
               AND (a.sequence IS NULL OR r.settlement_timestamp IS NOT a.timestamp OR (
                 (a.run_id=r.id AND a.issue_id IS r.issue_id AND (
                     (a.kind='run_finished' AND (r.finish IS NOT NULL OR r.recovery IN ('launch_timeout','interrupted')))
-                    OR (a.kind='agent_cancelled' AND a.actor='user' AND r.recovery='cancelled' AND r.issue_id IS NULL)
+                    OR (a.kind='agent_cancelled' AND a.actor IN
+                        ('user',(SELECT owner FROM runners WHERE id=r.runner))
+                        AND r.recovery='cancelled' AND r.issue_id IS NULL)
                     OR (a.kind='run_cancelled_before_start' AND r.recovery='cancelled_before_start')
                     OR (a.kind IN ('run_blocked_before_start','duplicate_changed')
                         AND r.recovery IN ('blocked_before_start','duplicate_before_start'))
                 ))
                 OR (p.run_id=r.id AND (
-                    (a.actor='user' AND r.recovery IN ('blocked_before_start','duplicate_before_start')
+                    (EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                        (u.id='user' OR (u.grant_sequence<a.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
+                     AND r.recovery IN ('blocked_before_start','duplicate_before_start')
                      AND ((a.kind='duplicate_changed' AND p.kind IN ('duplicate_changed','blocker_resolution_changed'))
                           OR (a.kind='issue_created' AND p.kind='blocking_relations_added')))
                     OR (p.kind='blocker_reopened' AND r.recovery='blocked_before_start'
-                        AND a.kind='issue_transitioned' AND a.actor='user' AND a.run_id IS NULL AND a.claim_id IS NULL
+                        AND a.kind='issue_transitioned' AND EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                        (u.id='user' OR (u.grant_sequence<a.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) AND a.run_id IS NULL AND a.claim_id IS NULL
                         AND a.issue_id<>p.issue_id AND EXISTS (
                             SELECT 1 FROM workflow_edges e
                             JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
@@ -78,7 +85,9 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
             SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
             WHERE (a.kind IN ('issue_claimed','claim_revoked','claim_expired','claim_stalled',
                               'claim_handoff_confirmed') AND a.claim_id IS NULL)
-               OR (a.kind='duplicate_changed' AND a.actor<>'user' AND a.claim_id IS NULL)
+               OR (a.kind='duplicate_changed' AND NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                        (u.id='user' OR (u.grant_sequence<a.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) AND a.claim_id IS NULL)
                OR (a.claim_id IS NOT NULL AND (
                       c.id IS NULL OR a.run_id IS NOT c.run_id
                       OR (a.issue_id IS NOT c.issue_id AND a.kind NOT IN
@@ -92,7 +101,11 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                               WHERE ar.sequence=a.sequence AND ar.issue_id=c.issue_id
                                 AND ar.kind='duplicate_changed' AND ar.run_id=c.run_id
                                 AND alias.project_id=target.project_id))))
-                      OR (a.kind='claim_revoked' AND c.outcome IS NOT 'revoked')
+                      OR (a.kind='claim_revoked' AND (c.outcome IS NOT 'revoked'
+                          OR (a.actor IS NOT c.run_id AND NOT EXISTS(
+                              SELECT 1 FROM instance_users u WHERE u.id=a.actor
+                              AND (u.id='user' OR (u.grant_sequence<a.sequence
+                                   AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))))))
                       OR (a.kind='claim_expired' AND c.outcome IS NOT 'expired')
                       OR (a.kind='claim_stalled' AND c.outcome IS NOT 'stalled')
                       OR (a.kind='claim_handoff_confirmed' AND (
@@ -193,7 +206,9 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
                      a.kind IS NOT 'artifact_published' OR a.issue_id IS NOT v.issue
                      OR a.issue_version IS NOT v.base_version+1 OR a.issue_version>i.version
                      OR CASE WHEN a.run_id IS NULL THEN
-                         a.actor IS NOT 'user' OR a.claim_id IS NOT NULL
+                         NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                        (u.id='user' OR (u.grant_sequence<a.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) OR a.claim_id IS NOT NULL
                      ELSE (
                          a.actor IS r.id AND c.run_id IS r.id AND c.issue_id IS v.issue
                          AND r.issue_id IS NULL AND r.execution_id IS NOT NULL
@@ -235,7 +250,9 @@ pub(super) fn verify_file_publications(db: &Connection) -> Result<()> {
              ) AND NOT EXISTS (
                  SELECT 1 FROM activity a LEFT JOIN artifact_versions v ON v.publication_sequence=a.sequence
                  WHERE a.kind='artifact_published' AND v.id IS NULL
-                   AND (a.actor IS NOT 'user' OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL)
+                   AND (NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                        (u.id='user' OR (u.grant_sequence<a.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL)
              )"
         ),
         [],
@@ -469,7 +486,10 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
             LEFT JOIN starts s ON s.run_id=r.id
             WHERE a.kind IS NOT 'comment_added' OR a.issue_id IS NOT c.issue_id
                OR a.issue_version IS NOT c.issue_version OR a.claim_id IS NOT NULL
-               OR CASE WHEN a.run_id IS NULL THEN a.actor IS NOT 'user'
+               OR CASE WHEN a.run_id IS NULL THEN NOT EXISTS(
+                        SELECT 1 FROM instance_users u WHERE u.id=a.actor
+                        AND (u.id='user' OR (u.grant_sequence<a.sequence
+                             AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
                        ELSE a.actor IS NOT a.run_id OR r.id IS NULL OR r.issue_id IS NOT NULL
                             OR r.execution_id IS NULL OR r.agent_project IS NOT i.project_id
                             OR r.agent_activity_cutoff IS NULL OR s.sequence IS NULL
@@ -496,7 +516,9 @@ pub(super) fn verify_pending_cancellations(db: &Connection) -> Result<()> {
                    count(*) FILTER (WHERE a.kind='issue_resumed') AS resumes,
                    min(a.sequence) FILTER (WHERE a.kind='issue_resumed') AS resume_sequence
             FROM activity a
-            WHERE a.actor='user'
+            WHERE EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                        (u.id='user' OR (u.grant_sequence<a.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
               AND a.kind IN ('run_cancelled_before_start','issue_resumed')
             GROUP BY a.run_id,a.issue_id
         )

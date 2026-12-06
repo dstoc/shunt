@@ -14,6 +14,7 @@ mod comments;
 pub(crate) mod context;
 pub(crate) mod definitions;
 pub(crate) mod dispatch;
+pub(crate) mod execution_access;
 pub(crate) mod external_project_grants;
 pub(crate) mod folders;
 pub(crate) mod gates;
@@ -100,7 +101,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 65;
+pub(crate) const SCHEMA_VERSION: u32 = 66;
 
 #[cfg(test)]
 enum RunAccess {
@@ -244,6 +245,10 @@ pub(crate) fn schema_reference() -> anyhow::Result<Connection> {
 
 fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
+    tx.execute(
+        "INSERT INTO instance_users(id,active) VALUES ('user',1)",
+        [],
+    )?;
     let starter = definitions::starter();
     definitions::install(tx, &starter)?;
     project_registry::create(
@@ -337,6 +342,8 @@ impl Store {
         issue_parking::verify(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;
+        execution_access::verify(&tx)?;
+        execution_access::verify_seed(&tx, &keys)?;
         runner_registry::verify(&tx)?;
         runner_registry::verify_seed(&tx, &keys)?;
         #[cfg(test)]
@@ -673,9 +680,7 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         id: Uuid,
     ) -> Result<IssueUsage> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, user)?;
         let issue = issue.into().resolve_id(&self.db, project)?;
         let (settled, admitted, usage): (bool, bool, Option<String>) = self
             .db
@@ -684,10 +689,11 @@ impl Store {
                         r.execution_id IS NOT NULL, json_extract(r.receipt,'$.usage')
                    FROM runs r
                   WHERE r.id=?2 AND r.issue_id IS NULL
+                    AND r.runner_user=?4
                     AND EXISTS(SELECT 1 FROM claims c JOIN issues i ON i.id=c.issue_id
                                 WHERE c.issue_id=?1 AND c.run_id=r.id
                                   AND (?3 IS NULL OR (i.project_id=?3 AND r.agent_project=?3)))",
-                params![issue.to_string(), id.to_string(), project],
+                params![issue.to_string(), id.to_string(), project, principal.id()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
@@ -709,9 +715,7 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         id: Uuid,
     ) -> Result<IssueRunHistory> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::direct_principal(&self.db, &self.keys, user)?;
         let issue = issue.into().resolve_id(&self.db, project)?;
         self.require_issue_agent_run(user, project, issue, id)?;
         Ok(IssueRunHistory {
@@ -727,15 +731,13 @@ impl Store {
         issue: Uuid,
         run: Uuid,
     ) -> Result<()> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, user)?;
         let claimed: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims c JOIN runs r ON r.id=c.run_id
                             JOIN issues i ON i.id=c.issue_id
-                           WHERE c.issue_id=?1 AND c.run_id=?2 AND r.issue_id IS NULL
+                           WHERE c.issue_id=?1 AND c.run_id=?2 AND r.issue_id IS NULL AND r.runner_user=?4
                              AND (?3 IS NULL OR (i.project_id=?3 AND r.agent_project=?3)))",
-            params![issue.to_string(), run.to_string(), project],
+            params![issue.to_string(), run.to_string(), project, principal.id()],
             |row| row.get(0),
         )?;
         if !claimed {
@@ -770,16 +772,33 @@ impl Store {
     }
 
     pub fn show(&self, user: &str, id: Uuid) -> Result<Value> {
-        let project = self.owner_issue_project(user, None)?;
-        self.show_in_project(project, id)
+        let (project, principal) = self.work_project(user, None)?;
+        self.show_in_project_as(project, id, principal.id())
     }
 
+    #[cfg(test)]
     pub(crate) fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
-        // Retain the existing JSON object ordering on the wire.
-        Ok(serde_json::to_value(self.owner_issue_detail(project, id)?)?)
+        self.show_in_project_as(project, id, "user")
     }
 
-    fn owner_issue_detail(&self, project: &str, id: Uuid) -> Result<OwnerIssueDetail> {
+    pub(crate) fn show_in_project_as(
+        &self,
+        project: &str,
+        id: Uuid,
+        viewer: &str,
+    ) -> Result<Value> {
+        // Retain the existing JSON object ordering on the wire.
+        Ok(serde_json::to_value(
+            self.owner_issue_detail(project, id, viewer)?,
+        )?)
+    }
+
+    fn owner_issue_detail(
+        &self,
+        project: &str,
+        id: Uuid,
+        viewer: &str,
+    ) -> Result<OwnerIssueDetail> {
         let issue = id.to_string();
         let (
             number,
@@ -829,8 +848,8 @@ impl Store {
         let run = self
             .db
             .query_row(
-                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE issue_id=? ORDER BY rowid DESC LIMIT 1",
-                [&issue],
+                "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE issue_id=?1 AND EXISTS(SELECT 1 FROM runners r WHERE r.id=runs.runner AND r.owner=?2) ORDER BY rowid DESC LIMIT 1",
+                params![issue,viewer],
                 Run::from_row,
             )
             .optional()?;
@@ -844,7 +863,7 @@ impl Store {
         )?;
         let runner = match run.as_ref() {
             Some(run) => Some(runner_registry::run_runner(&self.db, &run.id)?),
-            None => runner_registry::only_id(&self.db)?,
+            None => runner_registry::only_id(&self.db, viewer)?,
         }
         .map(|id| id.to_string());
         let held_run = self.db.query_row(
@@ -1177,6 +1196,22 @@ fn record_settlement(tx: &Transaction<'_>, run: &str, sequence: i64) -> Result<(
     if updated != 1 {
         return Err(Error::InvalidActivity);
     }
+    Ok(())
+}
+
+/// Preserve only a current observation for an edit that changes no Rego input.
+fn preserve_route_version(tx: &Transaction<'_>, issue: &str, version: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE agent_routes SET issue_version=?2
+         WHERE issue_id=?1 AND EXISTS(
+           SELECT 1 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+           JOIN routing_policy p ON p.singleton=1 WHERE i.id=?1 AND p.source IS NOT NULL
+           AND (agent_routes.issue_version,agent_routes.state_entry_version,agent_routes.project_id,
+                agent_routes.workflow_id,agent_routes.state_id,agent_routes.workflow_revision,agent_routes.policy_revision)
+            =(i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,h.revision,p.revision)
+         )",
+        params![issue,version],
+    )?;
     Ok(())
 }
 

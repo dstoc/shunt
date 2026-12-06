@@ -45,7 +45,10 @@ pub(super) fn verify_project_endpoints(db: &Connection) -> anyhow::Result<()> {
          SELECT NOT EXISTS(SELECT 1 FROM reach WHERE id=origin)
          AND NOT EXISTS (
              SELECT 1 FROM history h
-             WHERE h.kind<>h.related_kind OR h.actor<>'user' OR h.run_id IS NOT NULL
+             WHERE h.kind<>h.related_kind OR h.run_id IS NOT NULL
+                OR NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=h.actor
+                  AND (u.id='user' OR (u.grant_sequence<h.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>h.sequence))))
                 OR h.claim_id IS NOT NULL OR h.related_run IS NOT NULL
                 OR EXISTS(SELECT 1 FROM activity_related other WHERE other.sequence=h.sequence
                           AND other.issue_id<>h.prerequisite)
@@ -315,6 +318,7 @@ fn edit_blocker(
     prerequisite: &str,
     add: bool,
     author: Option<BlockerAuthor<'_>>,
+    direct_actor: &str,
     now: i64,
 ) -> Result<bool> {
     let exists: bool = tx.query_row(
@@ -349,7 +353,7 @@ fn edit_blocker(
         "UPDATE issues SET version=version+1 WHERE id=?",
         [dependent],
     )?;
-    event(tx, kind, run.unwrap_or("user"), dependent, run)?;
+    event(tx, kind, run.unwrap_or(direct_actor), dependent, run)?;
     let sequence = tx.last_insert_rowid();
     if let Some(claim) = author.as_ref().and_then(|author| author.claim) {
         tx.execute(
@@ -363,7 +367,11 @@ fn edit_blocker(
         .map(|author| author.run);
     related(tx, sequence, prerequisite, kind, related_run)?;
     if add {
-        let actor = if author.is_some() { "server" } else { "user" };
+        let actor = if author.is_some() {
+            "server"
+        } else {
+            direct_actor
+        };
         record_blocked_reservation(tx, dependent, actor)?;
     }
     Ok(expired)
@@ -399,16 +407,17 @@ impl Store {
         project: Option<&str>,
         request: CreateIssue<String>,
     ) -> Result<Created> {
-        let project = self.owner_issue_project(user, project)?;
-        self.create_with_references(project, request)
+        let (project, actor) = self.work_project(user, project)?;
+        self.create_with_references(project, request, actor.id())
     }
 
     pub(crate) fn create_with_references(
         &mut self,
         project: &str,
         request: CreateIssue<String>,
+        actor: &str,
     ) -> Result<Created> {
-        self.create_resolving(project, request, |tx, reference| {
+        self.create_resolving(project, request, actor, |tx, reference| {
             issues::resolve_scoped_issue(tx, project, &reference)
         })
     }
@@ -419,13 +428,14 @@ impl Store {
         project: &str,
         request: CreateIssue,
     ) -> Result<Created> {
-        self.create_resolving(project, request, |_, id| Ok(id))
+        self.create_resolving(project, request, "user", |_, id| Ok(id))
     }
 
     fn create_resolving<T: Ord>(
         &mut self,
         project: &str,
         request: CreateIssue<T>,
+        actor: &str,
         resolve: impl Fn(&Transaction<'_>, T) -> Result<Uuid>,
     ) -> Result<Created> {
         validate_title(&request.title)?;
@@ -454,13 +464,17 @@ impl Store {
             serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
         let existing = tx
             .query_row(
-                "SELECT id,create_task,create_description,initial_links FROM issues WHERE project_id=? AND request_id=?",
+                "SELECT id,create_task,create_description,initial_links,create_actor FROM issues WHERE project_id=? AND request_id=?",
                 params![project, request.request_id.to_string()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)),
             )
             .optional()?;
-        if let Some((id, title, description, links)) = existing {
-            if title != request.title || description != request.description || intention != links {
+        if let Some((id, title, description, links, creator)) = existing {
+            if creator != actor
+                || title != request.title
+                || description != request.description
+                || intention != links
+            {
                 return Err(Error::Conflict(
                     "request ID already used for a different create",
                 ));
@@ -490,18 +504,19 @@ impl Store {
         }
         let number = issues::next_issue_number(&tx, project)?;
         tx.execute(
-            "INSERT INTO issues(project_id,number,id,request_id,task,description,initial_links,duplicate_of,workflow_id,workflow_state,create_task,create_description)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO issues(project_id,number,id,request_id,task,description,initial_links,duplicate_of,workflow_id,workflow_state,create_task,create_description,create_actor)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 project, number, issue,
                 request.request_id.to_string(),
                 request.title, request.description,
                 intention,
-                duplicate, workflow, initial, request.title, request.description
+                duplicate, workflow, initial, request.title, request.description, actor
             ],
         )?;
+        execution_access::initialize_issue(&tx, &issue, Some(actor))?;
         insert_create_blockers(&tx, project, &issue, &request.blocked_by, &request.blocks)?;
-        event(&tx, "issue_created", "user", &issue, None)?;
+        event(&tx, "issue_created", actor, &issue, None)?;
         let sequence = tx.last_insert_rowid();
         for peer_id in request.blocked_by.union(&request.blocks) {
             let peer = peer_id.to_string();
@@ -519,7 +534,7 @@ impl Store {
             related(&tx, sequence, &target, "duplicate_changed", None)?;
         } else {
             for peer in request.blocks {
-                record_blocked_reservation(&tx, &peer.to_string(), "user")?;
+                record_blocked_reservation(&tx, &peer.to_string(), actor)?;
             }
         }
         tx.commit()?;
@@ -561,9 +576,7 @@ impl Store {
         add: bool,
         resolve: impl FnOnce(&Transaction<'_>) -> Result<(Uuid, Uuid)>,
     ) -> Result<()> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        let actor = execution_access::direct_principal(&self.db, &self.keys, user)?;
         let tx = self.db.transaction()?;
         let (dependent, prerequisite) = resolve(&tx)?;
         // The direct owner can write both endpoints anywhere in this instance.
@@ -584,6 +597,7 @@ impl Store {
             &prerequisite.to_string(),
             add,
             None,
+            actor.id(),
             (self.clock)(),
         )?;
         tx.commit()?;
@@ -661,6 +675,7 @@ impl Store {
                     issue,
                     claim: Some(&claim),
                 }),
+                run,
                 now,
             )?;
             Ok(())
@@ -705,10 +720,10 @@ impl Store {
         requested_project: Option<&str>,
         resolve: impl FnOnce(&Transaction<'_>, &str) -> Result<(Uuid, ChangeDuplicate)>,
     ) -> Result<()> {
-        let project = self.owner_issue_project(user, requested_project)?;
+        let (project, actor) = self.work_project(user, requested_project)?;
         let tx = self.db.transaction()?;
         let (id, edit) = resolve(&tx, project)?;
-        let expired = edit_duplicate(&tx, project, id, edit, None, (self.clock)())?;
+        let expired = edit_duplicate(&tx, project, id, edit, None, actor.id(), (self.clock)())?;
         tx.commit()?;
         self.dispatch_changed |= expired;
         Ok(())
@@ -745,7 +760,7 @@ impl Store {
                     edit.try_map(|reference| uuid(&reference))?,
                 ),
             };
-            edit_duplicate(tx, &project, id, edit, Some(run), now)?;
+            edit_duplicate(tx, &project, id, edit, Some(run), run, now)?;
             Ok(())
         })
     }
@@ -757,6 +772,7 @@ fn edit_duplicate(
     id: Uuid,
     edit: ChangeDuplicate,
     author: Option<&str>,
+    direct_actor: &str,
     now: i64,
 ) -> Result<bool> {
     let (expected, target) = match edit {
@@ -826,7 +842,7 @@ fn edit_duplicate(
     event(
         tx,
         "duplicate_changed",
-        author.unwrap_or("user"),
+        author.unwrap_or(direct_actor),
         &alias,
         author.or(reservation.as_deref()),
     )?;
@@ -969,7 +985,7 @@ mod tests {
         missing(store.change_duplicate(
             USER,
             Some(SIBLING),
-            claimed,
+            local,
             ChangeDuplicate::Add {
                 target: sibling_peer,
             },

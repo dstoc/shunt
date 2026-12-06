@@ -23,6 +23,7 @@ pub(super) fn paused(db: &Connection, runner: Uuid) -> Result<bool> {
 }
 
 pub(super) fn allow_pickup(db: &Connection, runner: Uuid) -> Result<()> {
+    runner_registry::active_user(db, runner)?;
     if paused(db, runner)? {
         return Err(Error::Conflict("runner pickup is paused"));
     }
@@ -31,9 +32,8 @@ pub(super) fn allow_pickup(db: &Connection, runner: Uuid) -> Result<()> {
 
 impl Store {
     pub(crate) fn runner_pickup(&self, key: &str, runner: Uuid) -> Result<Pickup> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let owner = execution_access::direct_principal(&self.db, &self.keys, key)?;
+        runner_registry::ensure_owned(&self.db, runner, owner.id())?;
         read(&self.db, runner)
     }
 
@@ -43,15 +43,14 @@ impl Store {
         runner: Uuid,
         body: SetPickup,
     ) -> Result<(Pickup, bool)> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         if body.base_revision < 1 {
             return Err(Error::Invalid("expected a positive runner pickup revision"));
         }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner = execution_access::direct_principal(&tx, &self.keys, key)?;
+        runner_registry::ensure_owned(&tx, runner, owner.id())?;
         let current = read(&tx, runner)?;
         let next = body.base_revision.checked_add(1);
         // Like project pickup, a no-op or the exact one-flip replay succeeds.

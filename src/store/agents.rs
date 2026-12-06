@@ -422,6 +422,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let runner_user = runner_registry::active_user(&tx, runner_id)?;
         let previous = tx
             .query_row(
                 "SELECT id, agent_workflow=?2 AND agent_state=?3 AND agent_project=?6,
@@ -483,10 +484,11 @@ impl Store {
             admitted_at: None,
         })?;
         tx.execute(
-            "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group)
-             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group,runner_user)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             params![id.to_string(), runner, self.keys.fingerprint(), launch, now + recovery::GRACE,
-                request.to_string(), workflow, state, project, group],
+                request.to_string(), workflow, state, project, group,
+                runner_user],
         )?;
         run_event(&tx, "agent_registered", &runner, &id.to_string())?;
         tx.commit()?;
@@ -534,6 +536,7 @@ impl Store {
         }
         self.sweep_at((self.clock)())?;
         let id = run.to_string();
+        runner_registry::active_user(&self.db, runner_registry::run_runner(&self.db, &id)?)?;
         let (cutoff, stored) =
             pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
         if let Some(cutoff) = cutoff {
@@ -655,6 +658,7 @@ impl Store {
     ) -> Result<Uuid> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let issue = request.issue.to_string();
+            execution_access::require_run_consent(tx, run, &issue)?;
             let previous = tx.query_row(
                 "SELECT id, issue_id=?3 AND observed_version=?4
                  FROM claims WHERE run_id=?1 AND request_id=?2",
@@ -807,8 +811,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = run.to_string();
         let live: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND issue_id IS NULL AND execution_id=?
-                AND seed_id=? AND recovery IS NULL AND finish IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM runs a JOIN runners r ON r.id=a.runner
+                JOIN instance_users u ON u.id=r.owner AND u.active=1
+                WHERE a.id=? AND a.issue_id IS NULL AND a.execution_id=?
+                AND a.seed_id=? AND a.recovery IS NULL AND a.finish IS NULL)",
             params![run, execution.to_string(), self.keys.fingerprint()],
             |row| row.get(0),
         )?;
@@ -849,6 +855,7 @@ fn transition_claim_at_version(
 }
 
 pub(super) fn live_claim_for_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<String> {
+    execution_access::require_run_consent(tx, run, issue)?;
     tx.query_row(
         "SELECT c.id FROM claims c JOIN issues i ON i.id=c.issue_id
          WHERE c.issue_id=? AND c.run_id=? AND c.outcome IS NULL
@@ -935,15 +942,18 @@ fn inspect_claim_issue(tx: &Transaction<'_>, project: &str, issue: &str) -> Resu
 
 /// Resolve the issue and version authorized by a live claim in the write transaction.
 pub(super) fn current_claim(tx: &Transaction<'_>, run: &str, claim: &str) -> Result<(String, i64)> {
-    tx.query_row(
-        "SELECT i.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
+    let (issue, version): (String, i64) = tx
+        .query_row(
+            "SELECT i.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
          WHERE c.id=? AND c.run_id=? AND c.outcome IS NULL
            AND c.state_entry=i.state_entry_version AND i.manually_parked=0",
-        params![claim, run],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .optional()?
-    .ok_or(Error::Unauthorized)
+            params![claim, run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::Unauthorized)?;
+    execution_access::require_run_consent(tx, run, &issue)?;
+    Ok((issue, version))
 }
 
 // Both archive and sibling history use the same typed lifecycle evidence.
@@ -976,8 +986,10 @@ pub(crate) const INVALID_LIFECYCLE: &str = "
         OR terminal.timestamp IS NOT r.settlement_timestamp
         OR terminal.kind IS NOT CASE WHEN r.recovery='cancelled'
             THEN 'agent_cancelled' ELSE 'run_finished' END
-        OR terminal.actor IS NOT CASE WHEN r.finished THEN r.id
-            WHEN r.recovery='cancelled' THEN 'user' ELSE 'server' END
+        OR (CASE WHEN r.finished THEN terminal.actor IS r.id
+            WHEN r.recovery='cancelled' THEN terminal.actor IN
+                 ('user',(SELECT owner FROM runners WHERE id=r.runner))
+            ELSE terminal.actor IS 'server' END) IS NOT TRUE
     ))
     OR (CASE WHEN r.execution_id IS NOT NULL AND NOT r.stop_pending
         THEN e.stops=1 AND e.stopped IS NOT NULL ELSE coalesce(e.stops,0)=0 END) IS NOT TRUE";
@@ -1111,12 +1123,12 @@ pub(super) fn observe(
     now: i64,
 ) -> Result<Option<(Directive, bool)>> {
     let run = run.to_string();
-    let Some((execution, active, stop, recovered)): Option<(Option<String>, bool, bool, bool)> = tx
+    let Some((execution, active, stop, recovered, member_active)): Option<(Option<String>, bool, bool, bool, bool)> = tx
         .query_row(
-            "SELECT execution_id, finish IS NULL AND recovery IS NULL,stop_pending,recovery IS NOT NULL
-         FROM runs WHERE id=? AND runner=? AND issue_id IS NULL",
+            "SELECT execution_id,finish IS NULL AND recovery IS NULL,stop_pending,recovery IS NOT NULL,u.active
+         FROM runs r JOIN instance_users u ON u.id=r.runner_user WHERE r.id=? AND r.runner=? AND r.issue_id IS NULL",
             params![run, runner.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
         )
         .optional()?
     else {
@@ -1130,7 +1142,7 @@ pub(super) fn observe(
             .map(|result| result.map(|(directive, _)| (directive, true)));
     }
     let Some(execution) = execution else {
-        let directive = if !active || restore::identity(tx)?.is_some() {
+        let directive = if !member_active || !active || restore::identity(tx)?.is_some() {
             Directive::Stop
         } else if matches!(report.observation, Ownership::Live) {
             Directive::Continue
@@ -1143,7 +1155,7 @@ pub(super) fn observe(
         return Ok(Some((Directive::Stop, expired)));
     }
     if matches!(report.observation, Ownership::Live) {
-        if recovered || restore::identity(tx)?.is_some() {
+        if !member_active || recovered || restore::identity(tx)?.is_some() {
             return Ok(Some((Directive::Stop, expired)));
         }
         // A finished executor may be replaying the terminal report after a lost response.
@@ -1291,8 +1303,9 @@ impl Store {
         let id = run.to_string();
         let (launch, prior, receipt): (String, Option<String>, Option<String>) = tx
             .query_row(
-                "SELECT launch,finish,receipt FROM runs WHERE id=? AND issue_id IS NULL AND
-             execution_id=? AND seed_id=? AND recovery IS NULL",
+                "SELECT r.launch,r.finish,r.receipt FROM runs r JOIN instance_users u ON u.id=r.runner_user
+             WHERE r.id=? AND r.issue_id IS NULL AND r.execution_id=? AND r.seed_id=?
+             AND r.recovery IS NULL AND u.active=1",
                 params![id, execution.to_string(), self.keys.fingerprint()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -1355,17 +1368,15 @@ impl Store {
     }
 
     pub(crate) fn agent_history(&self, user: &str, run: Uuid) -> Result<AgentHistory> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, user)?;
         let id = run.to_string();
         let run_record = self.db.query_row(
             "SELECT agent_workflow,agent_state,agent_activity_cutoff,receipt,recovery,stop_pending,
                     settlement_sequence,execution_id IS NOT NULL,runner,
                     json_extract(launch,'$.model'),json_extract(launch,'$.effort'),
                     json_extract(launch,'$.workflow_revision'),launch,agent_project
-             FROM runs WHERE id=? AND issue_id IS NULL",
-            [&id],
+             FROM runs WHERE id=? AND issue_id IS NULL AND runner IN (SELECT id FROM runners WHERE owner=?)",
+            params![id,principal.id()],
             |row| Ok((
                 row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,Option<i64>>(2)?,
                 row.get::<_,Option<String>>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,bool>(5)?,

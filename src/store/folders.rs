@@ -12,7 +12,7 @@ impl Store {
         folder: CheckedFolder,
     ) -> Result<Receipt> {
         let selected = project;
-        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let (project, principal) = self.work_project(key, selected)?;
         let hash = folder.digest();
         let tx = self.db.transaction()?;
         let issue = issue.into().resolve(&tx, selected)?;
@@ -20,9 +20,12 @@ impl Store {
         let request_id = publish.request_id.to_string();
         let previous = tx
             .query_row(
-                "SELECT id,name,base_version,manifest_sha256,version FROM artifact_folders
-                 WHERE issue=? AND request_id=?",
-                params![issue, request_id],
+                "SELECT f.id,f.name,f.base_version,f.manifest_sha256,f.version,
+                 EXISTS(SELECT 1 FROM activity a WHERE a.issue_id=f.issue
+                    AND a.kind='artifact_published' AND a.issue_version=f.base_version+1
+                    AND a.run_id IS NULL AND a.claim_id IS NULL AND a.actor=?3)
+                 FROM artifact_folders f WHERE f.issue=?1 AND f.request_id=?2",
+                params![issue, request_id, principal.id()],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -30,12 +33,17 @@ impl Store {
                         row.get::<_, i64>(2)?,
                         row.get::<_, Vec<u8>>(3)?,
                         row.get(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((version_id, name, base, previous_hash, version)) = previous {
-            if name != publish.name || base != publish.base_version || previous_hash != hash {
+        if let Some((version_id, name, base, previous_hash, version, actor_matches)) = previous {
+            if !actor_matches
+                || name != publish.name
+                || base != publish.base_version
+                || previous_hash != hash
+            {
                 return Err(Error::Conflict(
                     "request ID already used for a different folder upload",
                 ));
@@ -93,7 +101,7 @@ impl Store {
             "UPDATE issues SET version=? WHERE id=?",
             params![issue_version, issue],
         )?;
-        event(&tx, "artifact_published", "user", &issue, None)?;
+        event(&tx, "artifact_published", principal.id(), &issue, None)?;
         tx.commit()?;
         Ok(Receipt {
             version_id,
@@ -110,7 +118,7 @@ impl Store {
         name: String,
     ) -> Result<Receipt> {
         let selected = project;
-        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let (project, _) = self.work_project(key, selected)?;
         let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db
@@ -138,7 +146,7 @@ impl Store {
         id: Uuid,
     ) -> Result<Vec<Entry>> {
         let selected = project;
-        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let (project, _) = self.work_project(key, selected)?;
         let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         let version = id.to_string();
@@ -154,7 +162,7 @@ impl Store {
         path: String,
     ) -> Result<Vec<u8>> {
         let selected = project;
-        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let (project, _) = self.work_project(key, selected)?;
         let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db

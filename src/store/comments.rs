@@ -6,10 +6,14 @@ use crate::issue_comments::{
 const PAGE_ROWS: usize = 32;
 
 impl<'a> CommentTarget<'a> {
-    fn owner_project(self, store: &Store, key: &str) -> Result<&'a str> {
+    fn shared_project(
+        self,
+        store: &Store,
+        key: &str,
+    ) -> Result<(&'a str, execution_access::Principal)> {
         match self {
-            Self::Unscoped(_) => store.owner_issue_project(key, None),
-            Self::Scoped { project, .. } => store.owner_registry_project(key, project),
+            Self::Unscoped(_) => store.work_project(key, None),
+            Self::Scoped { project, .. } => store.work_project(key, Some(project)),
         }
     }
 
@@ -48,11 +52,11 @@ impl Store {
         request: Result<AppendComment>,
     ) -> Result<CommentReceipt> {
         let target = target.into();
-        let project = target.owner_project(self, key)?;
+        let (project, actor) = target.shared_project(self, key)?;
         let request = request?;
         let tx = self.db.transaction()?;
         let issue = target.resolve(&tx, project)?;
-        let receipt = append_in(&tx, &issue, None, request)?;
+        let receipt = append_in(&tx, &issue, actor.id(), None, request)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -67,7 +71,7 @@ impl Store {
         let target = target.into();
         self.agent_transaction(run, key, execution, |tx, run| {
             let issue = target.resolve_for_run(tx, run)?;
-            append_in(tx, &issue, Some(run), request?)
+            append_in(tx, &issue, run, Some(run), request?)
         })
     }
 
@@ -78,7 +82,7 @@ impl Store {
         query: Result<ListComments>,
     ) -> Result<CommentPage> {
         let target = target.into();
-        let project = target.owner_project(self, key)?;
+        let (project, _) = target.shared_project(self, key)?;
         let after = comment_after(query?)?;
         let issue = target.resolve(&self.db, project)?;
         comment_page(&self.db, &issue, after)
@@ -139,6 +143,7 @@ fn comment_page(db: &Connection, issue: &str, after: i64) -> Result<CommentPage>
 fn append_in(
     tx: &Transaction<'_>,
     issue: &str,
+    actor: &str,
     run: Option<&str>,
     request: AppendComment,
 ) -> Result<CommentReceipt> {
@@ -155,7 +160,7 @@ fn append_in(
                 request.base_version,
                 request.body,
                 request.blind,
-                run.unwrap_or("user"),
+                actor,
                 run
             ],
             |row| {
@@ -204,26 +209,12 @@ fn append_in(
     let issue_version = version
         .checked_add(1)
         .ok_or(Error::Conflict("issue version exhausted"))?;
-    // The Rego snapshot contains no comments or issue version. Carry a
-    // current result forward so the comment event sees the existing route.
-    tx.execute(
-        "UPDATE agent_routes SET issue_version=?2
-             WHERE issue_id=?1 AND EXISTS (
-                 SELECT 1 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
-                 JOIN routing_policy p ON p.singleton=1
-                 WHERE i.id=?1 AND p.source IS NOT NULL
-                   AND (agent_routes.issue_version,agent_routes.state_entry_version,
-                        agent_routes.workflow_id,agent_routes.state_id,
-                        agent_routes.workflow_revision,agent_routes.policy_revision)
-                       = (i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
-             )",
-        params![issue, issue_version],
-    )?;
+    preserve_route_version(tx, issue, issue_version)?;
     tx.execute(
         "UPDATE issues SET version=? WHERE id=?",
         params![issue_version, issue],
     )?;
-    event(tx, "comment_added", run.unwrap_or("user"), issue, run)?;
+    event(tx, "comment_added", actor, issue, run)?;
     let sequence = tx.last_insert_rowid();
     tx.execute(
         "INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
@@ -243,7 +234,7 @@ fn append_in(
     })
 }
 
-fn issue_version(db: &Connection, issue: &str) -> Result<i64> {
+pub(super) fn issue_version(db: &Connection, issue: &str) -> Result<i64> {
     db.query_row("SELECT version FROM issues WHERE id=?", [issue], |row| {
         row.get(0)
     })

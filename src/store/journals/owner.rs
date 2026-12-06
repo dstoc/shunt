@@ -97,9 +97,7 @@ fn history_bounds(
 
 impl Store {
     pub(crate) fn owner_live_journal(&self, key: &str, state: Uuid) -> Result<LiveJournal> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::direct_principal(&self.db, &self.keys, key)?;
         let project = owner_project(&self.db)?;
         let journal = read_journal(&self.db, &project, state)?;
         if journal.version == 0 && !current_state(&self.db, state)? {
@@ -114,9 +112,7 @@ impl Store {
         state: Uuid,
         version: i64,
     ) -> Result<JournalVersionRecord> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::direct_principal(&self.db, &self.keys, key)?;
         let project = owner_project(&self.db)?;
         read_journal_version(&self.db, &project, state, version)
     }
@@ -127,9 +123,7 @@ impl Store {
         state: Uuid,
         cursor: Option<&str>,
     ) -> Result<JournalPage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::direct_principal(&self.db, &self.keys, key)?;
         let project_id = owner_project(&self.db)?;
         self.journal_history_in(&project_id, state, cursor)
     }
@@ -192,9 +186,7 @@ impl Store {
         request_id: Uuid,
         entry: String,
     ) -> Result<JournalWriteReceipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -203,7 +195,7 @@ impl Store {
             JournalAppendRequest {
                 project_id: owner_project(&tx)?,
                 state_id,
-                actor: "user".into(),
+                actor: principal.id().into(),
                 request_id,
                 entry,
             },
@@ -221,9 +213,7 @@ impl Store {
         base_version: i64,
         body: String,
     ) -> Result<JournalWriteReceipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -232,7 +222,7 @@ impl Store {
             JournalRewriteRequest {
                 project_id: owner_project(&tx)?,
                 state_id,
-                actor: "user".into(),
+                actor: principal.id().into(),
                 request_id,
                 base_version,
                 body,

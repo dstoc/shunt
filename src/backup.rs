@@ -110,6 +110,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     record_activity::verify_pending_cancellations(db)?;
     record_activity::verify_context_and_journals(db)?;
     crate::store::actor_activity::verify_provenance(db)?;
+    crate::store::execution_access::verify(db)?;
     verify_workflow_publications(db)?;
     crate::store::project_pause::verify_default_workflow_history(db)?;
     crate::store::project_pause::verify_pickup_history(db)?;
@@ -149,7 +150,11 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
          )
          SELECT NOT EXISTS (
              SELECT 1 FROM history WHERE sequence IS NULL
-                 OR (position>1 AND (actor<>'user' OR predecessor>=sequence))
+                 OR (position>1 AND predecessor>=sequence)
+                 OR ((position=1 AND actor='server') OR EXISTS(
+                       SELECT 1 FROM instance_users u WHERE u.id=history.actor
+                       AND (u.id='user' OR (u.grant_sequence<history.sequence
+                            AND (u.revoke_sequence IS NULL OR u.revoke_sequence>history.sequence))))) IS NOT TRUE
                  OR (successor IS NULL AND head<>revision)
          )",
         [],
@@ -167,7 +172,9 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
         "SELECT a.sequence,a.issue_id,a.kind,a.issue_version,a.from_entry_version,
                 edge.revision,edge.id,
                 edge.destination IS a.workflow_state AND CASE
-                    WHEN a.actor='user' THEN edge.user_action AND a.run_id IS NULL
+                    WHEN EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor
+                      AND (u.id='user' OR (u.grant_sequence<a.sequence
+                           AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) THEN edge.user_action AND a.run_id IS NULL
                     WHEN a.run_id IS NULL THEN edge.external AND a.actor='external:tracer'
                     ELSE edge.run AND a.actor=a.run_id END,
                 i.version
@@ -230,8 +237,11 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
 
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (
-           SELECT 1 FROM activity a WHERE a.kind='issue_transitioned' AND a.actor='user'
-           AND (a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR NOT EXISTS (
+           SELECT 1 FROM activity a WHERE a.kind='issue_transitioned' AND a.actor<>'external:tracer'
+           AND (a.run_id IS NULL OR a.actor IN (SELECT id FROM instance_users))
+           AND (a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor
+                      AND (u.id='user' OR (u.grant_sequence<a.sequence
+                           AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) OR NOT EXISTS (
              SELECT 1 FROM workflow_edges e
              JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
              JOIN workflow_states destination ON (destination.revision,destination.id)=(e.revision,e.destination)
@@ -250,7 +260,9 @@ fn verify_direct_moves(db: &Connection) -> Result<()> {
            LEFT JOIN workflow_states source ON (source.revision,source.id)=(a.workflow_revision,a.from_state)
            LEFT JOIN workflow_states target ON (target.revision,target.id)=(a.workflow_revision,a.workflow_state)
            WHERE a.kind='issue_directly_moved' AND (
-               a.actor IS NOT 'user' OR a.action IS NOT NULL
+               NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor
+                      AND (u.id='user' OR (u.grant_sequence<a.sequence
+                           AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) OR a.action IS NOT NULL
                OR a.route_actor IS NOT NULL
                OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
                OR source.kind IS NOT 'active' OR target.kind IS NOT 'active'

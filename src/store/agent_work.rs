@@ -152,6 +152,16 @@ fn next_destination_sql() -> String {
 }
 
 fn candidate_sql(projection: &str, source: &str, scope: &str, limit: usize) -> String {
+    ordered_candidates(projection, source, scope, "i.number", limit)
+}
+
+fn ordered_candidates(
+    projection: &str,
+    source: &str,
+    scope: &str,
+    order: &str,
+    limit: usize,
+) -> String {
     format!(
         "SELECT {projection}
          FROM {source} JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
@@ -161,8 +171,20 @@ fn candidate_sql(projection: &str, source: &str, scope: &str, limit: usize) -> S
          AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
            =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,s.revision,p.revision)
          {scope}
-         ORDER BY i.number LIMIT {limit}",
+         ORDER BY {order} LIMIT {limit}",
          ready_predicate()
+    )
+}
+
+const CONSENT_SOURCE: &str = "issue_runner_opt_ins opt INDEXED BY issue_runner_pickup CROSS JOIN issues i ON i.id=opt.issue_id";
+
+fn opt_in_candidates(scope: &str, limit: usize) -> String {
+    ordered_candidates(
+        "i.id,i.number,i.version",
+        CONSENT_SOURCE,
+        scope,
+        "opt.issue_number",
+        limit,
     )
 }
 
@@ -171,20 +193,39 @@ fn candidates(
     project: &str,
     workflow: Option<&str>,
     state: Option<&str>,
+    user: Option<&str>,
 ) -> Result<Vec<Candidate>> {
-    let (source, scope) = match (workflow, state) {
-        (Some(_), Some(_)) => (
-            "issues i INDEXED BY issues_availability_tail",
-            "AND i.workflow_id=?2 AND i.workflow_state=?3",
-        ),
-        _ => (
-            "issues i INDEXED BY project_agent_candidates",
-            "AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)",
-        ),
+    let (sql, args): (String, Vec<&dyn rusqlite::ToSql>) = if user.is_some() {
+        if workflow.is_none() || state.is_none() {
+            return Err(Error::Invalid(
+                "personal pickup requires a workflow and state",
+            ));
+        }
+        (
+            opt_in_candidates(
+                "AND opt.project_id=?1 AND opt.workflow_id=?2 AND opt.state_id=?3 AND opt.user_id=?4",
+                32,
+            ),
+            vec![&project, &workflow, &state, &user],
+        )
+    } else {
+        let (source, scope) = match (workflow, state) {
+            (Some(_), Some(_)) => (
+                "issues i INDEXED BY issues_availability_tail",
+                "AND i.workflow_id=?2 AND i.workflow_state=?3",
+            ),
+            _ => (
+                "issues i INDEXED BY project_agent_candidates",
+                "AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)",
+            ),
+        };
+        (
+            candidate_sql("i.id,i.number,i.version", source, scope, 32),
+            vec![&project, &workflow, &state],
+        )
     };
-    let sql = candidate_sql("i.id,i.number,i.version", source, scope, 32);
-    let mut query = tx.prepare(&sql)?;
-    let rows = query.query_map(params![project, workflow, state], |row| {
+    let mut query = tx.prepare_cached(&sql)?;
+    let rows = query.query_map(rusqlite::params_from_iter(args), |row| {
         Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
     })?;
     rows.map(|row| {
@@ -244,19 +285,24 @@ fn availability_seek_sql() -> String {
 fn availability_with_settings_sql() -> String {
     // Resolve the set of eligible workflow states before touching issue rows.
     // Each state seeks its first candidate in the existing ordered range.
-    let allowed = "EXISTS (
-         SELECT 1 FROM project_state_agent_settings setting,
-         json_each(setting.pairs) allowed JOIN json_each(?2) available
-         ON (allowed.value->>'model',allowed.value->>'effort') =
-            (available.value->>'model',available.value->>'effort')
-         WHERE setting.project_id=?1 AND setting.state_id=s.id
-    )";
+    let allowed = STATE_PAIR_AVAILABLE;
     let first = candidate_sql(
         "i.number",
         "issues i INDEXED BY issues_availability_tail",
         "AND i.workflow_id=eligible.workflow_id AND i.workflow_state=eligible.id",
         1,
     );
+    availability_for_eligible_sql(&first, allowed)
+}
+
+const STATE_PAIR_AVAILABLE: &str = "EXISTS (
+         SELECT 1 FROM project_state_agent_settings setting,
+         json_each(setting.pairs) allowed JOIN json_each(?2) available
+         ON (allowed.value->>'model',allowed.value->>'effort') =
+            (available.value->>'model',available.value->>'effort')
+         WHERE setting.project_id=?1 AND setting.state_id=s.id
+    )";
+fn availability_for_eligible_sql(first: &str, allowed: &str) -> String {
     format!(
         "WITH eligible AS MATERIALIZED (
              SELECT s.workflow_id,s.id FROM current_workflow_states s
@@ -268,12 +314,32 @@ fn availability_with_settings_sql() -> String {
     )
 }
 
+fn personal_availability_sql(explicit_scopes: bool) -> String {
+    let first = ordered_candidates(
+        "opt.issue_number",
+        CONSENT_SOURCE,
+        "AND opt.project_id=?1 AND opt.workflow_id=eligible.workflow_id
+         AND opt.state_id=eligible.id AND opt.user_id=?3",
+        "opt.issue_number",
+        1,
+    );
+    let allowed = if explicit_scopes {
+        "EXISTS (SELECT 1 FROM json_each(?2) scope
+          WHERE (scope.value->>'project_id',scope.value->>'workflow',scope.value->>'state')
+                =(?1,s.workflow_id,s.id))"
+    } else {
+        STATE_PAIR_AVAILABLE
+    };
+    availability_for_eligible_sql(&first, allowed)
+}
+
 fn first_availability(
     db: &Connection,
     generation: Uuid,
     project: &str,
     scopes: Option<&[EnabledAgent]>,
     pairs: &[ModelEffort<'_>],
+    user: Option<&str>,
 ) -> Result<Option<Availability>> {
     let read_offer = |row: &rusqlite::Row<'_>| {
         Ok(Availability {
@@ -283,6 +349,17 @@ fn first_availability(
             state: row.get(1)?,
         })
     };
+    if let Some(user) = user {
+        let available = if let Some(scopes) = scopes {
+            serde_json::to_string(scopes)?
+        } else {
+            serde_json::to_string(pairs)?
+        };
+        return Ok(db
+            .prepare_cached(&personal_availability_sql(scopes.is_some()))?
+            .query_row(params![project, available, user], read_offer)
+            .optional()?);
+    }
     let Some(scopes) = scopes else {
         return Ok(db
             .prepare_cached(&availability_with_settings_sql())?
@@ -321,6 +398,7 @@ fn next_project_offer(
     scopes: Option<&[EnabledAgent]>,
     pairs: &[ModelEffort<'_>],
 ) -> Result<Option<Availability>> {
+    let user = execution_access::runner_consent_user(db, runner)?;
     if projects.len() > 1 {
         // A reservation consumes the slot even if it never starts. The newest
         // agent reservation is the rotation anchor, independent of wall time.
@@ -354,7 +432,9 @@ fn next_project_offer(
                 }
             }
         } else {
-            let Some(first) = first_availability(db, generation, &project, None, pairs)? else {
+            let Some(first) =
+                first_availability(db, generation, &project, None, pairs, user.as_deref())?
+            else {
                 continue;
             };
             if agents::repository_selection_valid(db, &project, &first.state, cutoff)? {
@@ -379,7 +459,14 @@ fn next_project_offer(
                 }
             }
         }
-        if let Some(offer) = first_availability(db, generation, &project, Some(&eligible), pairs)? {
+        if let Some(offer) = first_availability(
+            db,
+            generation,
+            &project,
+            Some(&eligible),
+            pairs,
+            user.as_deref(),
+        )? {
             return Ok(Some(offer));
         }
     }
@@ -912,7 +999,15 @@ impl Store {
                     return Err(Error::OfferProjectChanged);
                 }
                 project_pause::allow_pickup(tx, project)?;
-                if candidates(tx, project, Some(&workflow), Some(&state))?.is_empty() {
+                if candidates(
+                    tx,
+                    project,
+                    Some(&workflow),
+                    Some(&state),
+                    execution_access::runner_consent_user(tx, runner)?.as_deref(),
+                )?
+                .is_empty()
+                {
                     return Err(Error::Conflict("work is no longer available"));
                 }
                 Ok(selection)
@@ -943,7 +1038,14 @@ impl Store {
             if !connection
                 .declaration()
                 .is_some_and(|d| permits_agent(d, &project, &workflow, &state))
-                || candidates(tx, &project, Some(&workflow), Some(&state))?.is_empty()
+                || candidates(
+                    tx,
+                    &project,
+                    Some(&workflow),
+                    Some(&state),
+                    execution_access::runner_consent_user(tx, runner)?.as_deref(),
+                )?
+                .is_empty()
             {
                 return Err(Error::CapabilityUnavailable);
             }
@@ -989,7 +1091,13 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            candidates(tx, &project, Some(&workflow), Some(&state))
+            candidates(
+                tx,
+                &project,
+                Some(&workflow),
+                Some(&state),
+                execution_access::runner_consent_user(tx, runner)?.as_deref(),
+            )
         })
     }
 
@@ -1110,7 +1218,7 @@ mod tests {
             assert_eq!(found, state);
             assert_eq!(stmt.get_status(Sort), 0);
             let tx = store.db.unchecked_transaction()?;
-            let queue = candidates(&tx, PROJECT, Some(&workflow), Some(state))?;
+            let queue = candidates(&tx, PROJECT, Some(&workflow), Some(state), None)?;
             assert_eq!(queue.len(), 1);
             assert_eq!(queue[0].number, 99999);
             measurements.push((implicit_steps, stmt.get_status(VmStep)));
@@ -1206,6 +1314,72 @@ mod tests {
         }
         assert!(measurements[1] < 5_000, "VM steps: {measurements:?}");
         assert_eq!(measurements[0], measurements[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn personal_pickup_seeks_only_the_runners_consent_within_a_state() -> anyhow::Result<()> {
+        use rusqlite::StatementStatus::{Sort, VmStep};
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        let new_state = Uuid::from_u128(71).to_string();
+        let state = new_state.as_str();
+        store.db.execute(
+            "INSERT INTO workflow_states(revision,id,kind,name,position)
+             SELECT revision,?1,'active','Personal pickup',2 FROM workflow_heads WHERE id=?2",
+            params![state, workflow],
+        )?;
+        allow_fixed_fixture(&mut store, PROJECT, &[state])?;
+        let member_key = format!("sk-shu-{}", "bc".repeat(32));
+        let fingerprint = hex::encode(execution_access::fingerprint(&member_key).unwrap());
+        store.grant_member("test-user", "member".into(), &fingerprint)?;
+        store.db.execute_batch(
+            "WITH RECURSIVE n(num) AS (VALUES(1) UNION ALL SELECT num+1 FROM n WHERE num<10001)
+             INSERT INTO issues(number,id,task) SELECT num,printf('00000000-0000-0000-0000-%012d',num),'fixture' FROM n;"
+        )?;
+        store
+            .db
+            .execute("UPDATE issues SET workflow_state=?", [state])?;
+        store.db.execute_batch(
+            "INSERT INTO agent_routes(issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                workflow_revision,policy_revision,decision_id,outcome)
+             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                h.revision,p.revision,i.id,'agent'
+             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p;
+             INSERT INTO issue_runner_opt_ins(issue_id,user_id,project_id,workflow_id,state_id,issue_number)
+             SELECT id,CASE number WHEN 1 THEN 'user' ELSE 'member' END,project_id,workflow_id,workflow_state,number
+             FROM issues WHERE number IN (1,10001);"
+        )?;
+        let enabled = vec![EnabledAgent {
+            project_id: PROJECT.into(),
+            workflow: workflow.clone(),
+            state: state.into(),
+        }];
+        let offer = first_availability(
+            &store.db,
+            Uuid::new_v4(),
+            PROJECT,
+            Some(&enabled),
+            &[FIXED_CHOICE],
+            Some("member"),
+        )?;
+        assert_eq!(offer.expect("opted-in work").state, state);
+        let sql = personal_availability_sql(true);
+        let stmt = store.db.prepare_cached(&sql)?;
+        assert!(stmt.get_status(VmStep) < 1_500);
+        assert_eq!(stmt.get_status(Sort), 0);
+        drop(stmt);
+        let tx = store.db.transaction()?;
+        assert_eq!(
+            candidates(&tx, PROJECT, Some(&workflow), Some(state), Some("member"))?[0].number,
+            10001
+        );
+        assert_eq!(
+            candidates(&tx, PROJECT, Some(&workflow), Some(state), Some("user"))?[0].number,
+            1
+        );
+        assert!(candidates(&tx, PROJECT, Some(&workflow), Some(state), Some("nobody"))?.is_empty());
         Ok(())
     }
 
@@ -1575,7 +1749,7 @@ mod tests {
         )?;
         {
             let tx = store.db.unchecked_transaction()?;
-            assert!(candidates(&tx, PROJECT, None, None)?.is_empty());
+            assert!(candidates(&tx, PROJECT, None, None, None)?.is_empty());
         }
         let replay = store.register_available(RUNNER, registration.clone())?;
         assert_eq!(replay.run_id, assignment.run_id);
@@ -2468,7 +2642,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
              CROSS JOIN routing_policy p WHERE i.number<=2",
         )
         .unwrap();
-        let queue = candidates(&tx, PROJECT, None, None).unwrap();
+        let queue = candidates(&tx, PROJECT, None, None, None).unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].issue, first);
     }

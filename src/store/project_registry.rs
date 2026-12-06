@@ -31,6 +31,22 @@ pub(super) fn create(
     workflow: Uuid,
     observed_revision: u32,
 ) -> Result<()> {
+    let actor = if id == agent_work::PROJECT {
+        "server"
+    } else {
+        "user"
+    };
+    create_as(tx, id, name, workflow, observed_revision, actor)
+}
+
+fn create_as(
+    tx: &mut Transaction<'_>,
+    id: &str,
+    name: &str,
+    workflow: Uuid,
+    observed_revision: u32,
+    actor: &str,
+) -> Result<()> {
     shunt::context::validate_id(id, "invalid project ID").map_err(Error::Invalid)?;
     if id == AUTO_PROJECT_ID {
         return Err(Error::Invalid("project ID auto is reserved"));
@@ -62,11 +78,6 @@ pub(super) fn create(
         "INSERT INTO projects(id,name,default_workflow_id) VALUES (?,?,?)",
         params![id, name, workflow.to_string()],
     )?;
-    let actor = if id == agent_work::PROJECT {
-        "server"
-    } else {
-        "user"
-    };
     write.execute(
         "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
          VALUES('project_created',?,?,1,?)",
@@ -84,7 +95,7 @@ impl Store {
         after: Option<&str>,
     ) -> Result<crate::project_pause::ProjectPage> {
         use crate::project_pause::{PROJECT_PAGE_LIMIT, ProjectPage, ProjectRecord};
-        self.owner_issue_project(key, None)?;
+        execution_access::direct_principal(&self.db, &self.keys, key)?;
         if selector.is_some() && after.is_some() {
             return Err(Error::Invalid("choose a project selector or a page cursor"));
         }
@@ -129,17 +140,18 @@ impl Store {
         key: &str,
         body: crate::project_pause::CreateProject,
     ) -> Result<crate::project_pause::ProjectRecord> {
-        self.owner_issue_project(key, None)?;
+        let actor = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let mut tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
-        create(
+        create_as(
             &mut tx,
             &body.id,
             &body.name,
             body.workflow_id,
             body.workflow_revision,
+            actor.id(),
         )?;
         tx.commit()?;
         Ok(crate::project_pause::ProjectRecord {
@@ -149,6 +161,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn owner_registry_project<'a>(
         &self,
         key: &str,

@@ -71,9 +71,7 @@ impl Store {
         name: &str,
         version: Option<i64>,
     ) -> Result<Version> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.work_project(key, project)?;
         check_name(name)?;
         if version.is_some_and(|version| version < 1) {
             return Err(Error::Invalid("expected a positive artifact version"));
@@ -105,9 +103,7 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         query: Result<ListNames>,
     ) -> Result<NamePage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.work_project(key, project)?;
         let query = query?;
         if let Some(after) = &query.after {
             check_name(after)?;
@@ -142,9 +138,7 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         query: Result<ShowVersions>,
     ) -> Result<VersionPage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.work_project(key, project)?;
         let ShowVersions { name, before } = query?;
         check_name(&name)?;
         if before.is_some_and(|version| version < 1) {

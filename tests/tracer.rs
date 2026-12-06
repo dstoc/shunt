@@ -36,6 +36,8 @@ mod issue_edit;
 mod issue_parking;
 #[path = "tracer/lifecycle_actions.rs"]
 mod lifecycle_actions;
+#[path = "tracer/member_access.rs"]
+mod member_access;
 #[path = "tracer/outstanding_claims.rs"]
 mod outstanding_claims;
 #[path = "tracer/owner_context.rs"]

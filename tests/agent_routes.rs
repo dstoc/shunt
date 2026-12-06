@@ -54,6 +54,11 @@ fn fixture() -> (Connection, Uuid, Uuid) {
     db.pragma_update(None, "foreign_keys", true).unwrap();
     let tx = db.transaction().unwrap();
     tx.execute_batch(include_str!("../src/schema.sql")).unwrap();
+    tx.execute(
+        "INSERT INTO instance_users(id,active) VALUES ('user',1)",
+        [],
+    )
+    .unwrap();
     tx.execute_batch(include_str!("../src/store/agent_routes.sql"))
         .unwrap();
     tx.execute(

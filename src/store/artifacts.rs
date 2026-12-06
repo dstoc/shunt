@@ -12,11 +12,12 @@ fn publish_blob(
     tx: &Transaction<'_>,
     issue: &str,
     publisher: Option<(&str, &str)>,
+    direct_actor: &str,
     body: Checked,
 ) -> Result<Receipt> {
     let meta = body.upload;
     let request = meta.request_id.to_string();
-    let (actor, run, claim) = publisher.map_or(("user", None, None), |(run, claim)| {
+    let (actor, run, claim) = publisher.map_or((direct_actor, None, None), |(run, claim)| {
         (run, Some(run), Some(claim))
     });
     let existing = tx
@@ -92,7 +93,7 @@ fn publish_blob(
     )?;
     match claim {
         Some(claim) => agents::claim_event(tx, "artifact_published", claim)?,
-        None => event(tx, "artifact_published", "user", issue, None)?,
+        None => event(tx, "artifact_published", actor, issue, None)?,
     }
     let sequence = tx.last_insert_rowid();
     let version_id = Uuid::new_v4().to_string();
@@ -135,14 +136,11 @@ impl Store {
         body: Checked,
     ) -> Result<Receipt> {
         let selected = project;
-        let project = match selected {
-            Some(project) => self.owner_registry_project(key, project)?,
-            None => self.owner_issue_project(key, None)?,
-        };
+        let (project, principal) = self.work_project(key, selected)?;
         let tx = self.db.transaction()?;
         let issue = issue.into().resolve(&tx, selected)?;
         issues::require_project_issue(&tx, project, &issue)?;
-        let receipt = publish_blob(&tx, &issue, None, body)?;
+        let receipt = publish_blob(&tx, &issue, None, principal.id(), body)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -182,7 +180,7 @@ impl Store {
             let claim = agents::live_claim_for_issue(tx, run, &issue)?;
             restore::allow_work(tx)?;
             project_archive::allow_issue_write(tx, &issue)?;
-            publish_blob(tx, &issue, Some((run, &claim)), body)
+            publish_blob(tx, &issue, Some((run, &claim)), run, body)
         })
     }
 
@@ -194,10 +192,7 @@ impl Store {
         version: Uuid,
     ) -> Result<Vec<u8>> {
         let selected = project;
-        let project = match selected {
-            Some(project) => self.owner_registry_project(key, project)?,
-            None => self.owner_issue_project(key, None)?,
-        };
+        let (project, _) = self.work_project(key, selected)?;
         let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db

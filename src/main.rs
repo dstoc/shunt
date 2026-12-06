@@ -10,10 +10,12 @@ mod executor;
 mod integration_grant;
 mod integration_key;
 mod issue_comments;
+mod issue_consent;
 mod issue_create;
 mod issue_edit;
 mod issue_list;
 mod issue_reference;
+mod member_enrollment;
 mod owner_context;
 mod owner_journal;
 mod project_pause;
@@ -94,6 +96,11 @@ enum Command {
     Integration {
         #[command(subcommand)]
         command: integration_grant::Command,
+    },
+    /// Manage instance membership.
+    Member {
+        #[command(subcommand)]
+        command: member_enrollment::Command,
     },
     /// Manage projects and issue pickup.
     Project {
@@ -235,6 +242,8 @@ impl WorkflowDefinitionCommand {
 
 #[derive(Subcommand)]
 enum Issue {
+    /// Inspect or change your runners' consent for an issue.
+    Consent(issue_consent::Cli),
     /// List eligible issues for this execution.
     #[command(hide = true)]
     Queue,
@@ -568,6 +577,10 @@ fn main() -> Result<()> {
         Command::Agent { command } => command.run(server()?),
         Command::Usage { command } => command.run(server()?, cli.project.as_deref()),
         Command::Integration { command } => command.run(server()?),
+        Command::Member {
+            command: member_enrollment::Command::Key { key_file },
+        } => member_enrollment::generate(&key_file),
+        Command::Member { command } => command.run(server()?),
         Command::Project { command } => command.run(server()?, cli.project.as_deref()),
         Command::Runner(config) => config.run(server()?),
         Command::Execute(config) => executor::execute(server()?, config),
@@ -852,6 +865,27 @@ fn main() -> Result<()> {
                         }
                     })?;
                     return Ok(());
+                }
+                Issue::Consent(options) => {
+                    let path = project.owner_show_path(&options.id, None)?;
+                    let path = format!("{path}/runner-consent");
+                    let request = if options.allow || options.deny {
+                        api.request(reqwest::Method::PUT, &path, &key).json(
+                            &issue_consent::SetConsent {
+                                base_version: options
+                                    .base_version
+                                    .context("provide the observed issue version")?,
+                                allowed: options.allow,
+                            },
+                        )
+                    } else {
+                        anyhow::ensure!(
+                            options.base_version.is_none(),
+                            "provide --allow or --deny to change consent"
+                        );
+                        api.get(&path, &key)
+                    };
+                    return print_json(&client::request_action(request)?);
                 }
                 Issue::Park { id, base_version } => {
                     let path = project.owner_show_path(&id, None)?;

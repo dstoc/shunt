@@ -22,10 +22,7 @@ impl Store {
         request: Reaffirm,
     ) -> Result<Receipt> {
         let selected = project;
-        let project = match selected {
-            Some(project) => self.owner_registry_project(key, project)?,
-            None => self.owner_issue_project(key, None)?,
-        };
+        let (project, principal) = self.work_project(key, selected)?;
         check_name(&request.name)?;
         if request.base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
@@ -39,10 +36,10 @@ impl Store {
             .query_row(
                 "SELECT coalesce(r.file_id,r.folder_id),coalesce(r.source_file,r.source_folder),
                     coalesce(f.name,d.name),coalesce(f.base_version,d.base_version),
-                    coalesce(f.version,d.version)
-             FROM artifact_reaffirmations r LEFT JOIN artifact_versions f ON f.id=r.file_id
-             LEFT JOIN artifact_folders d ON d.id=r.folder_id WHERE r.issue=? AND r.request_id=?",
-                params![issue, request_id],
+                    coalesce(f.version,d.version),a.actor=?3
+             FROM artifact_reaffirmations r JOIN activity a USING(sequence) LEFT JOIN artifact_versions f ON f.id=r.file_id
+             LEFT JOIN artifact_folders d ON d.id=r.folder_id WHERE r.issue=?1 AND r.request_id=?2",
+                params![issue, request_id,principal.id()],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -50,12 +47,15 @@ impl Store {
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get(4)?,
+                        row.get::<_,bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((version_id, previous_source, name, base, version)) = previous {
-            if (previous_source, name, base) != (source, request.name, request.base_version) {
+        if let Some((version_id, previous_source, name, base, version, actor_matches)) = previous {
+            if !actor_matches
+                || (previous_source, name, base) != (source, request.name, request.base_version)
+            {
                 return Err(Error::Conflict(
                     "request ID already used for a different artifact reaffirmation",
                 ));
@@ -113,7 +113,7 @@ impl Store {
             "UPDATE issues SET version=? WHERE id=?",
             params![issue_version, issue],
         )?;
-        event(&tx, "artifact_reaffirmed", "user", &issue, None)?;
+        event(&tx, "artifact_reaffirmed", principal.id(), &issue, None)?;
         tx.execute(
             "INSERT INTO artifact_reaffirmations(issue,request_id,sequence,file_id,source_file,folder_id,source_folder)
              VALUES(?,?,?,?,?,?,?)",
@@ -157,7 +157,10 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                 coalesce(r.source_file,r.source_folder),coalesce(f.kind,'folder'),
                 coalesce(f.name,d.name),coalesce(f.base_version,d.base_version),
                 coalesce(f.state_entry_version,d.state_entry_version), a.sequence,a.workflow_state,
-                a.kind='artifact_reaffirmed' AND a.actor='user' AND a.issue_id IS r.issue
+                a.kind='artifact_reaffirmed' AND a.issue_id IS r.issue
+                 AND EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor
+                   AND (u.id='user' OR (u.grant_sequence<a.sequence
+                   AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
                  AND a.run_id IS NULL AND a.claim_id IS NULL AND a.action IS NULL
                  AND a.from_state IS NULL AND a.from_entry_version IS NULL AND a.workflow_revision IS NULL
                  AND a.route_actor IS NULL

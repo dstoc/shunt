@@ -494,6 +494,12 @@ impl Store {
                 continue;
             }
             let kind: String = row.get(4)?;
+            if matches!(
+                kind.as_str(),
+                "issue_runner_opted_in" | "issue_runner_opted_out"
+            ) {
+                continue;
+            }
             let state: Option<String> = row.get(5)?;
             let actor: Option<String> = row.get(9)?;
             if actor.as_deref() != Some(agent_work::ACTOR_NAME)

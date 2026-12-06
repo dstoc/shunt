@@ -316,6 +316,7 @@ impl Store {
         d: Declaration,
     ) -> Result<(Uuid, Uuid)> {
         let runner = self.runner(key)?;
+        runner_registry::active_user(&self.db, runner)?;
         if let Some(scopes) = d.enabled_agents() {
             let mut known = self
                 .db

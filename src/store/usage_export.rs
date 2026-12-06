@@ -10,19 +10,19 @@ const PAGE_SQL: &str = "
     WITH same_event AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE agent_project=?7 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
+        WHERE agent_project=?7 AND runner_user=?8 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
           AND settlement_timestamp=?1 AND settlement_sequence=?2 AND id>?3
         ORDER BY id LIMIT ?6
     ), same_time AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE agent_project=?7 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
+        WHERE agent_project=?7 AND runner_user=?8 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
           AND settlement_timestamp=?1 AND settlement_sequence>?2 AND settlement_sequence<=?5
         ORDER BY settlement_sequence,id LIMIT (?6 - (SELECT count(*) FROM same_event))
     ), later AS MATERIALIZED (
         SELECT id,settlement_timestamp,settlement_sequence
         FROM runs INDEXED BY usage_settlement_time
-        WHERE agent_project=?7 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
+        WHERE agent_project=?7 AND runner_user=?8 AND issue_id IS NULL AND settlement_sequence IS NOT NULL
           AND settlement_timestamp>?1 AND settlement_timestamp<?4 AND settlement_sequence<=?5
         ORDER BY settlement_timestamp,settlement_sequence,id
         LIMIT (?6 - (SELECT count(*) FROM same_event) - (SELECT count(*) FROM same_time))
@@ -67,17 +67,22 @@ impl Store {
         project: Option<&str>,
         query: Result<ExportUsage>,
     ) -> Result<UsagePage> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
-        self.project_usage_page(project, query?)
+        let (project, principal) = self.work_project(key, project)?;
+        self.project_usage_page(project, principal.id(), query?)
     }
 
-    fn project_usage_page(&self, project: &str, query: ExportUsage) -> Result<UsagePage> {
+    fn project_usage_page(
+        &self,
+        project: &str,
+        user: &str,
+        query: ExportUsage,
+    ) -> Result<UsagePage> {
         if query.since >= query.until {
             return Err(Error::Invalid("usage export requires since before until"));
         }
         let high = activity::high_water(&self.db)?;
         let (after, through) = match query.cursor.as_deref() {
-            Some(cursor) => read_cursor(&self.db, project, cursor, &query, high)?,
+            Some(cursor) => read_cursor(&self.db, project, user, cursor, &query, high)?,
             None => (
                 Position {
                     timestamp: query.since,
@@ -96,6 +101,7 @@ impl Store {
             through,
             PAGE_ROWS + 1,
             project,
+            user,
         ])?;
         let mut page = UsagePage {
             items: Vec::new(),
@@ -133,6 +139,7 @@ impl Store {
 fn read_cursor(
     db: &Connection,
     project: &str,
+    user: &str,
     cursor: &str,
     query: &ExportUsage,
     high: i64,
@@ -173,9 +180,9 @@ fn read_cursor(
     }
     let run_id = run.to_string();
     let anchor: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND agent_project=? AND issue_id IS NULL
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND agent_project=? AND runner_user=? AND issue_id IS NULL
                        AND settlement_timestamp=? AND settlement_sequence=?)",
-        params![run_id, project, time, after],
+        params![run_id, project, user, time, after],
         |row| row.get(0),
     )?;
     if !anchor {
@@ -346,7 +353,8 @@ mod tests {
                     1001,
                     100003,
                     PAGE_ROWS + 1,
-                    agent_work::PROJECT
+                    agent_work::PROJECT,
+                    "user",
                 ],
                 |row| row.get::<_, String>(3),
             )
@@ -375,6 +383,7 @@ mod tests {
                     100003,
                     PAGE_ROWS + 1,
                     agent_work::PROJECT,
+                    "user",
                 ])
                 .unwrap();
             for number in first..first + count {
