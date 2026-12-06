@@ -800,9 +800,13 @@ fn main() -> Result<()> {
                             workflow_revision,
                         },
                     ))
-                    .with_context(|| match path.strip_prefix("/v1/issues/") {
-                        Some(id) => format!("move failed. Inspect with `shunt issue show {id}`"),
-                        None => format!("move failed. Fetch the current issue with GET {path}"),
+                    .with_context(|| {
+                        match path.strip_prefix("/v1/issues/") {
+                            Some(id) => {
+                                format!("move failed. Inspect with `shunt issue show {id}`")
+                            }
+                            None => format!("move failed. Fetch the current issue with GET {path}"),
+                        }
                     })?;
                     return Ok(());
                 }

@@ -1548,9 +1548,7 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     let base = before["version"].as_i64().unwrap();
     let issue_path = format!("/v1/projects/ops/issues/{issue}");
     let qualified = format!("{url}{issue_path}/move");
-    let move_body = |base, revision| {
-        json!({"state":destination,"base_version":base,"workflow_revision":revision})
-    };
+    let move_body = |base, revision| json!({"state":destination,"base_version":base,"workflow_revision":revision});
     for denied in [EXTERNAL, RUNNER, key] {
         assert_eq!(
             post(&qualified, denied, move_body(base, revision)).status(),

@@ -2280,7 +2280,8 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
 }
 
 #[test]
-fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() -> anyhow::Result<()> {
+fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() -> anyhow::Result<()>
+{
     use crate::project_pause::SetPickup;
 
     const OWNER: &str = "test-user";
@@ -2400,7 +2401,9 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
         Err(Error::Database(error)) if error.to_string().contains("move refused after expiry")
     ));
     assert_eq!(snapshot(&store)?, before);
-    store.db.execute_batch("DROP TRIGGER fail_move_after_expiry")?;
+    store
+        .db
+        .execute_batch("DROP TRIGGER fail_move_after_expiry")?;
 
     store.move_issue(OWNER, Some(DEFAULT), id, valid())?;
     let after = snapshot(&store)?;
@@ -2409,7 +2412,12 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
     assert_eq!(after["issue"]["workflow_state"], destination.to_string());
     assert_eq!(after["issue"]["strikes"], 0);
     assert!(after["issue"]["claim"].is_null());
-    for field in ["version", "state_entry_version", "workflow_state", "strikes"] {
+    for field in [
+        "version",
+        "state_entry_version",
+        "workflow_state",
+        "strikes",
+    ] {
         assert_eq!(after["sibling"][field], before["sibling"][field]);
     }
     assert_eq!(after["run"]["recovery"], "interrupted");
