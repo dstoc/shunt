@@ -578,12 +578,16 @@ impl Store {
         })
     }
 
-    pub fn change_duplicate(&mut self, user: &str, id: Uuid, edit: ChangeDuplicate) -> Result<()> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+    pub fn change_duplicate(
+        &mut self,
+        user: &str,
+        requested_project: Option<&str>,
+        id: Uuid,
+        edit: ChangeDuplicate,
+    ) -> Result<()> {
+        let project = self.owner_issue_project(user, requested_project)?;
         let tx = self.db.transaction()?;
-        let expired = edit_duplicate(&tx, agent_work::PROJECT, id, edit, None, (self.clock)())?;
+        let expired = edit_duplicate(&tx, project, id, edit, None, (self.clock)())?;
         tx.commit()?;
         self.dispatch_changed |= expired;
         Ok(())
@@ -775,7 +779,12 @@ mod tests {
         };
         let claimed = sibling_issue()?;
         let sibling_peer = sibling_issue()?;
-        store.change_duplicate(USER, local, ChangeDuplicate::Add { target: local_peer })?;
+        store.change_duplicate(
+            USER,
+            None,
+            local,
+            ChangeDuplicate::Add { target: local_peer },
+        )?;
 
         let run =
             recovery_tests::register_fixture_sibling(&fixture, &mut store, SIBLING, &workflow)?;
@@ -816,15 +825,38 @@ mod tests {
             missing(store.set_blocker(USER, local, Uuid::nil(), add));
             missing(store.set_blocker(USER, Uuid::nil(), local, add));
         }
+        missing(store.change_duplicate(
+            USER,
+            Some(SIBLING),
+            claimed,
+            ChangeDuplicate::Add {
+                target: sibling_peer,
+            },
+        ));
+        missing(store.change_duplicate(
+            USER,
+            Some(agent_work::PROJECT),
+            local,
+            ChangeDuplicate::Remove {
+                target: sibling_peer,
+            },
+        ));
         for outside in [claimed, Uuid::nil()] {
             missing(store.change_duplicate(
                 USER,
+                None,
                 outside,
                 ChangeDuplicate::Add { target: local_peer },
             ));
-            missing(store.change_duplicate(USER, local, ChangeDuplicate::Add { target: outside }));
             missing(store.change_duplicate(
                 USER,
+                None,
+                local,
+                ChangeDuplicate::Add { target: outside },
+            ));
+            missing(store.change_duplicate(
+                USER,
+                None,
                 local,
                 ChangeDuplicate::Move {
                     from: local_peer,
@@ -834,6 +866,7 @@ mod tests {
             // Both would be no-ops if equality or absence were checked before scope.
             missing(store.change_duplicate(
                 USER,
+                None,
                 local,
                 ChangeDuplicate::Move {
                     from: outside,
@@ -842,6 +875,7 @@ mod tests {
             ));
             missing(store.change_duplicate(
                 USER,
+                None,
                 local,
                 ChangeDuplicate::Remove { target: outside },
             ));

@@ -825,7 +825,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     let work = store.next_work().unwrap().unwrap();
     let choices = policy_call(|| work.evaluate());
     store
-        .change_duplicate(USER, first, ChangeDuplicate::Add { target: root })
+        .change_duplicate(USER, None, first, ChangeDuplicate::Add { target: root })
         .unwrap();
     assert!(matches!(
         store.apply(work, choices).unwrap(),
@@ -835,7 +835,7 @@ fn duplicate_edit_before_policy_commit_fences_both_alias_and_reopened_prerequisi
     let work = store.next_work().unwrap().unwrap();
     let choices = policy_call(|| work.evaluate());
     store
-        .change_duplicate(USER, first, ChangeDuplicate::Remove { target: root })
+        .change_duplicate(USER, None, first, ChangeDuplicate::Remove { target: root })
         .unwrap();
     assert!(matches!(
         store.apply(work, choices).unwrap(),
@@ -873,10 +873,10 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     f.at(300);
     assert_eq!(s.create(USER, None, create()).unwrap().issue_id, alias);
     assert_eq!(events(&s, "run_finished"), 0);
-    s.change_duplicate(USER, alias, ChangeDuplicate::Add { target })
+    s.change_duplicate(USER, None, alias, ChangeDuplicate::Add { target })
         .unwrap();
     assert_eq!(events(&s, "run_finished"), 0);
-    s.change_duplicate(USER, alias, ChangeDuplicate::Remove { target })
+    s.change_duplicate(USER, None, alias, ChangeDuplicate::Remove { target })
         .unwrap();
     assert_eq!(events(&s, "run_finished"), 1);
     assert_eq!(

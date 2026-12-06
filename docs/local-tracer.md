@@ -442,7 +442,7 @@ A prerequisite clears its hold when the canonical issue reaches its terminal sta
 
 Only an issue without a duplicate target can enter an agent queue. If A points to B and B points to C, C is the canonical issue for both aliases. Each alias keeps its own workflow, prerequisites and run history. A prerequisite declared only on A does not hold C.
 
-Use the direct user key. With existing issue IDs in `alias`, `first` and `second`, run these commands in the guide's shell.
+Use the direct user key for issues in the configured project. Operands accept UUIDs or `PROJECT/NUMBER`; bare numbers use `SHUNT_PROJECT` or the sole accessible project. Each numbered operand selects its project independently, and all operands must belong to the same project. With references in `alias`, `first` and `second`, run these commands in the guide's shell.
 
 ```bash
 issue duplicate add "$alias" "$first"
@@ -601,7 +601,7 @@ Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name
 
 For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, move, block and unblock, and file artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
-Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including resume, claim revoke, duplicate edits, and the `artifact folder` subcommands. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. Folder reaffirmation is limited to the configured project. UUID handling is unchanged.
+Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits and folder operations follow the same project rules. Duplicate edits and folder operations remain limited to the configured project. UUID handling is unchanged.
 
 Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
 

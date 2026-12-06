@@ -63,11 +63,6 @@ pub(crate) struct ConfiguredProject<'a> {
 }
 
 #[derive(Deserialize)]
-struct ProjectIdentity {
-    project_id: String,
-}
-
-#[derive(Deserialize)]
 struct LookupPage {
     items: Vec<LookupIssue>,
     next_cursor: Option<String>,
@@ -203,27 +198,6 @@ impl ConfiguredProject<'_> {
         }
     }
 
-    // The operation following this lookup still uses a configured-project endpoint.
-    pub(crate) fn resolve(&self, reference: &IssueReference) -> Result<Uuid> {
-        let (project, number) = match reference {
-            IssueReference::Id(id) => return Ok(*id),
-            IssueReference::Number { project, number } => (project.as_deref(), *number),
-        };
-        let (path, selected) = self.owner_collection(project)?;
-        let response = client::request_bounded(
-            self.api.get(crate::project_pause::PATH, self.owner_key),
-            4096,
-        )
-        .context("read the configured project")?;
-        let configured: ProjectIdentity =
-            serde_json::from_slice(&response).context("invalid project metadata")?;
-        ensure!(
-            selected.id == configured.project_id,
-            "this command only supports the configured project"
-        );
-        self.lookup_number(&path, Some(&selected.id), number)
-    }
-
     fn lookup_number(&self, path: &str, project: Option<&str>, number: i64) -> Result<Uuid> {
         let scope = match project {
             Some(project) => format!("project {project:?}"),
@@ -281,14 +255,29 @@ impl ConfiguredProject<'_> {
         Ok(id)
     }
 
-    pub(crate) fn resolve_relation(
+    pub(crate) fn resolve_duplicate_relation(
         &self,
         argument: &str,
         reference: &IssueReference,
+        selected_collection: &mut Option<String>,
     ) -> Result<Uuid> {
-        let id = self
-            .resolve(reference)
-            .with_context(|| format!("resolve {argument}"))?;
+        let mut resolve = || -> Result<Uuid> {
+            let (project, number) = match reference {
+                IssueReference::Id(id) => return Ok(*id),
+                IssueReference::Number { project, number } => (project, number),
+            };
+            let (collection, selected) = self.owner_collection(project.as_deref())?;
+            if let Some(previous) = selected_collection {
+                ensure!(
+                    *previous == collection,
+                    "duplicate references must use the same project"
+                );
+            }
+            let id = self.lookup_number(&collection, Some(&selected.id), *number)?;
+            *selected_collection = Some(collection);
+            Ok(id)
+        };
+        let id = resolve().with_context(|| format!("resolve {argument}"))?;
         log_relation(argument, reference, id);
         Ok(id)
     }

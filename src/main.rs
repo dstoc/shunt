@@ -975,14 +975,15 @@ fn main() -> Result<()> {
                     let agent = agent_issue_selected()
                         .then(require_agent_work_credentials)
                         .transpose()?;
-                    let resolve = |label, reference: &IssueReference| {
+                    let mut collection = None;
+                    let mut resolve = |label, reference: &IssueReference| {
                         if agent.is_some() {
                             let IssueReference::Id(id) = reference else {
                                 anyhow::bail!("agent duplicate edits require issue UUIDs");
                             };
                             Ok(*id)
                         } else {
-                            project.resolve_relation(label, reference)
+                            project.resolve_duplicate_relation(label, reference, &mut collection)
                         }
                     };
                     let (issue, edit) = match command {
@@ -1006,7 +1007,8 @@ fn main() -> Result<()> {
                             },
                         ),
                     };
-                    let path = format!("/v1/issues/{issue}/duplicate");
+                    let collection = collection.as_deref().unwrap_or("/v1/issues");
+                    let path = format!("{collection}/{issue}/duplicate");
                     let request = match agent {
                         Some((run, execution, key)) => api
                             .post(&path, &key, &edit)

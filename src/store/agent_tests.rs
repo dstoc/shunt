@@ -577,7 +577,12 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
     // One local alias reaches the reviewed child. The sibling depends on that
     // alias, and the parent has a separate foreign prerequisite.
     store
-        .change_duplicate("test-user", alias, ChangeDuplicate::Add { target: child })
+        .change_duplicate(
+            "test-user",
+            None,
+            alias,
+            ChangeDuplicate::Add { target: child },
+        )
         .unwrap();
     store.set_blocker("test-user", peer, alias, true).unwrap();
     store
