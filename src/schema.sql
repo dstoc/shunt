@@ -223,6 +223,13 @@ CREATE TABLE routing_policy (
     source TEXT
 ) STRICT;
 
+CREATE TABLE runner_pickup (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    paused INTEGER NOT NULL CHECK (paused IN (0,1)),
+    revision INTEGER NOT NULL CHECK (revision>0),
+    CHECK (paused = (revision%2=0))
+) STRICT;
+
 CREATE TABLE restore_control (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     restore_id TEXT

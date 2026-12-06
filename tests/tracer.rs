@@ -52,6 +52,8 @@ mod quarantine;
 mod reentry;
 #[path = "tracer/restore.rs"]
 mod restore;
+#[path = "tracer/runner_pickup.rs"]
+mod runner_pickup;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
 #[path = "tracer/transitions.rs"]

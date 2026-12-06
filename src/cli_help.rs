@@ -19,6 +19,7 @@ use crate::{
     issue_list::IssuePage,
     owner_context::Item,
     project_pause::{ProjectPage, ProjectRecord, ProjectView},
+    runner_pickup::Pickup,
     server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
         IssueRunHistory, IssueUsage, OwnerIssueDetail,
@@ -506,10 +507,28 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" => matches!(kind, Owner | Integration),
                 "artifact" => matches!(kind, Owner | Run),
-                "runner" => kind == Runner,
+                "runner" => matches!(kind, Owner | Runner),
                 _ => kind == Owner,
             };
             sub.hide(!visible)
+        })
+        .mut_subcommand("runner", |sub| {
+            let sub = if kind == Owner {
+                sub.mut_arg("enabled_agents", |arg| arg.hide(true))
+                    .mut_arg("command", |arg| arg.hide(true))
+                    .override_usage("shunt runner <COMMAND>")
+            } else {
+                sub
+            };
+            sub.mut_subcommands(|verb| match (kind, verb.get_name()) {
+                (Owner, "show" | "pause" | "resume") => typed_help::<Pickup>(
+                    verb,
+                    "JSON Output\nRevision changes only when pickup changes.",
+                    None,
+                ),
+                (_, "show" | "pause" | "resume") => verb.hide(true),
+                _ => verb,
+            })
         })
         .mut_subcommand("agent", |sub| {
             sub.mut_subcommands(|verb| {

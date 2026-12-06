@@ -247,7 +247,10 @@ fn send(
 }
 
 #[derive(clap::Args)]
+#[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
 pub(crate) struct RunnerConfig {
+    #[command(subcommand)]
+    control: Option<crate::runner_pickup::Command>,
     /// Restrict pickup to this project/workflow/state. Repeat to enable more states.
     #[arg(
         long = "enable-agent",
@@ -258,7 +261,16 @@ pub(crate) struct RunnerConfig {
     command: CommandConfig,
 }
 
-pub(crate) fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
+impl RunnerConfig {
+    pub(crate) fn run(mut self, endpoint: &str) -> Result<()> {
+        match self.control.take() {
+            Some(control) => control.run(endpoint),
+            None => runner(endpoint, self),
+        }
+    }
+}
+
+fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
     let enabled_agents = (!config.enabled_agents.is_empty()).then_some(config.enabled_agents);
     let declaration = Declaration::local_command().with_enabled_agents(enabled_agents);
     ensure!(

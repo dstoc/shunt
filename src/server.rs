@@ -308,6 +308,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             axum::routing::put(replace_declaration).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/v1/runner/holds", get(holds))
+        .route(
+            crate::runner_pickup::PATH,
+            get(runner_pickup)
+                .put(set_runner_pickup)
+                .layer(DefaultBodyLimit::max(256)),
+        )
         .route("/v1/runs/{id}/ownership", post(ownership))
         .route("/v1/runs/{id}/start", post(start))
         .route("/v1/runs/{id}/launch", get(launch))
@@ -1004,6 +1010,33 @@ async fn replace_declaration(
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn runner_pickup(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<crate::runner_pickup::Pickup>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(app.db(move |db| db.runner_pickup(&key)).await?))
+}
+
+async fn set_runner_pickup(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<crate::runner_pickup::SetPickup>,
+) -> Result<Json<crate::runner_pickup::Pickup>, ApiError> {
+    let key = bearer(&headers)?;
+    let wake = app.wake.clone();
+    Ok(Json(
+        app.db(move |db| {
+            let (setting, changed) = db.set_runner_pickup(&key, body)?;
+            if changed {
+                wake.send_replace(());
+            }
+            Ok(setting)
+        })
+        .await?,
+    ))
 }
 
 async fn work_availability(

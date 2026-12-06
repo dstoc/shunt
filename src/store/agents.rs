@@ -421,6 +421,7 @@ impl Store {
             };
         }
         restore::allow_work(&tx)?;
+        runner_pickup::allow_pickup(&tx)?;
         let workflow_revision = tx
             .query_row(
                 "SELECT revision FROM current_workflow_states
@@ -490,6 +491,7 @@ impl Store {
             return Ok(Admission::Replay(cutoff));
         }
         restore::allow_work(&self.db)?;
+        runner_pickup::allow_pickup(&self.db)?;
         check_fresh(&self.db, &id)?;
         let launch = serde_json::from_str(&stored)?;
         let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
@@ -523,6 +525,7 @@ impl Store {
             return Ok(cutoff);
         }
         restore::allow_work(&tx)?;
+        runner_pickup::allow_pickup(&tx)?;
         let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
         let current_scope: bool = tx.query_row(
             "SELECT EXISTS(
@@ -613,6 +616,7 @@ impl Store {
                 return if exact { parse_id(&id) } else { Err(Error::Conflict("claim request changed")) };
             }
             restore::allow_work(tx)?;
+            runner_pickup::allow_pickup(tx)?;
             let observed = tx.query_row(
                 "SELECT r.agent_project,i.workflow_id,h.revision,i.workflow_state,p.revision,i.state_entry_version
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id

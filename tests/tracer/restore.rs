@@ -6,13 +6,17 @@ use super::quarantine::{post, stop};
 use super::*;
 use std::io::Read;
 
-pub(super) fn restore_copy(f: &Fixture, mut server: Process) -> PathBuf {
+pub(super) fn stop_server(mut server: Process) {
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&server.0),
         rustix::process::Signal::TERM,
     )
     .unwrap();
     assert!(server.wait_for_exit().success());
+}
+
+pub(super) fn restore_copy(f: &Fixture, server: Process) -> PathBuf {
+    stop_server(server);
     let bundle = f.root.path().join("bundle");
     let restored = f.root.path().join("restored");
     for (action, paths) in [

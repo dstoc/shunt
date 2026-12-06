@@ -683,6 +683,9 @@ impl Store {
             if project_pause::paused(&tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
+            if agent && runner_pickup::paused(&tx)? {
+                return Ok(Some("runner_pickup_paused"));
+            }
             if agent && let Some(hold) = agent_settings::hold(&tx, project, state)? {
                 return Ok(Some(hold));
             }
@@ -717,6 +720,7 @@ impl Store {
         }
         let tx = self.db.unchecked_transaction()?;
         if restore::identity(&tx)?.is_some()
+            || runner_pickup::paused(&tx)?
             || self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
         {
             return Ok(None);
@@ -853,6 +857,7 @@ impl Store {
             let (project, workflow, state): (String, String, String) =
                 registered_scope(tx, &run.to_string())?;
             if project_pause::paused(tx, &project)?
+                || runner_pickup::paused(tx)?
                 || !agent_settings::allows_fixed(tx, &project, &state)?
             {
                 return Ok(Vec::new());
@@ -1275,6 +1280,64 @@ mod tests {
             store.availability(generation)?.unwrap().state,
             later_state.to_string()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn runner_pause_fences_an_admission_planned_before_the_pause() -> anyhow::Result<()> {
+        const USER: &str = "test-user";
+        const RUNNER: &str = "test-runner";
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        recovery_tests::issue(&mut store);
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+            },
+        )?;
+        let work = store.next_destination(PROJECT)?.unwrap();
+        store.publish_destination(PROJECT, work.evaluate().unwrap())?;
+        let generation = store.declare(RUNNER, None, Declaration::local_command())?;
+        let assignment = store.register_available(
+            RUNNER,
+            Register {
+                request: Uuid::new_v4(),
+                available: store.availability(generation)?.unwrap(),
+            },
+        )?;
+        let execution = Uuid::new_v4();
+        let plan = |store: &mut Store| {
+            store.plan_registered_admission(assignment.run_id, &assignment.run_key, execution)
+        };
+        let agents::Admission::Pending(before_pause) = plan(&mut store)? else {
+            anyhow::bail!("expected pending admission");
+        };
+        let set_pickup = |store: &mut Store, paused, base_revision| {
+            store.set_runner_pickup(
+                USER,
+                crate::runner_pickup::SetPickup {
+                    paused,
+                    base_revision,
+                },
+            )
+        };
+        set_pickup(&mut store, true, 1)?;
+        assert!(matches!(
+            store.finish_registered_admission(*before_pause, &assignment.run_key, Ok(vec![])),
+            Err(Error::Conflict("runner pickup is paused"))
+        ));
+        assert!(matches!(
+            plan(&mut store),
+            Err(Error::Conflict("runner pickup is paused"))
+        ));
+        set_pickup(&mut store, false, 2)?;
+        let agents::Admission::Pending(after_resume) = plan(&mut store)? else {
+            anyhow::bail!("a refused admission must not have admitted the execution");
+        };
+        store.finish_registered_admission(*after_resume, &assignment.run_key, Ok(vec![]))?;
+        assert!(matches!(plan(&mut store)?, agents::Admission::Replay(_)));
         Ok(())
     }
 
