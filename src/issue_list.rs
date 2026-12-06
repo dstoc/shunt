@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::client;
 use crate::issue_reference::{ConfiguredProject, IssueReference};
-use crate::project_pause::ProjectRecord;
 
 const TITLE_SUMMARY_CHARS: usize = 80;
 
@@ -62,9 +61,10 @@ pub(crate) struct IssueSummary {
 impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
         anyhow::ensure!(!self.query.claimed, "--claimed requires a run key");
-        let (path, selected) = project.owner_collection(selector)?;
+        let selected = project.resolve_owner_project(selector)?;
+        let path = format!("/v1/projects/{selected}/issues");
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
-        self.display(&bytes, Some(display_project(&selected)))
+        self.display(&bytes, Some(&selected))
     }
 
     pub(crate) fn run_for_agent(self, request: reqwest::blocking::RequestBuilder) -> Result<()> {
@@ -130,45 +130,11 @@ impl Options {
     }
 }
 
-fn display_project(project: &ProjectRecord) -> &str {
-    let name = &project.name;
-    // Escaping an unprintable name would produce a different selector. Use
-    // the stable ID when the terminal cannot show the name as entered.
-    let literal = !name.is_empty()
-        && name.trim_start() == name
-        && name
-            .chars()
-            .all(|ch| matches!(ch, '\'' | '"' | '\\') || ch.escape_debug().count() == 1);
-    if literal { name } else { &project.id }
-}
-
 fn title_summary(title: &str) -> String {
     let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = line.char_indices().nth(TITLE_SUMMARY_CHARS) {
         format!("{:?}…", &line[..end])
     } else {
         format!("{line:?}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reference_labels_use_an_exact_name_or_a_terminal_safe_id() {
-        for (name, expected) in [
-            ("Ops / Night Shift", "Ops / Night Shift"),
-            ("Ops\nNight", "ops"),
-            ("Ops\u{202e}", "ops"),
-            (" Ops", "ops"),
-        ] {
-            let project = ProjectRecord {
-                id: "ops".into(),
-                name: name.into(),
-                default_workflow_id: uuid::Uuid::nil(),
-            };
-            assert_eq!(display_project(&project), expected);
-        }
     }
 }

@@ -141,12 +141,12 @@ fn owner_resumes_parked_issues_in_the_selected_project() {
             .output()
             .unwrap()
     };
-    let rejected = command("default", "Ops Team/1", version + 1);
+    let rejected = command("default", "ops/1", version + 1);
     assert!(!rejected.status.success(), "{rejected:?}");
     let stderr = String::from_utf8(rejected.stderr).unwrap();
     assert!(stderr.contains(&format!("GET {path}")), "{stderr}");
 
-    let resumed = command("default", "Ops Team/1", version);
+    let resumed = command("default", "ops/1", version);
     assert!(resumed.status.success(), "{resumed:?}");
     let current = show("ops/1");
     assert_eq!(current["version"], version + 1);
@@ -157,7 +157,7 @@ fn owner_resumes_parked_issues_in_the_selected_project() {
     assert_eq!(resume(&path, USER, version).status(), 409);
 
     let version = second["version"].as_i64().unwrap();
-    let resumed = command("Ops Team", "2", version);
+    let resumed = command("ops", "2", version);
     assert!(resumed.status.success(), "{resumed:?}");
     assert_eq!(show("ops/2")["version"], version + 1);
     assert_eq!(show("ops/2")["strikes"], 0);

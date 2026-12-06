@@ -158,7 +158,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     fs::write(&file, repository(scoped.clone()).to_string()).unwrap();
     let first = context_command(
         &url,
-        SELECTOR,
+        "ops",
         &[
             "put",
             &repo.to_string(),
@@ -182,7 +182,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     assert_eq!(historical["scope"], scoped);
     assert_eq!(historical["payload"]["kind"], "repository");
     assert_eq!(
-        context_command(&url, SELECTOR, &["show", &repo.to_string()])["revision"],
+        context_command(&url, "ops", &["show", &repo.to_string()])["revision"],
         2
     );
 
@@ -257,7 +257,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     for id in 10..=40 {
         record(put(&url, SIBLING, Uuid::from_u128(id), USER, 0, &sibling));
     }
-    let page = context_command(&url, SELECTOR, &["list"]);
+    let page = context_command(&url, "ops", &["list"]);
     let ids = |page: &Value| {
         page["items"]
             .as_array()
@@ -289,7 +289,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     }
     let deleted = context_command(
         &url,
-        SELECTOR,
+        "ops",
         &[
             "delete",
             &Uuid::from_u128(40).to_string(),
@@ -316,13 +316,13 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     assert_eq!(
         context_command(
             &restored,
-            SELECTOR,
+            "ops",
             &["show", &repo.to_string(), "--revision", "1"]
         ),
         historical
     );
     assert_eq!(
-        context_command(&restored, SELECTOR, &["list", "--cursor", cursor]),
+        context_command(&restored, "ops", &["list", "--cursor", cursor]),
         continued
     );
     assert_eq!(

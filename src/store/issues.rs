@@ -82,9 +82,13 @@ impl Store {
         &mut self,
         key: &str,
         actor: (Uuid, Uuid),
+        selected: &str,
         reference: &str,
     ) -> Result<AgentIssueView> {
         self.with_run_project(key, actor, |tx, project| {
+            if selected != AUTO_PROJECT_ID && selected != project {
+                return Err(Error::Missing);
+            }
             let id = resolve_project_path_issue(tx, project, reference)?;
             read_agent_issue(tx, id)
         })
@@ -486,23 +490,17 @@ fn lookup_scoped_issue(db: &Connection, project: &str, reference: IssueReference
             project: selected,
             number,
         } => {
-            let id: String = match selected {
-                None => db.query_row(
+            if selected.as_deref().is_some_and(|id| id != project) {
+                return Err(Error::Missing);
+            }
+            let id: String = db
+                .query_row(
                     "SELECT id FROM issues WHERE project_id=?1 AND number=?2",
                     params![project, number],
                     |row| row.get(0),
-                ),
-                Some(selected) => db.query_row(
-                    "SELECT id FROM issues WHERE project_id=?1 AND number=?2
-                     AND ?1=coalesce(
-                         (SELECT id FROM projects WHERE id=?3),
-                         (SELECT id FROM projects WHERE name=?3))",
-                    params![project, number, selected],
-                    |row| row.get(0),
-                ),
-            }
-            .optional()?
-            .ok_or(Error::Missing)?;
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
             parse_id(&id)
         }
     }

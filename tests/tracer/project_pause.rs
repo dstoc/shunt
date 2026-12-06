@@ -82,7 +82,7 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
         assert!(output.status.success(), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    let initial = scoped(&url, name, &["project", "show"]);
+    let initial = scoped(&url, "ops-7", &["project", "show"]);
     assert_eq!(initial["project_id"], "ops-7");
     assert_eq!(initial["name"], name);
     assert_eq!(initial["agent_pickup_supported"], false);
@@ -113,14 +113,14 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
         pickup(Method::PUT, "unknown", USER, Some(pause.clone())).status(),
         404
     );
-    let missing = owner(&url, "ops / Night Shift", &["project", "show"]);
+    let missing = owner(&url, "unknown", &["project", "show"]);
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown project"));
-    let unsupported = owner(&url, name, &["project", "list"]);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("HTTP 404"));
+    let unsupported = owner(&url, "ops-7", &["project", "list"]);
     assert!(!unsupported.status.success());
     assert!(String::from_utf8_lossy(&unsupported.stderr).contains("--project is supported only"));
 
-    let paused = scoped(&url, name, &["project", "pause", "--base-revision", "1"]);
+    let paused = scoped(&url, "ops-7", &["project", "pause", "--base-revision", "1"]);
     assert_eq!(paused["agent_pickup_supported"], false);
     assert_eq!(paused["paused"], true);
     assert_eq!(paused["revision"], 2);
@@ -134,7 +134,11 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     );
     assert_eq!(project(&url, &["show"]), default);
 
-    let created = scoped(&url, name, &["issue", "create", "--title", "sibling work"]);
+    let created = scoped(
+        &url,
+        "ops-7",
+        &["issue", "create", "--title", "sibling work"],
+    );
     let sibling = cli(&url, &["show", "ops-7/1"]);
     assert_eq!(sibling["issue_id"], created["issue_id"]);
     assert_eq!(sibling["hold_reason"], "project_pickup_paused");
@@ -150,7 +154,11 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     assert_eq!(resumed["paused"], false);
     assert_eq!(resumed["revision"], 3);
     assert_eq!(
-        scoped(&url, name, &["project", "resume", "--base-revision", "2"]),
+        scoped(
+            &url,
+            "ops-7",
+            &["project", "resume", "--base-revision", "2"]
+        ),
         resumed
     );
     assert_eq!(
@@ -181,7 +189,7 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     fixture.db = restored.join("shunt.sqlite");
     assert_eq!(events(&fixture), expected);
     let (_server, url) = fixture.server("");
-    assert_eq!(scoped(&url, name, &["project", "show"]), resumed);
+    assert_eq!(scoped(&url, "ops-7", &["project", "show"]), resumed);
     assert_eq!(project(&url, &["show"]), default);
 }
 
@@ -500,7 +508,7 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
             .send()
             .unwrap()
     };
-    let before = scoped(&url, name, &["project", "show"]);
+    let before = scoped(&url, "ops-7", &["project", "show"]);
     assert_eq!(before["default_workflow_id"], starter);
     assert_eq!(before["default_workflow_revision"], 1);
     let request = Uuid::new_v4().to_string();
@@ -512,7 +520,7 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
         "--request-id",
         &request,
     ];
-    let original = scoped(&url, name, &create);
+    let original = scoped(&url, "ops-7", &create);
     let first = cli(&url, &["show", "ops-7/1"]);
     assert_eq!(first["issue_id"], original["issue_id"]);
     assert_eq!(
@@ -528,7 +536,7 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
 
     let changed = scoped(
         &url,
-        name,
+        "ops-7",
         &[
             "project",
             "set-default-workflow",
@@ -551,7 +559,7 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
     );
     assert_eq!(update(&url, "ops-7", USER, 1, starter).status(), 409);
     assert_eq!(project(&url, &["show"]), configured);
-    assert_eq!(scoped(&url, name, &create), original);
+    assert_eq!(scoped(&url, "ops-7", &create), original);
     assert_eq!(cli(&url, &["show", "ops-7/1"]), first);
 
     scoped(
@@ -592,10 +600,10 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
     drop(db);
 
     let (_server, url) = fixture.server("");
-    assert_eq!(scoped(&url, name, &["project", "show"]), changed);
+    assert_eq!(scoped(&url, "ops-7", &["project", "show"]), changed);
     assert_eq!(project(&url, &["show"]), configured);
     assert_eq!(update(&url, "ops-7", USER, 2, starter).status(), 409);
-    assert_eq!(scoped(&url, name, &create), original);
+    assert_eq!(scoped(&url, "ops-7", &create), original);
     assert_eq!(
         cli(&url, &["show", "ops-7/1"])["workflow_state"],
         first["workflow_state"]
@@ -855,7 +863,7 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
         let out = command()
             .env("SHUNT_API_KEY", USER)
             .env("SHUNT_SERVER", &url)
-            .args(["--project", "Operations"])
+            .args(["--project", "ops"])
             .args(args)
             .output()
             .unwrap();
@@ -1052,7 +1060,7 @@ fn project_agent_pairs_cli_reads_replaces_and_clears_an_exact_project_setting() 
         assert!(result.status.success(), "{result:?}");
         serde_json::from_slice::<Value>(&result.stdout).unwrap()
     };
-    let selected = Some("Ops / Night Shift");
+    let selected = Some("ops");
     let default = read(None);
     assert_eq!(
         default,

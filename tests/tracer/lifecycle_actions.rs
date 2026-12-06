@@ -398,7 +398,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     .json()
     .unwrap();
     let issue = sibling["issue_id"].as_str().unwrap();
-    let reference = "Ops / Night/1";
+    let reference = "ops/1";
     assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], prerequisite);
     assert_eq!(cli(&url, &["show", reference])["issue_id"], issue);
     assert_eq!(
@@ -441,10 +441,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     assert_eq!(current["workflow_state"], backlog.to_string());
     assert_eq!(current["available_actions"], json!(["activate", slug]));
     assert_eq!(current.get("route_decision"), Some(&Value::Null));
-    assert_eq!(
-        issue_cli(&url, Some("Ops / Night"), &["actions", "1"]),
-        current
-    );
+    assert_eq!(issue_cli(&url, Some("ops"), &["actions", "1"]), current);
     let path = format!("/v1/projects/ops/issues/{issue}/activation");
     let preview = format!("/v1/projects/ops/issues/{issue}/workflow");
     let http_view: Value = http()
@@ -657,7 +654,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
         &url,
         &[
             "transition",
-            "Ops Team/1",
+            "ops/1",
             "activate-open",
             "--base-version",
             "1",
@@ -725,7 +722,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     wait_until_named("sibling proposal", || root.join("proposed").exists());
     let child = fs::read_to_string(root.join("proposed")).unwrap();
     let child = child.trim();
-    let reference = "Ops Team/2";
+    let reference = "ops/2";
     let detail = || {
         http()
             .get(format!("{url}/v1/projects/ops/issues/{child}"))

@@ -137,7 +137,7 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
 
     let selected = cli_view(&[
         "set",
-        "Ops / West",
+        "ops",
         "default",
         "--base-generation",
         "0",

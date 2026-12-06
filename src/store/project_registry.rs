@@ -88,12 +88,16 @@ impl Store {
         if selector.is_some() && after.is_some() {
             return Err(Error::Invalid("choose a project selector or a page cursor"));
         }
+        if let Some(selector) = selector {
+            crate::issue_reference::explicit_project_id(selector)
+                .map_err(|_| Error::Invalid("invalid project selector ID"))?;
+        }
         if let Some(cursor) = after {
             shunt::context::validate_id(cursor, "invalid project page cursor")
                 .map_err(Error::Invalid)?;
         }
         let mut stmt = self.db.prepare(if selector.is_some() {
-            "SELECT id,name,default_workflow_id FROM projects WHERE id=?1 OR name=?1
+            "SELECT id,name,default_workflow_id FROM projects WHERE id=?1
              ORDER BY id LIMIT ?2"
         } else {
             "SELECT id,name,default_workflow_id FROM projects WHERE id>?1

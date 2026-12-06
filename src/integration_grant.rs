@@ -4,7 +4,7 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{client, issue_reference::ConfiguredProject, print_json};
+use crate::{client, issue_reference::explicit_project_id, print_json};
 
 pub(crate) const PATH: &str = "/v1/integration/grant";
 pub(crate) const MAX_PROJECTS: usize = 32;
@@ -70,7 +70,7 @@ pub(crate) enum Grant {
     Show,
     /// Replace explicit project access.
     Set {
-        /// Exact project names or IDs.
+        /// Project IDs.
         #[arg(required_unless_present = "all", conflicts_with = "all", num_args = 1..=MAX_PROJECTS)]
         projects: Vec<String>,
         /// Grant access to all projects, including future projects.
@@ -136,14 +136,10 @@ impl Command {
                 let grant = if all {
                     DesiredGrant::All {}
                 } else {
-                    let lookup = ConfiguredProject {
-                        api: &api,
-                        owner_key: &key,
-                    };
-                    let project_ids = projects
-                        .iter()
-                        .map(|selector| lookup.resolve_owner_project(Some(selector)))
-                        .collect::<anyhow::Result<_>>()?;
+                    for id in &projects {
+                        explicit_project_id(id)?;
+                    }
+                    let project_ids = projects;
                     DesiredGrant::Selected { project_ids }
                 };
                 api.request(Method::PUT, PATH, &key).json(&Update {

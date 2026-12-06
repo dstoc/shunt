@@ -30,7 +30,7 @@ Use `/v1/projects/{project}/context/items` for metadata pages and `/v1/projects/
 
 The metadata list returns up to 32 visible items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt context list --cursor CURSOR` to continue in the same project at the same activity cutoff.
 
-Use `shunt --project 'Ops / West' context list` to select an owner project by exact name or ID. The same selector works with `show`, `put`, and `delete`. A selected project shows its own revisions and shared instance revisions. To write a project-scoped item, set the item's `project_id` to the selected project's stable ID. To write a shared instance item, select the configured project (`default`).
+Use `shunt --project ops context list` to select project ID `ops`. The same selector works with `show`, `put`, and `delete`. A selected project shows its own revisions and shared instance revisions. To write a project-scoped item, set the item's `project_id` to the selected project's stable ID. To write a shared instance item, select the configured project (`default`).
 
 The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the selected project's stable ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
 

@@ -48,10 +48,7 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
     assert_eq!(cli(&left_url, &["show", "2"])["issue_id"], left_second);
     let missing = issue_command(&right_url, &["show", "2"]);
     assert!(!missing.status.success() && missing.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&missing.stderr)
-            .contains("issue number 2 was not found in project \"default\"")
-    );
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("HTTP 404"));
 
     // This valid simple UUID also parses as decimal 1. Keep its UUID meaning.
     let numeric_uuid = "00000000000000000000000000000001";
@@ -61,7 +58,7 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
 
     let wrong_project = issue_command(&left_url, &["show", "other/1"]);
     assert!(!wrong_project.status.success() && wrong_project.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&wrong_project.stderr).contains("unknown project"));
+    assert!(String::from_utf8_lossy(&wrong_project.stderr).contains("HTTP 404"));
 
     for value in [
         "0",
@@ -107,7 +104,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     );
     assert!(!missing.status.success() && missing.stdout.is_empty());
     let error = String::from_utf8_lossy(&missing.stderr);
-    assert!(error.contains("resolve --blocks") && error.contains("issue number 99"));
+    assert!(error.contains("resolve --blocks"), "{error}");
     assert_eq!(
         cli(&url, &["list", "--json"])["items"]
             .as_array()
@@ -302,7 +299,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let workflow = graph["id"].as_str().unwrap();
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     let name = "Ops / Night Shift";
-    let reference = format!("{name}/1");
+    let reference = "ops-7/1";
     let command_in = |url: &str, ambient: &str, args: &[&str]| {
         command()
             .env("SHUNT_API_KEY", USER)
@@ -384,7 +381,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     );
 
     let root = create(&url, "default", "default actor");
-    let sibling = create(&url, name, "sibling agent");
+    let sibling = create(&url, "ops-7", "sibling agent");
     let root_id = root["issue_id"].as_str().unwrap();
     let sibling_id = sibling["issue_id"].as_str().unwrap();
     assert_ne!(root_id, sibling_id);
@@ -392,7 +389,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(create(&url, "default", "default actor"), root);
     assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], root_id);
     let default_initial = cli(&url, &["show", "default/1"]);
-    let before = cli(&url, &["show", &reference]);
+    let before = cli(&url, &["show", reference]);
     assert_eq!(before["number"], 1);
     assert_eq!(before["issue_id"], sibling_id);
     assert_eq!(before["workflow_state"], QUEUE_INITIAL);
@@ -401,8 +398,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
 
     for (ambient, selector, expected_ref, expected_issue, ambient_issue) in [
         ("ops-7", "default", "default/1", root_id, sibling_id),
-        ("default", "ops-7", reference.as_str(), sibling_id, root_id),
-        ("default", name, reference.as_str(), sibling_id, root_id),
+        ("default", "ops-7", reference, sibling_id, root_id),
     ] {
         let output = command_in(&url, ambient, &["--project", selector, "issue", "list"]);
         assert!(
@@ -415,7 +411,13 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
             ["REFERENCE", "STATE", "TITLE"]
         );
-        let printed = lines.next().unwrap().split_once("  ").unwrap().0;
+        let printed = lines
+            .next()
+            .unwrap()
+            .trim_start()
+            .split_once("  ")
+            .unwrap()
+            .0;
         assert_eq!(printed, expected_ref);
         let show = |reference: &str| {
             let output = command_in(&url, ambient, &["issue", "show", "--", reference]);
@@ -427,7 +429,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     }
     assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], root_id);
     assert_eq!(
-        read(&url, &["--project", name, "issue", "list", "--json"]),
+        read(&url, &["--project", "ops-7", "issue", "list", "--json"]),
         call(Method::GET, sibling_route, USER, None)
             .error_for_status()
             .unwrap()
@@ -445,7 +447,13 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     for selector in ["unknown", "ops / Night Shift"] {
         let missing = command_at(&url, &["--project", selector, "issue", "list", "--json"]);
         assert!(!missing.status.success() && missing.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&missing.stderr).contains("unknown project"));
+        assert!(
+            String::from_utf8_lossy(&missing.stderr).contains(if selector == "unknown" {
+                "HTTP 404"
+            } else {
+                "invalid project ID"
+            })
+        );
     }
     assert_eq!(
         call(Method::GET, &format!("/v1/issues/{sibling_id}"), USER, None).status(),
@@ -508,7 +516,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let edit = [
         "issue",
         "edit",
-        &reference,
+        reference,
         "--task",
         "sibling agent edited",
         "--base-version",
@@ -524,7 +532,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             .contains(&format!("GET {sibling_path}"))
     );
     assert_eq!(
-        cli(&url, &["show", &reference])["title"],
+        cli(&url, &["show", reference])["title"],
         "sibling agent edited"
     );
     assert_eq!(cli(&url, &["show", "default/1"]), default_initial);
@@ -535,7 +543,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         command_at(
             &url,
             &[
-                &["--project", name, "issue", "create", "--title", task][..],
+                &["--project", "ops-7", "issue", "create", "--title", task][..],
                 flags,
             ]
             .concat(),
@@ -556,7 +564,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         cli(&url, &["show", "ops-7/2"])["blockers"][0]["issue_id"],
         linked["issue_id"]
     );
-    let duplicate = create_sibling("duplicate", &["--duplicate-of", &reference]);
+    let duplicate = create_sibling("duplicate", &["--duplicate-of", reference]);
     assert!(duplicate.status.success(), "{duplicate:?}");
     assert_eq!(cli(&url, &["show", "ops-7/4"])["duplicate_of"], sibling_id);
     let default_before = cli(&url, &["show", "default/1"]);
@@ -575,10 +583,18 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(cli(&url, &["show", "default/1"]), default_before);
     let list =
         |url: &str, project: &str| read(url, &["--project", project, "issue", "list", "--json"]);
-    assert_eq!(list(&url, name)["items"].as_array().unwrap().len(), 4);
+    assert_eq!(list(&url, "ops-7")["items"].as_array().unwrap().len(), 4);
     let page = read(
         &url,
-        &["--project", name, "issue", "list", "--limit", "1", "--json"],
+        &[
+            "--project",
+            "ops-7",
+            "issue",
+            "list",
+            "--limit",
+            "1",
+            "--json",
+        ],
     );
     let cursor = page["next_cursor"].as_str().unwrap();
     assert_eq!(
@@ -654,12 +670,12 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     fixture.db = restore.join("shunt.sqlite");
     let (restored, address) = fixture.server("");
     assert_eq!(cli(&address, &["show", "default/1"])["issue_id"], root_id);
-    assert_eq!(cli(&address, &["show", &reference])["issue_id"], sibling_id);
+    assert_eq!(cli(&address, &["show", reference])["issue_id"], sibling_id);
     assert_eq!(
-        cli(&address, &["show", &reference])["title"],
+        cli(&address, &["show", reference])["title"],
         "sibling agent edited"
     );
-    assert_eq!(create(&address, name, "sibling agent"), sibling);
+    assert_eq!(create(&address, "ops-7", "sibling agent"), sibling);
 
     blockers::assert_no_available_work(&address);
     let hold = read(&address, &["restore", "status"]);
@@ -771,7 +787,7 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
 
     let parent = cli(&url, &["create", "--title", "parent"]);
     let request_id = Uuid::new_v4().to_string();
-    let create = |project: &str| {
+    let create = |project: &str, blocked_by: &str| {
         command()
             .env("SHUNT_API_KEY", USER)
             .env("SHUNT_SERVER", &url)
@@ -785,12 +801,12 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
                 "--request-id",
                 &request_id,
                 "--blocked-by",
-                "default/1",
+                blocked_by,
             ])
             .output()
             .unwrap()
     };
-    let explicit_cli = create("default");
+    let explicit_cli = create("default", "default/1");
     assert!(explicit_cli.status.success(), "{explicit_cli:?}");
     let child: Value = serde_json::from_slice(&explicit_cli.stdout).unwrap();
     let same = json!({"title":"child","request_id":request_id,"blocked_by":[parent["issue_id"]]});
@@ -805,12 +821,12 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
             assert_eq!(post(&other, key, body).status(), 403);
         }
     }
-    let wrong_cli = create("other");
+    let wrong_cli = create("other", "1");
     assert!(
         !wrong_cli.status.success() && wrong_cli.stdout.is_empty(),
         "{wrong_cli:?}"
     );
-    assert!(String::from_utf8_lossy(&wrong_cli.stderr).contains("unknown project"));
+    assert!(String::from_utf8_lossy(&wrong_cli.stderr).contains("HTTP 404"));
     let children = cli(&url, &["list", "--json"]);
     assert_eq!(children["items"].as_array().unwrap().len(), 2);
     let detail = cli(&url, &["show", "default/2"]);
@@ -1049,7 +1065,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
         .unwrap();
     assert!(!wrong.status.success());
     assert!(wrong.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("unknown project"));
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("HTTP 404"));
 }
 
 #[test]
@@ -1201,7 +1217,6 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let project_name = "Ops / Láminas + Night & Day";
-    let qualified = format!("{project_name}/1");
     let default = default_issue_cli(&url, &["create", "--title", "default issue"]);
     let default = default["issue_id"].as_str().unwrap();
     let owner = command()
@@ -1311,7 +1326,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     .error_for_status()
     .unwrap();
     let execution_id = execution.parse().unwrap();
-    for reference in ["1", "ops/1", &qualified, first] {
+    for reference in ["1", "ops/1", first] {
         let found = lookup(reference, key, &execution)
             .error_for_status()
             .unwrap();
@@ -1324,8 +1339,13 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
             403
         );
     }
+    assert_eq!(lookup("Ops/1", key, &execution).status(), 422);
+    assert_eq!(
+        lookup(&format!("{project_name}/1"), key, &execution).status(),
+        422
+    );
     let mut missing_body = None;
-    for reference in ["default/1", default, "ops/9999", "missing/1", "Ops/1"] {
+    for reference in ["default/1", default, "ops/9999", "missing/1"] {
         let denied = lookup(reference, key, &execution);
         assert_eq!(denied.status(), 404);
         let body = denied.text().unwrap();
@@ -1357,7 +1377,13 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
             .unwrap();
         assert_eq!(agent, show);
         assert!(agent.get("previous_attempts").is_none());
-        assert_eq!(detail("ops", reference, key, admitted).status(), 403);
+        let explicit: Value = detail("ops", reference, key, admitted)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(explicit, show);
+        assert_eq!(detail("default", reference, key, admitted).status(), 404);
         let owner: Value = detail("ops", reference, USER, None)
             .error_for_status()
             .unwrap()
@@ -1386,22 +1412,35 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert_eq!(detail("ops", "9999", USER, None).status(), 404);
     assert_eq!(detail("auto", default, key, admitted).status(), 404);
     assert_eq!(detail("auto", "9999", key, admitted).status(), 404);
+    assert_eq!(detail("ops", "1", key, None).status(), 403);
+    assert_eq!(detail("ops", "1", USER, admitted).status(), 403);
+    assert_eq!(detail("default", "1", key, admitted).status(), 404);
     for invalid in ["0", "-1", "9223372036854775808", "ops/1"] {
         assert_eq!(detail("ops", invalid, USER, None).status(), 422);
         assert_eq!(detail("auto", invalid, key, admitted).status(), 422);
     }
 
     assert_eq!(show["issue_id"], first);
-    for reference in ["1", "ops/1", &qualified] {
+    assert_eq!(value(&["--project", "ops", "issue", "show", first]), show);
+    let wrong_project_uuid = run_cmd(&["--project", "default", "issue", "show", first]);
+    assert!(!wrong_project_uuid.status.success() && wrong_project_uuid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong_project_uuid.stderr).contains("HTTP 404"));
+    for reference in ["1", "ops/1"] {
         assert_eq!(value(&["issue", "show", reference]), show);
     }
-    for reference in ["default/1", default, "Ops/1", "ops/9999"] {
+    for reference in ["default/1", default, "ops/9999"] {
         let denied = run_cmd(&["issue", "show", reference]);
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
     }
+    assert_eq!(
+        run_cmd(&["issue", "show", &format!("{project_name}/1")])
+            .status
+            .code(),
+        Some(2)
+    );
     declarations::claim_fixture(&url, id, key, execution_id);
-    let actions = value(&["issue", "actions", &qualified]);
+    let actions = value(&["issue", "actions", "ops/1"]);
     assert_eq!(actions["issue_id"], first);
     let denied_comment = run_cmd(&["issue", "comment", "ops/1", "--body", "denied", "--blind"]);
     assert!(!denied_comment.status.success());
@@ -1419,7 +1458,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert_eq!(page["items"][0]["body"], "numbered note");
     assert_eq!(page["items"][0]["issue_version"], note_version);
 
-    for (verb, blocker, blocked) in [("block", "1", "ops/2"), ("unblock", &qualified, "2")] {
+    for (verb, blocker, blocked) in [("block", "1", "ops/2"), ("unblock", "ops/1", "2")] {
         let output = run_cmd(&["issue", verb, blocker, blocked]);
         assert!(output.status.success(), "{verb}: {output:?}");
     }
@@ -1444,7 +1483,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     // Resolve an unclaimed issue for reading, but never for publishing evidence.
     assert_eq!(value(&["issue", "show", "2"])["issue_id"], second);
     let base = value(&["issue", "show", "1"])["version"].to_string();
-    let written = attach(&qualified, &base, &request);
+    let written = attach("ops/1", &base, &request);
     assert!(written.status.success(), "{written:?}");
     let retry = attach(first, &base, &request);
     assert!(retry.status.success(), "{retry:?}");

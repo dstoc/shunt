@@ -1141,7 +1141,7 @@ fn state_removal_checks_current_issues_in_a_sibling_project() {
         1
     );
     let (_server, url) = f.server("");
-    let before = cli(&url, &["show", "Ops/1"]);
+    let before = cli(&url, &["show", "ops/1"]);
     assert_eq!(before["issue_id"], issue);
     assert_eq!(before["workflow_state"], WorkflowStateId::DONE.as_str());
     let result = edit(&url, USER, &without_starter_done(original.clone()));
@@ -1154,7 +1154,7 @@ fn state_removal_checks_current_issues_in_a_sibling_project() {
         )
     );
     assert_eq!(head(&url, STARTER), original);
-    assert_eq!(cli(&url, &["show", "Ops/1"]), before);
+    assert_eq!(cli(&url, &["show", "ops/1"]), before);
 }
 
 #[test]

@@ -2,29 +2,15 @@
 //! validates the singleton before this fixture adds a second project.
 use super::*;
 use crate::issue_list::{IssueList, IssuePage};
-use crate::issue_reference::select_project_id;
 
 const OWNER: &str = "test-user";
 const SIBLING_ID: &str = "ops-7";
 const SIBLING_NAME: &str = "Ops / Night Shift";
 
 fn selected_project(store: &Store, key: &str, selector: &str) -> Result<String> {
-    // Keep the actual owner credential gate. Only the set of selectable
-    // records differs from the singleton adapter in this private composition.
-    store.owner_issue_project(key, None)?;
-    let mut rows = store.db.prepare("SELECT id,name FROM projects")?;
-    let projects = rows
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let identities: Vec<_> = projects
-        .iter()
-        .map(|(id, name)| (id.as_str(), name.as_str()))
-        .collect();
-    select_project_id(selector, &identities)
+    store
+        .owner_registry_project(key, selector)
         .map(str::to_owned)
-        .ok_or(Error::Missing)
 }
 
 fn list(store: &Store, key: &str, selector: &str, query: Value) -> Result<IssuePage> {
@@ -87,19 +73,12 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
     let default = agent_work::PROJECT;
     let request = Uuid::new_v4();
     let local = create(&mut store, OWNER, default, request, "local issue")?.issue_id;
-    let sibling = create(&mut store, OWNER, SIBLING_NAME, request, "sibling issue")?.issue_id;
+    let sibling = create(&mut store, OWNER, SIBLING_ID, request, "sibling issue")?.issue_id;
     assert_ne!(local, sibling);
     let mut cursors = Vec::new();
-    for (name, id, issue, other, other_issue, task) in [
-        (default, default, local, SIBLING_ID, sibling, "local issue"),
-        (
-            SIBLING_NAME,
-            SIBLING_ID,
-            sibling,
-            default,
-            local,
-            "sibling issue",
-        ),
+    for (id, issue, other, other_issue, task) in [
+        (default, local, SIBLING_ID, sibling, "local issue"),
+        (SIBLING_ID, sibling, default, local, "sibling issue"),
     ] {
         assert_eq!(
             create(&mut store, OWNER, id, request, task)?.issue_id,
@@ -111,7 +90,8 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
                 "request ID already used for a different create"
             ))
         ));
-        for selector in [name, id] {
+        {
+            let selector = id;
             let page = list(&store, OWNER, selector, json!({"number":1}))?;
             assert_eq!(page.items.len(), 1);
             assert_eq!(page.items[0].issue_id, issue.to_string());
@@ -139,7 +119,7 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
         assert_eq!(next.items[0].number, 2);
         assert_eq!(next.items[0].issue_id, second.to_string());
     }
-    for unknown in ["other", "ops / Night Shift"] {
+    for unknown in ["other", SIBLING_NAME, "ops / Night Shift"] {
         assert!(matches!(
             list(&store, OWNER, unknown, json!({"number":1})),
             Err(Error::Missing)
@@ -154,7 +134,7 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
         ));
     }
     for key in ["test-runner", "sk-she-test"] {
-        for (project, issue) in [(default, local), (SIBLING_NAME, sibling)] {
+        for (project, issue) in [(default, local), (SIBLING_ID, sibling)] {
             assert!(matches!(
                 list(&store, key, project, json!({"number":1})),
                 Err(Error::Unauthorized)
