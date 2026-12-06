@@ -1052,6 +1052,14 @@ fn blocker_cli_derives_live_claims_in_both_directions_and_replays_safely() {
         unauthorized(invoke(agent.key(), verb, &blocker, &outsider, &[]));
     }
 
+    let before = issue_activity(&url, &issue, 0);
+    for (blocker, dependent) in [("other/3", "1"), ("3", "other/1")] {
+        let output = invoke(agent.key(), "block", blocker, dependent, &[]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
+    }
+    assert_eq!(issue_activity(&url, &issue, 0), before);
+
     // Only the dependent is claimed: equivalent UUID and number retries create no events.
     edit("block", "3", "default/1");
     edit("block", &blocker, &issue);

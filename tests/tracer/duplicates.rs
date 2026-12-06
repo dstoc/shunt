@@ -685,9 +685,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     let before = view(&url, &alias);
     assert_eq!(
         http()
-            .post(format!(
-                "{url}/v1/projects/default/issues/{alias}/duplicate"
-            ))
+            .post(format!("{url}/v1/projects/ops/issues/{alias}/duplicate"))
             .bearer_auth(agent.key())
             .query(&[
                 ("run_id", agent.id()),
@@ -697,7 +695,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
             .send()
             .unwrap()
             .status(),
-        403
+        404
     );
     for (key, execution, expected) in [(USER, None, 422), (agent.key(), Some(Uuid::new_v4()), 403)]
     {
@@ -712,8 +710,35 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
         };
         assert_eq!(request.send().unwrap().status(), expected);
     }
+    let scoped = |path: &str, target: &str| {
+        http()
+            .post(format!("{url}{path}"))
+            .bearer_auth(agent.key())
+            .query(&[
+                ("run_id", agent.id()),
+                ("execution_id", &agent.execution.to_string()),
+            ])
+            .json(&json!({"action":"add", "target":target}))
+            .send()
+            .unwrap()
+            .status()
+    };
+    for (path, target) in [
+        ("/v1/issues/4/duplicate".to_owned(), old.as_str()),
+        (format!("/v1/issues/{alias}/duplicate"), "1"),
+        (
+            "/v1/projects/default/issues/default%2F4/duplicate".to_owned(),
+            old.as_str(),
+        ),
+    ] {
+        assert_eq!(scoped(&path, target), 422);
+        assert_eq!(view(&url, &alias), before);
+    }
     assert_eq!(view(&url, &alias), before);
     run_cli(&["add", "4", "default/1"], None);
+    let after_scoped = view(&url, &alias);
+    assert_eq!(scoped(&format!("/v1/issues/{alias}/duplicate"), &old), 204);
+    assert_eq!(view(&url, &alias), after_scoped);
     assert_eq!(view(&url, &alias)["duplicate_of"], old);
     let duplicate_event = |issue| {
         issue_activity(&url, issue, 0)

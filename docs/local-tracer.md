@@ -514,7 +514,7 @@ At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for ex
 
 The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. With the run key and admitted execution's environment, use the same commands. Both endpoints must be in the run's project, and the run must have a live claim on at least one of them. The server finds that claim; the CLI does not need its ID.
 
-For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. For a numbered owner operand, also send its project ID as `dependent_project` or `prerequisite_project` in the query. Shunt resolves both operands in the write request. A run uses UUID operands, sends `run_id` and `execution_id` in the query, and sends its run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
+For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. For a numbered owner operand, also send its project ID as `dependent_project` or `prerequisite_project` in the query. Shunt resolves both operands in the write request. A run can also use bare numbers in its own project. If it sends a project ID for either operand, that ID must match the run’s project or be `auto`. It sends `run_id` and `execution_id` in the query and its run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
 
 Owner issue detail lists each declared prerequisite in `blockers`, with its current canonical issue and effective completion, in prerequisite-ID order. The `blocks` field lists UUIDs of issues that directly name this issue as a prerequisite. These are declared links, so a link to a duplicate alias appears on that alias. The list contains at most 32 UUIDs in ascending order. If more direct dependents exist, `blocks_truncated` is true.
 
@@ -533,7 +533,7 @@ issue show "$alias"
 issue duplicate remove "$alias" "$second"
 ```
 
-With a run key, use issue UUIDs from the admitted execution’s project. The CLI reads the run and execution from the runner environment. Add and remove require a live claim on either endpoint in its current state entry. Move requires a live claim on the alias or live claims on both the old and new direct targets.
+With a run key, use UUIDs, bare numbers, or `PROJECT/NUMBER` from the run’s project. The CLI makes one request and uses `auto` when the alias does not name the project. Add and remove require a live claim on either endpoint in its current state entry. Move requires a live claim on the alias or live claims on both the old and new direct targets.
 
 To create an alias, include `--duplicate-of ID` with the task and any initial blocker links. A create retry must use the original declared target. The server commits the issue and all its links together.
 

@@ -49,6 +49,13 @@ impl IssueReference {
         format!("{project}/{number}")
     }
 
+    pub(crate) fn relation_path_operand(&self) -> (String, Option<&str>) {
+        match self {
+            Self::Id(id) => (id.to_string(), None),
+            Self::Number { project, number } => (number.to_string(), project.as_deref()),
+        }
+    }
+
     pub(crate) fn wire_reference(&self) -> String {
         match self {
             Self::Id(id) => id.to_string(),
