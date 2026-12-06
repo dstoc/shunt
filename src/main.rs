@@ -39,13 +39,9 @@ use uuid::Uuid;
 mod usage_export;
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Self-hosted work orchestration",
-    after_help = "SHUNT_SERVER sets the API origin for client commands, including runner and execute.\nDefault: http://127.0.0.1:3000. Use config to inspect it offline.\nSHUNT_PROJECT sets the default for owner project commands and supported issue numbers.\nUse serve --listen to set the bind address. Backups work offline."
-)]
+#[command(version, about = "Self-hosted work orchestration")]
 struct Cli {
-    /// Select a project by exact name or ID for context, usage export, and supported issue and project commands. Overrides SHUNT_PROJECT.
+    /// Exact project name or ID.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -57,25 +53,18 @@ enum Command {
     /// Start the Shunt HTTP server.
     Serve(server::Options),
     /// Manage agent runs.
-    ///
-    /// Use an owner key.
     Agent {
         #[command(subcommand)]
         command: agent_cli::Command,
     },
-    /// Show the effective API origin and the client key setting.
+    /// Show client settings.
     Config(cli_config::Options),
     /// Manage scoped launch context.
-    #[command(
-        after_help = "Set SHUNT_API_KEY to the owner key. To select a project by exact name or ID, put --project before context.\n\n  shunt --project 'Ops / West' context list"
-    )]
     Context {
         #[command(subcommand)]
         command: owner_context::Command,
     },
     /// Manage the live state journal.
-    ///
-    /// Set SHUNT_API_KEY to the owner key.
     Journal {
         #[command(subcommand)]
         command: owner_journal::Command,
@@ -86,8 +75,6 @@ enum Command {
         command: Restore,
     },
     /// Publish and retrieve issue evidence.
-    ///
-    /// Set SHUNT_API_KEY to the owner key.
     Artifact {
         #[command(subcommand)]
         command: artifacts::Command,
@@ -107,7 +94,7 @@ enum Command {
         #[command(subcommand)]
         command: integration_grant::Command,
     },
-    /// Manage projects and control pickup in the configured project.
+    /// Manage projects and issue pickup.
     Project {
         #[command(subcommand)]
         command: project_pause::Command,
@@ -117,15 +104,11 @@ enum Command {
     /// Receive one assignment on stdin and execute it.
     Execute(executor::CommandConfig),
     /// Follow workflow activity or manage workflow definitions.
-    ///
-    /// Use an integration key for watch and an owner key for definition commands.
     Workflow {
         #[command(subcommand)]
         command: Workflow,
     },
     /// Create, inspect, and manage issues.
-    ///
-    /// Set SHUNT_API_KEY for the role you are using. Integration keys use issue transition. Agent create, list, show, comments, comment, handoff, queue, claim, actions, and transition also use SHUNT_AGENT_RUN and SHUNT_AGENT_EXECUTION. Block and unblock can use a run key with explicit scope flags.
     Issue {
         #[command(subcommand)]
         command: Issue,
@@ -149,8 +132,6 @@ enum Restore {
 #[derive(Subcommand)]
 enum Workflow {
     /// Read or edit a workflow definition.
-    ///
-    /// Set SHUNT_API_KEY to the owner key.
     Definition {
         #[command(subcommand)]
         command: WorkflowDefinitionCommand,
@@ -161,19 +142,31 @@ enum Workflow {
 
 #[derive(Subcommand)]
 enum WorkflowDefinitionCommand {
-    /// Show the current definition, or one historical revision.
+    /// Show the current or a saved workflow definition.
     Show {
+        /// Workflow UUID.
         id: Uuid,
+        /// Exact revision to show.
         #[arg(long)]
         revision: Option<u32>,
     },
     /// Create a shared workflow from a JSON definition.
-    Create { file: std::path::PathBuf },
-    /// Publish an edited JSON definition at its observed revision.
-    Edit { id: Uuid, file: std::path::PathBuf },
-    /// Retire an unused workflow at its observed revision.
-    Retire {
+    Create {
+        /// JSON workflow definition file.
+        file: std::path::PathBuf,
+    },
+    /// Publish an edited workflow definition.
+    Edit {
+        /// Workflow UUID.
         id: Uuid,
+        /// JSON workflow definition file.
+        file: std::path::PathBuf,
+    },
+    /// Retire an unused workflow.
+    Retire {
+        /// Workflow UUID.
+        id: Uuid,
+        /// Current revision from workflow definition show.
         #[arg(long)]
         base_revision: u32,
     },
@@ -247,6 +240,7 @@ enum Issue {
     /// Claim a candidate observed with issue queue.
     #[command(hide = true)]
     Claim {
+        /// One item from issue queue as JSON.
         #[arg(long)]
         candidate: String,
         /// Reuse this ID when retrying the same candidate.
@@ -259,8 +253,6 @@ enum Issue {
         issue: IssueReference,
     },
     /// Take a workflow action.
-    ///
-    /// Read the available actions and current versions with issue actions.
     Transition {
         /// Issue UUID, project/number, or bare number in scope.
         #[arg(index = 1)]
@@ -268,8 +260,10 @@ enum Issue {
         /// Exact action ID from the workflow observation.
         #[arg(index = 2)]
         action: String,
+        /// Issue version from issue actions.
         #[arg(long)]
         base_version: i64,
+        /// Workflow revision from issue actions.
         #[arg(long)]
         workflow_revision: u32,
         /// Current artifact version for one gate. Repeat in definition order.
@@ -280,18 +274,21 @@ enum Issue {
     List(issue_list::Options),
     /// Append a comment to an issue.
     Comment {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
         comment: issue_comments::AppendComment,
     },
     /// Read one page of issue comments.
     Comments {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
         page: issue_comments::ListComments,
     },
-    /// Replace an issue’s task.
+    /// Change an issue title.
     Edit {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
         edit: issue_edit::EditIssue,
@@ -300,47 +297,61 @@ enum Issue {
     Move {
         /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
+        /// Destination workflow state UUID.
         #[arg(long)]
         state: Uuid,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
+        /// Workflow revision from issue show.
         #[arg(long)]
         workflow_revision: u32,
     },
     /// Park an issue to stop dispatch.
     Park {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
     },
     /// Resume a parked issue.
     Resume {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
     },
     /// Revoke an issue claim.
     Revoke {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
+        /// Claim UUID.
         #[arg(long)]
         claim: Uuid,
     },
-    /// Release this execution's claim on an issue with an effective blocker.
+    /// Release your claim when a dependency still blocks the issue.
     Handoff {
         /// Issue UUID, project/number, or number in this run's project.
         issue: IssueReference,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
     },
-    /// Approve a quarantined issue at its observed version.
+    /// Approve a quarantined issue.
     Approve {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
     },
-    /// Reject a quarantined issue at its observed version.
+    /// Reject a quarantined issue.
     Reject {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
     },
@@ -361,7 +372,7 @@ enum Issue {
         /// Direct duplicate target of the new issue.
         #[arg(long)]
         duplicate_of: Option<IssueReference>,
-        /// Reuse this ID when retrying the same create across CLI invocations.
+        /// Reuse this ID to retry the same creation.
         #[arg(long, default_value_t = Uuid::new_v4())]
         request_id: Uuid,
     },
@@ -370,17 +381,15 @@ enum Issue {
     /// Remove the first issue as a blocker of the second.
     Unblock(BlockerArgs),
     /// Manage declared duplicate relations.
-    ///
-    /// With a run key, all issues must be in the run's project. Add and remove
-    /// require a live claim on either endpoint. Move requires a claim on the
-    /// alias or on both targets.
     Duplicate {
         #[command(subcommand)]
         command: Duplicate,
     },
-    /// Inspect run-level usage for an agent that claimed this issue.
+    /// Show usage for a run that claimed the issue.
     Usage {
+        /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
+        /// Run UUID.
         #[arg(long)]
         run: Uuid,
     },
@@ -388,7 +397,7 @@ enum Issue {
     Show {
         /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
-        /// Inspect the agent run, including its ordered log chunks.
+        /// Show the run and its ordered logs.
         #[arg(long)]
         run: Option<Uuid>,
     },
@@ -404,20 +413,27 @@ struct BlockerArgs {
 
 #[derive(Subcommand)]
 enum Duplicate {
-    /// Declare an issue as a duplicate of another issue.
+    /// Mark an issue as a duplicate.
     Add {
+        /// Issue to mark as a duplicate.
         issue: IssueReference,
+        /// Duplicate target issue reference.
         target: IssueReference,
     },
     /// Change the declared duplicate target.
     Move {
+        /// Issue currently marked as a duplicate.
         issue: IssueReference,
+        /// Current duplicate target issue reference.
         from: IssueReference,
+        /// New duplicate target issue reference.
         to: IssueReference,
     },
-    /// Remove the declared duplicate relation to the given target.
+    /// Remove the link to the duplicate target.
     Remove {
+        /// Issue currently marked as a duplicate.
         issue: IssueReference,
+        /// Duplicate target issue reference.
         target: IssueReference,
     },
 }

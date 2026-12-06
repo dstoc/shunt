@@ -19,7 +19,7 @@ pub(crate) struct Options {
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IssueList {
-    /// List only your active claims (run key).
+    /// List only your active claims.
     #[arg(long)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claimed: bool,

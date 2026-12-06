@@ -54,13 +54,16 @@ use crate::{
 
 #[derive(clap::Args)]
 pub struct Options {
+    /// Database file to open or create.
     #[arg(long)]
     database: PathBuf,
-    /// Install an immutable external-activation workflow from a local JSON definition.
+    /// JSON workflow definition to install at startup.
     #[arg(long)]
     workflow_definition: Option<PathBuf>,
+    /// Loopback address and port to listen on.
     #[arg(long, default_value = "127.0.0.1:3000")]
     listen: SocketAddr,
+    /// Initial guidance text for agent launches.
     #[arg(long, default_value = "")]
     guidance: String,
 }

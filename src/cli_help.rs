@@ -40,7 +40,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         .mut_subcommand("config", |config| {
             typed_help::<ConfigReport>(
                 config,
-                "JSON Output (--json)\nSHUNT_SERVER overrides the default API origin. This command works offline.\nKey information includes presence and recognized kind.",
+                "JSON Output (--json)\nWorks offline.",
                 None,
             )
         })
@@ -71,7 +71,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         .mut_subcommand("execute", |execute| {
             typed_help::<Assignment>(
                 execute,
-                "JSON Input (stdin)\nPass one runner assignment and close stdin. Treat run_key as a credential.\nThe execution UUID is printed on stdout as plain text.",
+                "JSON Input (stdin)\nPass one assignment and close stdin.\nThe execution UUID is printed on stdout as plain text.",
                 None,
             )
         })
@@ -83,7 +83,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                     with_json_help(
                         queue,
                         format!(
-                            "JSON Output\nUse a run key. Pass one candidate to issue claim --candidate.\n\n{}",
+                            "JSON Output\nPass one candidate to issue claim --candidate.\n\n{}",
                             json_types::<Vec<Candidate>>(Some("IssueQueue")),
                         ),
                     )
@@ -99,7 +99,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                     typed_help::<WatchFrame<'static>>(
                         watch,
                         concat!(
-                            "NDJSON Output\nSet SHUNT_API_KEY to the configured integration key.\n",
+                            "NDJSON Output\n",
                             "Each stdout line is one frame.\n",
                             "ISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\n",
                             "--queue emits ActorEvent events for the configured project. With --snapshot, issues is a list.\n",
@@ -124,7 +124,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                 grant.mut_subcommands(|sub| match sub.get_name() {
                     "show" | "set" | "revoke" => typed_help::<GrantView>(
                         sub,
-                        "JSON Output\nPass both version fields from grant show when changing access. A null grant_id means access has never been set.",
+                        "JSON Output\nA null grant_id means access has never been set.",
                         None,
                     ),
                     _ => sub,
@@ -394,7 +394,7 @@ fn wrap_unions(declaration: String) -> String {
 fn list_json_help() -> String {
     format!(
         "JSON Output (--json)\n\
-         The default output is a table. Owner and run keys use the same JSON shape.\n\
+         The default output is a table.\n\
          Pass next_cursor to --cursor with the same filters. null means no next page.\n\n\
          {}",
         json_types::<IssuePage>(None),
@@ -446,7 +446,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
         ),
         ("actions", Owner) => typed_help::<ExternalWorkflow>(
             command,
-            "JSON Output\nUse the action ID, issue version, and workflow revision with issue transition for a backlog issue. Pass --evidence-version once per gate in definition order.\nroute_decision is null with an owner key.",
+            "JSON Output\nUse issue transition to take an available action. Pass --evidence-version once per gate, in order.",
             None,
         ),
         ("actions", Integration) => typed_help::<ExternalWorkflow>(
@@ -456,14 +456,14 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
         ),
         ("actions", Run) => typed_help::<ClaimWorkflow>(
             command,
-            "JSON Output\nRun-key responses omit route_decision.",
+            "JSON Output",
             None,
         ),
         ("transition", Owner) => command.after_long_help(format!(
             "JSON Output\nUse a backlog activation action from issue actions.\n\n{}",
             json_types::<WorkflowView>(None),
         )),
-        // Transition already has Clap long help and its short-help hint.
+        // Keep transition JSON help in long help only.
         ("transition", Run) => command.after_long_help(format!(
             "JSON Output\n\n{}",
             json_types::<ActionReceipt>(None),

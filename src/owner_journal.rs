@@ -27,35 +27,46 @@ pub(crate) struct Rewrite {
 pub(crate) enum Command {
     /// Read the live journal or an exact retained version.
     Show {
+        /// Workflow state UUID.
         #[arg(long)]
         state: Uuid,
+        /// Exact journal version to read.
         #[arg(long)]
         version: Option<i64>,
     },
     /// List version metadata without journal text.
     History {
+        /// Workflow state UUID.
         #[arg(long)]
         state: Uuid,
+        /// Continuation cursor from journal history.
         #[arg(long)]
         cursor: Option<String>,
     },
     /// Append a UTF-8 entry and record a new version.
     Append {
+        /// Workflow state UUID.
         #[arg(long)]
         state: Uuid,
+        /// Reuse this ID to retry the same write.
         #[arg(long)]
         request_id: Uuid,
+        /// UTF-8 file containing the new entry.
         #[arg(long)]
         file: PathBuf,
     },
     /// Replace the live journal body at an observed version.
     Rewrite {
+        /// Workflow state UUID.
         #[arg(long)]
         state: Uuid,
+        /// Reuse this ID to retry the same write.
         #[arg(long)]
         request_id: Uuid,
+        /// Current version from journal show.
         #[arg(long)]
         base_version: i64,
+        /// UTF-8 file containing the replacement journal.
         #[arg(long)]
         file: PathBuf,
     },
