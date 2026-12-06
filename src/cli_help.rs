@@ -22,6 +22,7 @@ use crate::{
     server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
         IssueRunHistory, IssueUsage, OwnerIssueDetail,
+        agent_controls::ActiveAgentRun,
         agent_settings::Setting,
         agent_work::Candidate,
         agents::{ActionReceipt, AgentHistory},
@@ -512,14 +513,18 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
         .mut_subcommand("agent", |sub| {
             sub.mut_subcommands(|verb| {
                 let verb = verb.hide(kind != Owner);
-                if kind == Owner && verb.get_name() == "history" {
-                    typed_help::<AgentHistory>(
+                match (kind, verb.get_name()) {
+                    (Owner, "history") => typed_help::<AgentHistory>(
                         verb,
                         "JSON Output\nRecorded settlement usage includes the raw reporter payload.",
                         None,
-                    )
-                } else {
-                    verb
+                    ),
+                    (Owner, "list") => typed_help::<Vec<ActiveAgentRun>>(
+                        verb,
+                        "JSON Output\nIncludes assigned runs, running agents, and runs awaiting verified stop.",
+                        Some("ActiveAgentRuns"),
+                    ),
+                    _ => verb,
                 }
             })
         })

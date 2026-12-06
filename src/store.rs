@@ -1,7 +1,7 @@
 // Agent Store entry points are wired by the local integration cutover.
 pub(crate) mod activity;
 pub(crate) mod actor_activity;
-mod agent_controls;
+pub(crate) mod agent_controls;
 pub(crate) mod agent_routes;
 pub(crate) mod agent_settings;
 pub(crate) mod agent_work;

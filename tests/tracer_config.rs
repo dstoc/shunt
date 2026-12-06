@@ -1617,6 +1617,34 @@ fn owner_history_help_distinguishes_issue_and_run_shapes() {
 }
 
 #[test]
+fn active_agent_list_help_describes_json_only_for_owner() {
+    let help = |key: &str, args: &[&str]| {
+        let output = cli().env("SHUNT_API_KEY", key).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let owner = "sk-shu-synthetic-owner";
+    let long = help(owner, &["agent", "list", "--help"]);
+    for fragment in [
+        "JSON Output",
+        "type ActiveAgentRuns = Array<ActiveAgentRun>",
+        "type ActiveAgentRun =",
+        "status: ActiveAgentStatus",
+        "\"stop_pending\"",
+    ] {
+        assert!(long.contains(fragment), "{fragment:?} missing from {long}");
+    }
+    assert!(!help(owner, &["agent", "list", "-h"]).contains("JSON Output"));
+    for key in [
+        "sk-shr-synthetic-run",
+        "sk-shn-synthetic-runner",
+        "sk-she-synthetic-integration",
+    ] {
+        assert!(!help(key, &["agent", "list", "--help"]).contains("JSON Output"));
+    }
+}
+
+#[test]
 fn utility_json_help_uses_config_restore_usage_and_assignment_types() {
     let render = |args: &[&str], flag| {
         let output = cli()

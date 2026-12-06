@@ -2,7 +2,66 @@
 use super::*;
 use rusqlite::TransactionBehavior;
 
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct ActiveAgentRun {
+    run_id: String,
+    project_id: String,
+    workflow: String,
+    state: String,
+    runner: String,
+    model: String,
+    effort: String,
+    status: ActiveAgentStatus,
+}
+
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+enum ActiveAgentStatus {
+    Assigned,
+    Running,
+    StopPending,
+}
+
 impl Store {
+    pub(crate) fn list_active_agents(&self, key: &str) -> Result<Vec<ActiveAgentRun>> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        // Match the partial slot index, which bounds this read to the owned runner's
+        // occupied slot even when the runs table contains unbounded settled history.
+        // An admitted execution already owes a stop report. Show the hold as its
+        // status only after the run settles.
+        let mut query = self.db.prepare(
+            "SELECT id,agent_project,agent_workflow,agent_state,runner,
+                    json_extract(launch,'$.model'),json_extract(launch,'$.effort'),
+                    execution_id IS NOT NULL,
+                    (finish IS NOT NULL OR recovery IS NOT NULL) AND stop_pending=1
+             FROM runs INDEXED BY one_runner_slot
+             WHERE runner=? AND issue_id IS NULL
+               AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)",
+        )?;
+        let runs = query.query_map([RUNNER_ID], |row| {
+            let status = if row.get::<_, bool>(8)? {
+                ActiveAgentStatus::StopPending
+            } else if row.get::<_, bool>(7)? {
+                ActiveAgentStatus::Running
+            } else {
+                ActiveAgentStatus::Assigned
+            };
+            Ok(ActiveAgentRun {
+                run_id: row.get(0)?,
+                project_id: row.get(1)?,
+                workflow: row.get(2)?,
+                state: row.get(3)?,
+                runner: row.get(4)?,
+                model: row.get(5)?,
+                effort: row.get(6)?,
+                status,
+            })
+        })?;
+        Ok(runs.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub(crate) fn cancel_agent(&mut self, key: &str, run: Uuid) -> Result<()> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);

@@ -5,6 +5,8 @@ use crate::{client, print_json};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
+    /// List active agent runs.
+    List,
     /// Inspect an agent run.
     History { run: Uuid },
     /// Cancel an agent run on the configured runner.
@@ -15,6 +17,9 @@ impl Command {
     pub(crate) fn run(self, endpoint: &str) -> Result<()> {
         let api = client::Api::new(endpoint)?;
         match self {
+            Self::List => print_json(&client::request(
+                api.get("/v1/agents", &crate::api_key::read()?),
+            )?),
             Self::History { run } => print_json(&client::request(
                 api.get(&format!("/v1/agents/{run}"), &crate::api_key::read()?),
             )?),
