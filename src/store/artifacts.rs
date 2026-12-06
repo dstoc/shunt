@@ -1,12 +1,12 @@
+mod history;
+
+pub(crate) use history::verify_history;
+pub(super) use history::{ensure_new_upload_request, next_version};
+
 use super::*;
-use crate::artifacts::{
-    ArtifactName, Checked, ListNames, NamePage, Receipt, ShowVersions, Version, VersionPage,
-    check_name, validate_content_type, validate_payload,
-};
+use crate::artifacts::{Checked, Receipt, validate_content_type, validate_payload};
 use anyhow::Context as _;
 use shunt::workflow_graph::ArtifactKind;
-
-const PAGE_SIZE: usize = 32;
 
 fn publish_blob(
     tx: &Transaction<'_>,
@@ -21,7 +21,7 @@ fn publish_blob(
     });
     let existing = tx
         .query_row(
-            "SELECT v.id,v.base_version,
+            "SELECT v.id,v.base_version,v.version,
                 a.kind IS 'artifact_published' AND a.issue_id IS v.issue
                 AND a.issue_version IS v.base_version+1
                 AND a.actor IS ?3 AND a.run_id IS ?4 AND a.claim_id IS ?5
@@ -41,10 +41,17 @@ fn publish_blob(
                 meta.kind.as_str(),
                 meta.content_type,
             ],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
         )
         .optional()?;
-    if let Some((version_id, base, exact)) = existing {
+    if let Some((version_id, base, version, exact)) = existing {
         if !exact {
             return Err(Error::Conflict(
                 "request ID already used for a different artifact upload",
@@ -52,6 +59,7 @@ fn publish_blob(
         }
         return Ok(Receipt {
             version_id,
+            version,
             issue_version: base + 1,
         });
     }
@@ -72,6 +80,8 @@ fn publish_blob(
     let issue_version = current
         .checked_add(1)
         .ok_or(Error::Conflict("issue version exhausted"))?;
+    ensure_new_upload_request(tx, issue, &request)?;
+    let version = next_version(tx, issue, &meta.name)?;
     tx.execute(
         "INSERT INTO artifact_blobs VALUES(?,?) ON CONFLICT(sha256) DO NOTHING",
         params![body.digest, &body.bytes[..]],
@@ -89,8 +99,8 @@ fn publish_blob(
     tx.execute(
         "INSERT INTO artifact_versions(
              id,issue,name,request_id,base_version,state_entry_version,sha256,publication_sequence,
-             kind,content_type
-         ) VALUES(?,?,?,?,?,?,?,?,?,?)",
+             kind,content_type,version
+         ) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         params![
             version_id,
             issue,
@@ -102,10 +112,12 @@ fn publish_blob(
             sequence,
             meta.kind.as_str(),
             meta.content_type,
+            version,
         ],
     )?;
     Ok(Receipt {
         version_id,
+        version,
         issue_version,
     })
 }
@@ -152,127 +164,6 @@ impl Store {
         })
     }
 
-    pub fn find_artifact_version(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: Uuid,
-        name: &str,
-        version: Option<Uuid>,
-    ) -> Result<Version> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        let issue = issue.to_string();
-        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
-        let Some(version) = version else {
-            return self.latest_artifact(&issue, name);
-        };
-        self.db
-            .query_row(
-                "SELECT id,base_version+1,kind,content_type FROM artifact_versions WHERE id=? AND issue=? AND name=?",
-                params![version.to_string(), issue, name],
-                version_metadata,
-            )
-            .optional()?
-            .ok_or(Error::MissingArtifact)
-    }
-
-    fn latest_artifact(&self, issue: &str, name: &str) -> Result<Version> {
-        self.db
-            .prepare_cached(
-                "SELECT id,base_version+1,kind,content_type FROM artifact_versions WHERE issue=? AND name=?
-                 ORDER BY base_version DESC LIMIT 1",
-            )?
-            .query_row(params![issue, name], version_metadata)
-            .optional()?
-            .ok_or(Error::MissingArtifact)
-    }
-
-    pub(crate) fn artifact_names(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: Uuid,
-        query: Result<ListNames>,
-    ) -> Result<NamePage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        let query = query?;
-        if let Some(after) = &query.after {
-            check_name(after)?;
-        }
-        let issue = issue.to_string();
-        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
-
-        // Seek to each next name on (issue, name, base_version) without
-        // walking the versions of the preceding name.
-        let mut seek = self.db.prepare(
-            "SELECT name FROM artifact_versions WHERE issue=? AND name>? ORDER BY name LIMIT 1",
-        )?;
-        let start = query.after.as_deref().unwrap_or("");
-        let mut items: Vec<ArtifactName> = Vec::with_capacity(PAGE_SIZE);
-        let next_after = loop {
-            let after = items.last().map_or(start, |item| &item.name);
-            let name = seek
-                .query_row(params![issue, after], |row| row.get::<_, String>(0))
-                .optional()?;
-            let Some(name) = name else { break None };
-            if items.len() == PAGE_SIZE {
-                break Some(after.to_owned());
-            }
-            let current = self.latest_artifact(&issue, &name)?;
-            items.push(ArtifactName { name, current });
-        };
-        Ok(NamePage { items, next_after })
-    }
-
-    pub(crate) fn artifact_versions(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        issue: Uuid,
-        query: Result<ShowVersions>,
-    ) -> Result<VersionPage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
-        let ShowVersions { name, before } = query?;
-        check_name(&name)?;
-        if before.is_some_and(|version| version < 1) {
-            return Err(Error::Invalid("before must be a positive issue version"));
-        }
-        let issue = issue.to_string();
-        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
-        let current = self.latest_artifact(&issue, &name)?;
-        let before = before
-            .unwrap_or(current.issue_version)
-            .min(current.issue_version);
-        let mut statement = self.db.prepare(
-            "SELECT id,base_version+1,kind,content_type FROM artifact_versions WHERE issue=? AND name=? AND base_version<?
-             ORDER BY base_version DESC LIMIT ?",
-        )?;
-        let mut history = statement
-            .query_map(
-                params![issue, name, before - 1, PAGE_SIZE + 1],
-                version_metadata,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let next_before = if history.len() > PAGE_SIZE {
-            history.pop();
-            history.last().map(|version| version.issue_version)
-        } else {
-            None
-        };
-        Ok(VersionPage {
-            name,
-            current,
-            history,
-            next_before,
-        })
-    }
-
     pub fn artifact_content(
         &self,
         key: &str,
@@ -296,15 +187,6 @@ impl Store {
             .optional()?
             .ok_or(Error::MissingArtifact)
     }
-}
-
-fn version_metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<Version> {
-    Ok(Version {
-        version_id: row.get(0)?,
-        issue_version: row.get(1)?,
-        kind: stored_kind(row, 2)?,
-        content_type: row.get(3)?,
-    })
 }
 
 pub(super) fn stored_kind(
@@ -343,6 +225,7 @@ mod tests {
     use super::super::recovery_tests::Fixture;
     use super::*;
     use crate::artifacts::folder::{CheckedFolder, Publish};
+    use crate::artifacts::{ListNames, ShowVersions};
     use crate::artifacts::{Reaffirm, Upload};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ring::digest::{SHA256, digest};
@@ -361,8 +244,8 @@ mod tests {
             params![sha.as_ref(), url_with_credentials],
         )?;
         db.execute(
-            "INSERT INTO artifact_versions(id,issue,name,base_version,sha256,kind)
-             VALUES('fixture-evidence','fixture','review',1,?,'file')",
+            "INSERT INTO artifact_versions(id,issue,name,base_version,sha256,kind,version)
+             VALUES('fixture-evidence','fixture','review',1,?,'file',1)",
             [sha.as_ref()],
         )?;
         verify_types(&db)?;
@@ -483,6 +366,18 @@ mod tests {
             .each_ref()
             .map(|receipt| Uuid::parse_str(&receipt.version_id).unwrap());
         assert_eq!(store.artifact_content(USER, None, local, file)?, b"local");
+        assert_eq!(
+            store
+                .find_artifact_version(USER, None, local, NAME, Some(1))?
+                .version_id,
+            file.to_string(),
+        );
+        assert_eq!(
+            store
+                .find_artifact_version(USER, Some("sibling"), foreign, NAME, Some(1))?
+                .version_id,
+            foreign_file.to_string(),
+        );
         assert_eq!(
             store.folder_member(USER, None, local, folder, MEMBER.into())?,
             b"local"
@@ -624,7 +519,7 @@ mod tests {
                 (
                     "exact file",
                     store
-                        .find_artifact_version(USER, None, issue, NAME, Some(foreign_file))
+                        .find_artifact_version(USER, None, issue, NAME, Some(1))
                         .map(drop),
                 ),
                 (
@@ -660,7 +555,7 @@ mod tests {
         }
         for result in [
             store
-                .find_artifact_version(USER, None, local, NAME, Some(foreign_file))
+                .find_artifact_version(USER, None, local, NAME, Some(4))
                 .map(drop),
             store
                 .artifact_content(USER, None, local, foreign_file)

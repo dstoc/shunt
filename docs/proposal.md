@@ -409,7 +409,7 @@ Each project and state pair can have its own journal. Agents read and edit the l
 
 ### Versioned artifacts
 
-Support named text, links, pull request references, individual files, and folder snapshots. Each artifact version has an immutable identity. File versions reference content hashes and folder versions reference complete manifests. Uploading or reaffirming an artifact leaves the workflow state unchanged.
+Support named text, links, pull request references, individual files, and folder snapshots. Each issue keeps one history per artifact name, numbered from 1 across all kinds. Each version also has an immutable UUID used for workflow evidence. File versions reference content hashes and folder versions reference complete manifests. Uploading or reaffirming an artifact leaves the workflow state unchanged.
 
 Bound uploads, reject paths that escape the artifact directory, and validate manifests before publication. Commit the artifact version and issue update only after all referenced content is durable. A failed folder upload leaves the previous version usable. Export HTML as artifact data. The serving path must not turn uploaded content into a hosted site.
 

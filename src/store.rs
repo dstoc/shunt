@@ -97,7 +97,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 61;
+pub(crate) const SCHEMA_VERSION: u32 = 62;
 
 #[cfg(test)]
 enum RunAccess {

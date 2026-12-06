@@ -155,6 +155,7 @@ pub(crate) struct Reaffirm {
 #[derive(Deserialize, Serialize, ts_rs::TS)]
 pub struct Receipt {
     pub version_id: String,
+    pub version: i64,
     pub issue_version: i64,
 }
 
@@ -162,7 +163,7 @@ pub struct Receipt {
 pub(crate) struct FindVersion {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<Uuid>,
+    pub version: Option<i64>,
 }
 
 #[derive(clap::Args, Deserialize, Serialize)]
@@ -177,8 +178,8 @@ pub(crate) struct ListNames {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShowVersions {
     pub name: String,
-    /// Read older history before the issue version returned as next_before.
-    #[arg(long)]
+    /// Read older history before the artifact version returned as next_before.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
     pub before: Option<i64>,
 }
 
@@ -198,6 +199,7 @@ pub(crate) struct ArtifactName {
 #[derive(Deserialize, Serialize, ts_rs::TS)]
 pub struct Version {
     pub version_id: String,
+    pub version: i64,
     pub issue_version: i64,
     pub kind: ArtifactKind,
     pub content_type: Option<String>,
@@ -206,14 +208,44 @@ pub struct Version {
 #[derive(Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct VersionPage {
     pub name: String,
-    pub current: Version,
-    pub history: Vec<Version>,
+    pub current: ArtifactRevision,
+    pub history: Vec<ArtifactRevision>,
     pub next_before: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize, ts_rs::TS)]
+pub(crate) struct ArtifactRevision {
+    #[serde(flatten)]
+    pub metadata: Version,
+    #[serde(
+        default,
+        deserialize_with = "present_manifest",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub manifest: Option<Vec<folder::Entry>>,
+}
+
+fn present_manifest<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<folder::Entry>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+impl ArtifactRevision {
+    fn validate_manifest(&self) -> Result<()> {
+        match (self.metadata.kind, self.manifest.as_deref()) {
+            (ArtifactKind::Folder, Some(entries)) => folder::validate_manifest(entries.iter()),
+            (ArtifactKind::Folder, None) => anyhow::bail!("missing folder manifest"),
+            (_, Some(_)) => anyhow::bail!("unexpected manifest for non-folder artifact"),
+            (_, None) => Ok(()),
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// List current versions of non-folder artifacts on an issue.
+    /// List current artifact versions on an issue.
     List {
         issue: IssueReference,
         #[command(flatten)]
@@ -222,7 +254,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show the current and older non-folder versions of an artifact.
+    /// Show an artifact’s versions and folder manifests.
     Show {
         issue: IssueReference,
         #[command(flatten)]
@@ -231,17 +263,22 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Publish a new file, text, link, or pull request reference (up to 64 KiB).
+    /// Attach a new version of an artifact.
     ///
     /// Agents use their admitted execution's credentials and project scope.
+    /// Folder snapshots require an owner key.
     /// Keep the request ID for an exact retry while the same claim remains live.
     #[command(group(clap::ArgGroup::new("artifact_input").required(true)
-        .args(["file", "text", "link", "pull_request"])))]
-    Upload {
+        .args(["file", "folder", "text", "link", "pull_request"])))]
+    Attach {
         issue: IssueReference,
         name: String,
-        /// Read a file from this path.
+        /// Read a file from this path (up to 64 KiB).
+        #[arg(long)]
         file: Option<PathBuf>,
+        /// Snapshot a directory containing 1 to 16 regular files.
+        #[arg(long)]
+        folder: Option<PathBuf>,
         /// Read UTF-8 text from stdin (defaults to text/plain).
         #[arg(long)]
         text: bool,
@@ -252,7 +289,7 @@ pub enum Command {
         #[arg(long)]
         pull_request: Option<String>,
         /// Declare a file or text media type for workflow gates.
-        #[arg(long, conflicts_with_all = ["link", "pull_request"])]
+        #[arg(long, conflicts_with_all = ["folder", "link", "pull_request"])]
         content_type: Option<String>,
         #[arg(long)]
         base_version: i64,
@@ -269,30 +306,18 @@ pub enum Command {
         #[arg(long)]
         request_id: Uuid,
     },
-    /// Find the current non-folder version of an artifact.
+    /// Find the current version of an artifact.
     Current { issue: IssueReference, name: String },
-    /// Download an artifact by name into a new local file.
+    /// Download an artifact to a new local path.
     Get {
         issue: IssueReference,
         name: String,
-        /// Exact version UUID. Defaults to the current version.
-        #[arg(long)]
-        version: Option<Uuid>,
-        /// Create this destination file.
+        /// Artifact version number. Defaults to the current version.
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        version: Option<i64>,
+        /// Create this destination file or directory.
         #[arg(long)]
         out: PathBuf,
-    },
-    /// Download the exact version into a new local file.
-    Download {
-        /// Issue UUID, project/number, or number in the configured project.
-        issue: IssueReference,
-        version: Uuid,
-        file: PathBuf,
-    },
-    /// Publish, inspect, or download folder snapshots.
-    Folder {
-        #[command(subcommand)]
-        command: folder::Command,
     },
 }
 
@@ -305,7 +330,6 @@ impl Command {
             owner_key: &key,
         };
         match self {
-            Self::Folder { command } => command.run(&project),
             Self::List { issue, query, json } => {
                 let path = project.owner_issue_path(&issue)?;
                 let bytes = client::request(
@@ -320,7 +344,7 @@ impl Command {
                 if page.items.is_empty() {
                     println!("No artifacts on this page.");
                 } else {
-                    println!("NAME\tVERSION ID\tISSUE VERSION\tKIND\tCONTENT TYPE");
+                    println!("NAME\tVERSION\tVERSION ID\tISSUE VERSION\tKIND\tCONTENT TYPE");
                     for item in page.items {
                         println!("{:?}\t{}", item.name, format_version(&item.current));
                     }
@@ -332,30 +356,37 @@ impl Command {
             }
             Self::Show { issue, query, json } => {
                 let path = project.owner_issue_path(&issue)?;
-                let bytes = client::request(
+                // At most 33 folder manifests with 16 bounded entries each.
+                let bytes = client::request_bounded(
                     api.get(&format!("{path}/artifacts/versions"), &key)
                         .query(&query),
+                    512 * 1024,
                 )
                 .with_context(|| format!("show artifact {:?} at {path}", query.name))?;
+                let page: VersionPage =
+                    serde_json::from_slice(&bytes).context("invalid artifact history response")?;
+                for revision in std::iter::once(&page.current).chain(&page.history) {
+                    revision.validate_manifest()?;
+                }
                 if json {
                     return crate::print_json(&bytes);
                 }
-                let page: VersionPage = serde_json::from_slice(&bytes)?;
                 println!("Artifact {:?}", page.name);
-                println!("VERSION ID\tISSUE VERSION\tKIND\tCONTENT TYPE\tSTATUS");
-                println!("{}\tcurrent", format_version(&page.current));
-                for version in page.history {
-                    println!("{}\thistory", format_version(&version));
+                println!("VERSION\tVERSION ID\tISSUE VERSION\tKIND\tCONTENT TYPE\tSTATUS");
+                print_revision(&page.current, "current");
+                for revision in &page.history {
+                    print_revision(revision, "history");
                 }
                 if let Some(next) = page.next_before {
                     println!("Next --before value: {next}");
                 }
                 Ok(())
             }
-            Self::Upload {
+            Self::Attach {
                 issue,
                 name,
                 file,
+                folder,
                 text,
                 link,
                 pull_request,
@@ -363,6 +394,23 @@ impl Command {
                 base_version,
                 request_id,
             } => {
+                if let Some(directory) = folder {
+                    ensure!(
+                        !crate::agent_issue_selected()
+                            && crate::api_key::Kind::of(&key) == Some(crate::api_key::Kind::Owner),
+                        "--folder requires an owner key"
+                    );
+                    return folder::attach(
+                        &project,
+                        &issue,
+                        &directory,
+                        folder::Publish {
+                            name,
+                            request_id,
+                            base_version,
+                        },
+                    );
+                }
                 let (path, key) = if crate::agent_issue_selected() {
                     let (run, execution, key) = crate::require_agent_work_credentials()?;
                     let issue = crate::issue_reference::resolve_agent_issue(
@@ -454,18 +502,15 @@ impl Command {
                 let resolved =
                     Uuid::parse_str(&receipt.version_id).context("invalid artifact version ID")?;
                 ensure!(
-                    version.is_none_or(|requested| requested == resolved),
+                    version.is_none_or(|requested| requested == receipt.version)
+                        && receipt.version > 0,
                     "server did not return the requested artifact version"
                 );
-                download(&project, &path, resolved, out)
-            }
-            Self::Download {
-                issue,
-                version,
-                file,
-            } => {
-                let path = project.owner_issue_path(&issue)?;
-                download(&project, &path, version, file)
+                if receipt.kind.is_blob() {
+                    download(&project, &path, resolved, out)
+                } else {
+                    folder::download(&project, &format!("{path}/folders/{resolved}"), &out)
+                }
             }
         }
     }
@@ -473,7 +518,8 @@ impl Command {
 
 fn format_version(version: &Version) -> String {
     format!(
-        "{}\t{}\t{}\t{}",
+        "v{}\t{}\t{}\t{}\t{}",
+        version.version,
         version.version_id,
         version.issue_version,
         version.kind.as_str(),
@@ -481,16 +527,27 @@ fn format_version(version: &Version) -> String {
     )
 }
 
+fn print_revision(revision: &ArtifactRevision, status: &str) {
+    println!("{}\t{status}", format_version(&revision.metadata));
+    if let Some(entries) = &revision.manifest {
+        println!("  PATH\tBYTES\tSHA-256");
+        for entry in entries {
+            println!("  {}\t{}\t{}", entry.path, entry.bytes, entry.sha256);
+        }
+    }
+}
+
 fn read_version(
     project: &ConfiguredProject<'_>,
     issue_path: &str,
     query: &FindVersion,
 ) -> Result<Vec<u8>> {
-    client::request(
+    client::request_bounded(
         project
             .api
             .get(&format!("{issue_path}/artifacts"), project.owner_key)
             .query(query),
+        8 * 1024,
     )
 }
 
@@ -500,10 +557,13 @@ fn download(
     version: Uuid,
     file: PathBuf,
 ) -> Result<()> {
-    let bytes = client::request(project.api.get(
-        &format!("{issue_path}/artifacts/{version}"),
-        project.owner_key,
-    ))?;
+    let bytes = client::request_bounded(
+        project.api.get(
+            &format!("{issue_path}/artifacts/{version}"),
+            project.owner_key,
+        ),
+        LIMIT as u64,
+    )?;
     let parent = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

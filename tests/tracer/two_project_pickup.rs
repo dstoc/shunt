@@ -935,9 +935,10 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             .env("SHUNT_SERVER", url)
             .args([
                 "artifact",
-                "upload",
+                "attach",
                 "Ops Team/1",
                 "proof",
+                "--file",
                 file.to_str().unwrap(),
                 "--base-version",
                 base,
@@ -1112,22 +1113,30 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_SERVER", &url)
             .env("SHUNT_PROJECT", "default")
-            .args(["artifact", "download", reference, version])
+            .args([
+                "artifact",
+                "get",
+                reference,
+                "proof",
+                "--version",
+                version,
+                "--out",
+            ])
             .arg(out)
             .output()
             .unwrap()
     };
     let saved = fixture.root.path().join("saved-evidence");
-    let output = download(USER, "Ops Team/1", pinned, &saved);
+    let output = download(USER, "Ops Team/1", "1", &saved);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(fs::read(&saved).unwrap(), bytes);
-    let latest = held["version_id"].as_str().unwrap();
+    let latest = held["version"].to_string();
     let saved_latest = fixture.root.path().join("saved-replacement");
-    let output = download(USER, "Ops Team/1", latest, &saved_latest);
+    let output = download(USER, "Ops Team/1", &latest, &saved_latest);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(fs::read(&saved_latest).unwrap(), replacement);
     assert!(
-        !download(USER, "Ops Team/1", latest, &saved)
+        !download(USER, "Ops Team/1", &latest, &saved)
             .status
             .success()
     );
@@ -1155,9 +1164,9 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     }
     let absent = fixture.root.path().join("absent-evidence");
     for (key, reference, version) in [
-        (USER, "default/1", pinned),
-        (USER, "Ops Team/1", unknown.as_str()),
-        (EXTERNAL, "Ops Team/1", pinned),
+        (USER, "default/1", "1"),
+        (USER, "Ops Team/1", "3"),
+        (EXTERNAL, "Ops Team/1", "1"),
     ] {
         assert!(!download(key, reference, version, &absent).status.success());
         assert!(!absent.exists());
@@ -1168,37 +1177,33 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         &url,
         &[
             "artifact",
-            "upload",
+            "attach",
             "1",
             "proof",
+            "--file",
             file.to_str().unwrap(),
             "--base-version",
             "1",
         ],
     );
-    let output = download(
-        USER,
-        "1",
-        configured["version_id"].as_str().unwrap(),
-        &absent,
-    );
+    let output = download(USER, "1", &configured["version"].to_string(), &absent);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(fs::read(&absent).unwrap(), configured_bytes);
 
     let file_metadata = |receipt: &Value| {
         json!({
-            "version_id":receipt["version_id"],"issue_version":receipt["issue_version"],
+            "version_id":receipt["version_id"],"version":receipt["version"],"issue_version":receipt["issue_version"],
             "kind":"file","content_type":null
         })
     };
     let sibling_names = owner(&url, &["artifact", "list", "Ops Team/1", "--json"]);
     assert_eq!(
         sibling_names,
-        json!({"items":[{"name":"proof","version_id":held["version_id"],"issue_version":held["issue_version"],"kind":"file","content_type":null}],"next_after":null})
+        json!({"items":[{"name":"proof","version_id":held["version_id"],"version":held["version"],"issue_version":held["issue_version"],"kind":"file","content_type":null}],"next_after":null})
     );
     assert_eq!(
         owner(&url, &["artifact", "list", "1", "--json"]),
-        json!({"items":[{"name":"proof","version_id":configured["version_id"],"issue_version":configured["issue_version"],"kind":"file","content_type":null}],"next_after":null})
+        json!({"items":[{"name":"proof","version_id":configured["version_id"],"version":configured["version"],"issue_version":configured["issue_version"],"kind":"file","content_type":null}],"next_after":null})
     );
     let versions = command()
         .env("SHUNT_API_KEY", USER)
@@ -1222,7 +1227,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         file_metadata(&configured)
     );
 
-    let exact_query = format!("?name=proof&version={pinned}");
+    let exact_query = "?name=proof&version=1";
     let metadata = |project: &str, id: &str, suffix: &str, key: &str| {
         http()
             .get(format!(
@@ -1238,7 +1243,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         ("/names", &sibling_names, true),
         ("/versions?name=proof", &history, true),
         ("?name=proof", &expected_current, false),
-        (&exact_query, &expected_exact, false),
+        (exact_query, &expected_exact, false),
     ] {
         let response = metadata("ops", issue, suffix, USER)
             .error_for_status()
@@ -1276,7 +1281,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     for (ambient, reference, version, expected) in [
         ("default", "Ops Team/1", None, replacement.as_slice()),
         ("default", "1", None, configured_bytes.as_slice()),
-        ("Ops Team", "1", Some(pinned), bytes.as_slice()),
+        ("Ops Team", "1", Some("1"), bytes.as_slice()),
         ("Ops Team", default_id, None, configured_bytes.as_slice()),
     ] {
         let out = fixture.root.path().join(format!("get-{}", Uuid::new_v4()));
@@ -1286,12 +1291,12 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     }
     let refused = fixture.root.path().join("refused-get");
     for (reference, name) in [("ops/1", "wrong-name"), ("default/1", "proof")] {
-        let result = get("ops", reference, name, Some(pinned), &refused);
+        let result = get("ops", reference, name, Some("2"), &refused);
         assert!(!result.status.success(), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
         assert!(!refused.exists());
     }
-    let result = get("default", "ops/1", "proof", Some(pinned), &absent);
+    let result = get("default", "ops/1", "proof", Some("1"), &absent);
     assert!(!result.status.success(), "{result:?}");
     assert_eq!(fs::read(&absent).unwrap(), configured_bytes);
 

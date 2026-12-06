@@ -37,7 +37,8 @@ impl Store {
         let previous = tx
             .query_row(
                 "SELECT coalesce(r.file_id,r.folder_id),coalesce(r.source_file,r.source_folder),
-                    coalesce(f.name,d.name),coalesce(f.base_version,d.base_version)
+                    coalesce(f.name,d.name),coalesce(f.base_version,d.base_version),
+                    coalesce(f.version,d.version)
              FROM artifact_reaffirmations r LEFT JOIN artifact_versions f ON f.id=r.file_id
              LEFT JOIN artifact_folders d ON d.id=r.folder_id WHERE r.issue=? AND r.request_id=?",
                 params![issue, request_id],
@@ -47,11 +48,12 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get(4)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((version_id, previous_source, name, base)) = previous {
+        if let Some((version_id, previous_source, name, base, version)) = previous {
             if (previous_source, name, base) != (source, request.name, request.base_version) {
                 return Err(Error::Conflict(
                     "request ID already used for a different artifact reaffirmation",
@@ -59,6 +61,7 @@ impl Store {
             }
             return Ok(Receipt {
                 version_id,
+                version,
                 issue_version: next_version(base)?,
             });
         }
@@ -86,15 +89,16 @@ impl Store {
 
         let version_id = Uuid::new_v4().to_string();
         let issue_version = next_version(base)?;
+        let version = artifacts::next_version(&tx, &issue, &request.name)?;
         let file = current.kind.is_blob();
         let copy = if file {
-            "INSERT INTO artifact_versions(id,issue,name,base_version,state_entry_version,sha256,kind,content_type)
-                 SELECT ?1,issue,name,?2,?3,sha256,kind,content_type FROM artifact_versions WHERE id=?4"
+            "INSERT INTO artifact_versions(id,issue,name,base_version,state_entry_version,sha256,kind,content_type,version)
+                 SELECT ?1,issue,name,?2,?3,sha256,kind,content_type,?5 FROM artifact_versions WHERE id=?4"
         } else {
-            "INSERT INTO artifact_folders(id,issue,name,base_version,state_entry_version,manifest_sha256)
-                 SELECT ?1,issue,name,?2,?3,manifest_sha256 FROM artifact_folders WHERE id=?4"
+            "INSERT INTO artifact_folders(id,issue,name,base_version,state_entry_version,manifest_sha256,version)
+                 SELECT ?1,issue,name,?2,?3,manifest_sha256,?5 FROM artifact_folders WHERE id=?4"
         };
-        if tx.execute(copy, params![version_id, base, entry, source])? != 1 {
+        if tx.execute(copy, params![version_id, base, entry, source, version])? != 1 {
             return Err(Error::InvalidActivity);
         }
         if !file {
@@ -118,6 +122,7 @@ impl Store {
         tx.commit()?;
         Ok(Receipt {
             version_id,
+            version,
             issue_version,
         })
     }
@@ -261,9 +266,9 @@ mod tests {
                        (30,'artifact_reaffirmed','user','i',6,'current'),
                        (40,'issue_directly_moved','user','i',8,'later');
              INSERT INTO artifact_blobs(sha256,content) VALUES(zeroblob(32),X'00');
-             INSERT INTO artifact_versions(id,issue,name,request_id,base_version,state_entry_version,sha256,publication_sequence)
-                 VALUES('10000000-0000-4000-8000-000000000001','i','proof','upload',2,1,zeroblob(32),12),
-                       ('10000000-0000-4000-8000-000000000002','i','proof',NULL,5,4,zeroblob(32),NULL);
+             INSERT INTO artifact_versions(id,issue,name,request_id,base_version,state_entry_version,sha256,publication_sequence,version)
+                 VALUES('10000000-0000-4000-8000-000000000001','i','proof','upload',2,1,zeroblob(32),12,1),
+                       ('10000000-0000-4000-8000-000000000002','i','proof',NULL,5,4,zeroblob(32),NULL,2);
              INSERT INTO artifact_reaffirmations(issue,request_id,sequence,file_id,source_file)
                  VALUES('i','10000000-0000-4000-8000-000000000003',30,
                         '10000000-0000-4000-8000-000000000002','10000000-0000-4000-8000-000000000001');",

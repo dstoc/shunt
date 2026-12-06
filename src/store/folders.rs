@@ -17,15 +17,23 @@ impl Store {
         let issue = issue.to_string();
         issues::require_project_issue(&tx, project, &issue)?;
         let request_id = publish.request_id.to_string();
-        let previous: Option<(String, String, i64, Vec<u8>)> = tx
+        let previous = tx
             .query_row(
-                "SELECT id,name,base_version,manifest_sha256 FROM artifact_folders
+                "SELECT id,name,base_version,manifest_sha256,version FROM artifact_folders
                  WHERE issue=? AND request_id=?",
                 params![issue, request_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Vec<u8>>(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()?;
-        if let Some((version_id, name, base, previous_hash)) = previous {
+        if let Some((version_id, name, base, previous_hash, version)) = previous {
             if name != publish.name || base != publish.base_version || previous_hash != hash {
                 return Err(Error::Conflict(
                     "request ID already used for a different folder upload",
@@ -33,6 +41,7 @@ impl Store {
             }
             return Ok(Receipt {
                 version_id,
+                version,
                 issue_version: base + 1,
             });
         }
@@ -52,9 +61,12 @@ impl Store {
         let issue_version = base
             .checked_add(1)
             .ok_or(Error::Conflict("issue version exhausted"))?;
+        artifacts::ensure_new_upload_request(&tx, &issue, &request_id)?;
+        let version = artifacts::next_version(&tx, &issue, &publish.name)?;
         let version_id = Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO artifact_folders VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO artifact_folders(id,issue,name,request_id,base_version,state_entry_version,manifest_sha256,version)
+             VALUES(?,?,?,?,?,?,?,?)",
             params![
                 version_id,
                 issue,
@@ -62,7 +74,8 @@ impl Store {
                 request_id,
                 base,
                 entry,
-                hash
+                hash,
+                version,
             ],
         )?;
         for file in folder.files {
@@ -83,6 +96,7 @@ impl Store {
         tx.commit()?;
         Ok(Receipt {
             version_id,
+            version,
             issue_version,
         })
     }
@@ -99,13 +113,14 @@ impl Store {
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db
             .query_row(
-                "SELECT id,base_version+1 FROM artifact_folders WHERE issue=? AND name=?
+                "SELECT id,base_version+1,version FROM artifact_folders WHERE issue=? AND name=?
                  ORDER BY base_version DESC LIMIT 1",
                 params![issue, name],
                 |row| {
                     Ok(Receipt {
                         version_id: row.get(0)?,
                         issue_version: row.get(1)?,
+                        version: row.get(2)?,
                     })
                 },
             )
@@ -124,18 +139,7 @@ impl Store {
         let issue = issue.to_string();
         issues::require_project_issue(&self.db, project, &issue)?;
         let version = id.to_string();
-        let expected: Vec<u8> = self
-            .db
-            .query_row(
-                "SELECT manifest_sha256 FROM artifact_folders WHERE id=? AND issue=?",
-                params![version, issue],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(Error::MissingArtifact)?;
-        let entries = entries(&self.db, &version)?;
-        verify_manifest(&entries, &expected).map_err(|_| Error::InvalidFolderManifest)?;
-        Ok(entries)
+        manifest(&self.db, &issue, &version)
     }
 
     pub fn folder_member(
@@ -161,6 +165,20 @@ impl Store {
             .optional()?
             .ok_or(Error::MissingArtifact)
     }
+}
+
+pub(super) fn manifest(db: &Connection, issue: &str, version: &str) -> Result<Vec<Entry>> {
+    let expected: Vec<u8> = db
+        .query_row(
+            "SELECT manifest_sha256 FROM artifact_folders WHERE id=? AND issue=?",
+            params![version, issue],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::MissingArtifact)?;
+    let entries = entries(db, version)?;
+    verify_manifest(&entries, &expected).map_err(|_| Error::InvalidFolderManifest)?;
+    Ok(entries)
 }
 
 fn entries(db: &Connection, folder: &str) -> rusqlite::Result<Vec<Entry>> {

@@ -279,16 +279,17 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let receipt = artifact(&[
-        "upload",
+        "attach",
         "1",
         "proof",
+        "--file",
         proof.to_str().unwrap(),
         "--base-version",
         "3",
     ]);
     assert_eq!(
         artifact(&["current", "default/1", "proof"]),
-        json!({"version_id":receipt["version_id"],"issue_version":receipt["issue_version"],
+        json!({"version_id":receipt["version_id"],"version":receipt["version"],"issue_version":receipt["issue_version"],
             "kind":"file","content_type":null})
     );
 }
@@ -1354,7 +1355,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let attach = |reference: &str, version: &str, request: &str| {
         run_cmd(&[
             "artifact",
-            "upload",
+            "attach",
             reference,
             "evidence",
             "--link",
@@ -1376,6 +1377,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let retry = attach(first, &base, &request);
     assert!(retry.status.success(), "{retry:?}");
     let receipt: Value = serde_json::from_slice(&written.stdout).unwrap();
+    assert_eq!(receipt["version"], 1);
     assert_eq!(
         serde_json::from_slice::<Value>(&retry.stdout).unwrap(),
         receipt

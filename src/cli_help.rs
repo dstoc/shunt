@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     api_key::Kind,
-    artifacts::{NamePage, Receipt, Version, VersionPage, folder::Entry},
+    artifacts::{NamePage, Receipt, Version, VersionPage},
     backup::Report,
     cli_config::ConfigReport,
     integration_grant::GrantView,
@@ -173,15 +173,8 @@ fn artifact_help(command: Command) -> Command {
             "list" => typed_help::<NamePage>(sub, "JSON Output (--json)\nThe default output is a table. Pass next_after to --after.", None),
             "show" => typed_help::<VersionPage>(sub, "JSON Output (--json)\nThe default output is a table.\nA null next_before means there are no older versions.", None),
             "current" => typed_help::<Version>(sub, "JSON Output", None),
-            "upload" | "reaffirm" => typed_help::<Receipt>(sub, "JSON Output", None),
+            "attach" | "reaffirm" => typed_help::<Receipt>(sub, "JSON Output", None),
             _ => sub,
-        })
-        .mut_subcommand("folder", |folder| {
-            folder.mut_subcommands(|sub| match sub.get_name() {
-                "upload" | "current" => typed_help::<Receipt>(sub, "JSON Output", None),
-                "show" => typed_help::<Vec<Entry>>(sub, "JSON Output (--json)\nThe default output is a table.", Some("FolderManifest")),
-                _ => sub,
-            })
         })
 }
 
@@ -562,8 +555,20 @@ fn for_kind(command: Command, kind: Kind) -> Command {
         .mut_subcommand("artifact", |sub| {
             if kind == Run {
                 sub.mut_subcommands(|verb| {
-                    let visible = verb.get_name() == "upload";
-                    verb.hide(!visible)
+                    if verb.get_name() == "attach" {
+                        verb.mut_arg("folder", |arg| arg.hide(true))
+                            .mut_group("artifact_input", |group| {
+                                // Hidden arguments still appear in required groups' usage.
+                                let visible: Vec<_> = group
+                                    .get_args()
+                                    .filter(|id| id.as_str() != "folder")
+                                    .cloned()
+                                    .collect();
+                                group.arg(clap::builder::Resettable::Reset).args(visible)
+                            })
+                    } else {
+                        verb.hide(true)
+                    }
                 })
             } else {
                 sub
