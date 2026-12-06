@@ -429,7 +429,7 @@ impl Store {
         let runner_user = runner_registry::active_user(&tx, runner_id)?;
         let previous = tx
             .query_row(
-                "SELECT id, agent_workflow=?2 AND agent_state=?3 AND agent_project=?6,
+                "SELECT id, agent_workflow=?2 AND agent_state=?3 AND agent_project=?6 AND runner_credential=?7,
                     recovery IS NULL AND finish IS NULL, launch
              FROM runs WHERE runner=?4 AND agent_launch_request=?1 AND seed_id=?5",
                 params![
@@ -438,7 +438,8 @@ impl Store {
                     state,
                     runner,
                     self.keys.fingerprint(),
-                    project
+                    project,
+                    credential.generation,
                 ],
                 |row| {
                     Ok((
@@ -541,6 +542,7 @@ impl Store {
         self.sweep_at((self.clock)())?;
         let id = run.to_string();
         runner_registry::active_user(&self.db, runner_registry::run_runner(&self.db, &id)?)?;
+        runner_registry::require_live_generation(&self.db, &id)?;
         let (cutoff, stored) =
             pending_admission(&self.db, &id, self.keys.fingerprint(), execution)?;
         if let Some(cutoff) = cutoff {
@@ -575,6 +577,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        runner_registry::require_live_generation(&tx, &id)?;
         // Return a concurrent exact admission before interpreting its rival lookup.
         let (cutoff, stored) = pending_admission(&tx, &id, seed, plan.execution)?;
         if let Some(cutoff) = cutoff {
@@ -814,6 +817,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let run = run.to_string();
+        runner_registry::require_live_generation(&tx, &run)?;
         let live: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs a JOIN runners r ON r.id=a.runner
                 JOIN instance_users u ON u.id=r.owner AND u.active=1
@@ -1305,6 +1309,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = run.to_string();
+        runner_registry::require_live_generation(&tx, &id)?;
         let (launch, prior, receipt): (String, Option<String>, Option<String>) = tx
             .query_row(
                 "SELECT r.launch,r.finish,r.receipt FROM runs r JOIN instance_users u ON u.id=r.runner_user

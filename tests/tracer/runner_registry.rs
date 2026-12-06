@@ -338,6 +338,13 @@ fn rotation_retires_runner_authority_without_losing_stop_proof_on_restore() {
     let new_secret = fs::read_to_string(&new_path).unwrap();
     let new = new_secret.trim();
     assert_ne!(old, new);
+    let historical_receipt = http()
+        .put(format!("{url}/v1/runners/{runner}/key"))
+        .bearer_auth(USER)
+        .json(&json!({"generation":1,"bearer":old}))
+        .send()
+        .unwrap();
+    assert_eq!(historical_receipt.status(), 409);
     assert_eq!(fs::metadata(new_path).unwrap().mode() & 0o7777, 0o600);
     assert_eq!(replace(&url, old, stream_generation, &declaration), 403);
     assert_eq!(reserve(&url, old, &available).status(), 403);

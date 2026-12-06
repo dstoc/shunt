@@ -1,0 +1,626 @@
+use super::declarations::{claim_fixture, connect_work, register};
+use super::*;
+use reqwest::StatusCode;
+use reqwest::blocking::Response;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+fn json_response(response: Response) -> Value {
+    let status = response.status();
+    let body = response.text().unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn success(cmd: &mut Command) -> Value {
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn serve(path: &Path) -> (Process, String) {
+    let mut child = Process(
+        command()
+            .env("SHUNT_SERVER_SEED", SEED)
+            .args(["serve", "--listen", "127.0.0.1:0", "--deployment"])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(BufReader::new(stdout).lines().next());
+    });
+    let url = rx
+        .recv_timeout(WAIT)
+        .expect("deployment readiness")
+        .expect("deployment stopped before announcing readiness")
+        .unwrap();
+    (child, url)
+}
+
+fn post(url: &str, key: &str, body: Value) -> Response {
+    http()
+        .post(url)
+        .bearer_auth(key)
+        .json(&body)
+        .send()
+        .unwrap()
+}
+
+fn get(url: &str, key: &str) -> Response {
+    http().get(url).bearer_auth(key).send().unwrap()
+}
+
+fn shutdown(mut server: Process) {
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+}
+
+fn new_issue(url: &str, key: &str, instance: &str) -> Value {
+    success(
+        command()
+            .env("SHUNT_SERVER", url)
+            .env("SHUNT_API_KEY", key)
+            .args([
+                "--instance",
+                instance,
+                "issue",
+                "create",
+                "--title",
+                instance,
+            ]),
+    )
+}
+
+#[test]
+fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let bundle = root.path().join("backup");
+    let restored = root.path().join("restored");
+    fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
+    let key_file = root.path().join("owner.key");
+    let proof = success(
+        command()
+            .args(["member", "key", "--key-file"])
+            .arg(&key_file),
+    );
+    let owner = fs::read_to_string(&key_file).unwrap();
+    let owner = owner.trim();
+    let maintenance = |subcommand| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHUNT_SERVER_SEED", SEED)
+            .args([
+                "-c",
+                r#"umask 000; exec "$@""#,
+                "fixture",
+                BIN,
+                "instance",
+                subcommand,
+            ]);
+        cmd
+    };
+    success(
+        maintenance("init")
+            .args(["--deployment"])
+            .arg(&source)
+            .args([
+                "--user",
+                "alice",
+                "--fingerprint",
+                proof["fingerprint"].as_str().unwrap(),
+            ]),
+    );
+    for id in ["alpha", "beta"] {
+        success(
+            maintenance("create")
+                .args(["--deployment"])
+                .arg(&source)
+                .args([id, "--owner", "alice"]),
+        );
+    }
+    let assert_private = |root: &Path| {
+        let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(root.to_owned()), 0o700);
+        assert_eq!(mode(root.join("registry.sqlite3")), 0o600);
+        assert_eq!(mode(root.join("instances")), 0o700);
+        for instance in fs::read_dir(root.join("instances")).unwrap() {
+            assert_eq!(mode(instance.unwrap().path()), 0o600);
+        }
+    };
+    assert_private(&source);
+    let (server, url) = serve(&source);
+    // Owner keys are deployment-owned. A rotation does not lose instance
+    // ownership, but the former key loses authorization in both instances.
+    let replacement_file = root.path().join("owner-replacement.key");
+    let replacement_proof = success(
+        command()
+            .args(["member", "key", "--key-file"])
+            .arg(&replacement_file),
+    );
+    let change_key = |method, url: &str, name: &str, key: &str, body: Value| {
+        http()
+            .request(method, format!("{url}/v1/member-keys/{name}"))
+            .bearer_auth(key)
+            .json(&body)
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        change_key(
+            reqwest::Method::DELETE,
+            &url,
+            "default",
+            owner,
+            json!({"generation":1})
+        )
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let replacement = fs::read_to_string(&replacement_file).unwrap();
+    let replacement = replacement.trim();
+    let rotate = json!({"generation":1,"fingerprint":replacement_proof["fingerprint"]});
+    assert_eq!(
+        json_response(change_key(
+            reqwest::Method::PUT,
+            &url,
+            "default",
+            owner,
+            rotate.clone()
+        ))["generation"],
+        2
+    );
+    assert_eq!(
+        json_response(change_key(
+            reqwest::Method::PUT,
+            &url,
+            "default",
+            replacement,
+            rotate
+        ))["generation"],
+        2
+    );
+    for id in ["alpha", "beta"] {
+        let restore = format!("{url}/instances/{id}/v1/restore");
+        assert_eq!(get(&restore, owner).status(), StatusCode::FORBIDDEN);
+        assert_eq!(get(&restore, replacement).status(), StatusCode::OK);
+    }
+    assert_eq!(
+        get(&format!("{url}/v1/member-keys"), owner).status(),
+        StatusCode::FORBIDDEN
+    );
+    let owner = replacement;
+    let scoped = |url: &str, id: &str| format!("{url}/instances/{id}");
+    let registered = json_response(post(
+        &format!("{url}/v1/runners"),
+        owner,
+        json!({
+            "name":"local test runner","bearer":RUNNER
+        }),
+    ));
+    let runner = registered["id"].as_str().unwrap();
+    let mut scopes = Vec::new();
+    for id in ["alpha", "beta"] {
+        let instance = scoped(&url, id);
+        http().put(format!("{instance}/v1/policy"))
+            .bearer_auth(owner)
+            .json(&json!({"base_revision":1,"source":"package shunt.routing\ndestination := {\"kind\":\"agent\"}"}))
+            .send().unwrap().error_for_status().unwrap();
+        let project = json_response(get(
+            &format!("{instance}/v1/projects/default/pickup"),
+            owner,
+        ));
+        scopes.push(json!({
+            "instance_id":id,"project_id":"default",
+            "workflow":project["default_workflow_id"],
+            "state":WorkflowStateId::IMPLEMENT.as_str()
+        }));
+    }
+    let mut declaration =
+        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+    declaration["enabled_agents"] = json!(scopes);
+    let open = |url| {
+        BufReader::new(
+            connect_work(url, RUNNER, &declaration, WAIT)
+                .error_for_status()
+                .unwrap(),
+        )
+    };
+
+    let beta_issue = new_issue(&url, owner, "beta");
+    let mut stream = open(&url);
+    let beta_offer = frame(&mut stream);
+    assert_eq!(beta_offer["instance_id"], "beta");
+    let alpha_issue = new_issue(&url, owner, "alpha");
+    assert_eq!(alpha_issue["number"], beta_issue["number"]);
+    let alpha_offer = loop {
+        let offer = frame(&mut stream);
+        if offer["instance_id"] == "alpha" {
+            break offer;
+        }
+    };
+    let alpha_request = Uuid::new_v4();
+    let beta_request = Uuid::new_v4();
+    let ready = std::sync::Barrier::new(2);
+    let (alpha, beta) = thread::scope(|scope| {
+        let alpha = scope.spawn(|| {
+            ready.wait();
+            register(&url, alpha_request, &alpha_offer)
+        });
+        ready.wait();
+        let beta = register(&url, beta_request, &beta_offer);
+        (alpha.join().unwrap(), beta)
+    });
+    let (winner_id, request, winning_offer, assignment, sibling_id, losing_offer, refused) =
+        if alpha.status().is_success() {
+            (
+                "alpha",
+                alpha_request,
+                &alpha_offer,
+                alpha,
+                "beta",
+                &beta_offer,
+                beta,
+            )
+        } else {
+            (
+                "beta",
+                beta_request,
+                &beta_offer,
+                beta,
+                "alpha",
+                &alpha_offer,
+                alpha,
+            )
+        };
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(refused.text().unwrap().contains("runner slot is occupied"));
+    let assignment = json_response(assignment);
+    assert_eq!(
+        json_response(register(&url, request, winning_offer)),
+        assignment
+    );
+    assert_eq!(
+        register(&url, request, losing_offer).status(),
+        StatusCode::CONFLICT
+    );
+
+    let pickup = |url: &str, revision: i64, paused: bool| {
+        json_response(
+            http()
+                .put(format!("{url}/v1/runners/{runner}/pickup"))
+                .bearer_auth(owner)
+                .json(&json!({"base_revision":revision,"paused":paused}))
+                .send()
+                .unwrap(),
+        )
+    };
+    assert_eq!(pickup(&url, 1, true), json!({"paused":true,"revision":2}));
+    assert_eq!(pickup(&url, 1, true), json!({"paused":true,"revision":2}));
+    assert_eq!(
+        json_response(register(&url, request, winning_offer)),
+        assignment
+    );
+
+    let run = assignment["run_id"].as_str().unwrap();
+    let run_key = assignment["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    assert_eq!(
+        post(
+            &format!("{url}/v1/runs/{run}/start"),
+            run_key,
+            json!({"execution_id":execution})
+        )
+        .status(),
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(pickup(&url, 2, false), json!({"paused":false,"revision":3}));
+    assert_eq!(
+        post(
+            &format!("{url}/v1/runs/{run}/start"),
+            run_key,
+            json!({"execution_id":execution})
+        )
+        .status(),
+        204
+    );
+    assert!(!claim_fixture(&url, run, run_key, execution).is_empty());
+    assert!(
+        !get(
+            &format!("{}/v1/agents/{run}", scoped(&url, sibling_id)),
+            owner
+        )
+        .status()
+        .is_success()
+    );
+    let holds = |url| json_response(get(&format!("{url}/v1/runner/holds"), RUNNER));
+    assert_eq!(holds(&url), json!([run]));
+    let activity = |url| json_response(get(&format!("{url}/v1/runners/activity"), owner));
+    let cursor = activity(&url)["next_cursor"].as_str().unwrap().to_owned();
+
+    drop(stream);
+    shutdown(server);
+    let backup = success(
+        maintenance("backup")
+            .args(["--deployment"])
+            .arg(&source)
+            .arg(&bundle),
+    );
+    assert_eq!(backup["instances"][winner_id]["stop_holds"], 1);
+    assert_eq!(backup["instances"][sibling_id]["stop_holds"], 0);
+    success(maintenance("verify").arg(&bundle));
+    success(maintenance("restore").arg(&bundle).arg(&restored));
+    assert_private(&restored);
+    let (server, url) = serve(&restored);
+    assert_eq!(holds(&url), json!([run]));
+    assert_eq!(
+        post(
+            &format!("{url}/v1/runs/{run}/start"),
+            run_key,
+            json!({"execution_id":execution})
+        )
+        .status(),
+        StatusCode::CONFLICT,
+        "an admitted execution's pre-restore start replay must not renew its authority",
+    );
+    let old_queue = http()
+        .get(format!("{url}/v1/agents/{run}/queue"))
+        .bearer_auth(run_key)
+        .query(&[("execution_id", execution)])
+        .send()
+        .unwrap();
+    assert_eq!(old_queue.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/runners/activity"))
+            .bearer_auth(owner)
+            .query(&[("after", cursor)])
+            .send()
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let release = |id: &str| {
+        let path = format!("{}/v1/restore", scoped(&url, id));
+        let hold = json_response(get(&path, owner));
+        post(
+            &path,
+            owner,
+            json!({"restore_id":hold["restore_id"],"original_fenced":true}),
+        )
+    };
+    assert!(release(sibling_id).status().is_success());
+    assert_eq!(release(winner_id).status(), StatusCode::CONFLICT);
+    let stop = |executor| {
+        post(
+            &format!("{url}/v1/runs/{run}/ownership"),
+            RUNNER,
+            json!({"execution_id":executor,"observation":"stopped"}),
+        )
+    };
+    assert!(stop(Uuid::new_v4()).status().is_success());
+    assert_eq!(holds(&url), json!([run]));
+    assert!(stop(execution).status().is_success());
+    assert_eq!(holds(&url), json!([]));
+
+    // The original instance is still held. The matching stop alone releases
+    // its charge so its independently activated sibling may run.
+    let mut stream = open(&url);
+    let offer = frame(&mut stream);
+    assert_eq!(offer["instance_id"], sibling_id);
+    let assignment = json_response(register(&url, Uuid::new_v4(), &offer));
+    assert!(release(winner_id).status().is_success());
+    assert_eq!(
+        json_response(get(&format!("{url}/v1/runners/{runner}/pickup"), owner)),
+        json!({"paused":false,"revision":3})
+    );
+
+    // The old credential loses its stream, reservations and agent authority
+    // as one registry fence. Only its exact stop can return its occupied slot.
+    let run = assignment["run_id"].as_str().unwrap();
+    let run_key = assignment["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    assert_eq!(
+        post(
+            &format!("{url}/v1/runs/{run}/start"),
+            run_key,
+            json!({"execution_id":execution})
+        )
+        .status(),
+        204
+    );
+    assert!(!claim_fixture(&url, run, run_key, execution).is_empty());
+    let successor = format!("sk-shn-{}", "73".repeat(32));
+    let rotate = |replacement: &str| {
+        http()
+            .put(format!("{url}/v1/runners/{runner}/key"))
+            .bearer_auth(owner)
+            .json(&json!({"generation":1,"bearer":replacement}))
+            .send()
+            .unwrap()
+    };
+    let rotated = json_response(rotate(&successor));
+    assert_eq!(rotated, json!({"generation":2,"revoked":false}));
+    assert_eq!(json_response(rotate(&successor)), rotated);
+    assert_eq!(rotate(RUNNER).status(), StatusCode::CONFLICT);
+    assert_eq!(
+        connect_work(&url, RUNNER, &declaration, WAIT).status(),
+        StatusCode::FORBIDDEN
+    );
+    let idle = http()
+        .get(format!("{url}/v1/agents/{run}/queue"))
+        .bearer_auth(run_key)
+        .query(&[("execution_id", execution)])
+        .send()
+        .unwrap();
+    assert_eq!(idle.status(), StatusCode::FORBIDDEN);
+    assert_eq!(holds(&url), json!([run]));
+    let stop_path = format!("{url}/v1/runs/{run}/ownership");
+    let stop = json!({"execution_id":execution,"observation":"stopped"});
+    assert_eq!(
+        post(&stop_path, &successor, stop.clone()).status(),
+        StatusCode::NOT_FOUND
+    );
+    // Both Stores have a generation-one projection. The replacement must
+    // connect before the old executor's stop, without taking its slot.
+    let mut replacement_stream = BufReader::new(
+        connect_work(&url, &successor, &declaration, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    assert_eq!(holds(&url), json!([run]));
+    assert!(post(&stop_path, RUNNER, stop).status().is_success());
+    assert_eq!(holds(&url), json!([]));
+
+    let fresh_offer = frame(&mut replacement_stream);
+    let resumed = json_response(post(
+        &format!("{url}/v1/agent-launches"),
+        &successor,
+        json!({"request":Uuid::new_v4(),"available":fresh_offer}),
+    ));
+    let fresh_id = resumed["run_id"].as_str().unwrap();
+    let fresh_key = resumed["run_key"].as_str().unwrap();
+    assert_ne!(fresh_id, run);
+    let fresh_execution = Uuid::new_v4();
+    assert_eq!(
+        post(
+            &format!("{url}/v1/runs/{fresh_id}/start"),
+            fresh_key,
+            json!({"execution_id":fresh_execution})
+        )
+        .status(),
+        StatusCode::NO_CONTENT,
+    );
+    assert!(!claim_fixture(&url, fresh_id, fresh_key, fresh_execution).is_empty());
+    let fresh_stop = post(
+        &format!("{url}/v1/runs/{fresh_id}/ownership"),
+        &successor,
+        json!({"execution_id":fresh_execution,"observation":"stopped"}),
+    );
+    assert!(fresh_stop.status().is_success());
+    drop(replacement_stream);
+    drop(stream);
+    shutdown(server);
+    let rotated_bundle = root.path().join("rotated-backup");
+    success(
+        maintenance("backup")
+            .args(["--deployment"])
+            .arg(&restored)
+            .arg(&rotated_bundle),
+    );
+    success(maintenance("verify").arg(&rotated_bundle));
+}
+
+#[test]
+fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("distinct-owners");
+    fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
+    let key = |name: &str| {
+        let path = root.path().join(format!("{name}.key"));
+        let output = success(command().args(["member", "key", "--key-file"]).arg(&path));
+        let bearer = fs::read_to_string(path).unwrap().trim().to_owned();
+        (bearer, output["fingerprint"].as_str().unwrap().to_owned())
+    };
+    let (alice, alice_proof) = key("alice");
+    let (bob, bob_proof) = key("bob");
+    let instance_command = |verb| {
+        let mut cmd = command();
+        cmd.env("SHUNT_SERVER_SEED", SEED)
+            .args(["instance", verb, "--deployment"])
+            .arg(&source);
+        cmd
+    };
+    success(instance_command("init").args(["--user", "alice", "--fingerprint", &alice_proof]));
+    success(instance_command("create").args(["work", "--owner", "alice"]));
+    let (server, url) = serve(&source);
+    post(
+        &format!("{url}/instances/work/v1/members"),
+        &alice,
+        json!({"id":"bob","fingerprint":bob_proof}),
+    )
+    .error_for_status()
+    .unwrap();
+    shutdown(server);
+    success(instance_command("create").args(["lab", "--owner", "bob"]));
+    let (_server, url) = serve(&source);
+    assert_eq!(get(&format!("{url}/healthz"), "").status(), StatusCode::OK);
+    wait_until(|| get(&format!("{url}/readyz"), "").status() == StatusCode::OK);
+    post(
+        &format!("{url}/instances/work/v1/members/bob/revoke"),
+        &alice,
+        json!({}),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let a = new_issue(&url, &alice, "work");
+    let b = new_issue(&url, &bob, "lab");
+    assert_eq!(a["number"], b["number"]);
+    let show = |instance: Option<&str>, owner: &str| {
+        let mut cmd = command();
+        if let Some(id) = instance {
+            cmd.args(["--instance", id]);
+        }
+        cmd.env("SHUNT_SERVER", &url)
+            .env("SHUNT_API_KEY", owner)
+            .args(["issue", "show", "default/1"])
+            .output()
+            .unwrap()
+    };
+    for (own, other, owner, issue) in [("work", "lab", &alice, a), ("lab", "work", &bob, b)] {
+        let visible = show(Some(own), owner);
+        assert!(
+            visible.status.success(),
+            "{}",
+            String::from_utf8_lossy(&visible.stderr)
+        );
+        let item: Value = serde_json::from_slice(&visible.stdout).unwrap();
+        assert_eq!(item["issue_id"], issue["issue_id"]);
+        let foreign = show(Some(other), owner);
+        assert!(!foreign.status.success() && foreign.stdout.is_empty());
+        let omitted = show(None, owner);
+        assert!(!omitted.status.success() && omitted.stdout.is_empty());
+    }
+
+    let register_actor = |instance: &str, owner: &str| {
+        let base = format!("{url}/instances/{instance}/v1/integrations/ci");
+        let registered = json_response(
+            http()
+                .put(format!("{base}/key"))
+                .bearer_auth(owner)
+                .json(&json!({"expected":null,"operation":"register"}))
+                .send()
+                .unwrap(),
+        );
+        let grant = json_response(get(&format!("{base}/grant"), owner));
+        http().put(format!("{base}/grant")).bearer_auth(owner)
+            .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default"]}}))
+            .send().unwrap().error_for_status().unwrap();
+        registered["bearer"].as_str().unwrap().to_owned()
+    };
+    let work_ci = register_actor("work", &alice);
+    let lab_ci = register_actor("lab", &bob);
+    assert_ne!(work_ci, lab_ci);
+    for (own, other, bearer) in [("work", "lab", work_ci), ("lab", "work", lab_ci)] {
+        let scoped = |id| format!("{url}/instances/{id}/v1/projects/default/activity");
+        assert_eq!(get(&scoped(own), &bearer).status(), StatusCode::OK);
+        assert_eq!(get(&scoped(other), &bearer).status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            get(&format!("{url}/v1/projects/default/activity"), &bearer).status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}

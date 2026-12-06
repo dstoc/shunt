@@ -139,7 +139,8 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         let help = issue_command(&url, &[verb, "--help"]);
         assert!(help.status.success());
         let help = String::from_utf8_lossy(&help.stdout);
-        assert!(help.contains(&format!("shunt issue {verb} <BLOCKER> <BLOCKED>")));
+        assert!(help.contains(&format!("shunt issue {verb} [OPTIONS] <BLOCKER> <BLOCKED>")));
+        assert!(help.contains("--instance <INSTANCE>"));
         assert!(help.contains("Prerequisite issue") && help.contains("Dependent issue"));
     }
     let removed = issue_command(&url, &["unblock", "1", "3"]);

@@ -3,6 +3,7 @@ mod artifacts;
 mod comments;
 pub(crate) use comments::AgentCommentPage;
 mod context;
+mod deployment;
 mod folders;
 mod guidance;
 mod health;
@@ -54,9 +55,16 @@ use crate::{
 
 #[derive(clap::Args)]
 pub struct Options {
-    /// Database file to open or create.
-    #[arg(long)]
-    database: PathBuf,
+    /// Standalone database file to open or create.
+    #[arg(
+        long,
+        required_unless_present = "deployment",
+        conflicts_with = "deployment"
+    )]
+    database: Option<PathBuf>,
+    /// Local deployment directory containing a registry and instance databases.
+    #[arg(long, conflicts_with_all = ["workflow_definition", "guidance"])]
+    deployment: Option<PathBuf>,
     /// JSON workflow definition to install at startup.
     #[arg(long)]
     workflow_definition: Option<PathBuf>,
@@ -78,13 +86,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         std::env::var_os("SHUNT_EXTERNAL_KEY").is_none(),
         "SHUNT_EXTERNAL_KEY is no longer supported; register an integration key through the owner CLI"
     );
-    let user = crate::secret("SHUNT_USER_KEY")?;
-    ensure!(
-        Kind::of(&user) == Some(Kind::Owner),
-        "SHUNT_USER_KEY must be a typed bearer with prefix {}",
-        Kind::Owner.prefix()
-    );
-    let keys = Keys::server(&crate::secret("SHUNT_SERVER_SEED")?, &user)?;
+    let seed = crate::secret("SHUNT_SERVER_SEED")?;
     // Install handlers before opening SQLite or publishing the listening address.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -103,16 +105,103 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .await
         .context("bind Shunt server")?;
     let address = listener.local_addr()?;
-    let store = Store::open(&o.database, keys, o.guidance, definition.as_ref())?;
-    let app = App {
-        store: Arc::new(Mutex::new(store)),
-        // Retries can overlap while a pending run is resolving its checkout.
-        repository_lookups: Arc::new(Semaphore::new(4)),
-        stopped: Stopped(stopped),
-        wake: watch::channel(()).0,
-        delivery: watch::channel(Delivery::Ready).0,
+    let mut apps = Vec::new();
+    let http_routes = if let Some(directory) = o.deployment {
+        let keys = Keys::deployment(&seed)?;
+        let mut registry = crate::deployment::Registry::open(&directory, keys.fingerprint())?;
+        registry.reconcile_runner_connections()?;
+        let instances = registry.instances()?;
+        ensure!(
+            !instances.is_empty(),
+            "deployment has no registered instances"
+        );
+        let deployment = registry.deployment_id()?;
+        let registry_path = registry.database_path();
+        let mut http_routes = Router::new().route("/healthz", get(health::live));
+        let mut instance_routes = std::collections::BTreeMap::new();
+        for instance in instances {
+            let keys = Keys::deployment(&seed)?;
+            let boundary = crate::deployment::Boundary {
+                registry: &registry_path,
+                deployment,
+                instance: &instance,
+            };
+            let store = Store::open_bound(&registry.instance_file(&instance), keys, boundary)?;
+            let app = App::new(store, stopped.clone());
+            let router = routes(app.clone());
+            let scoped = router
+                .clone()
+                .layer(axum::middleware::from_fn(reject_local_runner_routes));
+            http_routes = http_routes.nest(&format!("/instances/{}", instance.id), scoped);
+            instance_routes.insert(instance.id, (app.clone(), router));
+            apps.push(app);
+        }
+        http_routes.merge(deployment::routes(registry, keys, instance_routes))
+    } else {
+        let user = crate::secret("SHUNT_USER_KEY")?;
+        ensure!(
+            Kind::of(&user) == Some(Kind::Owner),
+            "SHUNT_USER_KEY must be a typed bearer with prefix {}",
+            Kind::Owner.prefix()
+        );
+        let keys = Keys::server(&seed, &user)?;
+        let path = o.database.context("standalone database path missing")?;
+        let store = Store::open(&path, keys, o.guidance, definition.as_ref())?;
+        let app = App::new(store, stopped.clone());
+        let http_routes = routes(app.clone());
+        apps.push(app);
+        http_routes
     };
-    let routes = Router::new()
+    println!("http://{address}");
+    std::io::stdout().flush()?;
+    let server = axum::serve(listener, http_routes)
+        .with_graceful_shutdown(Stopped(stopped).wait())
+        .into_future();
+    tokio::pin!(server);
+    // Own every scheduling and recovery task so none start work during drain.
+    let mut workers: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> =
+        Vec::new();
+    for app in apps {
+        workers.push(Box::pin(app.clone().schedule()));
+        workers.push(Box::pin(async move { app.sweep().await }));
+    }
+    tokio::select! {
+        biased;
+        _ = terminate.recv() => (),
+        _ = interrupt.recv() => (),
+        result = &mut server => return Ok(result?),
+        _ = futures_util::future::select_all(workers) => anyhow::bail!("scheduler or recovery timer exited unexpectedly"),
+    }
+    drop(shutdown);
+    // An incomplete request or a client that never reads its response cannot
+    // hold the server forever. On return, main drops the dedicated runtime,
+    // which cancels remaining connections and joins started blocking jobs.
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .context("HTTP shutdown grace expired")??;
+    Ok(())
+}
+
+async fn reject_local_runner_routes(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    // No instance may open its own runner registration or capacity view.
+    // Those operations belong on the deployment registry.
+    if path.starts_with("/v1/runner")
+        || path.starts_with("/v1/member-keys")
+        || path.starts_with("/v1/agent-launches")
+        || path.starts_with("/v1/work-availability")
+        || path.starts_with("/v1/runs/")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(request).await
+}
+
+fn routes(app: App) -> Router {
+    Router::new()
         .route("/healthz", get(health::live))
         .route("/readyz", get(health::ready))
         .merge(context::routes())
@@ -351,31 +440,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/runs/{id}/logs", post(log))
         .route("/v1/runs/{id}/finish", post(finish))
         .layer(DefaultBodyLimit::max(512 * 1024))
-        .with_state(app.clone());
-    println!("http://{address}");
-    std::io::stdout().flush()?;
-    let server = axum::serve(listener, routes)
-        .with_graceful_shutdown(app.stopped.clone().wait())
-        .into_future();
-    tokio::pin!(server);
-    // Own the scheduling and recovery loops here so neither starts more work
-    // while HTTP drains. SQLite operations already admitted can finish.
-    tokio::select! {
-        biased;
-        _ = terminate.recv() => (),
-        _ = interrupt.recv() => (),
-        result = &mut server => return Ok(result?),
-        _ = app.clone().schedule() => anyhow::bail!("scheduler exited unexpectedly"),
-        _ = app.sweep() => anyhow::bail!("recovery timer exited unexpectedly"),
-    }
-    drop(shutdown);
-    // An incomplete request or a client that never reads its response cannot
-    // hold the server forever. On return, main drops the dedicated runtime,
-    // which cancels remaining connections and joins started blocking jobs.
-    tokio::time::timeout(std::time::Duration::from_secs(5), server)
-        .await
-        .context("HTTP shutdown grace expired")??;
-    Ok(())
+        .with_state(app)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -413,6 +478,16 @@ struct DispatchScan {
 }
 
 impl App {
+    fn new(store: Store, stopped: watch::Receiver<()>) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(store)),
+            repository_lookups: Arc::new(Semaphore::new(4)),
+            stopped: Stopped(stopped),
+            wake: watch::channel(()).0,
+            delivery: watch::channel(Delivery::Ready).0,
+        }
+    }
+
     async fn sweep(&self) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {

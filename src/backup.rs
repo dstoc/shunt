@@ -57,7 +57,7 @@ fn objects(db: &Connection) -> Result<Vec<(String, String, String)>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
+pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     let schema: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let expected: u32 = reference.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
@@ -358,7 +358,13 @@ fn verify_direct_moves(db: &Connection) -> Result<()> {
                          WHERE ((e.kind='revoke' AND e.target=member.locator)
                                OR (e.kind='rotate' AND e.previous=member.locator))
                            AND e.sequence<=m.member_key_through)
-                   ) ELSE a.actor IS NOT 'user' END
+                   ) WHEN m.deployment_credential IS NOT NULL THEN (
+                       NOT EXISTS(SELECT 1 FROM deployment_instance_binding)
+                       OR (a.actor<>'user' AND NOT EXISTS (
+                         SELECT 1 FROM instance_users u WHERE u.id=a.actor AND u.grant_sequence<a.sequence
+                           AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))
+                   ) ELSE a.actor IS NOT 'user'
+                       OR EXISTS(SELECT 1 FROM deployment_instance_binding) END
                )
              ) AND NOT EXISTS (
                SELECT 1 FROM direct_move_audit m JOIN activity a USING(sequence)
@@ -374,7 +380,7 @@ fn verify_direct_moves(db: &Connection) -> Result<()> {
 }
 
 // Reject symlink components and parent traversal before opening maintenance paths.
-fn path(input: &Path) -> Result<PathBuf> {
+pub(crate) fn path(input: &Path) -> Result<PathBuf> {
     ensure!(!input.as_os_str().is_empty(), "empty maintenance path");
     let mut result = std::env::current_dir()?;
     for part in input.components() {
@@ -395,7 +401,7 @@ fn path(input: &Path) -> Result<PathBuf> {
     Ok(result)
 }
 
-fn regular(p: &Path) -> Result<File> {
+pub(crate) fn regular(p: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(
@@ -409,7 +415,7 @@ fn regular(p: &Path) -> Result<File> {
     );
     Ok(f)
 }
-fn private_file(p: &Path) -> Result<File> {
+pub(crate) fn private_file(p: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -417,13 +423,13 @@ fn private_file(p: &Path) -> Result<File> {
         .open(p)?)
 }
 
-fn readonly(p: &Path) -> Result<Connection> {
+pub(crate) fn readonly(p: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
         p,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?)
 }
-fn fingerprint(mut input: impl Read) -> Result<(u64, String)> {
+pub(crate) fn fingerprint(mut input: impl Read) -> Result<(u64, String)> {
     let mut digest = Digest::new(&SHA256);
     let mut bytes = 0;
     let mut buffer = [0; 65536];
@@ -458,7 +464,7 @@ fn verify_artifact_blobs(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn stage(target: &Path) -> Result<TempDir> {
+pub(crate) fn stage(target: &Path) -> Result<TempDir> {
     match target.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Ok(_) => anyhow::bail!("destination exists"),
@@ -470,7 +476,7 @@ fn stage(target: &Path) -> Result<TempDir> {
         .tempdir_in(target.parent().context("missing destination parent")?)?)
 }
 
-fn publish(staging: TempDir, target: &Path) -> Result<()> {
+pub(crate) fn publish(staging: TempDir, target: &Path) -> Result<()> {
     File::open(staging.path())?.sync_all()?;
     let parent = File::open(target.parent().context("missing destination parent")?)?;
     renameat_with(CWD, staging.path(), CWD, target, RenameFlags::NOREPLACE)
@@ -479,6 +485,18 @@ fn publish(staging: TempDir, target: &Path) -> Result<()> {
     parent
         .sync_all()
         .context("destination published but parent sync failed; verify durability before use")
+}
+
+fn require_standalone(db: &Connection) -> Result<()> {
+    ensure!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deployment_instance_binding)",
+            [],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "registered instance requires whole-deployment maintenance"
+    );
+    Ok(())
 }
 
 pub fn backup(source: &Path, target: &Path, reference: &Connection) -> Result<Report> {
@@ -503,6 +521,9 @@ pub fn backup(source: &Path, target: &Path, reference: &Connection) -> Result<Re
     let db = readonly(&source)?;
     db.busy_timeout(std::time::Duration::ZERO)?;
     db.execute_batch("BEGIN")?;
+    // Check the current schema first to distinguish an old standalone bundle.
+    crate::store::require_current_schema(&db)?;
+    require_standalone(&db)?;
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     ensure!(
         mode == "delete",
@@ -564,7 +585,9 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
         fingerprint(regular(dest)?)? == (m.bytes, m.sha256),
         "database fingerprint mismatch"
     );
-    let report = validate(&readonly(dest)?, reference)?;
+    let db = readonly(dest)?;
+    let report = validate(&db, reference)?;
+    require_standalone(&db)?;
     ensure!(report.schema == m.schema, "manifest schema mismatch");
     output.sync_all()?;
     Ok(report)
@@ -585,11 +608,24 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
     );
     let staging = stage(&target)?;
     let image = staging.path().join(DATABASE);
-    let mut report = checked_copy(&bundle, &image, reference)?;
-    let (_, snapshot_sha256) = fingerprint(regular(&image)?)?;
+    let report = checked_copy(&bundle, &image, reference)?;
+    let report = prepare_restore(&image, reference, report)?;
+    let mut destination_manifest = private_file(&staging.path().join("restore-manifest.json"))?;
+    serde_json::to_writer(&mut destination_manifest, &report)?;
+    destination_manifest.sync_all()?;
+    publish(staging, &target)?;
+    Ok(report)
+}
+
+pub(crate) fn prepare_restore(
+    image: &Path,
+    reference: &Connection,
+    mut report: Report,
+) -> Result<Report> {
+    let (_, snapshot_sha256) = fingerprint(regular(image)?)?;
     let restore_id = uuid::Uuid::new_v4();
     {
-        let mut db = Connection::open(&image)?;
+        let mut db = Connection::open(image)?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction()?;
         crate::store::integration_keys::retire_for_restore(&tx)?;
@@ -606,24 +642,20 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
         );
         tx.commit()?;
     }
-    let staged = readonly(&image)?;
+    let staged = readonly(image)?;
     ensure!(
         validate(&staged, reference)? == report
             && crate::store::restore::identity(&staged)? == Some(restore_id.to_string()),
         "staged restore validation failed"
     );
     drop(staged);
-    let file = regular(&image)?;
+    let file = regular(image)?;
     file.sync_all()?;
     report.restore = Some(RestoreInfo {
         restore_id,
         snapshot_sha256,
         restored_sha256: fingerprint(file)?.1,
     });
-    let mut destination_manifest = private_file(&staging.path().join("restore-manifest.json"))?;
-    serde_json::to_writer(&mut destination_manifest, &report)?;
-    destination_manifest.sync_all()?;
-    publish(staging, &target)?;
     Ok(report)
 }
 

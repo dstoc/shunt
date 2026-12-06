@@ -12,6 +12,8 @@ mod blockers;
 mod comments;
 #[path = "tracer/declarations.rs"]
 mod declarations;
+#[path = "tracer/deployment.rs"]
+mod deployment;
 #[path = "tracer/discovery.rs"]
 mod discovery;
 #[path = "tracer/duplicates.rs"]

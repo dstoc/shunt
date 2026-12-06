@@ -18,7 +18,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Connected => "connected",
             Self::Disconnected => "disconnected",
@@ -188,34 +188,48 @@ impl Store {
         let principal = execution_access::direct_principal(&self.db, &self.keys, bearer)?;
         let user = principal.id();
         let epoch = epoch(&self.db)?;
-        let key = self.keys.runner_activity_cursor_key();
-        let after = after.map_or(Ok(0), |cursor| open(&key, &epoch, user, cursor))?;
-        let mut statement = self.db.prepare_cached(
-            "SELECT sequence,timestamp,runner_id,kind FROM runner_activity
-             WHERE user_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3",
-        )?;
-        let mut rows = statement.query(params![user, after, PAGE + 1])?;
-        let mut events = Vec::new();
-        let mut more = false;
-        while let Some(row) = rows.next()? {
-            if events.len() == PAGE {
-                more = true;
-                break;
-            }
-            events.push(Event {
-                sequence: row.get(0)?,
-                timestamp: row.get(1)?,
-                runner_id: parse_id(&row.get::<_, String>(2)?)?,
-                kind: Kind::parse(&row.get::<_, String>(3)?)?,
-            });
-        }
-        let next = events.last().map_or(after, |event| event.sequence);
-        Ok(Page {
-            events,
-            next_cursor: seal(&key, &epoch, user, next),
-            more,
-        })
+        page(&self.db, &self.keys, &epoch, user, after, LOCAL_PAGE)
     }
+}
+
+const LOCAL_PAGE: &str = "SELECT sequence,timestamp,runner_id,kind FROM runner_activity
+                         WHERE user_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3";
+pub(crate) const DEPLOYMENT_PAGE: &str =
+    "SELECT sequence,timestamp,runner_id,kind FROM deployment_runner_activity
+     WHERE user_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3";
+
+pub(crate) fn page(
+    db: &Connection,
+    keys: &Keys,
+    epoch: &str,
+    user: &str,
+    after: Option<&str>,
+    query: &'static str,
+) -> Result<Page> {
+    let key = keys.runner_activity_cursor_key();
+    let after = after.map_or(Ok(0), |cursor| open(&key, epoch, user, cursor))?;
+    let mut statement = db.prepare_cached(query)?;
+    let mut rows = statement.query(params![user, after, PAGE + 1])?;
+    let mut events = Vec::new();
+    let mut more = false;
+    while let Some(row) = rows.next()? {
+        if events.len() == PAGE {
+            more = true;
+            break;
+        }
+        events.push(Event {
+            sequence: row.get(0)?,
+            timestamp: row.get(1)?,
+            runner_id: parse_id(&row.get::<_, String>(2)?)?,
+            kind: Kind::parse(&row.get::<_, String>(3)?)?,
+        });
+    }
+    let next = events.last().map_or(after, |event| event.sequence);
+    Ok(Page {
+        events,
+        next_cursor: seal(&key, epoch, user, next),
+        more,
+    })
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
@@ -224,44 +238,53 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         && epoch
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    let invalid: bool = db.query_row(
+    anyhow::ensure!(valid_epoch, "invalid private runner activity epoch");
+    verify_history(db, "runner_activity", "runners")
+}
+
+pub(crate) fn verify_deployment(db: &Connection) -> anyhow::Result<()> {
+    verify_history(db, "deployment_runner_activity", "deployment_runners")
+}
+
+fn verify_history(
+    db: &Connection,
+    activity: &'static str,
+    runners: &'static str,
+) -> anyhow::Result<()> {
+    let query = format!(
         "SELECT EXISTS(
-           SELECT 1 FROM runner_activity a LEFT JOIN runners r ON r.id=a.runner_id
+           SELECT 1 FROM {activity} a LEFT JOIN {runners} r ON r.id=a.runner_id
            WHERE a.user_id IS NOT r.owner)
-         OR EXISTS(SELECT user_id FROM runner_activity GROUP BY user_id HAVING max(sequence)<>count(*))
+         OR EXISTS(SELECT user_id FROM {activity} GROUP BY user_id HAVING max(sequence)<>count(*))
          OR EXISTS(
            SELECT 1 FROM (
              SELECT timestamp,lag(timestamp) OVER(PARTITION BY user_id ORDER BY sequence) AS prior
-             FROM runner_activity)
+             FROM {activity})
            WHERE timestamp<prior)
          OR EXISTS(
            SELECT 1 FROM (
              SELECT kind,lag(kind) OVER(PARTITION BY runner_id ORDER BY sequence) AS prior
-             FROM runner_activity WHERE kind IN ('connected','disconnected'))
+             FROM {activity} WHERE kind IN ('connected','disconnected'))
            WHERE (kind='connected') IS (prior IS 'connected'))
          OR EXISTS(
            SELECT 1 FROM (
              SELECT kind,sum(kind='connected') OVER history AS opens,
                     sum(kind='disconnected') OVER history AS closes
-             FROM runner_activity
+             FROM {activity}
              WINDOW history AS (PARTITION BY runner_id ORDER BY sequence))
            WHERE kind='capabilities_changed' AND opens=closes)
          OR EXISTS(
-           SELECT 1 FROM runners r WHERE r.revision-1 <> (
-             SELECT count(*) FROM runner_activity a WHERE a.runner_id=r.id
+           SELECT 1 FROM {runners} r WHERE r.revision-1 <> (
+             SELECT count(*) FROM {activity} a WHERE a.runner_id=r.id
              AND a.kind IN ('pickup_paused','pickup_resumed')))
          OR EXISTS(
            SELECT 1 FROM (
              SELECT kind,row_number() OVER(PARTITION BY runner_id ORDER BY sequence) AS change
-             FROM runner_activity WHERE kind IN ('pickup_paused','pickup_resumed'))
-           WHERE (kind='pickup_paused')<>(change%2=1))",
-        [],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(
-        valid_epoch && !invalid,
-        "invalid private runner activity history"
+             FROM {activity} WHERE kind IN ('pickup_paused','pickup_resumed'))
+           WHERE (kind='pickup_paused')<>(change%2=1))"
     );
+    let invalid: bool = db.query_row(&query, [], |row| row.get(0))?;
+    anyhow::ensure!(!invalid, "invalid private runner activity history");
     Ok(())
 }
 

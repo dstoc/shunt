@@ -152,6 +152,12 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         .mut_subcommand("project", |project| project.mut_subcommands(project_help))
         .mut_subcommand("context", |context| context.mut_subcommands(context_help))
         .mut_subcommand("journal", |journal| journal.mut_subcommands(journal_help))
+        .mut_subcommand("instance", |instance| instance.mut_subcommands(|sub| match sub.get_name() {
+            "init" => typed_help::<crate::deployment::Initialized>(sub, "JSON Output", None),
+            "create" => typed_help::<crate::deployment::Provisioned>(sub, "JSON Output", None),
+            "backup" | "verify" | "restore" => typed_help::<crate::deployment::MaintenanceReport>(sub, "JSON Output", None),
+            _ => sub,
+        }))
         .mut_subcommand("backup", |backup| {
             backup.mut_subcommands(|sub| {
                 if !matches!(sub.get_name(), "create" | "verify" | "restore") {
@@ -517,6 +523,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
 
     command
         .mut_arg("project", |arg| arg.hide(!matches!(kind, Owner | Integration)))
+        .mut_arg("instance", |arg| arg.hide(!matches!(kind, Owner | Integration)))
         .mut_subcommands(|sub| {
             let visible = match sub.get_name() {
                 "backup" | "config" | "help" => true,

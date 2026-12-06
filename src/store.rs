@@ -103,7 +103,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 73;
+pub(crate) const SCHEMA_VERSION: u32 = 74;
 
 #[cfg(test)]
 enum RunAccess {
@@ -280,7 +280,7 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn require_current_schema(db: &Connection) -> anyhow::Result<()> {
+pub(crate) fn require_current_schema(db: &Connection) -> anyhow::Result<()> {
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     anyhow::ensure!(version == SCHEMA_VERSION, "unrecognized Shunt schema");
     Ok(())
@@ -304,15 +304,34 @@ impl Store {
     ) -> anyhow::Result<Self> {
         let origin = Instant::now();
         let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-        Self::open_at(
+        Self::open_at_bound(
             path,
             keys,
             guidance,
             definition,
             Box::new(move || epoch + origin.elapsed().as_secs() as i64),
+            None,
         )
     }
 
+    pub(crate) fn open_bound(
+        path: &Path,
+        keys: Keys,
+        boundary: crate::deployment::Boundary<'_>,
+    ) -> anyhow::Result<Self> {
+        let origin = Instant::now();
+        let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        Self::open_at_bound(
+            path,
+            keys,
+            String::new(),
+            None,
+            Box::new(move || epoch + origin.elapsed().as_secs() as i64),
+            Some(boundary),
+        )
+    }
+
+    #[cfg(test)]
     fn open_at(
         path: &Path,
         keys: Keys,
@@ -320,7 +339,22 @@ impl Store {
         definition: Option<&WorkflowDefinition>,
         clock: Box<dyn Fn() -> i64 + Send>,
     ) -> anyhow::Result<Self> {
+        Self::open_at_bound(path, keys, guidance, definition, clock, None)
+    }
+
+    fn open_at_bound(
+        path: &Path,
+        keys: Keys,
+        guidance: String,
+        definition: Option<&WorkflowDefinition>,
+        clock: Box<dyn Fn() -> i64 + Send>,
+        boundary: Option<crate::deployment::Boundary<'_>>,
+    ) -> anyhow::Result<Self> {
         let fresh = path == Path::new(":memory:") || !path.try_exists()?;
+        anyhow::ensure!(
+            !fresh || boundary.is_none(),
+            "registered instance database is missing"
+        );
         let mut db = if fresh {
             Connection::open(path)?
         } else {
@@ -330,6 +364,22 @@ impl Store {
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL;",
         )?;
+        if let Some(boundary) = boundary {
+            boundary.attach(&db)?;
+        } else if !fresh {
+            // Preserve legacy fixture reads while preventing a deployment file
+            // from being started by itself and writing past the shared ledger.
+            require_current_schema(&db)?;
+            let bound: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deployment_instance_binding)",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                !bound,
+                "registered instance must run through its deployment"
+            );
+        }
         let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
         if fresh {
             bootstrap_schema(&mut tx)?;
@@ -404,7 +454,8 @@ impl Store {
 
     fn sweep_at(&mut self, now: i64) -> Result<bool> {
         let tx = self.db.transaction()?;
-        let changes = recovery::expire(&tx, now)?;
+        let retired = runner_registry::settle_retired_deployment_runs(&tx)?;
+        let changes = recovery::expire(&tx, now)? || retired;
         tx.commit()?;
         self.dispatch_changed |= changes;
         Ok(changes)
@@ -443,37 +494,41 @@ impl Store {
         bearer: &str,
         report: OwnershipReport,
     ) -> Result<(Directive, bool)> {
-        let credential = runner_registry::authenticate(&self.db, &self.keys, bearer)?;
-        let runner = credential.runner;
         let tx = self.db.transaction()?;
+        let credential = runner_registry::authenticate(&tx, &self.keys, bearer)?;
+        let runner = credential.runner;
+        let run = id.to_string();
+        let runner_id = runner.to_string();
         let matches_generation: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND runner=? AND runner_credential=?)",
-            params![id.to_string(), runner.to_string(), credential.generation],
+            params![run, runner_id, credential.generation],
             |row| row.get(0),
         )?;
         if !matches_generation {
             return Ok((Directive::Stop, false));
         }
         if credential.retired {
-            if !matches!(report.observation, Ownership::Stopped) {
+            let execution = report.execution_id.to_string();
+            let exact_pending = matches!(report.observation, Ownership::Stopped)
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND execution_id=? AND stop_pending=1 AND issue_id IS NULL)",
+                    params![run, execution], |row| row.get::<_, bool>(0),
+                )?;
+            if !exact_pending {
                 return Ok((Directive::Stop, false));
             }
-            let changed = tx.execute(
+            runner_registry::settle_reported_retired_run(&tx, &runner_id, &run)?;
+            if tx.execute(
                 "UPDATE runs SET stop_pending=0 WHERE id=? AND runner=? AND runner_credential=?
                  AND execution_id=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)
                  AND issue_id IS NULL",
-                params![id.to_string(), runner.to_string(), credential.generation, report.execution_id.to_string()],
-            )? == 1;
-            if changed {
-                agents::run_event(
-                    &tx,
-                    "local_stop_verified",
-                    &runner.to_string(),
-                    &id.to_string(),
-                )?;
+                params![run, runner_id, credential.generation, execution],
+            )? != 1 {
+                return Err(Error::InvalidActivity);
             }
+            agents::run_event(&tx, "local_stop_verified", &runner_id, &run)?;
             tx.commit()?;
-            return Ok((Directive::Stop, changed));
+            return Ok((Directive::Stop, true));
         }
         let now = (self.clock)();
         if let Some(result) = agents::observe(&tx, runner, id, &report, now)? {

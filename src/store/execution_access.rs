@@ -20,10 +20,40 @@ impl Principal {
 pub(crate) use crate::auth::member_fingerprint as fingerprint;
 
 pub(crate) fn direct_principal(db: &Connection, keys: &Keys, bearer: &str) -> Result<Principal> {
-    if keys.user(bearer) {
+    if is_owner(db, keys, bearer)? {
         return Ok(Principal::Owner);
     }
     member_keys::actor(db, keys, bearer).map(|(user, _)| Principal::Member(user))
+}
+
+pub(super) fn is_owner(db: &Connection, keys: &Keys, bearer: &str) -> Result<bool> {
+    if !crate::deployment::attached(db)? {
+        return Ok(keys.user(bearer));
+    }
+    let Some(proof) = fingerprint(bearer) else {
+        return Ok(false);
+    };
+    let locator = keys.member_locator(&proof);
+    owner_locator_active(db, locator.as_ref())
+}
+
+pub(super) fn owner_locator_active(db: &Connection, locator: &[u8]) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM registry.deployment_user_credentials c
+           JOIN main.deployment_instance_binding b ON b.owner_id=c.user_id
+           WHERE c.locator=? AND c.retired=0
+         )",
+        [locator],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn require_owner(db: &Connection, keys: &Keys, bearer: &str) -> Result<()> {
+    if !is_owner(db, keys, bearer)? {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
 }
 
 pub(super) fn initialize_issue(
@@ -253,9 +283,7 @@ pub(crate) struct Member {
 
 impl Store {
     pub(crate) fn list_members(&self, key: &str) -> Result<Vec<Member>> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, key)?;
         let mut query = self.db.prepare(
             "SELECT id,active FROM instance_users WHERE grant_sequence IS NOT NULL ORDER BY id",
         )?;
@@ -270,9 +298,6 @@ impl Store {
     }
 
     pub(crate) fn grant_member(&mut self, key: &str, id: String, proof: &str) -> Result<Member> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         if !valid_member_id(&id) {
             return Err(Error::Invalid("invalid member ID"));
         }
@@ -289,7 +314,51 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        execution_access::require_owner(&tx, &self.keys, key)?;
         restore::allow_work(&tx)?;
+        let in_deployment = crate::deployment::attached(&tx)?;
+        if in_deployment {
+            id.parse::<crate::deployment::UserId>()
+                .map_err(|_| Error::Invalid("invalid deployment user ID"))?;
+            if tx.query_row(
+                "SELECT owner_id=? FROM deployment_instance_binding WHERE singleton=1",
+                [&id],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(Error::Conflict(
+                    "the instance owner does not need a membership grant",
+                ));
+            }
+            let canonical: Option<String> = tx.query_row(
+                "SELECT user_id FROM registry.deployment_user_credentials WHERE locator=? AND retired=0",
+                [locator.as_ref()],
+                |row| row.get(0),
+            ).optional()?;
+            if let Some(canonical) = canonical {
+                if canonical != id {
+                    return Err(Error::Conflict(
+                        "deployment credential belongs to a different user",
+                    ));
+                }
+            } else {
+                let registered: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM registry.deployment_users WHERE id=?)",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                if registered {
+                    return Err(Error::Conflict(
+                        "deployment user already registered with a different key",
+                    ));
+                }
+                tx.execute("INSERT INTO registry.deployment_users(id) VALUES(?)", [&id])?;
+                tx.execute(
+                    "INSERT INTO registry.deployment_user_credentials(locator,user_id,name,generation,retired)
+                     VALUES (?,?,'default',1,0)",
+                    params![locator.as_ref(), id],
+                )?;
+            }
+        }
         let already: Option<(bool, bool)> = tx
             .query_row(
                 "SELECT u.active,c.locator=?2 AND c.retired=0 FROM instance_users u
@@ -298,7 +367,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((true, true)) = already {
+        if already.is_some_and(|(active, same_key)| active && (same_key || in_deployment)) {
             return Ok(Member { id, active: true });
         }
         let used: bool = tx.query_row(
@@ -323,17 +392,22 @@ impl Store {
             "INSERT INTO member_credentials(locator,seed_id,user_id) VALUES(?,?,?)",
             params![locator.as_ref(), self.keys.fingerprint(), id],
         )?;
+        if in_deployment {
+            tx.execute(
+                "INSERT INTO registry.deployment_memberships(instance,user_id,active)
+                 SELECT instance_id,?1,1 FROM deployment_instance_binding WHERE singleton=1",
+                [&id],
+            )?;
+        }
         tx.commit()?;
         Ok(Member { id, active: true })
     }
 
     pub(crate) fn revoke_member(&mut self, key: &str, id: String) -> Result<Member> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        execution_access::require_owner(&tx, &self.keys, key)?;
         // A held restore can have older membership; let the owner tighten it before activation.
         let active: bool = tx
             .query_row(
@@ -354,6 +428,18 @@ impl Store {
             "UPDATE instance_users SET active=0,revoke_sequence=last_insert_rowid() WHERE id=?",
             [&id],
         )?;
+        if crate::deployment::attached(&tx)? {
+            let updated = tx.execute(
+                "UPDATE registry.deployment_memberships SET active=0 WHERE user_id=?
+                AND instance=(SELECT instance_id FROM deployment_instance_binding WHERE singleton=1)",
+                [&id],
+            )?;
+            if updated != 1 {
+                return Err(Error::Conflict(
+                    "deployment membership does not match instance",
+                ));
+            }
+        }
         let runners = tx
             .prepare("SELECT id FROM runners WHERE owner=?")?
             .query_map([&id], |r| r.get::<_, String>(0))?

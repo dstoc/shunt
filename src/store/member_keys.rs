@@ -12,7 +12,7 @@ pub(crate) enum Mutation<'a> {
 }
 
 pub(super) fn actor(db: &Connection, keys: &Keys, bearer: &str) -> Result<(String, Vec<u8>)> {
-    if keys.user(bearer) {
+    if execution_access::is_owner(db, keys, bearer)? {
         return Err(Error::Unauthorized);
     }
     let proof = execution_access::fingerprint(bearer).ok_or(Error::Unauthorized)?;
@@ -22,6 +22,20 @@ pub(super) fn actor(db: &Connection, keys: &Keys, bearer: &str) -> Result<(Strin
 }
 
 pub(super) fn active_account(db: &Connection, locator: &[u8]) -> Result<String> {
+    if crate::deployment::attached(db)? {
+        return db
+            .query_row(
+                "SELECT c.user_id FROM registry.deployment_user_credentials c
+             JOIN registry.deployment_memberships m ON m.user_id=c.user_id
+             JOIN main.deployment_instance_binding b ON b.instance_id=m.instance
+             JOIN main.instance_users u ON u.id=m.user_id
+             WHERE c.locator=? AND c.retired=0 AND m.active=1 AND u.active=1",
+                [locator],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Unauthorized);
+    }
     db.query_row(
         "SELECT c.user_id FROM member_credentials c JOIN instance_users u ON u.id=c.user_id
          WHERE c.locator=? AND c.retired=0 AND u.active=1",
@@ -109,6 +123,11 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if crate::deployment::attached(&tx)? {
+            return Err(Error::Conflict(
+                "deployment keys must be managed through the registry",
+            ));
+        }
         let (user, actor) = actor(&tx, &self.keys, key)?;
         let name = name.into_inner();
         let prev: Option<(i64, bool, Vec<u8>)> = tx.query_row(
@@ -197,17 +216,43 @@ impl Store {
 }
 
 pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
-    let valid: bool = db.query_row(
+    verify_history(
+        db,
+        "member_credentials",
+        "member_key_events",
+        "instance_users",
+        "u.id<>'user'",
+    )
+}
+
+pub(crate) fn verify_deployment(db: &Connection) -> anyhow::Result<()> {
+    verify_history(
+        db,
+        "deployment_user_credentials",
+        "deployment_user_key_events",
+        "deployment_users",
+        "1=1",
+    )
+}
+
+fn verify_history(
+    db: &Connection,
+    credentials: &str,
+    events: &str,
+    users: &str,
+    scope: &str,
+) -> anyhow::Result<()> {
+    let query = format!(
         "WITH lifecycle AS (
            SELECT c.locator,c.user_id,c.name,c.generation,c.retired,
                issued.sequence AS issued,
                COALESCE(revoked.sequence,replaced.sequence) AS retired_at,
                issued.kind AS issue_kind,
                revoked.sequence IS NOT NULL AND replaced.sequence IS NOT NULL AS double_retire
-           FROM member_credentials c
-           LEFT JOIN member_key_events issued ON issued.target=c.locator AND issued.kind IN ('add','rotate')
-           LEFT JOIN member_key_events revoked ON revoked.target=c.locator AND revoked.kind='revoke'
-           LEFT JOIN member_key_events replaced ON replaced.previous=c.locator AND replaced.kind='rotate'
+           FROM {credentials} c
+           LEFT JOIN {events} issued ON issued.target=c.locator AND issued.kind IN ('add','rotate')
+           LEFT JOIN {events} revoked ON revoked.target=c.locator AND revoked.kind='revoke'
+           LEFT JOIN {events} replaced ON replaced.previous=c.locator AND replaced.kind='rotate'
          )
          SELECT NOT EXISTS(
              SELECT 1 FROM lifecycle c WHERE
@@ -216,7 +261,7 @@ pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
                  OR (c.issued IS NULL)<>(c.name='default' AND c.generation=1)
                  OR (c.generation>1 AND c.issue_kind IS NOT 'rotate')
          ) AND NOT EXISTS(
-             SELECT 1 FROM member_key_events e
+             SELECT 1 FROM {events} e
              JOIN lifecycle actor ON actor.locator=e.actor JOIN lifecycle target ON target.locator=e.target
              LEFT JOIN lifecycle old ON old.locator=e.previous
              WHERE actor.user_id<>target.user_id OR COALESCE(actor.issued,0)>=e.sequence
@@ -225,12 +270,12 @@ pub(super) fn verify(db: &Connection) -> anyhow::Result<()> {
                  OR (e.kind='rotate' AND (old.user_id,old.name,old.generation)
                      IS NOT (target.user_id,target.name,target.generation-1))
          ) AND NOT EXISTS(
-             SELECT 1 FROM instance_users u WHERE u.id<>'user'
+             SELECT 1 FROM {users} u WHERE {scope}
              AND (SELECT count(*) FROM lifecycle c WHERE c.user_id=u.id AND c.retired=0) NOT BETWEEN 1 AND ?
-         )", [MAX_ACTIVE_KEYS], |row| row.get(0),
-    )?;
+         )");
+    let valid: bool = db.query_row(&query, [MAX_ACTIVE_KEYS], |row| row.get(0))?;
     anyhow::ensure!(valid, "inconsistent member key history");
-    let mut names = db.prepare("SELECT DISTINCT name FROM member_credentials")?;
+    let mut names = db.prepare(&format!("SELECT DISTINCT name FROM {credentials}"))?;
     let mut rows = names.query([])?;
     while let Some(row) = rows.next()? {
         anyhow::ensure!(

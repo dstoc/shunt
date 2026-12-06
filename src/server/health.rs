@@ -1,6 +1,6 @@
 use super::*;
 
-fn response(status: StatusCode) -> Response {
+pub(super) fn response(status: StatusCode) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")]).into_response()
 }
 

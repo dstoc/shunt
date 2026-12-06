@@ -76,7 +76,7 @@ impl Capacity {
 }
 
 // Pending runs and runs without verified stops both consume capacity.
-pub(super) struct Reservation {
+pub(crate) struct Reservation {
     id: String,
     group: String,
     model: String,
@@ -86,12 +86,35 @@ pub(super) struct Reservation {
 
 impl Reservation {
     pub(super) fn read(db: &Connection, runner: Uuid) -> Result<Vec<Self>> {
-        let mut statement = db.prepare_cached(
+        Self::read_from(
+            db,
+            runner,
+            if crate::deployment::attached(db)? {
+                Some("registry")
+            } else {
+                None
+            },
+        )
+    }
+
+    pub(crate) fn read_registry(db: &Connection, runner: Uuid) -> Result<Vec<Self>> {
+        Self::read_from(db, runner, Some("main"))
+    }
+
+    fn read_from(db: &Connection, runner: Uuid, registry: Option<&str>) -> Result<Vec<Self>> {
+        let query = if let Some(registry) = registry {
+            format!(
+                "SELECT run_id,group_id,model,effort,execution_id IS NOT NULL
+             FROM {registry}.deployment_runner_charges WHERE runner_id=? AND charged=1
+             ORDER BY run_id"
+            )
+        } else {
             "SELECT id, capacity_group, json_extract(launch,'$.model'), json_extract(launch,'$.effort'),
                     execution_id IS NOT NULL FROM runs
              WHERE runner=? AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)
-             ORDER BY id",
-        )?;
+             ORDER BY id".into()
+        };
+        let mut statement = db.prepare_cached(&query)?;
         Ok(statement
             .query_map([runner.to_string()], |row| {
                 let admitted: bool = row.get(4)?;
@@ -110,7 +133,7 @@ impl Reservation {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(super) fn charge(&self) -> Charge<'_> {
+    pub(crate) fn charge(&self) -> Charge<'_> {
         Charge {
             group: &self.group,
             pair: ModelEffort {
@@ -322,6 +345,11 @@ impl Store {
                 .db
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")?;
             for scope in scopes {
+                if scope.instance_id.is_some() {
+                    return Err(Error::Invalid(
+                        "instance-qualified runner scope requires a deployment",
+                    ));
+                }
                 if !known.query_row([&scope.project_id], |row| row.get::<_, bool>(0))? {
                     return Err(Error::Invalid("enabled agent project is unknown"));
                 }

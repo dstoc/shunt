@@ -21,15 +21,32 @@ pub(crate) fn member_fingerprint(bearer: &str) -> Option<[u8; 32]> {
     digest.finish().as_ref().try_into().ok()
 }
 
+fn member_locator_input(proof: &[u8; 32]) -> [u8; 56] {
+    const DOMAIN: &[u8; 24] = b"shunt/member-locator/v1\0";
+    let mut input = [0u8; 56];
+    input[..DOMAIN.len()].copy_from_slice(DOMAIN);
+    input[DOMAIN.len()..].copy_from_slice(proof);
+    input
+}
+
 pub struct Keys {
     seed: hmac::Key,
-    user_tag: hmac::Tag,
-    bootstrap_fingerprint: Option<[u8; 32]>,
+    bootstrap: Bootstrap,
     #[cfg(test)]
     fixture_runner: Option<String>,
     #[cfg(test)]
     fixture_integration: Option<String>,
     fingerprint: String,
+}
+
+enum Bootstrap {
+    Bearer {
+        tag: hmac::Tag,
+        fingerprint: Option<[u8; 32]>,
+    },
+    #[cfg(test)]
+    Locator([u8; 32]),
+    Disabled,
 }
 
 impl Keys {
@@ -61,23 +78,32 @@ impl Keys {
     }
 
     pub fn server(seed: &str, user: &str) -> Result<Self> {
+        ensure!(
+            !user.is_empty() && user != seed,
+            "configure independent user and server credentials"
+        );
+        let mut keys = Self::deployment(seed)?;
+        keys.bootstrap = Bootstrap::Bearer {
+            tag: hmac::sign(&keys.seed, user.as_bytes()),
+            fingerprint: member_fingerprint(user),
+        };
+        Ok(keys)
+    }
+
+    // Deployment maintenance knows the seed but does not need an owner's
+    // bearer. A per-instance owner is matched by the registry's keyed locator.
+    pub(crate) fn deployment(seed: &str) -> Result<Self> {
         let bytes = hex::decode(seed).map_err(|_| anyhow::anyhow!("server seed must be hex"))?;
         ensure!(
             bytes.len() == 32,
             "server seed must contain 32 random bytes"
         );
-        ensure!(
-            !user.is_empty() && user != seed,
-            "configure independent user and server credentials"
-        );
         let seed = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
-        let user_tag = hmac::sign(&seed, user.as_bytes());
         let check = hmac::sign(&seed, b"shunt/seed-check/v1");
         let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, check.as_ref()));
         Ok(Self {
             seed,
-            user_tag,
-            bootstrap_fingerprint: member_fingerprint(user),
+            bootstrap: Bootstrap::Disabled,
             #[cfg(test)]
             fixture_runner: None,
             #[cfg(test)]
@@ -86,19 +112,39 @@ impl Keys {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_instance(seed: &str, locator: [u8; 32]) -> Result<Self> {
+        let mut keys = Self::deployment(seed)?;
+        keys.bootstrap = Bootstrap::Locator(locator);
+        Ok(keys)
+    }
+
     pub fn user(&self, key: &str) -> bool {
-        hmac::verify(&self.seed, key.as_bytes(), self.user_tag.as_ref()).is_ok()
+        match &self.bootstrap {
+            Bootstrap::Bearer { tag, .. } => {
+                hmac::verify(&self.seed, key.as_bytes(), tag.as_ref()).is_ok()
+            }
+            #[cfg(test)]
+            Bootstrap::Locator(_) => {
+                member_fingerprint(key).is_some_and(|fp| self.bootstrap_fingerprint(&fp))
+            }
+            Bootstrap::Disabled => false,
+        }
     }
 
     pub(crate) fn bootstrap_fingerprint(&self, proof: &[u8; 32]) -> bool {
-        self.bootstrap_fingerprint.as_ref() == Some(proof)
+        match &self.bootstrap {
+            Bootstrap::Bearer { fingerprint, .. } => fingerprint.as_ref() == Some(proof),
+            #[cfg(test)]
+            Bootstrap::Locator(locator) => {
+                hmac::verify(&self.seed, &member_locator_input(proof), locator).is_ok()
+            }
+            Bootstrap::Disabled => false,
+        }
     }
 
     pub(crate) fn member_locator(&self, fingerprint: &[u8; 32]) -> hmac::Tag {
-        let mut hmac = hmac::Context::with_key(&self.seed);
-        hmac.update(b"shunt/member-locator/v1\0");
-        hmac.update(fingerprint);
-        hmac.sign()
+        hmac::sign(&self.seed, &member_locator_input(fingerprint))
     }
 
     #[cfg(test)]
@@ -236,21 +282,43 @@ impl Keys {
     }
 
     pub fn issue(&self, id: Uuid) -> String {
-        format!(
-            "{RUN_PREFIX}{}",
-            hex::encode(hmac::sign(&self.seed, &Self::input(id)).as_ref())
-        )
+        let tag = hmac::sign(&self.seed, &Self::input(id));
+        let tag = hex::encode(tag.as_ref());
+        match self.bootstrap {
+            Bootstrap::Bearer { .. } => format!("{RUN_PREFIX}{tag}"),
+            #[cfg(test)]
+            Bootstrap::Locator(_) => format!("{RUN_PREFIX}{id}:{tag}"),
+            Bootstrap::Disabled => format!("{RUN_PREFIX}{id}:{tag}"),
+        }
+    }
+
+    pub(crate) fn deployment_run_id(&self, bearer: &str) -> Option<Uuid> {
+        let (raw, _) = bearer.strip_prefix(RUN_PREFIX)?.split_once(':')?;
+        let id: Uuid = raw.parse().ok()?;
+        (raw == id.to_string() && self.valid_run(id, bearer)).then_some(id)
     }
 
     pub fn valid_run(&self, id: Uuid, bearer: &str) -> bool {
-        let Some(bearer) = bearer.strip_prefix(RUN_PREFIX) else {
+        let Some(body) = bearer.strip_prefix(RUN_PREFIX) else {
             return false;
         };
-        bearer.len() == 64
-            && bearer
+        let body = match self.bootstrap {
+            Bootstrap::Bearer { .. } => body,
+            _ => {
+                let Some((raw, body)) = body.split_once(':') else {
+                    return false;
+                };
+                if raw != id.to_string() {
+                    return false;
+                }
+                body
+            }
+        };
+        body.len() == 64
+            && body
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && hex::decode(bearer)
+            && hex::decode(body)
                 .is_ok_and(|tag| hmac::verify(&self.seed, &Self::input(id), &tag).is_ok())
     }
 

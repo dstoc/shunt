@@ -196,9 +196,7 @@ impl Store {
     }
 
     pub(crate) fn integration_key(&self, key: &str, actor: &str) -> Result<KeyView> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, key)?;
         if !valid_actor(actor) {
             return Err(Error::Invalid("invalid external actor name"));
         }
@@ -228,15 +226,13 @@ impl Store {
         actor: &str,
         update: Change,
     ) -> Result<Mutation> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         if !valid_actor(actor) {
             return Err(Error::Invalid("invalid external actor name"));
         }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        execution_access::require_owner(&tx, &self.keys, key)?;
         restore::allow_work(&tx)?;
         let status = match current(&tx, actor)? {
             Some(status) if Some(status.version) == update.expected => status,

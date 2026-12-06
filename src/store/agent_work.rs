@@ -96,6 +96,8 @@ pub(crate) struct Candidate {
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Availability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     pub generation: Uuid,
     pub project_id: String,
     pub workflow: String,
@@ -343,6 +345,7 @@ fn first_availability(
 ) -> Result<Option<Availability>> {
     let read_offer = |row: &rusqlite::Row<'_>| {
         Ok(Availability {
+            instance_id: None,
             generation,
             project_id: project.into(),
             workflow: row.get(0)?,
@@ -446,6 +449,7 @@ fn next_project_offer(
             )?;
             for scope in states.query_map([], |row| {
                 Ok(EnabledAgent {
+                    instance_id: None,
                     project_id: project.clone(),
                     workflow: row.get(0)?,
                     state: row.get(1)?,
@@ -735,9 +739,7 @@ impl Store {
     }
 
     pub(crate) fn destination_policy(&self, key: &str) -> Result<Policy> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, key)?;
         Ok(self.db.query_row(
             "SELECT revision,coalesce(source,'') FROM routing_policy WHERE singleton=1",
             [],
@@ -751,10 +753,8 @@ impl Store {
     }
 
     pub(crate) fn install_destination(&mut self, key: &str, body: ReplacePolicy) -> Result<Policy> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self.db.transaction()?;
+        execution_access::require_owner(&tx, &self.keys, key)?;
         let changed = tx.execute(
             "UPDATE routing_policy SET revision=revision+1,source=nullif(?,'')
              WHERE singleton=1 AND revision=?",
@@ -905,6 +905,7 @@ impl Store {
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
         let runner = self.runner(key)?;
         let Availability {
+            instance_id: _,
             generation,
             project_id,
             workflow,
@@ -1163,6 +1164,7 @@ mod tests {
         // The configured starter fixture already allows its Implement pair.
         let generation = store.declare("test-runner", None, Declaration::local_command())?;
         let enabled = serde_json::to_string(&[EnabledAgent {
+            instance_id: None,
             project_id: PROJECT.into(),
             workflow: workflow.clone(),
             state: state.into(),
@@ -1335,6 +1337,7 @@ mod tests {
              FROM issues WHERE number IN (1,10001);"
         )?;
         let enabled = vec![EnabledAgent {
+            instance_id: None,
             project_id: PROJECT.into(),
             workflow: workflow.clone(),
             state: state.into(),

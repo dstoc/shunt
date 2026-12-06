@@ -1,0 +1,45 @@
+# Local deployments
+
+Run several Shunt instances on one local server when they need independent work and a shared runner pool. Each instance has its own projects, workflow definitions, routing policy, context, activity and artifact data. The deployment registry owns users, memberships, runners and occupied runner slots.
+
+The server listens on loopback. `/healthz` checks liveness; `/readyz` checks that the registry and all instance stores are readable. A dispatch hold does not make the server unready. Provisioning an instance is a local operator action, not an HTTP endpoint or a permission that instance members receive. Keep the registry and instance files in one private directory on a reliable local filesystem. Do not move or attach individual database files.
+
+## Provision and select an instance
+
+Set `SHUNT_SERVER_SEED` to the deployment's private server seed. Generate a direct-user key locally and keep the key file private. Initialization takes the printed fingerprint, not the bearer:
+
+```sh
+shunt member key --key-file alice.key
+mkdir -m 700 deployment
+shunt instance init --deployment deployment --user alice --fingerprint "$fingerprint"
+shunt instance create --deployment deployment work --owner alice
+shunt instance create --deployment deployment lab --owner alice
+shunt serve --deployment deployment
+```
+
+To give another user ownership of an instance, first enroll that identity through an existing instance owner's membership grant. Stop the deployment, then create the new instance using the registered user ID. Owning one instance does not grant ownership or membership in another.
+
+Manage your own direct-user keys with `shunt member keys`; their names and generations belong to your deployment account, not a selected instance.
+
+Use `--instance work` or set `SHUNT_INSTANCE=work` for human and integration work commands. The CLI sends the selection in the same request, for example `GET /instances/work/v1/projects/ops/issues/42`. Issue numbers, project IDs and workflow names are local to the selected instance. Shunt does not guess an instance, and run keys instead select their own run internally.
+
+## Runners and activity
+
+Use `shunt runner register` once per runner. Registry-level runner commands use the server origin without an instance selector. Use `--enable-agent` with `INSTANCE_ID/PROJECT_ID/WORKFLOW_UUID/STATE_UUID` when running against a deployment. The runner has one authenticated stream and one slot budget across all those scopes. The owner must be eligible to run work in each declared instance.
+
+Pausing a runner stops new reservations and claims across its instances without stopping existing work. Rotating or revoking its credential fences the retired generation immediately. An admitted execution continues to count against the slot budget until its runner proves that the exact execution stopped. The retired credential cannot take new work; it can reconcile its own outstanding stops.
+
+`shunt runner activity` reads the user's private runner history, not instance activity. Its cursor belongs to the user, deployment and current restore epoch. After restoring a deployment, start reading without the old cursor.
+
+## Back up and restore
+
+Stop the server before using deployment maintenance. The snapshot contains the full registry and every registered instance file, including database-stored artifact bytes. It cannot be used to import an individual instance.
+
+```sh
+shunt instance backup --deployment deployment deployment.backup
+shunt instance verify deployment.backup
+shunt instance restore deployment.backup deployment.restored
+shunt serve --deployment deployment.restored
+```
+
+The restored copy starts with a persistent hold in every instance. Each instance owner must confirm the original deployment is fenced and settle all stop obligations in that instance before releasing its hold. Releasing one hold never clears a sibling's hold or frees a slot owed for a sibling execution. Use the matching instance selector with `shunt restore status` and `shunt restore activate`. See [offline database maintenance](offline-backup.md) for single-database operation.

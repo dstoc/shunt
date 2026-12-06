@@ -9,6 +9,7 @@ use super::restore::restore_copy;
 use super::usage_export::export;
 use super::*;
 
+const STARTER: &str = "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d";
 const WORK: &str = "00000000-0000-0000-0000-000000000064";
 const CHECK: &str = "00000000-0000-0000-0000-000000000065";
 pub(super) const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
@@ -455,18 +456,47 @@ fn installed_command_acceptance() {
     let mut executor = run_executor(
         &url,
         &resumed,
-        r#"cat >/dev/null; test -f fixture; candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]'); "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null; echo resumed-fixture"#,
-        &[],
+        r#"
+        cat >/dev/null
+        test "$(cat source/fixture)" = "$2"
+        candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
+        "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
+        observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
+        version=$(printf '%s' "$observation" | jq -er .version)
+        revision=$(printf '%s' "$observation" | jq -er .workflow_revision)
+        "$SHUNT_AGENT_CLI" issue transition "$1" submit --base-version "$version" --workflow-revision "$revision" >/dev/null
+        echo resumed-fixture
+        "#,
+        &[Path::new(dependent), Path::new(&expected)],
     );
     let resumed_owner = executor.execution_id();
     assert!(executor.wait_for_exit().success());
     let resumed = agent_history(&url, resumed_id);
+    assert_eq!(
+        resumed["settlement"]["process"]["code"], 0,
+        "dependent command failed: {}",
+        resumed["logs"]
+    );
+    assert_eq!(resumed["claims"].as_array().unwrap().len(), 1);
     assert_eq!(resumed["claims"][0]["issue_id"], dependent);
-    assert_eq!(resumed["settlement"]["process"]["code"], 0);
+    assert_eq!(resumed["settlement"]["outcome"], "progress");
+    assert_eq!(cli(&url, &["show", dependent])["workflow_state"], CHECK);
+    assert_eq!(
+        resumed["settlement"]["process"]["checkouts"][0]["commit"],
+        fixture.revision
+    );
+    assert_eq!(resumed["logs"][0]["text"], "resumed-fixture\n");
     assert_eq!(resumed["stop_pending"], true);
     drop(stream);
 
+    // The witness uses Starter's complete action. The accepted
+    // issue and its dependent keep their installed rehearsal workflow.
+    select_fixture_workflow(&url, "default", STARTER);
     let witness = new_issue(&url, "Complete after held restore");
+    assert_eq!(
+        cli(&url, &["show", &witness])["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
     let stop_hold = format!("awaiting verified local stop for run {resumed_id}");
     wait_until(|| {
         let issue = cli(&url, &["show", &witness]);
@@ -542,10 +572,14 @@ fn installed_command_acceptance() {
     let restored_owner = executor.execution_id();
     assert!(executor.wait_for_exit().success());
     let completed = agent_history(&url, restored_run);
+    assert_eq!(
+        completed["settlement"]["process"]["code"], 0,
+        "restored witness command failed: {}",
+        completed["logs"]
+    );
     assert_eq!(completed["claims"].as_array().unwrap().len(), 1);
     assert_eq!(completed["claims"][0]["issue_id"], witness);
     assert_eq!(completed["settlement"]["outcome"], "progress");
-    assert_eq!(completed["settlement"]["process"]["code"], 0);
     assert_eq!(
         completed["settlement"]["process"]["checkouts"][0]["commit"],
         fixture.revision
