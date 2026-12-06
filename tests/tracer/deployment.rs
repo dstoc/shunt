@@ -209,6 +209,7 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         json_response(get(&format!("{url}/v1/instances"), replacement)),
         json!(["alpha", "beta"])
     );
+    let retired_owner = owner;
     let owner = replacement;
     let scoped = |url: &str, id: &str| format!("{url}/instances/{id}");
     let registered = json_response(post(
@@ -253,6 +254,21 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     assert_eq!(beta_offer["instance_id"], "beta");
     let alpha_issue = new_issue(&url, owner, "alpha");
     assert_eq!(alpha_issue["number"], beta_issue["number"]);
+    let issue_in = |instance: &str| {
+        let issue = match instance {
+            "alpha" => &alpha_issue,
+            "beta" => &beta_issue,
+            _ => panic!("unexpected fixture instance: {instance}"),
+        };
+        issue["issue_id"].as_str().unwrap()
+    };
+    let projects =
+        |url: &str, instance: &str| format!("{}/v1/projects/default", scoped(url, instance));
+    let issue_path =
+        |url: &str, instance: &str, id: &str| format!("{}/issues/{id}", projects(url, instance));
+    let show = |url: &str, instance: &str| {
+        json_response(get(&issue_path(url, instance, issue_in(instance)), owner))
+    };
     let alpha_offer = loop {
         let offer = frame(&mut stream);
         if offer["instance_id"] == "alpha" {
@@ -344,7 +360,21 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         .status(),
         204
     );
-    assert!(!claim_fixture(&url, run, run_key, execution).is_empty());
+    let old_claim = claim_fixture(&url, run, run_key, execution);
+    assert!(!old_claim.is_empty());
+    let history_comment = Uuid::new_v4();
+    for instance in ["alpha", "beta"] {
+        post(
+            &format!(
+                "{}/comments",
+                issue_path(&url, instance, issue_in(instance))
+            ),
+            owner,
+            json!({"request_id":history_comment,"body":instance,"blind":true}),
+        )
+        .error_for_status()
+        .unwrap();
+    }
     assert!(
         !get(
             &format!("{}/v1/agents/{run}", scoped(&url, sibling_id)),
@@ -377,9 +407,43 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         json_response(get(&instances, owner)),
         json!(["alpha", "beta"])
     );
-    for key in [RUNNER, run_key] {
+    for key in [retired_owner, RUNNER, run_key] {
         assert_eq!(get(&instances, key).status(), StatusCode::FORBIDDEN);
     }
+    for (instance, other) in [("alpha", "beta"), ("beta", "alpha")] {
+        let restored_issue = json_response(get(&issue_path(&url, instance, "1"), owner));
+        assert_eq!(restored_issue["issue_id"], issue_in(instance));
+        assert_eq!(restored_issue["title"], instance);
+        assert_eq!(
+            get(&issue_path(&url, other, issue_in(instance)), owner).status(),
+            StatusCode::NOT_FOUND,
+        );
+        let comments = json_response(get(
+            &format!(
+                "{}/comments",
+                issue_path(&url, instance, issue_in(instance))
+            ),
+            owner,
+        ));
+        assert_eq!(comments["items"].as_array().unwrap().len(), 1);
+        assert_eq!(comments["items"][0]["body"], instance);
+    }
+    let old_history_path = format!("{}/v1/agents/{run}", scoped(&url, winner_id));
+    let restored_history = json_response(get(&old_history_path, owner));
+    assert_eq!(restored_history["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(restored_history["claims"][0]["id"], old_claim);
+    assert_eq!(
+        restored_history["claims"][0]["issue_id"],
+        issue_in(winner_id)
+    );
+    assert_eq!(
+        get(
+            &format!("{}/v1/agents/{run}", scoped(&url, sibling_id)),
+            owner
+        )
+        .status(),
+        StatusCode::NOT_FOUND,
+    );
     assert_eq!(holds(&url), json!([run]));
     assert_eq!(
         post(
@@ -408,17 +472,24 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    let release = |id: &str| {
-        let path = format!("{}/v1/restore", scoped(&url, id));
-        let hold = json_response(get(&path, owner));
+    let restore_path = |id: &str| format!("{}/v1/restore", scoped(&url, id));
+    let restore_id = |id: &str| json_response(get(&restore_path(id), owner))["restore_id"].clone();
+    let winner_hold = restore_id(winner_id);
+    let sibling_hold = restore_id(sibling_id);
+    assert!(winner_hold.is_string() && sibling_hold.is_string());
+    assert_ne!(winner_hold, sibling_hold);
+    let release = |id: &str, hold: &Value| {
         post(
-            &path,
+            &restore_path(id),
             owner,
-            json!({"restore_id":hold["restore_id"],"original_fenced":true}),
+            json!({"restore_id":hold,"original_fenced":true}),
         )
     };
-    assert!(release(sibling_id).status().is_success());
-    assert_eq!(release(winner_id).status(), StatusCode::CONFLICT);
+    assert!(release(sibling_id, &sibling_hold).status().is_success());
+    assert_eq!(
+        release(winner_id, &winner_hold).status(),
+        StatusCode::CONFLICT
+    );
     let stop = |executor| {
         post(
             &format!("{url}/v1/runs/{run}/ownership"),
@@ -436,8 +507,30 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     let mut stream = open(&url);
     let offer = frame(&mut stream);
     assert_eq!(offer["instance_id"], sibling_id);
+    // Probe the held scope with the current connection generation while
+    // capacity is free, so a stale session or the slot limit cannot mask it.
+    let mut held_offer = winning_offer.clone();
+    held_offer["generation"] = offer["generation"].clone();
+    let held_launch = register(&url, Uuid::new_v4(), &held_offer);
+    assert_eq!(held_launch.status(), StatusCode::CONFLICT);
+    assert_eq!(held_launch.text().unwrap(), "dispatch held after restore");
     let assignment = json_response(register(&url, Uuid::new_v4(), &offer));
-    assert!(release(winner_id).status().is_success());
+    let complete = |instance: &str, run: &str, key: &str, execution: Uuid| {
+        let before = show(&url, instance);
+        assert_eq!(before["claim"]["run_id"], run);
+        post(
+            &format!("{url}/v1/agents/{run}/issues/{}/action", issue_in(instance)),
+            key,
+            json!({"execution_id":execution,"action":"complete","body":{
+                "base_version":before["version"],"workflow_revision":before["workflow_revision"]
+            }}),
+        )
+        .error_for_status()
+        .unwrap();
+        let after = show(&url, instance);
+        assert_eq!(after["workflow_state"], WorkflowStateId::DONE.as_str());
+        assert!(after["claim"].is_null());
+    };
     assert_eq!(
         json_response(get(&format!("{url}/v1/runners/{runner}/pickup"), owner)),
         json!({"paused":false,"revision":3})
@@ -457,6 +550,38 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         .status(),
         204
     );
+    assert!(!claim_fixture(&url, run, run_key, execution).is_empty());
+    complete(sibling_id, run, run_key, execution);
+    assert_eq!(restore_id(sibling_id), Value::Null);
+    assert_eq!(restore_id(winner_id), winner_hold);
+    assert_eq!(
+        show(&url, winner_id)["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
+    );
+    assert_eq!(
+        release(winner_id, &sibling_hold).status(),
+        StatusCode::CONFLICT
+    );
+    assert!(release(winner_id, &winner_hold).status().is_success());
+
+    // Keep the active-claim fence covered during key rotation, using different
+    // work from the issue already completed while the sibling was held.
+    let rotation_issue = new_issue(&url, owner, sibling_id);
+    wait_until_named("rotation fixture issue routes to its agent", || {
+        let candidates = json_response(
+            http()
+                .get(format!("{url}/v1/agents/{run}/queue"))
+                .bearer_auth(run_key)
+                .query(&[("execution_id", execution)])
+                .send()
+                .unwrap(),
+        );
+        candidates
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["issue"] == rotation_issue["issue_id"])
+    });
     assert!(!claim_fixture(&url, run, run_key, execution).is_empty());
     let successor = format!("sk-shn-{}", "73".repeat(32));
     let rotate = |replacement: &str| {
@@ -491,16 +616,30 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     );
     // Both Stores have a generation-one projection. The replacement must
     // connect before the old executor's stop, without taking its slot.
-    let mut replacement_stream = BufReader::new(
-        connect_work(&url, &successor, &declaration, WAIT)
-            .error_for_status()
-            .unwrap(),
-    );
+    let replacement_stream = connect_work(&url, &successor, &declaration, WAIT)
+        .error_for_status()
+        .unwrap();
     assert_eq!(holds(&url), json!([run]));
     assert!(post(&stop_path, RUNNER, stop).status().is_success());
     assert_eq!(holds(&url), json!([]));
 
-    let fresh_offer = frame(&mut replacement_stream);
+    // Keep the broad rotation check above. For the final work proof, select
+    // only the original winning scope: the rotation fixture may now be
+    // queued in its sibling, which need not yield the next offer.
+    let mut winner_only = declaration.clone();
+    winner_only["enabled_agents"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|scope| scope["instance_id"] == winner_id);
+    assert_eq!(winner_only["enabled_agents"].as_array().unwrap().len(), 1);
+    let mut winner_stream = BufReader::new(
+        connect_work(&url, &successor, &winner_only, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    drop(replacement_stream);
+    let fresh_offer = frame(&mut winner_stream);
+    assert_eq!(fresh_offer["instance_id"], winner_id);
     let resumed = json_response(post(
         &format!("{url}/v1/agent-launches"),
         &successor,
@@ -520,13 +659,19 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         StatusCode::NO_CONTENT,
     );
     assert!(!claim_fixture(&url, fresh_id, fresh_key, fresh_execution).is_empty());
+    complete(winner_id, fresh_id, fresh_key, fresh_execution);
+    assert_eq!(restore_id(winner_id), Value::Null);
+    assert_eq!(
+        show(&url, sibling_id)["workflow_state"],
+        WorkflowStateId::DONE.as_str()
+    );
     let fresh_stop = post(
         &format!("{url}/v1/runs/{fresh_id}/ownership"),
         &successor,
         json!({"execution_id":fresh_execution,"observation":"stopped"}),
     );
     assert!(fresh_stop.status().is_success());
-    drop(replacement_stream);
+    drop(winner_stream);
     drop(stream);
     shutdown(server);
     let rotated_bundle = root.path().join("rotated-backup");
