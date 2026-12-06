@@ -30,9 +30,12 @@ fn verify_settlements(db: &Connection) -> Result<()> {
                         AND r.recovery IN ('blocked_before_start','duplicate_before_start'))
                 ))
                 OR (p.run_id=r.id AND (
-                    (EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
+                    ((EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor AND
                         (u.id='user' OR (u.grant_sequence<a.sequence
                         AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
+                      OR (a.kind='issue_created' AND EXISTS (
+                        SELECT 1 FROM external_issue_create_audit audit
+                        WHERE audit.sequence=a.sequence AND audit.issue_id=a.issue_id)))
                      AND r.recovery IN ('blocked_before_start','duplicate_before_start')
                      AND ((a.kind='duplicate_changed' AND p.kind IN ('duplicate_changed','blocker_resolution_changed'))
                           OR (a.kind='issue_created' AND p.kind='blocking_relations_added')))

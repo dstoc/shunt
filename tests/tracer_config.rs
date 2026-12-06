@@ -389,6 +389,30 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         }
         assert!(requests.try_recv().is_err());
     };
+    let mut create = cli();
+    create
+        .env("SHUNT_API_KEY", "sk-she-fixture-only")
+        .env("SHUNT_SERVER", &origin)
+        .env("SHUNT_PROJECT", "default")
+        .args([
+            "--project",
+            "ops-7",
+            "issue",
+            "create",
+            "--title",
+            "single request",
+            "--blocked-by",
+            "42",
+            "--blocks",
+            "ops-7/43",
+            "--duplicate-of",
+            ISSUE,
+        ]);
+    assert_eq!(
+        parse_report(bounded_output(create).await)["issue_id"],
+        ISSUE
+    );
+    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
     for (explicit, environment) in [(None, "ops-7"), (Some("ops-7"), "default")] {
         for (operation, method) in [
             (&["issue", "list", "--json"][..], Method::GET),
@@ -2615,7 +2639,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
                         }
                         view
                     } else {
-                        json!({"scope":"none","project_ids":[],"direct_move":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
+                        json!({"scope":"none","project_ids":[],"direct_move":false,"create_issue":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
                     };
                     sent.send((method, path, body)).unwrap();
                     Json(reply)

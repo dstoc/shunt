@@ -400,26 +400,88 @@ pub(super) fn insert_create_blockers(
     Ok(())
 }
 
+enum IssueCreator {
+    Direct(String),
+    External {
+        actor: String,
+        identity: Uuid,
+        credential: Uuid,
+        grant: Uuid,
+    },
+}
+
+impl IssueCreator {
+    fn event_actor(&self) -> &str {
+        match self {
+            Self::Direct(user) => user,
+            Self::External { actor, .. } => actor,
+        }
+    }
+
+    fn direct_user(&self) -> Option<&str> {
+        match self {
+            Self::Direct(user) => Some(user),
+            Self::External { .. } => None,
+        }
+    }
+
+    fn integration(&self) -> Option<String> {
+        match self {
+            Self::Direct(_) => None,
+            Self::External { identity, .. } => Some(identity.to_string()),
+        }
+    }
+}
+
 impl Store {
     pub(crate) fn create(
         &mut self,
-        user: &str,
-        project: Option<&str>,
+        key: &str,
+        selected: Option<&str>,
         request: CreateIssue<String>,
     ) -> Result<Created> {
-        let (project, actor) = self.work_project(user, project)?;
-        self.create_with_references(project, request, actor.id())
+        let project = selected.unwrap_or(agent_work::PROJECT);
+        self.create_resolving(
+            project,
+            request,
+            |tx, keys| match execution_access::direct_principal(tx, keys, key) {
+                Ok(principal) => Ok(IssueCreator::Direct(principal.id().into())),
+                Err(Error::Unauthorized) if selected.is_some() => {
+                    let principal = integration_keys::authorize(
+                        tx,
+                        keys,
+                        integration_keys::Proof::Bearer(key),
+                    )?;
+                    let scope = external_project_grants::project_grant_for(tx, principal, project)?
+                        .filter(|scope| scope.grant.create_issue)
+                        .ok_or(Error::Unauthorized)?;
+                    let name = integration_keys::actor_name(tx, principal.integration)?;
+                    Ok(IssueCreator::External {
+                        actor: format!("external:{name}"),
+                        identity: principal.integration,
+                        credential: principal.credential,
+                        grant: scope.grant.grant_id,
+                    })
+                }
+                Err(error) => Err(error),
+            },
+            |tx, reference| issues::resolve_scoped_issue(tx, project, &reference),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn create_with_references(
         &mut self,
         project: &str,
         request: CreateIssue<String>,
         actor: &str,
     ) -> Result<Created> {
-        self.create_resolving(project, request, actor, |tx, reference| {
-            issues::resolve_scoped_issue(tx, project, &reference)
-        })
+        self.create_resolving(
+            project,
+            request,
+            |_, _| Ok(IssueCreator::Direct(actor.into())),
+            |tx, reference| issues::resolve_scoped_issue(tx, project, &reference),
+        )
     }
 
     #[cfg(test)]
@@ -428,19 +490,35 @@ impl Store {
         project: &str,
         request: CreateIssue,
     ) -> Result<Created> {
-        self.create_resolving(project, request, "user", |_, id| Ok(id))
+        self.create_resolving(
+            project,
+            request,
+            |_, _| Ok(IssueCreator::Direct("user".into())),
+            |_, id| Ok(id),
+        )
     }
 
     fn create_resolving<T: Ord>(
         &mut self,
         project: &str,
         request: CreateIssue<T>,
-        actor: &str,
+        authorize: impl FnOnce(&Transaction<'_>, &Keys) -> Result<IssueCreator>,
         resolve: impl Fn(&Transaction<'_>, T) -> Result<Uuid>,
     ) -> Result<Created> {
+        let tx = self.db.transaction()?;
+        let creator = authorize(&tx, &self.keys)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+            [project],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Missing);
+        }
         validate_title(&request.title)?;
         validate_description(request.description.as_deref())?;
-        let tx = self.db.transaction()?;
+        let actor = creator.event_actor();
+        let direct_user = creator.direct_user();
+        let integration = creator.integration();
         let request = CreateIssue {
             request_id: request.request_id,
             title: request.title,
@@ -464,13 +542,13 @@ impl Store {
             serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
         let existing = tx
             .query_row(
-                "SELECT id,create_task,create_description,initial_links,create_actor FROM issues WHERE project_id=? AND request_id=?",
+                "SELECT id,create_task,create_description,initial_links,create_actor,create_integration FROM issues WHERE project_id=? AND request_id=?",
                 params![project, request.request_id.to_string()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)),
             )
             .optional()?;
-        if let Some((id, title, description, links, creator)) = existing {
-            if creator != actor
+        if let Some((id, title, description, links, user, external)) = existing {
+            if (user.as_deref(), external.as_deref()) != (direct_user, integration.as_deref())
                 || title != request.title
                 || description != request.description
                 || intention != links
@@ -504,20 +582,30 @@ impl Store {
         }
         let number = issues::next_issue_number(&tx, project)?;
         tx.execute(
-            "INSERT INTO issues(project_id,number,id,request_id,task,description,initial_links,duplicate_of,workflow_id,workflow_state,create_task,create_description,create_actor)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO issues(project_id,number,id,request_id,task,description,initial_links,duplicate_of,workflow_id,workflow_state,create_task,create_description,create_actor,create_integration)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 project, number, issue,
                 request.request_id.to_string(),
                 request.title, request.description,
                 intention,
-                duplicate, workflow, initial, request.title, request.description, actor
+                duplicate, workflow, initial, request.title, request.description, direct_user, integration
             ],
         )?;
-        execution_access::initialize_issue(&tx, &issue, Some(actor))?;
+        execution_access::initialize_issue(&tx, &issue, direct_user)?;
         insert_create_blockers(&tx, project, &issue, &request.blocked_by, &request.blocks)?;
         event(&tx, "issue_created", actor, &issue, None)?;
         let sequence = tx.last_insert_rowid();
+        if let IssueCreator::External {
+            credential, grant, ..
+        } = &creator
+        {
+            tx.execute(
+                "INSERT INTO external_issue_create_audit(sequence,issue_id,credential_id,grant_id)
+                 VALUES(?,?,?,?)",
+                params![sequence, issue, credential.to_string(), grant.to_string()],
+            )?;
+        }
         for peer_id in request.blocked_by.union(&request.blocks) {
             let peer = peer_id.to_string();
             let run = if duplicate.is_some() && request.blocks.contains(peer_id) {

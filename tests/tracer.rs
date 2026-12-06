@@ -26,6 +26,8 @@ mod health;
 mod installed_acceptance;
 #[path = "tracer/integration_grant.rs"]
 mod integration_grant;
+#[path = "tracer/integration_issue_create.rs"]
+mod integration_issue_create;
 #[path = "tracer/integration_key.rs"]
 mod integration_key;
 #[path = "tracer/integration_recovery_gate.rs"]
