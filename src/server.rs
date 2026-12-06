@@ -607,11 +607,17 @@ async fn create(
 struct BlockerActor {
     run_id: Option<Uuid>,
     execution_id: Option<Uuid>,
+    dependent_project: Option<String>,
+    prerequisite_project: Option<String>,
+}
+
+fn relation_uuid(reference: &str) -> Result<Uuid, Error> {
+    Uuid::parse_str(reference).map_err(|_| Error::Invalid("expected an issue UUID"))
 }
 
 async fn set_blocker(
     State(app): State<App>,
-    Path((dependent, prerequisite)): Path<(Uuid, Uuid)>,
+    Path((dependent, prerequisite)): Path<(String, String)>,
     method: axum::http::Method,
     headers: HeaderMap,
     actor: Result<Query<BlockerActor>, axum::extract::rejection::QueryRejection>,
@@ -622,26 +628,52 @@ async fn set_blocker(
     let add = method == axum::http::Method::PUT;
     let scope = issue_scope(actor.run_id, actor.execution_id)?;
     app.change(move |db| match scope {
-        None => db.set_blocker(&key, dependent, prerequisite, add),
-        Some(scope) => db.set_agent_blocker(scope, &key, (dependent, prerequisite), add),
+        None => db.set_blocker_references(
+            &key,
+            (&dependent, actor.dependent_project.as_deref()),
+            (&prerequisite, actor.prerequisite_project.as_deref()),
+            add,
+        ),
+        Some(scope) => {
+            if actor.dependent_project.is_some() || actor.prerequisite_project.is_some() {
+                return Err(Error::Unauthorized);
+            }
+            db.set_agent_blocker(
+                scope,
+                &key,
+                (relation_uuid(&dependent)?, relation_uuid(&prerequisite)?),
+                add,
+            )
+        }
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(serde::Deserialize)]
+struct DuplicateIssuePath {
+    project: Option<String>,
+    id: String,
+}
+
 async fn change_duplicate(
     State(app): State<App>,
-    Path(issues::OwnerIssuePath { project, id }): Path<issues::OwnerIssuePath>,
+    Path(DuplicateIssuePath { project, id }): Path<DuplicateIssuePath>,
     headers: HeaderMap,
     actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
-    Json(edit): Json<ChangeDuplicate>,
+    Json(edit): Json<ChangeDuplicate<String>>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
     let actor = issue_actor(actor)?;
     app.change(move |db| match (project.as_deref(), actor) {
-        (None, Some(scope)) => db.change_agent_duplicate(&key, scope, id, edit),
+        (None, Some(scope)) => db.change_agent_duplicate(
+            &key,
+            scope,
+            relation_uuid(&id)?,
+            edit.try_map(|id| relation_uuid(&id))?,
+        ),
         (Some(_), Some(_)) => Err(Error::Unauthorized),
-        (project, None) => db.change_duplicate(&key, project, id, edit),
+        (project, None) => db.change_duplicate_references(&key, project, &id, edit),
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

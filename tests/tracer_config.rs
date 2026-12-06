@@ -214,6 +214,24 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                             (StatusCode::OK, Json(json!({"items":[],"next_cursor":null})))
                         }
                     }
+                    "/v1/issues/43/blockers/42" | "/v1/issues/43/blockers/999" => {
+                        let status = if uri.path().ends_with("/999") {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::NO_CONTENT
+                        };
+                        (status, Json(json!(null)))
+                    }
+                    path if path == format!("/v1/projects/ops-7/issues/{FOREIGN}/duplicate") => {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body, json!({"action":"add","target":"42"}));
+                        (StatusCode::NO_CONTENT, Json(json!(null)))
+                    }
+                    "/v1/projects/ops-7/issues/42/duplicate" => {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body, json!({"action":"move","from":FOREIGN,"to":"43"}));
+                        (StatusCode::NO_CONTENT, Json(json!(null)))
+                    }
                     path if path == format!("/v1/projects/wrong/issues/{ISSUE}") => (
                         StatusCode::NOT_FOUND, Json(json!({})),
                     ),
@@ -574,7 +592,30 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         (Method::GET, &format!("{version}/member?path=one.txt")),
     ]);
 
-    let qualified_duplicate = format!("/v1/projects/ops-7/issues/{ISSUE}/duplicate");
+    for (verb, method) in [("block", Method::PUT), ("unblock", Method::DELETE)] {
+        let mut blocker = owner();
+        blocker
+            .env("SHUNT_PROJECT", "ops-7")
+            .args(["issue", verb, "default/42", "43"]);
+        assert!(bounded_output(blocker).await.status.success());
+        expect(&[(
+            method,
+            "/v1/issues/43/blockers/42?dependent_project=ops-7&prerequisite_project=default",
+        )]);
+    }
+
+    let mut blocker = owner();
+    blocker
+        .env("SHUNT_PROJECT", "ops-7")
+        .args(["issue", "block", "default/999", "43"]);
+    let denied = bounded_output(blocker).await;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
+    expect(&[(
+        Method::PUT,
+        "/v1/issues/43/blockers/999?dependent_project=ops-7&prerequisite_project=default",
+    )]);
+
     let mut duplicate = owner();
     duplicate.env("SHUNT_PROJECT", "default").args([
         "issue",
@@ -584,13 +625,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         reference,
     ]);
     assert!(bounded_output(duplicate).await.status.success());
-    expect(&[
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (
-            Method::POST,
-            &format!("/v1/projects/ops-7/issues/{FOREIGN}/duplicate"),
-        ),
-    ]);
+    expect(&[(
+        Method::POST,
+        &format!("/v1/projects/ops-7/issues/{FOREIGN}/duplicate"),
+    )]);
 
     let mut duplicate = owner();
     duplicate.env("SHUNT_PROJECT", "ops-7").args([
@@ -599,13 +637,19 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "move",
         "42",
         FOREIGN,
-        ISSUE,
+        "ops-7/43",
     ]);
     assert!(bounded_output(duplicate).await.status.success());
-    expect(&[
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::POST, &qualified_duplicate),
-    ]);
+    expect(&[(Method::POST, "/v1/projects/ops-7/issues/42/duplicate")]);
+
+    let mut duplicate = owner();
+    duplicate
+        .env("SHUNT_PROJECT", "ops-7")
+        .args(["issue", "duplicate", "add", "42", "default/43"]);
+    let denied = bounded_output(duplicate).await;
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("same project"));
+    expect(&[]);
 
     let mut duplicate = owner();
     duplicate.env("SHUNT_PROJECT", "missing").args([

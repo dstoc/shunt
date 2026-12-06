@@ -514,7 +514,7 @@ At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for ex
 
 The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. With the run key and admitted execution's environment, use the same commands. Both endpoints must be in the run's project, and the run must have a live claim on at least one of them. The server finds that claim; the CLI does not need its ID.
 
-For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. A run sends `run_id` and `execution_id` in the query and its run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
+For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. For a numbered owner operand, also send its project ID as `dependent_project` or `prerequisite_project` in the query. Shunt resolves both operands in the write request. A run uses UUID operands, sends `run_id` and `execution_id` in the query, and sends its run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
 
 Owner issue detail lists each declared prerequisite in `blockers`, with its current canonical issue and effective completion, in prerequisite-ID order. The `blocks` field lists UUIDs of issues that directly name this issue as a prerequisite. These are declared links, so a link to a duplicate alias appears on that alias. The list contains at most 32 UUIDs in ascending order. If more direct dependents exist, `blocks_truncated` is true.
 
@@ -524,7 +524,7 @@ A prerequisite clears its hold when the canonical issue reaches its terminal sta
 
 Only an issue without a duplicate target can enter an agent queue. If A points to B and B points to C, C is the canonical issue for both aliases. Each alias keeps its own workflow, prerequisites and run history. A prerequisite declared only on A does not hold C.
 
-Use the direct user key for issues in the configured project. Operands accept UUIDs or `PROJECT/NUMBER`; bare numbers use `SHUNT_PROJECT`. Each numbered operand selects its project independently, and all operands must belong to the same project. With references in `alias`, `first` and `second`, run these commands in the guide's shell.
+Use the direct user key for issues in the configured project. Operands accept UUIDs or `PROJECT/NUMBER`; bare numbers use `SHUNT_PROJECT`. Each numbered operand selects its project independently, and all operands must belong to the same project. The owner CLI sends the operands in one write request; the server looks up the numbers. With references in `alias`, `first` and `second`, run these commands in the guide's shell.
 
 ```bash
 issue duplicate add "$alias" "$first"

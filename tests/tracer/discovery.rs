@@ -148,12 +148,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         "{:?}",
         removed
     );
-    assert_eq!(
-        String::from_utf8_lossy(&removed.stderr),
-        format!(
-            "Resolved blocker issue number 1 to {prerequisite}\nResolved blocked issue number 3 to {linked}\n"
-        )
-    );
+    assert!(removed.stderr.is_empty());
     assert_eq!(cli(&url, &["show", "3"])["blockers"], json!([]));
 
     let added = issue_command(&url, &["block", "1", linked]);
@@ -184,12 +179,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         "{:?}",
         alias
     );
-    assert_eq!(
-        String::from_utf8_lossy(&alias.stderr),
-        format!(
-            "Resolved alias issue number 3 to {linked}\nResolved target issue number 1 to {prerequisite}\n"
-        )
-    );
+    assert!(alias.stderr.is_empty());
     assert_eq!(cli(&url, &["show", "3"])["duplicate_of"], prerequisite);
 
     for reference in ["3", "default/3"] {

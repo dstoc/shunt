@@ -527,6 +527,7 @@ impl Store {
         Ok(Created { issue_id })
     }
 
+    #[cfg(test)]
     pub fn set_blocker(
         &mut self,
         user: &str,
@@ -534,10 +535,37 @@ impl Store {
         prerequisite: Uuid,
         add: bool,
     ) -> Result<()> {
+        self.set_blocker_resolving(user, add, |_| Ok((dependent, prerequisite)))
+    }
+
+    pub(crate) fn set_blocker_references(
+        &mut self,
+        user: &str,
+        dependent: (&str, Option<&str>),
+        prerequisite: (&str, Option<&str>),
+        add: bool,
+    ) -> Result<()> {
+        let resolve = |tx: &Transaction<'_>, (reference, project)| match project {
+            Some(project) => issues::resolve_scoped_issue(tx, project, reference),
+            None => Uuid::parse_str(reference)
+                .map_err(|_| Error::Invalid("numbered blocker operands require a project ID")),
+        };
+        self.set_blocker_resolving(user, add, |tx| {
+            Ok((resolve(tx, dependent)?, resolve(tx, prerequisite)?))
+        })
+    }
+
+    fn set_blocker_resolving(
+        &mut self,
+        user: &str,
+        add: bool,
+        resolve: impl FnOnce(&Transaction<'_>) -> Result<(Uuid, Uuid)>,
+    ) -> Result<()> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
         let tx = self.db.transaction()?;
+        let (dependent, prerequisite) = resolve(&tx)?;
         // The direct owner can write both endpoints anywhere in this instance.
         // Even a set replay must name two existing issues.
         for id in [dependent, prerequisite] {
@@ -604,6 +632,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn change_duplicate(
         &mut self,
         user: &str,
@@ -611,8 +640,39 @@ impl Store {
         id: Uuid,
         edit: ChangeDuplicate,
     ) -> Result<()> {
+        self.change_duplicate_resolving(user, requested_project, |_, _| Ok((id, edit)))
+    }
+
+    pub(crate) fn change_duplicate_references(
+        &mut self,
+        user: &str,
+        requested_project: Option<&str>,
+        reference: &str,
+        edit: ChangeDuplicate<String>,
+    ) -> Result<()> {
+        self.change_duplicate_resolving(user, requested_project, |tx, project| {
+            let resolve = |reference: &str| match requested_project {
+                Some(_) => issues::resolve_project_path_issue(tx, project, reference),
+                None => Uuid::parse_str(reference).map_err(|_| {
+                    Error::Invalid("numbered duplicate operands require a project ID")
+                }),
+            };
+            Ok((
+                resolve(reference)?,
+                edit.try_map(|reference| resolve(&reference))?,
+            ))
+        })
+    }
+
+    fn change_duplicate_resolving(
+        &mut self,
+        user: &str,
+        requested_project: Option<&str>,
+        resolve: impl FnOnce(&Transaction<'_>, &str) -> Result<(Uuid, ChangeDuplicate)>,
+    ) -> Result<()> {
         let project = self.owner_issue_project(user, requested_project)?;
         let tx = self.db.transaction()?;
+        let (id, edit) = resolve(&tx, project)?;
         let expired = edit_duplicate(&tx, project, id, edit, None, (self.clock)())?;
         tx.commit()?;
         self.dispatch_changed |= expired;
