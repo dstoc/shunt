@@ -1069,9 +1069,9 @@ fn blocker_cli_scopes_each_edit_to_its_live_claim_and_replays_safely() {
         assert_eq!(result.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&result.stderr).contains("required arguments"));
     }
-    let number = invoke("block", "3", &issue, &flags);
-    assert!(!number.status.success());
-    assert!(String::from_utf8_lossy(&number.stderr).contains("UUID"));
+    let unknown = invoke("block", "999", &issue, &flags);
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("HTTP 404"));
     for (target, wrong_claim) in [(&issue, &sibling_claim), (&sibling, &claim)] {
         let result = invoke("block", &blocker, target, &auth(wrong_claim.as_str()));
         assert!(!result.status.success());
@@ -1080,7 +1080,7 @@ fn blocker_cli_scopes_each_edit_to_its_live_claim_and_replays_safely() {
     assert_eq!(versions(), before);
     assert!(relation_history().is_empty());
 
-    check_ok(invoke("block", &blocker, &issue, &flags));
+    check_ok(invoke("block", "3", &issue, &flags));
     let linked = versions();
     assert_ne!(linked, before);
     assert_eq!(
