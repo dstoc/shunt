@@ -74,6 +74,8 @@ mod quarantine;
 mod reentry;
 #[path = "tracer/restore.rs"]
 mod restore;
+#[path = "tracer/run_issue_watch.rs"]
+mod run_issue_watch;
 #[path = "tracer/runner_activity.rs"]
 mod runner_activity;
 #[path = "tracer/runner_multiple.rs"]

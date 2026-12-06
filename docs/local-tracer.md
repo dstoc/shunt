@@ -325,6 +325,12 @@ The server accepts up to four qualified streams at once, including snapshot prep
 
 The server checks the grant on each read and again before yielding a prepared frame. Withdrawal or a restore hold closes the stream at the next check. A frame already handed to HTTP delivery can still arrive. Resume IDs have no clock expiry. They depend on the current credential, grant, server seed, and retained position. A fresh grant after withdrawal or restore requires a new snapshot.
 
+## Watch one issue during a run
+
+Use `shunt issue watch ISSUE` to follow changes to an issue the current execution can read, even without a claim. Use `--snapshot` to print the current issue first, `--after 0` to replay visible history, or `--after TOKEN` to resume. The HTTP equivalent is one request to `GET /v1/projects/{project}/issues/{issue}/activity` with the run key and query parameters `run_id`, `execution_id`, and optional `snapshot` and `after`. Use `auto` for the run's project. An explicit project ID must match, and the issue path accepts UUID or project-local number.
+
+The CLI prints one JSON object per line. The stream starts with `opened` or `snapshot`, then emits `replay` and `tail` changes. Save each `checkpoint.through` token after processing the preceding change. For a live-only subscription, the opening `high_water` token is also a starting point. Tokens are opaque and only work for the same issue and execution. Do not use the opening token to skip replay. The stream excludes private runner, peer claim, and consent details. Other issues do not generate checkpoints. Loss of access closes the stream; an interrupted read fails the command, so reconnect from the last saved checkpoint.
+
 ## Take a workflow action
 
 Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry. Run action commands also accept a bare issue number in the run’s project or that project’s `PROJECT/NUMBER`. Send a number in the issue path and, if supplied, the matching project ID in the `project` query parameter.

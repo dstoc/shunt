@@ -9,6 +9,7 @@ mod guidance;
 mod health;
 mod integration_grant;
 mod integration_key;
+pub(crate) mod issue_watch;
 mod issues;
 mod journals;
 mod owner_activation;
@@ -392,6 +393,7 @@ fn routes(app: App) -> Router {
         )
         .route("/v1/activity", get(activity::subscribe_actor))
         .merge(qualified_activity::routes())
+        .merge(issue_watch::routes())
         .merge(qualified_transition::routes())
         .route("/v1/issues/{id}/activity", get(activity::subscribe))
         .route("/v1/issues/{id}/workflow", get(external_workflow))
