@@ -33,15 +33,15 @@ pub const ISSUE_DESCRIPTION_LIMIT: usize = 8192;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateIssue {
+pub struct CreateIssue<T: Ord = Uuid> {
     pub request_id: Uuid,
     pub title: String,
     pub description: Option<String>,
     #[serde(default)]
-    pub blocked_by: BTreeSet<Uuid>,
+    pub blocked_by: BTreeSet<T>,
     #[serde(default)]
-    pub blocks: BTreeSet<Uuid>,
-    pub duplicate_of: Option<Uuid>,
+    pub blocks: BTreeSet<T>,
+    pub duplicate_of: Option<T>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -859,9 +859,9 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
         request_id,
         title: "alias".into(),
         description: None,
-        duplicate_of: Some(target),
+        duplicate_of: Some(target.to_string()),
         blocked_by: Default::default(),
-        blocks: [dependent].into(),
+        blocks: [dependent.to_string()].into(),
     };
     let alias = s.create(USER, None, create()).unwrap().issue_id;
     claim(&mut s);
@@ -1269,7 +1269,7 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
         description: None,
         duplicate_of: None,
         blocked_by: Default::default(),
-        blocks: [dependent].into(),
+        blocks: [dependent.to_string()].into(),
     };
     let prerequisite = s.create(USER, None, create()).unwrap().issue_id;
     let claim = claim(&mut s);

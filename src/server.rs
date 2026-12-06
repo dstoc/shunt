@@ -588,7 +588,7 @@ async fn create(
     State(app): State<App>,
     project: Option<Path<String>>,
     h: HeaderMap,
-    Json(req): Json<CreateIssue>,
+    Json(req): Json<CreateIssue<String>>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
     let project = project.map(|Path(project)| project);
@@ -596,7 +596,7 @@ async fn create(
         .change(move |db| match project {
             Some(project) => {
                 let project = db.owner_registry_project(&key, &project)?;
-                db.create_in_project(project, req)
+                db.create_with_references(project, req)
             }
             None => db.create(&key, None, req),
         })

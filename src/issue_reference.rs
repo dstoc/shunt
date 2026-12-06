@@ -1,5 +1,4 @@
 use std::str::FromStr;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -200,42 +199,6 @@ impl ConfiguredProject<'_> {
             ([issue], None) if issue.number == number => Ok(issue.issue_id),
             _ => bail!("expected one exact result for issue number {number} in {scope}"),
         }
-    }
-
-    pub(crate) fn resolve_create_relation(
-        &self,
-        argument: &str,
-        reference: &IssueReference,
-        collection: &str,
-    ) -> Result<Uuid> {
-        let result = (|| match reference {
-            IssueReference::Id(id) => {
-                let status = self
-                    .api
-                    .get(&format!("{collection}/{id}"), self.owner_key)
-                    .timeout(Duration::from_secs(10))
-                    .send()?
-                    .status();
-                ensure!(
-                    status.is_success(),
-                    "Shunt request rejected (HTTP {})",
-                    status.as_u16()
-                );
-                Ok(*id)
-            }
-            IssueReference::Number { project, number } => {
-                if let Some(selector) = project {
-                    let selected = self.owner_collection_path(Some(selector))?;
-                    if selected != collection {
-                        bail!("relation target belongs to a different project");
-                    }
-                }
-                self.lookup_number(collection, project.as_deref(), *number)
-            }
-        })();
-        let id = result.with_context(|| format!("resolve {argument}"))?;
-        log_relation(argument, reference, id);
-        Ok(id)
     }
 
     pub(crate) fn resolve_duplicate_relation(
