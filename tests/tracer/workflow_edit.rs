@@ -1229,7 +1229,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     .unwrap();
 
     let item = Uuid::new_v4().to_string();
-    let context = format!("{url}/v1/context/items/{item}");
+    let context = format!("{url}/v1/projects/default/context/items/{item}");
     http()
         .put(&context)
         .bearer_auth(USER)
@@ -1430,7 +1430,10 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     assert_eq!(denied.status(), 422);
     assert_eq!(denied.text().unwrap(), "unknown requested workflow state");
     let denied = http()
-        .put(format!("{url}/v1/context/items/{}", Uuid::new_v4()))
+        .put(format!(
+            "{url}/v1/projects/default/context/items/{}",
+            Uuid::new_v4()
+        ))
         .bearer_auth(USER)
         .json(&json!({"base_revision":0,"item":{
             "scope":{"scope":"global_state","state_id":target},"position":0,"name":"Fixture prompt",

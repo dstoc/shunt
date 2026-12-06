@@ -13,7 +13,7 @@ pub(super) fn routes() -> Router<App> {
     Router::new()
         .route(ITEMS, get(list))
         .route("/v1/projects/{project}/context/items", get(list))
-        .route("/v1/context/items/{item}", item.clone())
+        .route("/v1/context/items/{item}", get(show))
         .route("/v1/projects/{project}/context/items/{item}", item)
 }
 

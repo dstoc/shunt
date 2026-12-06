@@ -5,7 +5,7 @@ use super::quarantine::stop;
 use super::*;
 use reqwest::blocking::{RequestBuilder, Response};
 
-const ITEMS: &str = "/v1/context/items";
+const ITEMS: &str = "/v1/projects/default/context/items";
 
 fn ok(response: Response) -> Value {
     response.error_for_status().unwrap().json().unwrap()

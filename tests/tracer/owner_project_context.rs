@@ -2,7 +2,8 @@ use super::restore::restore_copy;
 use super::*;
 use reqwest::blocking::Response;
 
-const GLOBAL: &str = "/v1/context/items";
+const UNQUALIFIED: &str = "/v1/context/items";
+const CONFIGURED: &str = "/v1/projects/default/context/items";
 const SIBLING: &str = "/v1/projects/ops/context/items";
 const SELECTOR: &str = "Ops / West";
 
@@ -46,6 +47,64 @@ fn context_command(url: &str, selector: &str, args: &[&str]) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn unqualified_context_items_are_read_only() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let id = Uuid::from_u128(1);
+    let local = |body: &str| {
+        item(
+            json!({"scope":"project","project_id":"default"}),
+            "configured",
+            json!({"kind":"prompt","body":body}),
+        )
+    };
+    let read = |collection: &str, query: &[(&str, i64)]| {
+        record(
+            http()
+                .get(format!("{url}{collection}/{id}"))
+                .bearer_auth(USER)
+                .query(query)
+                .send()
+                .unwrap(),
+        )
+    };
+    let list = |collection: &str| {
+        record(
+            http()
+                .get(format!("{url}{collection}"))
+                .bearer_auth(USER)
+                .send()
+                .unwrap(),
+        )
+    };
+
+    assert_eq!(
+        put(&url, UNQUALIFIED, id, USER, 0, &local("initial")).status(),
+        405
+    );
+    assert_eq!(list(UNQUALIFIED)["items"], json!([]));
+    record(put(&url, CONFIGURED, id, USER, 0, &local("initial")));
+
+    let original = read(CONFIGURED, &[]);
+    assert_eq!(original["revision"], 1);
+    assert_eq!(original["payload"]["body"], "initial");
+    assert_eq!(read(UNQUALIFIED, &[]), original);
+    assert_eq!(list(UNQUALIFIED), list(CONFIGURED));
+    assert_eq!(
+        put(&url, UNQUALIFIED, id, USER, 1, &local("replacement")).status(),
+        405
+    );
+    assert_eq!(remove(&url, UNQUALIFIED, id, USER, 1).status(), 405);
+    assert_eq!(read(UNQUALIFIED, &[]), original);
+
+    let deleted = record(remove(&url, CONFIGURED, id, USER, 1));
+    assert_eq!(deleted["revision"], 2);
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(read(UNQUALIFIED, &[]), read(CONFIGURED, &[]));
+    assert_eq!(read(UNQUALIFIED, &[("revision", 1)]), original);
 }
 
 #[test]
@@ -93,8 +152,8 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
         )
     };
 
-    record(put(&url, GLOBAL, shared, USER, 0, &global));
-    record(put(&url, GLOBAL, local, USER, 0, &default));
+    record(put(&url, CONFIGURED, shared, USER, 0, &global));
+    record(put(&url, CONFIGURED, local, USER, 0, &default));
     let file = fixture.root.path().join("context-item.json");
     fs::write(&file, repository(scoped.clone()).to_string()).unwrap();
     let first = context_command(
@@ -130,7 +189,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     let get =
         |path: &str, id: Uuid, key: &str| http().get(format!("{url}{path}/{id}")).bearer_auth(key);
     assert_eq!(
-        get(GLOBAL, repo, USER)
+        get(UNQUALIFIED, repo, USER)
             .query(&[("revision", 1)])
             .send()
             .unwrap()
@@ -163,7 +222,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     assert_eq!(
         put(
             &url,
-            GLOBAL,
+            CONFIGURED,
             repo,
             USER,
             2,
@@ -184,10 +243,10 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
         .status(),
         422
     );
-    assert_eq!(remove(&url, GLOBAL, repo, USER, 2).status(), 404);
+    assert_eq!(remove(&url, CONFIGURED, repo, USER, 2).status(), 404);
     assert_eq!(remove(&url, SIBLING, shared, USER, 1).status(), 404);
     assert_eq!(
-        get(GLOBAL, shared, USER)
+        get(UNQUALIFIED, shared, USER)
             .send()
             .unwrap()
             .json::<Value>()
@@ -219,7 +278,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     for cursor in [cursor, &forged] {
         assert_eq!(
             http()
-                .get(format!("{url}{GLOBAL}"))
+                .get(format!("{url}{UNQUALIFIED}"))
                 .bearer_auth(USER)
                 .query(&[("cursor", cursor)])
                 .send()
@@ -245,7 +304,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     assert_eq!(continued["items"][0]["deleted"], false);
     let default_page = record(
         http()
-            .get(format!("{url}{GLOBAL}"))
+            .get(format!("{url}{UNQUALIFIED}"))
             .bearer_auth(USER)
             .send()
             .unwrap(),
