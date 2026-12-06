@@ -1014,8 +1014,8 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Usage { id, run } => {
-                    let id = project.resolve_owner_issue(&id)?;
-                    client::request(api.get(&format!("/v1/issues/{id}/runs/{run}/usage"), &key))?
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.get(&format!("{path}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
                     let path = match run {

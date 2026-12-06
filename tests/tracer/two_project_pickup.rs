@@ -54,6 +54,7 @@ if task == "ops-restart":
 assert "deliver" in observed["available_actions"] and "complete" not in observed["available_actions"]
 agent("transition", queue[0]["issue"], "deliver", "--base-version", str(observed["version"]),
       "--workflow-revision", str(observed["workflow_revision"]))
+pathlib.Path(os.environ["SHUNT_USAGE_FILE"]).write_text(json.dumps({"input_tokens": 17, "fixture_project": project}))
 print(project + ":" + expected[project])
 "#;
 
@@ -431,6 +432,51 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(settled["claims"][0]["id"], sibling_stamp["claim"]);
     assert_eq!(settled["claims"][0]["outcome"], "transitioned");
     assert_eq!(settled["settlement"]["process"]["revision"], ops_commit);
+    let run_usage = |project: &str, issue: &str, run: &str, key: &str| {
+        http()
+            .get(format!(
+                "{url}/v1/projects/{project}/issues/{issue}/runs/{run}/usage"
+            ))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+    };
+    let sibling_usage: Value = run_usage("ops", &sibling, &sibling_run, USER)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(sibling_usage["usage"], settled["settlement"]["usage"]);
+    assert_eq!(
+        sibling_usage["usage"]["raw"],
+        json!({"input_tokens":17,"fixture_project":"ops"})
+    );
+    let default_usage: Value = run_usage("default", &default, &default_run, USER)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        default_usage["usage"]["raw"],
+        json!({"input_tokens":17,"fixture_project":"default"})
+    );
+    for (project, issue, run) in [
+        ("default", sibling.as_str(), sibling_run.as_str()),
+        ("ops", default.as_str(), default_run.as_str()),
+        ("default", default.as_str(), sibling_run.as_str()),
+        ("ops", sibling.as_str(), default_run.as_str()),
+        ("unknown-project", sibling.as_str(), sibling_run.as_str()),
+    ] {
+        assert_eq!(run_usage(project, issue, run, USER).status(), 404);
+    }
+    for key in [RUNNER, EXTERNAL] {
+        for project in ["ops", "unknown-project"] {
+            assert_eq!(
+                run_usage(project, &sibling, &sibling_run, key).status(),
+                403
+            );
+        }
+    }
     for verb in ["show", "usage"] {
         let observe = |ambient: &str, reference: &str| {
             command()
@@ -448,6 +494,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         } else {
             assert_eq!(expected["run_id"], sibling_run);
             assert_eq!(expected["usage_scope"], "agent_run");
+            assert_eq!(expected, sibling_usage);
         }
         for (ambient, reference) in [("default", "Ops/1"), ("Ops", "1")] {
             let output = observe(ambient, reference);
