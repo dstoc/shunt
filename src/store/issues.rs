@@ -29,26 +29,30 @@ const CLAIM_LIST_SQL: &str = "SELECT c.rowid,i.id,i.task,i.version,h.revision,i.
      WHERE c.run_id=?8 AND c.outcome IS NULL AND c.rowid>?1 AND c.rowid<=?2
      ORDER BY c.rowid LIMIT ?6";
 
-/// An existing owner-write operand, resolved inside the write transaction.
-pub(crate) enum OwnerWriteIssue<'a> {
+/// An owner issue operand, resolved inside the authorized operation.
+pub(crate) enum OwnerIssueOperand<'a> {
     Id(Uuid),
     Reference(&'a str),
 }
 
-impl From<Uuid> for OwnerWriteIssue<'_> {
+impl From<Uuid> for OwnerIssueOperand<'_> {
     fn from(id: Uuid) -> Self {
         Self::Id(id)
     }
 }
 
-impl<'a> From<&'a str> for OwnerWriteIssue<'a> {
+impl<'a> From<&'a str> for OwnerIssueOperand<'a> {
     fn from(reference: &'a str) -> Self {
         Self::Reference(reference)
     }
 }
 
-impl OwnerWriteIssue<'_> {
+impl OwnerIssueOperand<'_> {
     pub(super) fn resolve(self, db: &Connection, project: Option<&str>) -> Result<String> {
+        Ok(self.resolve_id(db, project)?.to_string())
+    }
+
+    pub(super) fn resolve_id(self, db: &Connection, project: Option<&str>) -> Result<Uuid> {
         let id = match self {
             Self::Id(id) => id,
             Self::Reference(reference) => match project {
@@ -58,7 +62,7 @@ impl OwnerWriteIssue<'_> {
                 })?,
             },
         };
-        Ok(id.to_string())
+        Ok(id)
     }
 }
 
@@ -143,7 +147,7 @@ impl Store {
         &mut self,
         key: &str,
         project: Option<&str>,
-        id: impl Into<OwnerWriteIssue<'a>>,
+        id: impl Into<OwnerIssueOperand<'a>>,
         base_version: i64,
     ) -> Result<()> {
         if !self.keys.user(key) {
@@ -224,7 +228,7 @@ impl Store {
     pub(crate) fn edit_issue_in_project<'a>(
         &mut self,
         project: &str,
-        id: impl Into<OwnerWriteIssue<'a>>,
+        id: impl Into<OwnerIssueOperand<'a>>,
         edit: Result<EditIssue>,
     ) -> Result<()> {
         let edit = edit?;
@@ -567,11 +571,6 @@ pub(super) fn require_project_issue(db: &Connection, project: &str, issue: &str)
         return Err(Error::Missing);
     }
     Ok(())
-}
-
-pub(super) fn require_agent_issue(tx: &Transaction<'_>, run: &str, issue: &str) -> Result<()> {
-    let project = agents::agent_scope(tx, run)?.0;
-    require_project_issue(tx, &project, issue)
 }
 
 #[cfg(test)]

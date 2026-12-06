@@ -668,16 +668,17 @@ impl Store {
         })
     }
 
-    pub(crate) fn run_usage(
+    pub(crate) fn run_usage<'a>(
         &self,
         user: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         id: Uuid,
     ) -> Result<IssueUsage> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
+        let issue = issue.into().resolve_id(&self.db, project)?;
         let (settled, admitted, usage): (bool, bool, Option<String>) = self
             .db
             .query_row(
@@ -703,13 +704,17 @@ impl Store {
         })
     }
 
-    pub(crate) fn show_run(
+    pub(crate) fn show_run<'a>(
         &self,
         user: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         id: Uuid,
     ) -> Result<IssueRunHistory> {
+        if !self.keys.user(user) {
+            return Err(Error::Unauthorized);
+        }
+        let issue = issue.into().resolve_id(&self.db, project)?;
         self.require_issue_agent_run(user, project, issue, id)?;
         Ok(IssueRunHistory {
             issue_id: issue,

@@ -38,7 +38,7 @@ async fn run_usage(
 ) -> Result<Json<crate::store::IssueUsage>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.run_usage(&key, path.project.as_deref(), path.id, path.run))
+        app.db(move |db| db.run_usage(&key, path.project.as_deref(), path.id.as_str(), path.run))
             .await?,
     ))
 }

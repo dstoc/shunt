@@ -26,7 +26,7 @@ pub(crate) fn attach(
     publish: Publish,
 ) -> Result<()> {
     publish.validate()?;
-    let path = project.owner_issue_path(issue)?;
+    let path = project.owner_show_path(issue, None)?;
     let body = source::encode(directory)
         .with_context(|| format!("read source directory {directory:?}"))?;
     let request = project

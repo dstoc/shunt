@@ -30,6 +30,8 @@ pub struct Upload {
     pub kind: ArtifactKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 const fn file_kind() -> ArtifactKind {
@@ -346,7 +348,7 @@ impl Command {
         };
         match self {
             Self::List { issue, query, json } => {
-                let path = project.owner_issue_path(&issue)?;
+                let path = project.owner_show_path(&issue, None)?;
                 let bytes = client::request(
                     api.get(&format!("{path}/artifacts/names"), &key)
                         .query(&query),
@@ -370,7 +372,7 @@ impl Command {
                 Ok(())
             }
             Self::Show { issue, query, json } => {
-                let path = project.owner_issue_path(&issue)?;
+                let path = project.owner_show_path(&issue, None)?;
                 // At most 33 folder manifests with 16 bounded entries each.
                 let bytes = client::request_bounded(
                     api.get(&format!("{path}/artifacts/versions"), &key)
@@ -426,20 +428,16 @@ impl Command {
                         },
                     );
                 }
-                let (path, key) = if crate::agent_issue_selected() {
+                let (path, key, selected) = if crate::agent_issue_selected() {
                     let (run, execution, key) = crate::require_agent_work_credentials()?;
-                    let issue = crate::issue_reference::resolve_agent_issue(
-                        &api,
-                        &key,
-                        (run, execution),
-                        &issue,
-                    )?;
+                    let (issue, selected) = issue.relation_path_operand();
                     (
                         format!("/v1/agents/{run}/executions/{execution}/issues/{issue}"),
                         key,
+                        selected.map(str::to_owned),
                     )
                 } else {
-                    (project.owner_issue_path(&issue)?, key)
+                    (project.owner_show_path(&issue, None)?, key, None)
                 };
                 let (kind, bytes) = match (file, text, link, pull_request) {
                     (Some(file), false, None, None) => {
@@ -468,6 +466,7 @@ impl Command {
                     sha256: hex::encode(digest(&SHA256, &bytes)),
                     kind,
                     content_type,
+                    project: selected,
                 };
                 let req = api
                     .request(reqwest::Method::POST, &format!("{path}/artifacts"), &key)
@@ -482,7 +481,7 @@ impl Command {
                 base_version,
                 request_id,
             } => {
-                let path = project.owner_issue_path(&issue)?;
+                let path = project.owner_show_path(&issue, None)?;
                 let body = Reaffirm {
                     name,
                     source_version,
@@ -496,7 +495,7 @@ impl Command {
                 ))?)
             }
             Self::Current { issue, name } => {
-                let path = project.owner_issue_path(&issue)?;
+                let path = project.owner_show_path(&issue, None)?;
                 let query = FindVersion {
                     name,
                     version: None,
@@ -509,7 +508,7 @@ impl Command {
                 version,
                 out,
             } => {
-                let path = project.owner_issue_path(&issue)?;
+                let path = project.owner_show_path(&issue, None)?;
                 let query = FindVersion { name, version };
                 let bytes = read_version(&project, &path, &query)
                     .with_context(|| format!("find artifact {:?} at {path}", query.name))?;

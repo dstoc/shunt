@@ -127,25 +127,27 @@ impl Store {
         self.publish_artifact_in_scope(key, None, issue, body)
     }
 
-    pub(crate) fn publish_artifact_in_scope(
+    pub(crate) fn publish_artifact_in_scope<'a>(
         &mut self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         body: Checked,
     ) -> Result<Receipt> {
-        let project = match project {
+        let selected = project;
+        let project = match selected {
             Some(project) => self.owner_registry_project(key, project)?,
             None => self.owner_issue_project(key, None)?,
         };
         let tx = self.db.transaction()?;
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&tx, selected)?;
         issues::require_project_issue(&tx, project, &issue)?;
         let receipt = publish_blob(&tx, &issue, None, body)?;
         tx.commit()?;
         Ok(receipt)
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_artifact_for_agent(
         &mut self,
         run: Uuid,
@@ -154,9 +156,29 @@ impl Store {
         issue: Uuid,
         body: Checked,
     ) -> Result<Receipt> {
+        self.publish_artifact_for_agent_reference(
+            run,
+            key,
+            execution,
+            (&issue.to_string(), None),
+            body,
+        )
+    }
+
+    pub(crate) fn publish_artifact_for_agent_reference(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        (reference, selected): (&str, Option<&str>),
+        body: Checked,
+    ) -> Result<Receipt> {
         self.agent_transaction(run, key, execution, |tx, run| {
-            let issue = issue.to_string();
-            issues::require_agent_issue(tx, run, &issue)?;
+            let (project, _) = agents::agent_scope(tx, run)?;
+            if selected.is_some_and(|selected| selected != project && selected != AUTO_PROJECT_ID) {
+                return Err(Error::Missing);
+            }
+            let issue = issues::resolve_project_path_issue(tx, &project, reference)?.to_string();
             let claim = agents::live_claim_for_issue(tx, run, &issue)?;
             restore::allow_work(tx)?;
             project_archive::allow_issue_write(tx, &issue)?;
@@ -164,18 +186,19 @@ impl Store {
         })
     }
 
-    pub fn artifact_content(
+    pub fn artifact_content<'a>(
         &self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         version: Uuid,
     ) -> Result<Vec<u8>> {
-        let project = match project {
+        let selected = project;
+        let project = match selected {
             Some(project) => self.owner_registry_project(key, project)?,
             None => self.owner_issue_project(key, None)?,
         };
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db
             .query_row(
@@ -279,6 +302,7 @@ mod tests {
                 sha256: hex::encode(digest(&SHA256, bytes)),
                 kind: shunt::workflow_graph::ArtifactKind::File,
                 content_type: None,
+                project: None,
             }
             .check(bytes.into())
         };

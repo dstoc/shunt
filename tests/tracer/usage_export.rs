@@ -490,6 +490,10 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         assert_eq!(usage["usage"], receipt["usage"]);
         let detail = json!({"issue_id": issue, "run": history});
         assert_eq!(cli(url, &["show", issue, "--run", run]), detail);
+        let issue_number = cli(url, &["show", issue])["number"].to_string();
+        let numbered = format!("default/{issue_number}");
+        assert_eq!(cli(url, &["show", &numbered, "--run", run]), detail);
+        assert_eq!(cli(url, &["usage", &numbered, "--run", run]), usage);
         assert_eq!(
             issue_history(url, issue)
                 .error_for_status()

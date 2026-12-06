@@ -1,7 +1,6 @@
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::client;
@@ -71,42 +70,10 @@ impl IssueReference {
     }
 }
 
-pub(crate) fn resolve_agent_issue(
-    api: &client::Api,
-    key: &str,
-    (run, execution): (Uuid, Uuid),
-    reference: &IssueReference,
-) -> Result<Uuid> {
-    if let IssueReference::Id(id) = reference {
-        return Ok(*id);
-    }
-    let bytes = client::request_bounded(
-        api.get(&format!("/v1/agents/{run}/issues/resolve"), key)
-            .query(&[
-                ("execution_id", execution.to_string()),
-                ("reference", reference.wire_reference()),
-            ]),
-        128,
-    )?;
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
-/// Resolve owner references through the selected server's issue collections.
+/// Build the selected owner's project and issue paths without network lookups.
 pub(crate) struct ConfiguredProject<'a> {
     pub api: &'a client::Api,
     pub owner_key: &'a str,
-}
-
-#[derive(Deserialize)]
-struct LookupPage {
-    items: Vec<LookupIssue>,
-    next_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct LookupIssue {
-    number: i64,
-    issue_id: Uuid,
 }
 
 pub(crate) fn explicit_project_id(id: &str) -> Result<&str> {
@@ -158,44 +125,6 @@ impl ConfiguredProject<'_> {
                 let path = self.owner_collection_path(project.as_deref().or(selector))?;
                 Ok(format!("{path}/{number}"))
             }
-        }
-    }
-
-    pub(crate) fn owner_issue_path(&self, reference: &IssueReference) -> Result<String> {
-        match reference {
-            IssueReference::Id(id) => Ok(format!("/v1/issues/{id}")),
-            IssueReference::Number { project, number } => {
-                let (collection, id) = self.resolve_owner_number(project.as_deref(), *number)?;
-                Ok(format!("{collection}/{id}"))
-            }
-        }
-    }
-
-    fn resolve_owner_number(&self, selector: Option<&str>, number: i64) -> Result<(String, Uuid)> {
-        let id = self.resolve_owner_project(selector)?;
-        let path = format!("/v1/projects/{id}/issues");
-        let id = self.lookup_number(&path, Some(&id), number)?;
-        Ok((path, id))
-    }
-
-    fn lookup_number(&self, path: &str, project: Option<&str>, number: i64) -> Result<Uuid> {
-        let scope = match project {
-            Some(project) => format!("project {project:?}"),
-            None => "the configured project".into(),
-        };
-        let bytes = client::request_bounded(
-            self.api
-                .get(path, self.owner_key)
-                .query(&[("number", number)]),
-            64 * 1024,
-        )
-        .with_context(|| format!("look up issue number {number} in {scope}"))?;
-        let page: LookupPage =
-            serde_json::from_slice(&bytes).context("invalid issue lookup response")?;
-        match (page.items.as_slice(), page.next_cursor) {
-            ([], None) => bail!("issue number {number} was not found in {scope}"),
-            ([issue], None) if issue.number == number => Ok(issue.issue_id),
-            _ => bail!("expected one exact result for issue number {number} in {scope}"),
         }
     }
 

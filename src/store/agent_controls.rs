@@ -111,7 +111,7 @@ impl Store {
         &mut self,
         key: &str,
         project: Option<&str>,
-        issue: impl Into<issues::OwnerWriteIssue<'a>>,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         claim: Uuid,
     ) -> Result<()> {
         if !self.keys.user(key) {

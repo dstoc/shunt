@@ -14,14 +14,15 @@ impl Store {
         self.reaffirm_artifact_in_scope(key, None, issue, request)
     }
 
-    pub(crate) fn reaffirm_artifact_in_scope(
+    pub(crate) fn reaffirm_artifact_in_scope<'a>(
         &mut self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         request: Reaffirm,
     ) -> Result<Receipt> {
-        let project = match project {
+        let selected = project;
+        let project = match selected {
             Some(project) => self.owner_registry_project(key, project)?,
             None => self.owner_issue_project(key, None)?,
         };
@@ -30,7 +31,7 @@ impl Store {
             return Err(Error::Invalid("expected a positive issue version"));
         }
         let tx = self.db.transaction()?;
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&tx, selected)?;
         issues::require_project_issue(&tx, project, &issue)?;
         let request_id = request.request_id.to_string();
         let source = request.source_version.to_string();

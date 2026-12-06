@@ -249,26 +249,31 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         StatusCode::OK,
                         Json(json!({"items":[{"number":42,"issue_id":ISSUE}],"next_cursor":null})),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders") => (
+                    "/v1/projects/ops-7/issues/42/folders" => (
                         StatusCode::OK,
                         Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2})),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts") => (
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts") || path == "/v1/projects/ops-7/issues/42/artifacts" => (
                         StatusCode::OK,
                         Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null})),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts/versions") => (
+                    "/v1/projects/ops-7/issues/42/artifacts/versions" => (
                         StatusCode::OK,
                         Json(json!({"name":"proof", "current":{
                             "version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null,
                             "manifest":[{"path":"one.txt","bytes":1,"sha256":"0".repeat(64)}]
                         }, "history":[], "next_before":null})),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders/{FOREIGN}") => (
+                    "/v1/projects/ops-7/issues/42/artifacts/reaffirm" => {
+                        let actual: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(actual, json!({"name":"proof","source_version":FOREIGN,"request_id":ISSUE,"base_version":2}));
+                        (StatusCode::OK, Json(json!({"version_id":ISSUE,"version":2,"issue_version":3})))
+                    }
+                    path if path == format!("/v1/projects/ops-7/issues/42/folders/{FOREIGN}") => (
                         StatusCode::OK,
                         Json(json!([{"path":"one.txt","bytes":1,"sha256":"0".repeat(64)}])),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders/{FOREIGN}/member") => (
+                    path if path == format!("/v1/projects/ops-7/issues/42/folders/{FOREIGN}/member") => (
                         StatusCode::NOT_FOUND, Json(json!({})),
                     ),
                     path if path == format!("/v1/projects/ops-7/issues/{ISSUE}")
@@ -465,13 +470,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                 .env("SHUNT_PROJECT", ambient)
                 .args(["issue", verb, issue, "--run", FOREIGN]);
             parse_report(bounded_output(detail).await);
-            expect(&[
-                (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-                (
-                    Method::GET,
-                    &format!("/v1/projects/ops-7/issues/{ISSUE}/runs/{FOREIGN}{suffix}"),
-                ),
-            ]);
+            expect(&[(
+                Method::GET,
+                &format!("/v1/projects/ops-7/issues/42/runs/{FOREIGN}{suffix}"),
+            )]);
         }
         let mut detail = owner();
         detail
@@ -617,12 +619,12 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         .env("SHUNT_PROJECT", "ops-7")
         .args(["artifact", "current", "42", "proof"]);
     assert!(bounded_output(folder_current).await.status.success());
-    let folders = format!("/v1/projects/ops-7/issues/{ISSUE}/folders");
-    let artifacts = format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts");
-    expect(&[
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::GET, &format!("{artifacts}?name=proof")),
-    ]);
+    let folders = "/v1/projects/ops-7/issues/42/folders";
+    let artifacts = "/v1/projects/ops-7/issues/42/artifacts";
+    expect(&[(
+        Method::GET,
+        "/v1/projects/ops-7/issues/42/artifacts?name=proof",
+    )]);
 
     let version = format!("{folders}/{FOREIGN}");
     let mut folder_show = owner();
@@ -630,10 +632,44 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         .env("SHUNT_PROJECT", "default")
         .args(["artifact", "show", reference, "proof", "--json"]);
     assert!(bounded_output(folder_show).await.status.success());
-    expect(&[
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::GET, &format!("{artifacts}/versions?name=proof")),
+    expect(&[(
+        Method::GET,
+        "/v1/projects/ops-7/issues/42/artifacts/versions?name=proof",
+    )]);
+
+    let mut list = owner();
+    list.env("SHUNT_PROJECT", "default")
+        .args(["artifact", "list", "ops-7/42", "--after", "proof", "--json"]);
+    parse_report(bounded_output(list).await);
+    expect(&[(
+        Method::GET,
+        "/v1/projects/ops-7/issues/42/artifacts/names?after=proof",
+    )]);
+
+    let mut list_by_uuid = owner();
+    list_by_uuid
+        .env("SHUNT_PROJECT", "ops-7")
+        .args(["artifact", "list", ISSUE, "--json"]);
+    parse_report(bounded_output(list_by_uuid).await);
+    expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}/artifacts/names"))]);
+
+    let mut reaffirm = owner();
+    reaffirm.env("SHUNT_PROJECT", "ops-7").args([
+        "artifact",
+        "reaffirm",
+        "42",
+        "proof",
+        FOREIGN,
+        "--base-version",
+        "2",
+        "--request-id",
+        ISSUE,
     ]);
+    assert_eq!(parse_report(bounded_output(reaffirm).await)["version"], 2);
+    expect(&[(
+        Method::POST,
+        "/v1/projects/ops-7/issues/42/artifacts/reaffirm",
+    )]);
 
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
@@ -647,13 +683,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         .args(["--base-version", "1", "--request-id", FOREIGN]);
     let output = bounded_output(folder_upload).await;
     assert!(output.status.success(), "{output:?}");
-    expect(&[
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (
-            Method::POST,
-            &format!("{folders}?name=proof&request_id={FOREIGN}&base_version=1"),
-        ),
-    ]);
+    expect(&[(
+        Method::POST,
+        &format!("{folders}?name=proof&request_id={FOREIGN}&base_version=1"),
+    )]);
 
     let out = root.path().join("proof");
     let mut folder_download = owner();
@@ -664,7 +697,6 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     let output = bounded_output(folder_download).await;
     assert!(!output.status.success() && !out.exists(), "{output:?}");
     expect(&[
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::GET, &format!("{artifacts}?name=proof&version=1")),
         (Method::GET, &version),
         (Method::GET, &format!("{version}/member?path=one.txt")),
@@ -750,6 +782,19 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             .env("SHUNT_AGENT_EXECUTION", FOREIGN);
         command
     };
+    let mut file_upload = run();
+    file_upload
+        .args(["artifact", "attach", "ops-7/42", "proof", "--file"])
+        .arg(source.join("one.txt"))
+        .args(["--base-version", "1", "--request-id", FOREIGN]);
+    parse_report(bounded_output(file_upload).await);
+    let upload_sha = hex::encode(ring::digest::digest(&ring::digest::SHA256, b"fixture"));
+    expect(&[(
+        Method::POST,
+        &format!(
+            "/v1/agents/{ISSUE}/executions/{FOREIGN}/issues/42/artifacts?name=proof&request_id={FOREIGN}&base_version=1&sha256={upload_sha}&kind=file&project=ops-7"
+        ),
+    )]);
     let actor = format!("run_id={ISSUE}&execution_id={FOREIGN}");
     let mut block = run();
     block.args(["issue", "block", "ops-7/42", "43"]);

@@ -224,7 +224,7 @@ impl Store {
         &mut self,
         key: &str,
         project: Option<&str>,
-        id: impl Into<issues::OwnerWriteIssue<'a>>,
+        id: impl Into<issues::OwnerIssueOperand<'a>>,
         body: DirectMove,
     ) -> Result<()> {
         if !self.keys.user(key) {
