@@ -2,14 +2,14 @@ use super::*;
 use reqwest::Method;
 
 pub(super) fn new_issue(url: &str, task: &str) -> String {
-    cli(url, &["create", "--task", task])["issue_id"]
+    cli(url, &["create", "--title", task])["issue_id"]
         .as_str()
         .unwrap()
         .into()
 }
 
 pub(super) fn new_default_issue(url: &str, task: &str) -> String {
-    default_issue_cli(url, &["create", "--task", task])["issue_id"]
+    default_issue_cli(url, &["create", "--title", task])["issue_id"]
         .as_str()
         .unwrap()
         .into()
@@ -433,7 +433,7 @@ fn owner_issue_detail_bounds_dependents_in_uuid_order() {
                 .bearer_auth(USER)
                 .json(&json!({
                     "request_id":Uuid::new_v4(),
-                    "task":"dependent",
+                    "title":"dependent",
                     "blocked_by":[prerequisite],
                 }))
                 .send()
@@ -473,7 +473,7 @@ fn blocker_invalidates_observed_candidate_and_allows_fresh_pickup_after_completi
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "new prerequisite",
             "--blocks",
             &dependent,
@@ -604,7 +604,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "D",
             "--request-id",
             &request,
@@ -619,7 +619,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
         .as_str()
         .unwrap()
         .to_owned();
-    let upper = cli(&url, &["create", "--task", "above D", "--blocked-by", &d])["issue_id"]
+    let upper = cli(&url, &["create", "--title", "above D", "--blocked-by", &d])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -691,7 +691,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "D",
             "--request-id",
             &request,
@@ -711,7 +711,7 @@ fn blocker_projections_share_a_commit_and_advance_only_direct_issues() {
     let mismatch = http()
         .post(format!("{url}/v1/issues"))
         .bearer_auth(USER)
-        .json(&json!({"task":"D","request_id":request,"blocked_by":[p]}))
+        .json(&json!({"title":"D","request_id":request,"blocked_by":[p]}))
         .send()
         .unwrap();
     assert_eq!(mismatch.status(), 409);
@@ -750,7 +750,7 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
     let cyclic = http()
         .post(&create_url)
         .bearer_auth(USER)
-        .json(&json!({"task":"atomic","request_id":id,"blocks":[b],"blocked_by":[a]}))
+        .json(&json!({"title":"atomic","request_id":id,"blocks":[b],"blocked_by":[a]}))
         .send()
         .unwrap();
     assert_eq!(cyclic.status(), 422);
@@ -771,7 +771,7 @@ fn conflicting_graph_writers_and_late_create_failure_leave_no_partial_mutation()
     .unwrap();
     drop(db);
     let (server, url) = f.server("");
-    let body = json!({"task":"atomic","request_id":id,"blocked_by":[a]});
+    let body = json!({"title":"atomic","request_id":id,"blocked_by":[a]});
     let r = http()
         .post(format!("{url}/v1/issues"))
         .bearer_auth(USER)
@@ -886,7 +886,7 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
     );
     let alias = cli(
         &url,
-        &["create", "--task", "alias", "--duplicate-of", &source],
+        &["create", "--title", "alias", "--duplicate-of", &source],
     );
     assert_eq!(
         edit(Method::PUT, alias["issue_id"].as_str().unwrap(), &peer),
@@ -896,7 +896,7 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
     let child: Value = quarantine::post(
         &quarantine::proposal_path(&url, agent.id()),
         agent.key(),
-        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"child"}),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"title":"child"}),
     )
     .error_for_status()
     .unwrap()

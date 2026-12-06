@@ -21,14 +21,14 @@ fn assert_clean(db: &Path) {
 fn sigterm_after_cli_create_closes_sqlite_before_restart() {
     let f = Fixture::new();
     let (mut server, url) = f.server("");
-    let created = cli(&url, &["create", "--task", "offline backup"]);
+    let created = cli(&url, &["create", "--title", "offline backup"]);
     signal(&server, Signal::TERM);
     assert!(server.wait_for_exit().success());
     assert_clean(&f.db);
 
     let (mut server, url) = f.server("");
     let id = created["issue_id"].as_str().unwrap();
-    assert_eq!(cli(&url, &["show", id])["task"], "offline backup");
+    assert_eq!(cli(&url, &["show", id])["title"], "offline backup");
     signal(&server, Signal::INT);
     assert!(server.wait_for_exit().success());
     assert_clean(&f.db);
@@ -39,7 +39,7 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     let f = Fixture::new();
     let (mut server, url) = f.server("");
     install_agent_policy(&url);
-    let created = cli(&url, &["create", "--task", "retain ownership"]);
+    let created = cli(&url, &["create", "--title", "retain ownership"]);
     let id = created["issue_id"].as_str().unwrap();
     let (mut runner, registered) = launch_fixture(&url);
     let run = registered["run_id"].as_str().unwrap();
@@ -74,7 +74,7 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     );
     assert_eq!(frame(&mut activity)["type"], "opened");
     let task = "create during drain";
-    let body = json!({"task": task, "request_id": Uuid::new_v4()}).to_string();
+    let body = json!({"title": task, "request_id": Uuid::new_v4()}).to_string();
     let mut pending = incomplete_create(&url, body.len());
     signal(&server, Signal::TERM);
     // HTTP chunked EOF distinguishes a closed SSE response from a killed process.

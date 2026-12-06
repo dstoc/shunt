@@ -39,10 +39,10 @@ fn file_metadata(receipt: &Value) -> Value {
 fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (_server, url) = start_server(&root.path().join("metadata.sqlite"), root.path())?;
-    let issue = run(&url, &["issue", "create", "--task", "find files"])?;
+    let issue = run(&url, &["issue", "create", "--title", "find files"])?;
     let id = issue["issue_id"].as_str().unwrap();
     let number = run(&url, &["issue", "show", id])?["number"].to_string();
-    let other = run(&url, &["issue", "create", "--task", "empty issue"])?;
+    let other = run(&url, &["issue", "create", "--title", "empty issue"])?;
     let other = other["issue_id"].as_str().unwrap();
     let name = "QA/Result & notes?";
     let path = root.path().join("input");
@@ -171,7 +171,7 @@ fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
     let (_server, url) = start_server(&root.path().join("pages.sqlite"), root.path())?;
     let issue = run(
         &url,
-        &["issue", "create", "--task", "page artifact metadata"],
+        &["issue", "create", "--title", "page artifact metadata"],
     )?;
     let id = issue["issue_id"].as_str().unwrap();
     let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
@@ -260,7 +260,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let root = tempfile::tempdir()?;
     let db = root.path().join("original.sqlite");
     let (server, url) = start_server(&db, root.path())?;
-    let created = run(&url, &["issue", "create", "--task", "publish evidence"])?;
+    let created = run(&url, &["issue", "create", "--title", "publish evidence"])?;
     let issue = created["issue_id"].as_str().unwrap();
     let path = root.path().join("input");
     let file = path.to_str().unwrap();
@@ -336,7 +336,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
             .as_u16(),
         403
     );
-    let other = run(&url, &["issue", "create", "--task", "other issue"])?;
+    let other = run(&url, &["issue", "create", "--title", "other issue"])?;
     assert_eq!(
         web.get(format!(
             "{url}/v1/issues/{}/artifacts/{id1}",
@@ -499,7 +499,7 @@ fn one_publication_wins_each_observed_issue_version() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("race.sqlite");
     let (server, url) = start_server(&db, root.path())?;
-    let created = run(&url, &["issue", "create", "--task", "concurrent evidence"])?;
+    let created = run(&url, &["issue", "create", "--title", "concurrent evidence"])?;
     let issue = created["issue_id"].as_str().unwrap();
     let endpoint = format!("{url}/v1/issues/{issue}/artifacts");
     let web = Client::builder().timeout(Duration::from_secs(5)).build()?;

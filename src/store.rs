@@ -97,7 +97,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 60;
+pub(crate) const SCHEMA_VERSION: u32 = 61;
 
 #[cfg(test)]
 enum RunAccess {
@@ -121,7 +121,8 @@ pub(crate) struct OwnerIssueDetail {
     blocks_truncated: bool,
     issue_id: Uuid,
     number: u64,
-    task: String,
+    title: String,
+    description: Option<String>,
     version: u64,
     strikes: u32,
     previous_attempts: Vec<PreviousAttempt>,
@@ -765,7 +766,8 @@ impl Store {
         let issue = id.to_string();
         let (
             number,
-            task,
+            title,
+            description,
             version,
             strikes,
             state,
@@ -779,7 +781,7 @@ impl Store {
         ) = self
             .db
             .query_row(
-                "SELECT i.number,i.task,i.version,i.strikes,i.workflow_state,i.state_entry_version,
+                "SELECT i.number,i.task,i.description,i.version,i.strikes,i.workflow_state,i.state_entry_version,
                         i.duplicate_of,h.revision,s.kind,s.name,i.workflow_id,i.manually_parked
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
@@ -789,16 +791,17 @@ impl Store {
                     Ok((
                         r.get::<_, u64>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, u64>(2)?,
-                        r.get::<_, u32>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, u32>(7)?,
-                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, u64>(3)?,
+                        r.get::<_, u32>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, u32>(8)?,
                         r.get::<_, Option<String>>(9)?,
-                        r.get::<_, String>(10)?,
-                        r.get::<_, bool>(11)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, bool>(12)?,
                     ))
                 },
             )
@@ -1008,7 +1011,8 @@ impl Store {
             blocks_truncated,
             issue_id: id,
             number,
-            task,
+            title,
+            description,
             version,
             strikes,
             previous_attempts: previous,

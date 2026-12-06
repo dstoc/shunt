@@ -60,7 +60,7 @@ fn runner_reaps_the_executor_tree_after_executor_death() {
     "#,
         &[&markers],
     );
-    cli(&url, &["create", "--task", "observe local stop"]);
+    cli(&url, &["create", "--title", "observe local stop"]);
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
     let ids: Vec<i32> = fs::read_to_string(&markers)
         .unwrap()
@@ -103,9 +103,9 @@ fn next_command_starts_after_orphan_from_successful_command_is_reaped() {
     "#,
         &[&marker],
     );
-    cli(&url, &["create", "--task", "background child"]);
+    cli(&url, &["create", "--title", "background child"]);
     let first_run = run_id(&marker, 0);
-    cli(&url, &["create", "--task", "next command"]);
+    cli(&url, &["create", "--title", "next command"]);
     let second_run = run_id(&marker, -1);
     wait_until(|| settled(&url, &second_run));
     assert_eq!(
@@ -342,7 +342,7 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
     "#,
         &[&marker, &gate],
     );
-    cli(&url, &["create", "--task", "pause supervisor"]);
+    cli(&url, &["create", "--title", "pause supervisor"]);
     let first_run = run_id(&marker, 0);
     wait_until(|| fs::read_to_string(&marker).is_ok_and(|s| s.trim().parse::<u32>().is_ok()));
     let handle = pidfd_open(Pid::from_child(&runner.0), PidfdFlags::empty()).unwrap();
@@ -355,7 +355,7 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
     });
     fs::write(&gate, "").unwrap();
     wait_until(|| agent_history(&url, &first_run)["settlement"].is_object());
-    let queued = cli(&url, &["create", "--task", "hold reservation"]);
+    let queued = cli(&url, &["create", "--title", "hold reservation"]);
     let queued_id = queued["issue_id"].as_str().unwrap();
     assert_eq!(agent_history(&url, &first_run)["stop_pending"], true);
     assert_eq!(holds(&url), json!([first_run]));
@@ -392,7 +392,7 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     "#,
         &[&active, &release],
     );
-    cli(&url, &["create", "--task", "lose daemon"]);
+    cli(&url, &["create", "--title", "lose daemon"]);
     let run = run_id(&active, 0);
     wait_until(|| active.exists());
     drop(runner);
@@ -402,7 +402,7 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     assert_eq!(original["stop_pending"], true);
     drop(server);
     let (_server, url) = f.server("");
-    let queued = cli(&url, &["create", "--task", "require old proof"]);
+    let queued = cli(&url, &["create", "--title", "require old proof"]);
     let queued_id = queued["issue_id"].as_str().unwrap();
     let mut daemon = Process(
         command()

@@ -80,13 +80,16 @@ CREATE TABLE issues (
     number INTEGER NOT NULL CHECK(number>0),
     id TEXT PRIMARY KEY,
     request_id TEXT,
+    -- The title remains the task input to the routing policy.
     task TEXT NOT NULL,
+    description TEXT CHECK (description IS NULL OR length(CAST(description AS BLOB))<=8192),
     version INTEGER NOT NULL DEFAULT 1,
     strikes INTEGER NOT NULL DEFAULT 0,
     manually_parked INTEGER NOT NULL DEFAULT 0 CHECK (manually_parked IN (0,1)),
     workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
     create_task TEXT,
+    create_description TEXT CHECK (create_description IS NULL OR (request_id IS NOT NULL AND length(CAST(create_description AS BLOB))<=8192)),
     initial_links TEXT NOT NULL DEFAULT '[[],[],null]',
     duplicate_of TEXT REFERENCES issues(id) CHECK(duplicate_of != id),
     workflow_id TEXT NOT NULL DEFAULT '66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d' REFERENCES workflow_heads(id),
@@ -244,6 +247,7 @@ CREATE TABLE pending_cancellations (
 CREATE TABLE proposals (
     child TEXT PRIMARY KEY REFERENCES issues(id), creator_run TEXT NOT NULL REFERENCES runs(id),
     request_id TEXT NOT NULL, initial_task TEXT NOT NULL,
+    initial_description TEXT CHECK (initial_description IS NULL OR length(CAST(initial_description AS BLOB))<=8192),
     initial_links TEXT NOT NULL CHECK (json_valid(initial_links) AND json_type(initial_links)='array'),
     decision TEXT CHECK(decision IN ('approved','rejected')), reviewer TEXT,
     CHECK ((decision IS NULL) = (reviewer IS NULL)), UNIQUE(creator_run,request_id)

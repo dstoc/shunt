@@ -120,7 +120,7 @@ An agent run key can read every issue in the project, create quarantined issues,
 
 ## Issues and workflows
 
-Support project-local issue references, search, labels, descriptions, and comment corrections. The broader project design includes defaults and archive/unarchive. Authorized callers use ordinary APIs to create, inspect, and update project and context records.
+Issues have a title and an optional Markdown description. Support project-local issue references, search, labels, and comment corrections. The broader project design includes defaults and archive/unarchive. Authorized callers use ordinary APIs to create, inspect, and update project and context records.
 
 When adding project-aware storage or operations, resolve the project at the boundary and pass its explicit ID through those operations. Scope project-owned queries and issue-number allocation to that ID. The first release uses the single-project adapter described below. Keep project switching, cross-project relations, and multi-project administration for the broader project work.
 

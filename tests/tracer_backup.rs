@@ -254,7 +254,7 @@ fn backup_after_cli_issue_create_and_normal_sigterm() -> Result<()> {
     let task = "preserve issue through offline backup";
     let output = cli()
         .env("SHUNT_SERVER", &url)
-        .args(["issue", "create", "--task", task])
+        .args(["issue", "create", "--title", task])
         .env("SHUNT_API_KEY", "sk-shu-synthetic-test-user")
         .output()?;
     ensure!(
@@ -295,7 +295,7 @@ fn offline_commands_reject_reordered_project_pickup_history() -> Result<()> {
     let (server, url) = start_server(&database, root.path())?;
     for args in [
         ["project", "pause", "--base-revision", "1"],
-        ["issue", "create", "--task", "interleaved activity"],
+        ["issue", "create", "--title", "interleaved activity"],
         ["project", "resume", "--base-revision", "2"],
     ] {
         let output = cli()
@@ -421,7 +421,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
             project,
             "issue",
             "create",
-            "--task",
+            "--title",
             "verify archive",
         ])?;
         assert!(issue.status.success(), "{issue:?}");
@@ -431,7 +431,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
         "sibling",
         "issue",
         "create",
-        "--task",
+        "--title",
         "cleared dependency",
     ])?;
     assert!(another.status.success(), "{another:?}");
@@ -967,7 +967,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         .error_for_status()?;
     http.post(format!("{url}/v1/issues"))
         .bearer_auth("sk-shu-synthetic-test-user")
-        .json(&json!({"request_id":uuid::Uuid::new_v4(),"task":"frozen agent fixture"}))
+        .json(&json!({"request_id":uuid::Uuid::new_v4(),"title":"frozen agent fixture"}))
         .send()?
         .error_for_status()?;
     http.put(format!("{url}/v1/policy")).bearer_auth("sk-shu-synthetic-test-user")

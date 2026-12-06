@@ -220,7 +220,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     ] {
         for (operation, method) in [
             (&["issue", "list", "--json"][..], Method::GET),
-            (&["issue", "create", "--task", "fixture"][..], Method::POST),
+            (&["issue", "create", "--title", "fixture"][..], Method::POST),
         ] {
             let mut request = owner();
             if let Some(selector) = explicit {
@@ -548,7 +548,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
             NAME,
             "issue",
             "create",
-            "--task",
+            "--title",
             "fixture",
             flag,
             "default/42",
@@ -568,7 +568,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         NAME,
         "issue",
         "create",
-        "--task",
+        "--title",
         "fixture",
         "--blocked-by",
         FOREIGN,
@@ -1212,6 +1212,13 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             );
         }
     }
+    for key in [owner, run] {
+        let create = help(bounded_output(render(key, &["issue", "create", "--help"])).await);
+        assert!(
+            create.contains("--title <TITLE>") && create.contains("--description <DESCRIPTION>")
+        );
+        assert!(!create.contains("--task"));
+    }
     let show = help(bounded_output(render(owner, &["help", "issue", "show"])).await);
     assert!(show.contains("--run"));
     let block = help(bounded_output(render(run, &["issue", "block", "--help"])).await);
@@ -1270,7 +1277,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         (run, true, &["--blocks-parent"][..], "unexpected argument"),
         (run, true, &["--duplicate-of", id][..], "does not accept"),
     ] {
-        let mut args = vec!["issue", "create", "--task", "fixture"];
+        let mut args = vec!["issue", "create", "--title", "fixture"];
         args.extend_from_slice(flags);
         let mut cmd = render(key, &args);
         if context {
@@ -1292,7 +1299,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             "default",
             "issue",
             "create",
-            "--task",
+            "--title",
             "fixture",
         ],
     );

@@ -668,7 +668,8 @@ mod tests {
             .create_in_project(
                 "ops",
                 CreateIssue {
-                    task: "parked sibling".into(),
+                    title: "parked sibling".into(),
+                    description: None,
                     request_id: Uuid::new_v4(),
 
                     blocked_by: Default::default(),

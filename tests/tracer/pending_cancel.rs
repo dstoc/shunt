@@ -200,7 +200,7 @@ fn exact_revocation_keeps_the_agent_and_other_claim_live() {
         reclaimed["state_entry_version"],
         before["state_entry_version"]
     );
-    assert_eq!(reclaimed["task"], before["task"]);
+    assert_eq!(reclaimed["title"], before["title"]);
     let events = issue_activity(&url, &first, 0);
     let acquisitions: Vec<_> = events
         .iter()

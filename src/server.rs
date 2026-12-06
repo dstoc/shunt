@@ -1410,7 +1410,8 @@ mod tests {
         store.create_in_project(
             "ops",
             CreateIssue {
-                task: "new sibling".into(),
+                title: "new sibling".into(),
+                description: None,
                 request_id: Uuid::new_v4(),
 
                 blocked_by: Default::default(),
@@ -1485,7 +1486,8 @@ destination := {"kind":"external_actor","actor":"tracer"}
             GrantRequest::Selected(&["ops".into()]),
         )?;
         let issue = || CreateIssue {
-            task: "routing fixture".into(),
+            title: "routing fixture".into(),
+            description: None,
             request_id: Uuid::new_v4(),
 
             blocked_by: Default::default(),
@@ -1594,7 +1596,8 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                 .create_in_project(
                     project,
                     CreateIssue {
-                        task: task.into(),
+                        title: task.into(),
+                        description: None,
                         request_id: Uuid::new_v4(),
 
                         blocked_by: Default::default(),

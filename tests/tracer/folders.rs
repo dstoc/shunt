@@ -14,7 +14,7 @@ fn issue(url: &str, task: &str) -> Result<String> {
     let response = cli()
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", url)
-        .args(["issue", "create", "--task", task])
+        .args(["issue", "create", "--title", task])
         .output()?;
     ensure!(response.status.success(), "create failed");
     let value: Value = serde_json::from_slice(&response.stdout)?;

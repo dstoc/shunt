@@ -81,7 +81,7 @@ def policy(url, revision, source):
 
 def attempt(case, code, root, revision, url, policy_revision):
     ready = root / (case + ".ready")
-    issue = cli(url, "create", "--task", "No-op protocol rehearsal.")["issue_id"]
+    issue = cli(url, "create", "--title", "No-op protocol rehearsal.")["issue_id"]
     source = f'package shunt.routing\ndestination := {{"kind":"agent"}} if {{ input.issue.id == "{issue}" }}'
     policy(url, policy_revision, source)
     args = ["runner", "--", DRIVER, "--fixture-command", case, ready, issue]

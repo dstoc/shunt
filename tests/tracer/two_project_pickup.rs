@@ -189,7 +189,7 @@ fn one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold() {
     let create = |url: &str, project, task| {
         owner(
             url,
-            &["--project", project, "issue", "create", "--task", task],
+            &["--project", project, "issue", "create", "--title", task],
         )["issue_id"]
             .as_str()
             .unwrap()
@@ -570,7 +570,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     let denied = post(
         &format!("{url}/v1/projects/ops/issues"),
         USER,
-        json!({"task":"archived write","request_id":Uuid::new_v4()}),
+        json!({"title":"archived write","request_id":Uuid::new_v4()}),
     );
     assert_eq!(denied.status(), 409);
     assert!(denied.text().unwrap().contains("project is archived"));
@@ -867,7 +867,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         .unwrap()
         .json()
         .unwrap();
-    let default = default_issue_cli(&url, &["create", "--task", "default issue 1"]);
+    let default = default_issue_cli(&url, &["create", "--title", "default issue 1"]);
     let sibling = owner(
         &url,
         &[
@@ -875,7 +875,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             "ops",
             "issue",
             "create",
-            "--task",
+            "--title",
             "ops issue 1",
         ],
     );
@@ -1376,7 +1376,7 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
             }}))
             .send().unwrap().error_for_status().unwrap();
         let created = owner(
-            &url, &["--project", selector, "issue", "create", "--task", checkout_dir],
+            &url, &["--project", selector, "issue", "create", "--title", checkout_dir],
         );
         let issue = show(selector);
         assert_eq!(issue["issue_id"], created["issue_id"]);
@@ -1574,7 +1574,7 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     for project in ["default", "ops"] {
         owner(
             &url,
-            &["--project", project, "issue", "create", "--task", project],
+            &["--project", project, "issue", "create", "--title", project],
         );
     }
     declarations::install_agent_policy(&url);

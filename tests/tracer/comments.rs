@@ -456,7 +456,7 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     )
     .error_for_status()
     .unwrap();
-    let sibling = issue_cli(&url, Some(name), &["create", "--task", "sibling issue"]);
+    let sibling = issue_cli(&url, Some(name), &["create", "--title", "sibling issue"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
     let reference = "Ops / Night/1";
     assert_eq!(cli(&url, &["show", reference])["issue_id"], sibling);
@@ -831,7 +831,8 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         json!({
             "issue_id": issue,
             "number": 1,
-            "task": "agent observation target",
+            "title": "agent observation target",
+            "description": null,
             "version": 1,
             "workflow_state": shunt::workflow::WorkflowStateId::IMPLEMENT,
             "state_entry_version": 1,
@@ -988,7 +989,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         json!({
             "execution_id": execution,
             "request_id": Uuid::new_v4(),
-            "task": "pending observation",
+            "title": "pending observation",
         }),
     )
     .error_for_status()
@@ -1001,7 +1002,8 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         json!({
             "issue_id": child,
             "number": 3,
-            "task": "pending observation",
+            "title": "pending observation",
+            "description": null,
             "version": 1,
             "workflow_state": null,
             "state_entry_version": null,

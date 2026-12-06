@@ -141,7 +141,7 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     parallel["total_slots"] = json!(2);
     assert_eq!(connect_work(&url, RUNNER, &parallel, WAIT).status(), 422);
     install_agent_policy(&url);
-    let created = cli(&url, &["create", "--task", "frozen group"]);
+    let created = cli(&url, &["create", "--title", "frozen group"]);
     let mut first = BufReader::new(
         connect_work(&url, RUNNER, &full, WAIT)
             .error_for_status()
@@ -163,7 +163,7 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     quarantine::post(
         &format!("{url}/v1/projects/sibling/issues"),
         USER,
-        json!({"task":"sibling work","request_id":Uuid::new_v4()}),
+        json!({"title":"sibling work","request_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap();
@@ -502,7 +502,7 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
     });
     // The runner is already executing this private copy. Only a new exec fails.
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o600)).unwrap();
-    let created = cli(&url, &["create", "--task", "retry executor spawn"]);
+    let created = cli(&url, &["create", "--title", "retry executor spawn"]);
     let issue = created["issue_id"].as_str().unwrap();
     let failure = rx.recv_timeout(WAIT).expect("executor spawn did not fail");
     assert!(failure.contains("Permission denied"), "{failure}");

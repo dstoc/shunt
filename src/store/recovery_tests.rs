@@ -132,7 +132,8 @@ pub(super) fn issue(s: &mut Store) -> Uuid {
         None,
         CreateIssue {
             request_id: Uuid::new_v4(),
-            task: "verify recovery".into(),
+            title: "verify recovery".into(),
+            description: None,
             blocked_by: Default::default(),
             blocks: Default::default(),
             duplicate_of: None,
@@ -165,7 +166,8 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
             "ops",
             CreateIssue {
                 request_id: Uuid::new_v4(),
-                task: "check operations".into(),
+                title: "check operations".into(),
+                description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,
@@ -855,7 +857,8 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
         request_id,
-        task: "alias".into(),
+        title: "alias".into(),
+        description: None,
         duplicate_of: Some(target),
         blocked_by: Default::default(),
         blocks: [dependent].into(),
@@ -928,7 +931,8 @@ fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
             ProposeIssue {
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
-                task: "child".into(),
+                title: "child".into(),
+                description: None,
                 blocked_by: Default::default(),
                 blocks: [parent.to_string()].into(),
             },
@@ -1030,7 +1034,8 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     let body = |execution_id| ProposeIssue {
         execution_id,
         request_id: request,
-        task: "propose".into(),
+        title: "propose".into(),
+        description: None,
         blocked_by: Default::default(),
         blocks: [parent.to_string()].into(),
     };
@@ -1105,7 +1110,8 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
     let request = || ProposeIssue {
         execution_id,
         request_id,
-        task: "exact original proposal".into(),
+        title: "exact original proposal".into(),
+        description: None,
         blocked_by: Default::default(),
         blocks: Default::default(),
     };
@@ -1128,7 +1134,7 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
     ));
     assert_eq!(proposal_actor(&store, &run.to_string()), 1);
     let mut explicit = request();
-    explicit.task = "different proposal".into();
+    explicit.title = "different proposal".into();
     assert!(matches!(
         store.propose(run, &key, explicit),
         Err(Error::Conflict(_))
@@ -1201,7 +1207,8 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
         execution_id: owner,
         request_id,
         blocked_by: Default::default(),
-        task: "atomic".into(),
+        title: "atomic".into(),
+        description: None,
         blocks: [parent.to_string()].into(),
     };
     let inject = |s: &Store| {
@@ -1258,7 +1265,8 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
         request_id,
-        task: "prerequisite".into(),
+        title: "prerequisite".into(),
+        description: None,
         duplicate_of: None,
         blocked_by: Default::default(),
         blocks: [dependent].into(),
@@ -1444,7 +1452,8 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
         .unwrap();
     let create = || CreateIssue {
         request_id: request,
-        task: "held".into(),
+        title: "held".into(),
+        description: None,
         blocks: Default::default(),
         blocked_by: Default::default(),
         duplicate_of: None,
@@ -1765,7 +1774,8 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
             ProposeIssue {
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
-                task: "fixture blocker".into(),
+                title: "fixture blocker".into(),
+                description: None,
                 blocked_by: Default::default(),
                 blocks: [parent.to_string()].into(),
             },

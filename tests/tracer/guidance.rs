@@ -690,7 +690,7 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id ==
 destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         ),
     );
-    let created = cli(&url, &["create", "--task", "imported"]);
+    let created = cli(&url, &["create", "--title", "imported"]);
     let issue = created["issue_id"].as_str().unwrap();
     let ready = observed(&url, issue);
     assert_eq!(cli(&url, &["show", issue])["workflow_state"], json!(intake));
@@ -732,7 +732,7 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         1
     );
     let output = proposal_command(&url, key, run, &execution_text)
-        .args(["--task", "proposed prerequisite", "--blocks", issue])
+        .args(["--title", "proposed prerequisite", "--blocks", issue])
         .output()
         .unwrap();
     assert!(
@@ -1273,7 +1273,7 @@ fn canonical_required_context_holds_admission_before_the_command_can_start() {
     allow_fixed_pair(&url, "default", &state.to_string());
     install_agent_policy(&url);
     select_fixture_definition(&url, &definition);
-    cli(&url, &["create", "--task", "required context bounds"]);
+    cli(&url, &["create", "--title", "required context bounds"]);
     let mut stream = availability_stream(&url, WAIT);
     let offer = frame(&mut stream);
     assert_eq!(offer["workflow"], workflow.to_string());

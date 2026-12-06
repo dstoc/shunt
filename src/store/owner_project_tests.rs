@@ -49,7 +49,8 @@ fn create(
         &project,
         CreateIssue {
             request_id: request,
-            task: task.into(),
+            title: task.into(),
+            description: None,
             blocked_by: Default::default(),
             blocks: Default::default(),
             duplicate_of: None,
@@ -117,7 +118,7 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
             let view = detail(&store, OWNER, selector, issue)?;
             assert_eq!(view["issue_id"], issue.to_string());
             assert_eq!(view["number"], 1);
-            assert_eq!(view["task"], task);
+            assert_eq!(view["title"], task);
             assert!(matches!(
                 detail(&store, OWNER, selector, other_issue),
                 Err(Error::Missing)

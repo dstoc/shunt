@@ -106,7 +106,7 @@ fn manual_park_fences_fresh_pickup_and_revokes_only_the_selected_claim() {
     // issue in that tuple permits pending admission, without exposing A.
     let b = default_issue_cli(
         &url,
-        &["create", "--task", "The run keeps this other claim"],
+        &["create", "--title", "The run keeps this other claim"],
     )["issue_id"]
         .as_str()
         .unwrap()

@@ -41,7 +41,8 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
             let issue = store.create_in_project(
                 project,
                 CreateIssue {
-                    task: "qualified activity fixture".into(),
+                    title: "qualified activity fixture".into(),
+                    description: None,
                     request_id: Uuid::new_v4(),
 
                     blocked_by: Default::default(),
@@ -422,7 +423,8 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             .create_in_project(
                 project,
                 CreateIssue {
-                    task: task.into(),
+                    title: task.into(),
+                    description: None,
                     request_id: Uuid::new_v4(),
 
                     blocked_by: Default::default(),

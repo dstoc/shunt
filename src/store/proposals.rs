@@ -130,35 +130,36 @@ impl Store {
             let relation_intent = serde_json::to_string(&(&blocked_by, &blocks))?;
             let request_id = body.request_id.to_string();
             let existing = tx.query_row(
-                "SELECT child,initial_task,initial_links,EXISTS(
+                "SELECT child,initial_task,initial_description,initial_links,EXISTS(
                     SELECT 1 FROM activity WHERE kind='issue_proposed' AND issue_id=p.child
                       AND actor=p.creator_run AND run_id=p.creator_run AND claim_id IS NULL)
                  FROM proposals p WHERE creator_run=?1 AND request_id=?2",
                 params![run, request_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?, r.get::<_, bool>(3)?)),
+                        r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, bool>(4)?)),
             ).optional()?;
-            if let Some((child, task, links, attributed)) = existing {
-                if !attributed || task != body.task || links != relation_intent {
+            if let Some((child, title, description, links, attributed)) = existing {
+                if !attributed || title != body.title || description != body.description || links != relation_intent {
                     return Err(Error::Conflict("request ID already used for a different proposal"));
                 }
                 return Ok(Created { issue_id: parse_id(&child)? });
             }
 
             restore::allow_work(tx)?;
-            blockers::validate_task(&body.task)?;
+            blockers::validate_title(&body.title)?;
+            blockers::validate_description(body.description.as_deref())?;
             project_archive::allow_write(tx, &project)?;
             let issue_id = Uuid::new_v4();
             let child = issue_id.to_string();
             let number = issues::next_issue_number(tx, &project)?;
             tx.execute(
-                "INSERT INTO issues(project_id,number,id,task,workflow_id,workflow_state,state_entry_version)
-                 VALUES(?,?,?,?,?,NULL,NULL)",
-                params![project, number, child, body.task, workflow],
+                "INSERT INTO issues(project_id,number,id,task,description,workflow_id,workflow_state,state_entry_version)
+                 VALUES(?,?,?,?,?,?,NULL,NULL)",
+                params![project, number, child, body.title, body.description, workflow],
             )?;
             tx.execute(
-                "INSERT INTO proposals(child,creator_run,request_id,initial_task,initial_links) VALUES(?,?,?,?,?)",
-                params![child, run, request_id, body.task, relation_intent],
+                "INSERT INTO proposals(child,creator_run,request_id,initial_task,initial_description,initial_links) VALUES(?,?,?,?,?,?)",
+                params![child, run, request_id, body.title, body.description, relation_intent],
             )?;
             blockers::insert_create_blockers(tx, &project, &child, &blocked_by, &blocks)?;
             tx.execute(

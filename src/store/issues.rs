@@ -32,7 +32,8 @@ const CLAIM_LIST_SQL: &str = "SELECT c.rowid,i.id,i.task,i.version,h.revision,i.
 pub(crate) struct AgentIssueView {
     issue_id: Uuid,
     number: i64,
-    task: String,
+    title: String,
+    description: Option<String>,
     pub(crate) version: i64,
     workflow_state: Option<String>,
     state_entry_version: Option<i64>,
@@ -51,19 +52,20 @@ impl Store {
             let issue = id.to_string();
             require_agent_issue(tx, run, &issue)?;
             Ok(tx.query_row(
-                "SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,
+                "SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,i.description,
                         EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=?",
                 [&issue],
                 |row| Ok(AgentIssueView {
                     issue_id: id,
                     number: row.get(0)?,
-                    task: row.get(1)?,
+                    title: row.get(1)?,
+                    description: row.get(6)?,
                     version: row.get(2)?,
                     workflow_state: row.get(3)?,
                     state_entry_version: row.get(4)?,
                     workflow_revision: row.get(5)?,
-                    claimed: row.get(6)?,
+                    claimed: row.get(7)?,
                 }),
             )?)
         })
@@ -158,7 +160,7 @@ impl Store {
         edit: Result<EditIssue>,
     ) -> Result<()> {
         let edit = edit?;
-        blockers::validate_task(&edit.task)?;
+        blockers::validate_title(&edit.task)?;
         if edit.base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
         }
@@ -255,7 +257,7 @@ impl Store {
             .is_some_and(|term| term.is_empty() || term.len() > 256 || term.contains('\0'))
         {
             return Err(Error::Invalid(
-                "expected 1 to 256 bytes of task search text",
+                "expected 1 to 256 bytes of title search text",
             ));
         }
         if query
@@ -351,7 +353,7 @@ impl Store {
                 page.items.push(IssueSummary {
                     issue_id: row.get(1)?,
                     number: row.get(7)?,
-                    task: row.get(2)?,
+                    title: row.get(2)?,
                     version: row.get(3)?,
                     workflow_revision: row.get(4)?,
                     workflow_state: row.get(5)?,
@@ -468,7 +470,8 @@ mod tests {
             let request = Uuid::new_v4();
             let body = || CreateIssue {
                 request_id: request,
-                task: label.into(),
+                title: label.into(),
+                description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,
@@ -486,7 +489,7 @@ mod tests {
         let detail = store.show("test-user", default_first).unwrap();
         assert_eq!(detail["issue_id"], default_first.to_string());
         assert_eq!(detail["number"], 1);
-        assert_eq!(detail["task"], "default first");
+        assert_eq!(detail["title"], "default first");
         for id in [sibling_first, Uuid::nil()] {
             assert!(matches!(store.show("test-user", id), Err(Error::Missing)));
         }
@@ -525,7 +528,7 @@ mod tests {
             .edit_issue("test-user", default_first, edit(1))
             .unwrap();
         let detail = store.show("test-user", default_first).unwrap();
-        assert_eq!(detail["task"], "updated task");
+        assert_eq!(detail["title"], "updated task");
         assert_eq!(detail["version"], 2);
         assert_eq!(activity::high_water(&store.db).unwrap(), before + 1);
         let event: (String, String, i64) = store
@@ -612,7 +615,8 @@ mod tests {
         let body = || ProposeIssue {
             execution_id: execution,
             request_id,
-            task: "scoped child".into(),
+            title: "scoped child".into(),
+            description: None,
             blocked_by: Default::default(),
             blocks: [sibling_first.to_string()].into(),
         };

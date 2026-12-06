@@ -100,7 +100,7 @@ pub(super) fn installed(f: &Fixture) -> (Process, String) {
 }
 
 pub(super) fn imported(url: &str, task: &str) -> String {
-    cli(url, &["create", "--task", task])["issue_id"]
+    cli(url, &["create", "--title", task])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -175,7 +175,7 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
         "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
-        child=$("$SHUNT_AGENT_CLI" issue create --blocks "$2" --task 'Assess prerequisite' | jq -er .issue_id)
+        child=$("$SHUNT_AGENT_CLI" issue create --blocks "$2" --title 'Assess prerequisite' | jq -er .issue_id)
         version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
         "$SHUNT_AGENT_CLI" issue handoff "$2" --base-version "$version" >/dev/null
         printf '%s\n%s\n' "$SHUNT_AGENT_RUN" "$child" > "$1.tmp"
@@ -303,7 +303,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "after completion",
             "--blocked-by",
             &issue,
@@ -337,7 +337,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         &[&marker, &gate, Path::new(&issue)],
     );
     // A younger eligible issue traverses the runner while intake is still routed to the actor.
-    let control = cli(&url, &["create", "--task", "prove runner capacity"]);
+    let control = cli(&url, &["create", "--title", "prove runner capacity"]);
     select_fixture_workflow(&url, "default", "10000000-0000-4000-8000-000000000020");
     let recorded = |suffix| {
         let path = marker.with_extension(suffix);
@@ -440,7 +440,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
     let issue = imported(&url, "wait");
     let dep = cli(
         &url,
-        &["create", "--task", "dependent", "--blocked-by", &issue],
+        &["create", "--title", "dependent", "--blocked-by", &issue],
     );
     let dep = dep["issue_id"].as_str().unwrap();
     let path = format!("{url}/v1/integration/issues/{issue}/transition");
@@ -579,7 +579,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let claim = claim_fixture(&url, run, key, Uuid::parse_str(&owner).unwrap());
     assert_eq!(cli(&url, &["show", &parent])["claim"]["id"], claim);
     let output = proposal_command(&url, key, run, &owner)
-        .args(["--task", "proposed", "--blocks", &parent])
+        .args(["--title", "proposed", "--blocks", &parent])
         .output()
         .unwrap();
     assert!(
@@ -923,7 +923,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     assert_eq!(launch(&url), frozen);
     assert_eq!(agent_history(&url, run), history);
     select_fixture_definition(&url, &definition);
-    let fresh = cli(&url, &["create", "--task", "new revision"]);
+    let fresh = cli(&url, &["create", "--title", "new revision"]);
     let fresh = fresh["issue_id"].as_str().unwrap();
     let observation = actor_observation(&url, fresh);
     let changed = actor_take(&url, fresh, "activate", 1, &observation, &[]);

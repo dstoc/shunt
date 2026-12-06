@@ -734,7 +734,7 @@ mod tests {
             items: vec![IssueSummary {
                 issue_id: id.to_string(),
                 number: i64::MAX,
-                task: "fixture".into(),
+                title: "fixture".into(),
                 version: 17,
                 workflow_revision: 2,
                 workflow_state: None,

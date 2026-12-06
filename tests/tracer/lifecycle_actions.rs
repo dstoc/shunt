@@ -44,7 +44,7 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     allow_fixed_pair(&url, "default", &active.to_string());
     install_agent_policy(&url);
     let create = |task| {
-        cli(&url, &["create", "--task", task])["issue_id"]
+        cli(&url, &["create", "--title", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -327,7 +327,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     let sibling: Value = post(
         &format!("{url}/v1/projects/ops/issues"),
         USER,
-        json!({"task":"sibling backlog","request_id":Uuid::new_v4()}),
+        json!({"title":"sibling backlog","request_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap()
@@ -582,7 +582,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     let parent: Value = post(
         &format!("{url}/v1/projects/ops/issues"),
         USER,
-        json!({"task":"propose a child","request_id":Uuid::new_v4()}),
+        json!({"title":"propose a child","request_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap()
@@ -634,7 +634,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
             agent transition "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
         }
         agent claim --candidate "$(candidate "$2")" >/dev/null
-        child=$(agent create --task 'child needs evidence' | jq -er .issue_id)
+        child=$(agent create --title 'child needs evidence' | jq -er .issue_id)
         complete "$2"
         printf '%s\n' "$child" > "$1/proposed.tmp"
         mv "$1/proposed.tmp" "$1/proposed"

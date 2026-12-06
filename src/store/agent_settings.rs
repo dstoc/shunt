@@ -494,7 +494,8 @@ mod tests {
             "ops",
             CreateIssue {
                 request_id: Uuid::new_v4(),
-                task: "Sibling pair fixture".into(),
+                title: "Sibling pair fixture".into(),
+                description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,

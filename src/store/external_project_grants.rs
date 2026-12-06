@@ -655,7 +655,9 @@ mod tests {
                 CreateIssue {
                     request_id: Uuid::new_v4(),
 
-                    task: "check configured access".into(),
+                    title: "check configured access".into(),
+
+                    description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,
@@ -818,7 +820,8 @@ mod tests {
         store.create_in_project(
             "ops",
             CreateIssue {
-                task: "Qualified actor work".into(),
+                title: "Qualified actor work".into(),
+                description: None,
                 request_id: Uuid::new_v4(),
 
                 blocked_by: Default::default(),

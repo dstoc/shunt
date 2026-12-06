@@ -49,7 +49,7 @@ fn owner_resumes_parked_issues_in_the_selected_project() {
         post(
             &format!("{url}/v1/projects/{project}/issues"),
             USER,
-            json!({"task":task,"request_id":Uuid::new_v4()}),
+            json!({"title":task,"request_id":Uuid::new_v4()}),
         )
         .error_for_status()
         .unwrap();

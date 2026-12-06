@@ -28,7 +28,7 @@ fn checkpoint(phase: &str, through: i64) -> Value {
 }
 
 fn create(url: &str, task: &str) -> String {
-    cli(url, &["create", "--task", task])["issue_id"]
+    cli(url, &["create", "--title", task])["issue_id"]
         .as_str()
         .unwrap()
         .into()
@@ -116,7 +116,7 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
     let blocker = create(&url, "private prerequisite");
     let dependent = cli(
         &url,
-        &["create", "--task", "dependent", "--blocked-by", &blocker],
+        &["create", "--title", "dependent", "--blocked-by", &blocker],
     )["issue_id"]
         .as_str()
         .unwrap()
@@ -797,7 +797,7 @@ destination := {"kind":"external_actor","actor":"other"} if {
     );
     let blocker = create(&url, "shared blocker");
     let child = |task| {
-        cli(&url, &["create", "--task", task, "--blocked-by", &blocker])["issue_id"]
+        cli(&url, &["create", "--title", task, "--blocked-by", &blocker])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -885,7 +885,7 @@ destination := {{"kind":"any_actor"}} if input.state.id == "{QUEUE_INITIAL}"
             let issue: Value = api
                 .post(format!("{url}/v1/issues"))
                 .bearer_auth(USER)
-                .json(&json!({"task":"queue fixture","request_id":Uuid::new_v4()}))
+                .json(&json!({"title":"queue fixture","request_id":Uuid::new_v4()}))
                 .send()
                 .unwrap()
                 .error_for_status()
@@ -966,7 +966,7 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     let definition = queue_workflow(&f);
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     select_fixture_definition(&url, &definition);
-    let issue = cli(&url, &["create", "--task", "shared activity fixture"])["issue_id"]
+    let issue = cli(&url, &["create", "--title", "shared activity fixture"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1069,7 +1069,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     let foreign = create(&url, "foreign actor");
     let terminal = create(&url, "terminal fixture");
     select_fixture_definition(&url, &definition);
-    let backlog = cli(&url, &["create", "--task", "backlog fixture"])["issue_id"]
+    let backlog = cli(&url, &["create", "--title", "backlog fixture"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();

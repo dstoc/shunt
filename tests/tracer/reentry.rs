@@ -54,7 +54,7 @@ fn server(f: &Fixture) -> (Process, String) {
 fn create(url: &str, args: &[&str]) -> String {
     cli(
         url,
-        &[&["create", "--task", "re-entry fixture"], args].concat(),
+        &[&["create", "--title", "re-entry fixture"], args].concat(),
     )["issue_id"]
         .as_str()
         .unwrap()
@@ -1342,7 +1342,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     let child: Value = post(
         &super::quarantine::proposal_path(&url, &agent.id),
         &agent.key,
-        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"quarantined"}),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"title":"quarantined"}),
     )
     .error_for_status()
     .unwrap()
@@ -1575,7 +1575,7 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
     )
     .error_for_status()
     .unwrap();
-    let sibling = issue_cli(&url, Some(name), &["create", "--task", "selected issue"]);
+    let sibling = issue_cli(&url, Some(name), &["create", "--title", "selected issue"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
     let reference = "Ops / Night/1";
     assert_eq!(show(&url, reference)["issue_id"], sibling);
@@ -1718,9 +1718,9 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     )
     .error_for_status()
     .unwrap();
-    let created = issue_cli(&url, Some(NAME), &["create", "--task", "sibling evidence"]);
+    let created = issue_cli(&url, Some(NAME), &["create", "--title", "sibling evidence"]);
     let id = created["issue_id"].as_str().unwrap();
-    let local = default_issue_cli(&url, &["create", "--task", "default evidence"]);
+    let local = default_issue_cli(&url, &["create", "--title", "default evidence"]);
     let local = local["issue_id"].as_str().unwrap();
     let run = |url: &str, project: &str, args: &[&str]| {
         let output = command()
@@ -2404,7 +2404,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let create_default = |extra: &[&str]| {
         read_result(owner(
             &url,
-            &[&["issue", "create", "--task", "re-entry fixture"], extra].concat(),
+            &[&["issue", "create", "--title", "re-entry fixture"], extra].concat(),
         ))["issue_id"]
             .as_str()
             .unwrap()
@@ -2420,7 +2420,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
             "Ops / Night",
             "issue",
             "create",
-            "--task",
+            "--title",
             "sibling dependent",
         ],
     ));
@@ -2452,7 +2452,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     }
     assert_eq!(
         post(&format!("{url}/v1/projects/ops/issues"), USER,
-             json!({"request_id":Uuid::new_v4(),"task":"foreign initial","blocked_by":[prerequisite]})).status(),
+             json!({"request_id":Uuid::new_v4(),"title":"foreign initial","blocked_by":[prerequisite]})).status(),
         404
     );
     let edited = link(&url, "block");
@@ -2716,7 +2716,7 @@ fn unarchive_rejects_old_workflow_action_while_pickup_stays_paused() {
         &format!("{url}/v1/projects/ops/issues"),
         USER,
         json!({
-            "request_id": Uuid::new_v4(), "task": "foreign prerequisite"
+            "request_id": Uuid::new_v4(), "title": "foreign prerequisite"
         }),
     )
     .error_for_status()

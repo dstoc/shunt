@@ -144,7 +144,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     );
     let before = default_issue_cli(
         &url,
-        &["create", "--task", "configured authority before rotation"],
+        &["create", "--title", "configured authority before rotation"],
     )["issue_id"]
         .as_str()
         .unwrap()
@@ -152,7 +152,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     let qualified_issue = issue_cli(
         &url,
         Some(project),
-        &["create", "--task", "qualified authority after rotation"],
+        &["create", "--title", "qualified authority after rotation"],
     )["issue_id"]
         .as_str()
         .unwrap()
@@ -172,7 +172,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         .is_success()
     });
     let issue =
-        default_issue_cli(&url, &["create", "--task", "integration rotation event"])["issue_id"]
+        default_issue_cli(&url, &["create", "--title", "integration rotation event"])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned();
