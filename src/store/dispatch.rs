@@ -338,8 +338,13 @@ impl Store {
         generation: Option<Uuid>,
         d: Declaration,
     ) -> Result<(Uuid, Uuid)> {
-        let runner = self.runner(key)?;
+        let credential = runner_registry::authenticate(&self.db, &self.keys, key)?;
+        if credential.retired {
+            return Err(Error::Unauthorized);
+        }
+        let runner = credential.runner;
         runner_registry::active_user(&self.db, runner)?;
+        let report = d.backoff_seconds();
         if let Some(scopes) = d.enabled_agents() {
             let mut known = self
                 .db
@@ -382,7 +387,7 @@ impl Store {
             }
             Some(_) => None,
         };
-        if let Some(event) = event {
+        if event.is_some() || report.is_some() {
             let tx = self.db.transaction()?;
             if prior_declaration.is_none() {
                 // A failed previous disconnect write must not suppress a real reopen.
@@ -392,7 +397,13 @@ impl Store {
                     .map_or(now, |&(_, closed_at)| closed_at);
                 runner_activity::disconnect(&tx, runner, closed_at)?;
             }
-            runner_activity::record(&tx, runner, now, event)?;
+            if let Some(event) = event {
+                runner_activity::record(&tx, runner, now, event)?;
+            }
+            if let Some(seconds) = report {
+                restore::allow_work(&tx)?;
+                runner_backoff::record_local(&tx, credential, now, seconds)?;
+            }
             tx.commit()?;
         }
         self.pending_runner_disconnects.remove(&runner);

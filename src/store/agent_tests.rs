@@ -3738,3 +3738,200 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
     ));
     Ok(())
 }
+
+#[test]
+fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry()
+-> anyhow::Result<()> {
+    use super::agent_work::Register;
+    use shunt::runner_declaration::Declaration;
+
+    let f = Fixture::new();
+    let mut store = f.open();
+    issue(&mut store);
+    store.install_destination(
+        "test-user",
+        ReplacePolicy {
+            base_revision: 1,
+            source: "package shunt.routing\ndestination := {\"kind\":\"agent\"}".into(),
+        },
+    )?;
+    let work = store
+        .next_destination(agent_work::PROJECT)?
+        .unwrap()
+        .evaluate()
+        .unwrap();
+    store.publish_destination(agent_work::PROJECT, work)?;
+    let declaration = |sequence, seconds: Option<u16>| -> anyhow::Result<Declaration> {
+        let mut json = serde_json::to_value(Declaration::local_command())?;
+        json["sequence"] = json!(sequence);
+        // Two slots let the fixture exercise a fresh launch while one is reserved.
+        json["total_slots"] = json!(2);
+        json["groups"][0]["slots"] = json!(2);
+        if let Some(value) = seconds {
+            json["backoff_seconds"] = json!(value);
+        }
+        Ok(serde_json::from_value(json)?)
+    };
+    const OTHER: &str = "sk-shn-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let other = store
+        .register_runner(
+            "test-user",
+            crate::runner_registration::Register {
+                name: "other".into(),
+                bearer: OTHER.into(),
+            },
+        )?
+        .id;
+    let g = store.declare(RUNNER, None, declaration(1, None)?)?;
+    let g_other = store.declare(OTHER, None, declaration(1, None)?)?;
+    let runner = store.runner(RUNNER)?;
+    let offer = store.availability(g)?.unwrap();
+    let request = Uuid::new_v4();
+    let reserve = |store: &mut Store, request| {
+        store.register_available(
+            RUNNER,
+            Register {
+                request,
+                available: offer.clone(),
+            },
+        )
+    };
+    let reserved = reserve(&mut store, request)?;
+    let execution = Uuid::new_v4();
+    let admission =
+        |store: &mut Store| store.admit_registered(reserved.run_id, &reserved.run_key, execution);
+    assert!(matches!(
+        store.declare(RUNNER, None, declaration(2, Some(20))?),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        store.declare(RUNNER, Some(g), declaration(2, Some(3601))?),
+        Err(Error::Invalid(_))
+    ));
+    let pending = store.plan_registered_admission(reserved.run_id, &reserved.run_key, execution)?;
+    let agents::Admission::Pending(plan) = pending else {
+        panic!("expected fresh admission");
+    };
+    let repositories = plan.resolve_repositories();
+    store.declare(RUNNER, Some(g), declaration(2, Some(20))?)?;
+    assert!(store.availability(g)?.is_none());
+    assert!(store.availability_for(other, g_other)?.is_some());
+    assert_eq!(reserve(&mut store, request)?.run_id, reserved.run_id);
+    assert!(matches!(
+        reserve(&mut store, Uuid::new_v4()),
+        Err(Error::Conflict("runner is backing off"))
+    ));
+    assert!(matches!(
+        admission(&mut store),
+        Err(Error::Conflict("runner is backing off"))
+    ));
+    assert!(matches!(
+        store.finish_registered_admission(*plan, &reserved.run_key, repositories),
+        Err(Error::Conflict("runner is backing off"))
+    ));
+
+    f.at(5);
+    assert!(matches!(
+        store.declare(RUNNER, Some(g), declaration(2, Some(20))?),
+        Err(Error::Conflict(_))
+    ));
+    store.declare(RUNNER, Some(g), declaration(3, None)?)?;
+    store.declare(RUNNER, Some(g), declaration(4, Some(1))?)?;
+    assert_eq!(
+        store.db.query_row(
+            "SELECT until FROM runner_backoff WHERE runner=?",
+            [runner.to_string()],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1020
+    );
+    store.tick()?;
+    assert!(runner_backoff::active(&store.db, runner, 1005)?);
+
+    let snapshot = tempfile::tempdir()?;
+    let reference = super::schema_reference()?;
+    drop(store);
+    let bundle = snapshot.path().join("bundle");
+    crate::backup::backup(&f.path(), &bundle, &reference)?;
+    let restored = snapshot.path().join("restored");
+    crate::backup::restore(&bundle, &restored, &reference)?;
+    let restored_db = restored.join("shunt.sqlite");
+    let mut copy = f.open_path(&restored_db);
+    assert!(copy.restore_status("test-user")?.restore_id.is_some());
+    assert!(!runner_backoff::active(&copy.db, runner, 1005)?);
+    let restored_stream = copy.declare(RUNNER, None, declaration(1, None)?)?;
+    assert!(matches!(
+        copy.declare(RUNNER, Some(restored_stream), declaration(2, Some(20))?),
+        Err(Error::Conflict("dispatch held after restore"))
+    ));
+    assert_eq!(
+        copy.connections[&runner].revision(),
+        Some((restored_stream, 1))
+    );
+    assert!(!runner_backoff::active(&copy.db, runner, 1005)?);
+    copy.declare(RUNNER, Some(restored_stream), declaration(2, None)?)?;
+    drop(copy);
+    drop(f.open_path(&restored_db));
+    crate::backup::backup(
+        &restored_db,
+        &snapshot.path().join("held-again"),
+        &reference,
+    )?;
+
+    // Reopen with a backward clock; five elapsed seconds cannot return.
+    f.at(3);
+    let mut store = f.open();
+    let g = store.declare(RUNNER, None, declaration(1, None)?)?;
+    f.at(17);
+    assert!(store.availability(g)?.is_none());
+    assert!(runner_backoff::active(
+        &store.db,
+        runner,
+        store.runner_backoff_now()
+    )?);
+    f.at(18);
+    assert!(store.tick()?.dispatch_changed);
+    assert!(!runner_backoff::active(
+        &store.db,
+        runner,
+        store.runner_backoff_now()
+    )?);
+    admission(&mut store)?;
+
+    // An admitted worker can claim and settle normally during a later hold.
+    store.declare(RUNNER, Some(g), declaration(2, Some(20))?)?;
+    admission(&mut store)?;
+    let candidate = store
+        .agent_candidates(&reserved.run_key, reserved.run_id, execution)?
+        .remove(0);
+    store.take_published_claim(
+        &reserved.run_key,
+        reserved.run_id,
+        super::agent_work::Claim {
+            execution_id: execution,
+            request: Uuid::new_v4(),
+            candidate,
+        },
+    )?;
+    assert!(
+        store
+            .finish(
+                reserved.run_id,
+                &reserved.run_key,
+                execution,
+                finish_report()
+            )?
+            .recorded
+    );
+    assert!(
+        !store
+            .finish(
+                reserved.run_id,
+                &reserved.run_key,
+                execution,
+                finish_report()
+            )?
+            .recorded
+    );
+    Ok(())
+}

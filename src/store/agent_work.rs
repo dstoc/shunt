@@ -880,7 +880,10 @@ impl Store {
             return Ok(None);
         };
         let tx = self.db.unchecked_transaction()?;
-        if restore::identity(&tx)?.is_some() || runner_pickup::paused(&tx, runner)? {
+        if restore::identity(&tx)?.is_some()
+            || runner_pickup::paused(&tx, runner)?
+            || runner_backoff::active(&tx, runner, self.runner_backoff_now())?
+        {
             return Ok(None);
         }
         let reservations = dispatch::Reservation::read(&tx, runner)?;

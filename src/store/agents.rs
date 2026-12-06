@@ -423,6 +423,7 @@ impl Store {
         let runner = runner_id.to_string();
         let now = (self.clock)();
         self.sweep_at(now)?;
+        let backoff_now = self.runner_backoff_now();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -468,7 +469,8 @@ impl Store {
             };
         }
         restore::allow_work(&tx)?;
-        runner_pickup::allow_pickup(&tx, parse_id(&runner)?)?;
+        runner_pickup::allow_pickup(&tx, runner_id)?;
+        runner_backoff::allow_fresh_launch(&tx, runner_id, backoff_now)?;
         let workflow_revision = tx
             .query_row(
                 "SELECT revision FROM current_workflow_states
@@ -549,7 +551,9 @@ impl Store {
             return Ok(Admission::Replay(cutoff));
         }
         restore::allow_work(&self.db)?;
-        runner_pickup::allow_pickup(&self.db, runner_registry::run_runner(&self.db, &id)?)?;
+        let runner = runner_registry::run_runner(&self.db, &id)?;
+        runner_pickup::allow_pickup(&self.db, runner)?;
+        runner_backoff::allow_launch(&self.db, runner, self.runner_backoff_now())?;
         check_fresh(&self.db, &id)?;
         let launch = serde_json::from_str(&stored)?;
         let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
@@ -572,6 +576,7 @@ impl Store {
         }
         let now = (self.clock)();
         self.sweep_at(now)?;
+        let backoff_now = self.runner_backoff_now();
         let id = plan.run.to_string();
         let seed = self.keys.fingerprint();
         let tx = self
@@ -584,7 +589,9 @@ impl Store {
             return Ok(cutoff);
         }
         restore::allow_work(&tx)?;
-        runner_pickup::allow_pickup(&tx, runner_registry::run_runner(&tx, &id)?)?;
+        let runner = runner_registry::run_runner(&tx, &id)?;
+        runner_pickup::allow_pickup(&tx, runner)?;
+        runner_backoff::allow_fresh_launch(&tx, runner, backoff_now)?;
         let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
         let current_scope: bool = tx.query_row(
             "SELECT EXISTS(

@@ -37,6 +37,8 @@ async fn declare(
 ) -> Result<(Uuid, Uuid), ApiError> {
     let instances = app.instances.clone();
     let sessions = app.sessions.clone();
+    let report = declaration.backoff_seconds();
+    let clock = app.backoff_clock;
     app.registry(move |db, keys| {
         let runner = db.authenticate_runner(keys, &key)?;
         if runner.retired {
@@ -101,7 +103,7 @@ async fn declare(
             .and_then(|s| s.connection.declaration())
             .zip(connection.declaration())
             .is_some_and(|(old, new)| !old.same_advertised_capabilities(new));
-        db.note_runner_connected(runner.runner, capabilities_changed)?;
+        db.note_runner_connected(runner, capabilities_changed, report, clock.now())?;
         for (app, mut store, projection) in updates {
             store.project_deployment_runner(runner.runner, projection);
             app.wake.send_replace(());
@@ -169,6 +171,7 @@ async fn next(
 ) -> Result<Option<Option<Availability>>, ApiError> {
     let sessions = deployment.sessions.clone();
     let instances = deployment.instances.clone();
+    let clock = deployment.backoff_clock;
     deployment
         .registry(move |db, keys| {
             let runner = db.authenticate_runner(keys, &key)?;
@@ -179,6 +182,9 @@ async fn next(
             else {
                 return Ok(None);
             };
+            if db.observe_runner_backoff(runner.runner, clock.now())? {
+                return Ok(Some(None));
+            }
             let after = s.last_reserved.as_ref();
             let scopes = s
                 .connection

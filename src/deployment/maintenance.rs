@@ -185,10 +185,13 @@ pub(super) fn restore(bundle: &Path, target: &Path, seed_id: &str) -> Result<Rep
         let restored = backup::prepare_restore(&image, &reference, duplicate)?;
         instances.insert(instance.id.to_string(), restored);
     }
-    registry.db.execute(
+    let tx = registry.db.unchecked_transaction()?;
+    tx.execute("DELETE FROM deployment_runner_backoff", [])?;
+    tx.execute(
         "UPDATE deployment_meta SET restore_epoch=? WHERE singleton=1",
         [Uuid::new_v4().to_string()],
     )?;
+    tx.commit()?;
     validate(&registry, &manifest, &reference)?;
     File::open(registry.database_path())?.sync_all()?;
     let report = Report {

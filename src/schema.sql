@@ -255,6 +255,15 @@ CREATE TABLE runner_credentials (
 ) STRICT;
 CREATE UNIQUE INDEX current_runner_credential ON runner_credentials(runner) WHERE retired=0;
 
+CREATE TABLE runner_backoff (
+    runner TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    reported_at INTEGER NOT NULL CHECK(reported_at>=0),
+    until INTEGER NOT NULL CHECK(until-reported_at BETWEEN 1 AND 3600),
+    FOREIGN KEY(runner,generation) REFERENCES runner_credentials(runner,generation)
+) STRICT;
+CREATE INDEX runner_backoff_expiry ON runner_backoff(until);
+
 -- Run ownership, recovery, and dispatch.
 
 CREATE TABLE runs (

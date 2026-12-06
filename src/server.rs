@@ -111,6 +111,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         let keys = Keys::deployment(&seed)?;
         let mut registry = crate::deployment::Registry::open(&directory, keys.fingerprint())?;
         registry.reconcile_runner_connections()?;
+        let backoff_clock = registry.runner_backoff_clock()?;
         let instances = registry.instances()?;
         ensure!(
             !instances.is_empty(),
@@ -127,7 +128,8 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 deployment,
                 instance: &instance,
             };
-            let store = Store::open_bound(&registry.instance_file(&instance), keys, boundary)?;
+            let mut store = Store::open_bound(&registry.instance_file(&instance), keys, boundary)?;
+            store.set_deployment_backoff_clock(backoff_clock);
             let app = App::new(store, stopped.clone());
             let router = routes(app.clone());
             let scoped = router
@@ -137,7 +139,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             instance_routes.insert(instance.id, (app.clone(), router));
             apps.push(app);
         }
-        http_routes.merge(deployment::routes(registry, keys, instance_routes))
+        http_routes.merge(deployment::routes(
+            registry,
+            keys,
+            instance_routes,
+            backoff_clock,
+        ))
     } else {
         let user = crate::secret("SHUNT_USER_KEY")?;
         ensure!(

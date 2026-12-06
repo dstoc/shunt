@@ -39,6 +39,7 @@ pub(crate) use project_registry::AUTO_PROJECT_ID;
 mod proposals;
 pub(crate) mod restore;
 pub(crate) mod runner_activity;
+pub(crate) mod runner_backoff;
 pub(crate) mod runner_pickup;
 pub(crate) mod runner_registry;
 mod transitions;
@@ -107,7 +108,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 77;
+pub(crate) const SCHEMA_VERSION: u32 = 78;
 
 #[cfg(test)]
 enum RunAccess {
@@ -284,6 +285,7 @@ pub(crate) struct Tick {
 pub struct Store {
     db: Connection,
     clock: Box<dyn Fn() -> i64 + Send>,
+    deployment_backoff_clock: Option<runner_backoff::Clock>,
     dispatch_changed: bool,
     connections: Arc<BTreeMap<Uuid, RunnerConnection>>,
     pending_runner_disconnects: BTreeMap<Uuid, (Uuid, i64)>,
@@ -454,6 +456,7 @@ impl Store {
         execution_access::verify(&tx)?;
         execution_access::verify_seed(&tx, &keys)?;
         runner_registry::verify(&tx)?;
+        runner_backoff::verify_local(&tx)?;
         runner_activity::verify(&tx)?;
         runner_registry::verify_seed(&tx, &keys)?;
         #[cfg(test)]
@@ -497,6 +500,7 @@ impl Store {
             connections: Arc::default(),
             pending_runner_disconnects: BTreeMap::new(),
             clock,
+            deployment_backoff_clock: None,
             db,
             keys,
             repository_lookup_failure: None,
@@ -507,7 +511,8 @@ impl Store {
     fn sweep_at(&mut self, now: i64) -> Result<bool> {
         let tx = self.db.transaction()?;
         let retired = runner_registry::settle_retired_deployment_runs(&tx)?;
-        let changes = recovery::expire(&tx, now)? || retired;
+        let changed_backoff = runner_backoff::advance_local(&tx, now)?;
+        let changes = recovery::expire(&tx, now)? || retired || changed_backoff;
         tx.commit()?;
         self.dispatch_changed |= changes;
         Ok(changes)

@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub const MAX_BACKOFF_SECONDS: u16 = 3600;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {
@@ -16,6 +18,8 @@ pub struct Declaration {
     groups: Vec<Group>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enabled_agents: Option<Vec<EnabledAgent>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backoff_seconds: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -114,6 +118,7 @@ pub enum Rejected {
     ChargedGroupChanged,
     StaleGeneration,
     InvalidEnabledAgents,
+    InvalidBackoff,
 }
 
 impl Declaration {
@@ -124,6 +129,7 @@ impl Declaration {
             sequence: 1,
             total_slots: 1,
             enabled_agents: None,
+            backoff_seconds: None,
             groups: vec![Group {
                 id: "local".into(),
                 slots: 1,
@@ -134,6 +140,10 @@ impl Declaration {
             }],
         }
     }
+    pub fn backoff_seconds(&self) -> Option<u16> {
+        self.backoff_seconds
+    }
+
     pub fn total_slots(&self) -> u16 {
         self.total_slots
     }
@@ -206,6 +216,12 @@ impl Declaration {
         if self.version != 1 {
             return Err(Rejected::UnsupportedVersion);
         }
+        if self
+            .backoff_seconds
+            .is_some_and(|seconds| !(1..=MAX_BACKOFF_SECONDS).contains(&seconds))
+        {
+            return Err(Rejected::InvalidBackoff);
+        }
         if self.sequence == 0 {
             return Err(Rejected::InvalidSequence);
         }
@@ -274,6 +290,9 @@ impl RunnerConnection {
         charges: &[Charge<'_>],
     ) -> Result<Uuid, Rejected> {
         declaration.validate(charges)?;
+        if declaration.backoff_seconds().is_some() {
+            return Err(Rejected::InvalidBackoff);
+        }
         let generation = Uuid::new_v4();
         self.current = Some((generation, Arc::new(declaration)));
         Ok(generation)

@@ -328,6 +328,7 @@ impl Store {
             "UPDATE runner_credentials SET retired=1 WHERE runner=? AND generation=?",
             params![id, generation],
         )?;
+        tx.execute("DELETE FROM runner_backoff WHERE runner=?", [&id])?;
         let runs = tx
             .prepare(
                 "SELECT id FROM runs WHERE runner=? AND runner_credential=? AND issue_id IS NULL
