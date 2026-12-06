@@ -43,13 +43,11 @@ fn create(
     selector: &str,
     request: Uuid,
     task: &str,
-    workflow_revision: u32,
 ) -> Result<Created> {
     let project = selected_project(store, key, selector)?;
     store.create_in_project(
         &project,
         CreateIssue {
-            workflow_revision: Some(workflow_revision),
             request_id: request,
             task: task.into(),
             blocked_by: Default::default(),
@@ -87,24 +85,8 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
 
     let default = agent_work::PROJECT;
     let request = Uuid::new_v4();
-    let local = create(
-        &mut store,
-        OWNER,
-        default,
-        request,
-        "local issue",
-        workflow.revision,
-    )?
-    .issue_id;
-    let sibling = create(
-        &mut store,
-        OWNER,
-        SIBLING_NAME,
-        request,
-        "sibling issue",
-        workflow.revision,
-    )?
-    .issue_id;
+    let local = create(&mut store, OWNER, default, request, "local issue")?.issue_id;
+    let sibling = create(&mut store, OWNER, SIBLING_NAME, request, "sibling issue")?.issue_id;
     assert_ne!(local, sibling);
     let mut cursors = Vec::new();
     for (name, id, issue, other, other_issue, task) in [
@@ -119,18 +101,11 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
         ),
     ] {
         assert_eq!(
-            create(&mut store, OWNER, id, request, task, workflow.revision)?.issue_id,
+            create(&mut store, OWNER, id, request, task)?.issue_id,
             issue
         );
         assert!(matches!(
-            create(
-                &mut store,
-                OWNER,
-                id,
-                request,
-                "changed intent",
-                workflow.revision
-            ),
+            create(&mut store, OWNER, id, request, "changed intent"),
             Err(Error::Conflict(
                 "request ID already used for a different create"
             ))
@@ -148,15 +123,7 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
                 Err(Error::Missing)
             ));
         }
-        let second = create(
-            &mut store,
-            OWNER,
-            id,
-            Uuid::new_v4(),
-            "second issue",
-            workflow.revision,
-        )?
-        .issue_id;
+        let second = create(&mut store, OWNER, id, Uuid::new_v4(), "second issue")?.issue_id;
         let first = list(&store, OWNER, id, json!({"limit":1}))?;
         cursors.push((id, other, first.next_cursor.unwrap(), second));
     }
@@ -181,14 +148,7 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
             Err(Error::Missing)
         ));
         assert!(matches!(
-            create(
-                &mut store,
-                OWNER,
-                unknown,
-                request,
-                "local issue",
-                workflow.revision
-            ),
+            create(&mut store, OWNER, unknown, request, "local issue"),
             Err(Error::Missing)
         ));
     }
@@ -203,14 +163,7 @@ fn private_owner_selection_keeps_numbers_details_cursors_and_receipts_in_project
                 Err(Error::Unauthorized)
             ));
             assert!(matches!(
-                create(
-                    &mut store,
-                    key,
-                    project,
-                    request,
-                    "local issue",
-                    workflow.revision
-                ),
+                create(&mut store, key, project, request, "local issue"),
                 Err(Error::Unauthorized)
             ));
         }

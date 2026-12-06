@@ -223,7 +223,8 @@ fn old_cancel_replay_does_not_change_a_new_entry_or_claim() {
     let f = Fixture::new();
     let (process, url) = server(&f);
     install_routing_policy(&url, ROUTES);
-    let issue = create(&url, &["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let issue = create(&url, &[]);
     let (stream, registered) = launch_fixture(&url);
     let old = Agent::registered(&registered);
     assert_eq!(old.start(&url).status(), 204);
@@ -323,7 +324,8 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let (process, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     allow_fixed_pair(&url, "default", BUILD);
     install_routing_policy(&url, ROUTES);
-    let issue = create(&url, &["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let issue = create(&url, &[]);
     let superseded = publish(&url, &issue);
     let (stream, assignment) = launch_fixture(&url);
     let run = Agent::registered(&assignment);
@@ -884,7 +886,9 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         let f = Fixture::new();
         let (mut process, mut url) = server(&f);
         install_routing_policy(&url, ROUTES);
-        let issue = create(&url, &["--workflow-revision", "13"]);
+        select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+        let issue = create(&url, &[]);
+        select_fixture_workflow(&url, "default", "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
         let alias = create(&url, &["--duplicate-of", &issue]);
         let dependent = create(&url, &["--blocked-by", &issue, "--blocked-by", &alias]);
         let unrelated = create(&url, &["--duplicate-of", &alias]);
@@ -1117,7 +1121,8 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
     fs::write(&definition, spec.to_string()).unwrap();
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(&url, ACTOR);
-    let issue = create(&url, &["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let issue = create(&url, &[]);
     let proof = publish(&url, &issue);
     let owner_action = |url: &str, action: &str, view: &Value, body: Value| {
         terminal_write(url, &issue, action, USER, view, body)
@@ -1313,8 +1318,9 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     let mut f = Fixture::new();
     let (process, url) = server(&f);
     install_routing_policy(&url, ROUTES);
-    let issue = create(&url, &["--workflow-revision", "13"]);
-    let sibling = create(&url, &["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let issue = create(&url, &[]);
+    let sibling = create(&url, &[]);
     for id in [&issue, &sibling] {
         wait_until(|| show(&url, id)["hold_reason"].is_null());
     }
@@ -1334,9 +1340,9 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
         .status()
     };
     let child: Value = post(
-        &super::quarantine::proposal_path(&url, &agent.id, &issue),
+        &super::quarantine::proposal_path(&url, &agent.id),
         &agent.key,
-        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"quarantined","parent_base_version":cli(&url, &["show", &issue])["version"]}),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"quarantined"}),
     )
     .error_for_status()
     .unwrap()
@@ -2003,7 +2009,8 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     fs::write(&definition, graph.to_string()).unwrap();
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(&url, ACTOR);
-    let issue = create(&url, &["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let issue = create(&url, &[]);
     let enter_check = || {
         let base = version(&url, &issue);
         issue_action(&url, &issue, "send", json!({"base_version":base}))
@@ -2403,7 +2410,8 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
             .unwrap()
             .to_owned()
     };
-    let prerequisite = create_default(&["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let prerequisite = create_default(&[]);
     let control = create_default(&["--blocked-by", &prerequisite]);
     let dependent = read_result(owner(
         &url,
@@ -2682,7 +2690,8 @@ fn unarchive_rejects_old_workflow_action_while_pickup_stays_paused() {
     let mut f = Fixture::new();
     let (process, url) = server(&f);
     policy(&url, 1, ACTOR);
-    let local = create(&url, &["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let local = create(&url, &[]);
     for action in ["send", "accept"] {
         issue_action(
             &url,
@@ -2798,7 +2807,8 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     allow_fixed_pair(&url, "default", BUILD);
     policy(&url, 1, ROUTES);
-    let issue = create(&url, &["--workflow-revision", "13"]);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let issue = create(&url, &[]);
     let note = "https://example.invalid/notes";
     let input_id = Uuid::new_v4().to_string();
     let command_line = |url: &str, key, args: &[&str]| {

@@ -339,8 +339,6 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
                 task,
                 "--request-id",
                 &request,
-                "--workflow-revision",
-                "13",
             ],
         )
     };
@@ -489,7 +487,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             "/v1/issues",
             USER,
             Some(&json!({
-                "task":"sibling agent","request_id":request,"workflow_revision":13
+                "task":"sibling agent","request_id":request
             }))
         )
         .status(),
@@ -652,16 +650,8 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     };
     check_actor(&url, EXTERNAL);
     allow_fixed_pair(&url, "default", QUEUE_INITIAL);
-    let own_agent = default_issue_cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "default agent",
-            "--workflow-revision",
-            "13",
-        ],
-    );
+    select_fixture_definition(&url, &definition);
+    let own_agent = default_issue_cli(&url, &["create", "--task", "default agent"]);
     let restore = restore::restore_copy(&fixture, server);
     let verification = command()
         .args(["backup", "verify"])
@@ -868,16 +858,8 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
 
     let first = new_issue(&url, "Read protocol notes");
     let second = new_issue(&url, "Repair %_ & + routing");
-    let third = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "Repair intake",
-            "--workflow-revision",
-            "13",
-        ],
-    )["issue_id"]
+    select_fixture_definition(&url, &workflow);
+    let third = cli(&url, &["create", "--task", "Repair intake"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1137,9 +1119,9 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     declarations::claim_fixture(&url, run, key, execution);
     assert!(cli(&url, &["show", &parent])["claim"].is_object());
     let proposed: Value = quarantine::post(
-        &quarantine::proposal_path(&url, run, &parent),
+        &quarantine::proposal_path(&url, run),
         key,
-        json!({"task":"proposed issue","parent_base_version":1,"execution_id":execution,"request_id":Uuid::new_v4()}),
+        json!({"task":"proposed issue","execution_id":execution,"request_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap()

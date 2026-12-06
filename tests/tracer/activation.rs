@@ -100,10 +100,7 @@ pub(super) fn installed(f: &Fixture) -> (Process, String) {
 }
 
 pub(super) fn imported(url: &str, task: &str) -> String {
-    cli(
-        url,
-        &["create", "--task", task, "--workflow-revision", "13"],
-    )["issue_id"]
+    cli(url, &["create", "--task", task])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -128,7 +125,6 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
     let fixture = Fixture::new();
     let definition = fixture.root.path().join("decomposition.json");
     let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
-    graph["initial_state_id"] = json!(BUILD);
     graph["states"][0]["category"] = json!("backlog");
     graph["states"].as_array_mut().unwrap().extend([
         json!({"id":CHECK,"name":"Assess","position":3,"category":"active"}),
@@ -136,6 +132,11 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
     ]);
     graph["transitions"][0]["actors"] = json!([{"kind":"user"}]);
     graph["transitions"][0]["destination_state_id"] = json!(CHECK);
+    graph["transitions"].as_array_mut().unwrap().push(json!({
+        "id": Uuid::new_v4(), "action": "start-parent",
+        "source_state_id": INTAKE, "destination_state_id": BUILD,
+        "actors": [{"kind":"user"}]
+    }));
     for (action, source, destination) in [
         ("assess", CHECK, ACCEPTANCE),
         ("accept", ACCEPTANCE, SHIPPED),
@@ -149,6 +150,7 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
     }
     fs::write(&definition, graph.to_string()).unwrap();
     let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    select_fixture_definition(&url, &definition);
     allow_fixed_pair(&url, "default", BUILD);
     install_routing_policy(
         &url,
@@ -159,6 +161,13 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
         ),
     );
     let parent = imported(&url, "decompose");
+    super::quarantine::post(
+        &format!("{url}/v1/issues/{parent}/workflow/start-parent"),
+        USER,
+        json!({"base_version":1,"workflow_revision":13}),
+    )
+    .error_for_status()
+    .unwrap();
     let marker = fixture.root.path().join("handoff");
     let runner = run_runner(
         &url,
@@ -166,15 +175,13 @@ fn local_command_decomposes_then_owner_activates_and_actor_accepts() {
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg issue "$2" '.[] | select(.issue == $issue)')
         "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
-        version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
-        child=$("$SHUNT_AGENT_CLI" issue create --parent "$2" --base-version "$version" --task 'Assess prerequisite' \
-            --requested-state "$3" --blocks-parent | jq -er .issue_id)
+        child=$("$SHUNT_AGENT_CLI" issue create --blocks "$2" --task 'Assess prerequisite' | jq -er .issue_id)
         version=$("$SHUNT_AGENT_CLI" issue actions "$2" | jq -er .version)
         "$SHUNT_AGENT_CLI" issue handoff "$2" --base-version "$version" >/dev/null
         printf '%s\n%s\n' "$SHUNT_AGENT_RUN" "$child" > "$1.tmp"
         mv "$1.tmp" "$1"
         "#,
-        &[&marker, Path::new(&parent), Path::new(INTAKE)],
+        &[&marker, Path::new(&parent)],
     );
     wait_until(|| marker.exists());
     let ids = fs::read_to_string(marker).unwrap();
@@ -289,7 +296,9 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     let mut f = Fixture::new();
     let (mut server, url) = installed(&f);
     route_wait_state(&url, INTAKE);
+    select_fixture_workflow(&url, "default", "10000000-0000-4000-8000-000000000020");
     let issue = imported(&url, "wait for assessment");
+    select_fixture_workflow(&url, "default", "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
     let dependent = cli(
         &url,
         &[
@@ -329,6 +338,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     );
     // A younger eligible issue traverses the runner while intake is still routed to the actor.
     let control = cli(&url, &["create", "--task", "prove runner capacity"]);
+    select_fixture_workflow(&url, "default", "10000000-0000-4000-8000-000000000020");
     let recorded = |suffix| {
         let path = marker.with_extension(suffix);
         wait_until(|| path.exists());
@@ -426,6 +436,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
     let f = Fixture::new();
     let (server, url) = installed(&f);
     route_wait_state(&url, INTAKE);
+    select_fixture_workflow(&url, "default", "10000000-0000-4000-8000-000000000020");
     let issue = imported(&url, "wait");
     let dep = cli(
         &url,
@@ -544,6 +555,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let mut f = Fixture::new();
     let (mut server, url) = installed(&f);
     route_wait_state(&url, INTAKE);
+    select_fixture_workflow(&url, "default", "10000000-0000-4000-8000-000000000020");
     let parent = imported(&url, "activated parent");
     let wait = imported(&url, "waiting for assessment");
     let observed = actor_observation(&url, &parent);
@@ -566,9 +578,8 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     .unwrap();
     let claim = claim_fixture(&url, run, key, Uuid::parse_str(&owner).unwrap());
     assert_eq!(cli(&url, &["show", &parent])["claim"]["id"], claim);
-    let version = cli(&url, &["show", &parent])["version"].to_string();
-    let output = proposal_command(&url, key, run, &owner, &parent, &version)
-        .args(["--task", "proposed", "--blocks-parent"])
+    let output = proposal_command(&url, key, run, &owner)
+        .args(["--task", "proposed", "--blocks", &parent])
         .output()
         .unwrap();
     assert!(
@@ -768,6 +779,7 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     "#
         ),
     );
+    select_fixture_workflow(&url, "default", "10000000-0000-4000-8000-000000000020");
     let id = imported(&url, "retained entry");
     let observation = actor_observation(&url, &id);
     let activated = actor_take(&url, &id, "activate", 1, &observation, &[]);
@@ -910,16 +922,8 @@ fn rejected_startup_cannot_begin_recovery_or_replace_a_pinned_definition() {
     let (_server, url) = f.server_with_workflow("", &listen, Some(&definition));
     assert_eq!(launch(&url), frozen);
     assert_eq!(agent_history(&url, run), history);
-    let fresh = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "new revision",
-            "--workflow-revision",
-            "14",
-        ],
-    );
+    select_fixture_definition(&url, &definition);
+    let fresh = cli(&url, &["create", "--task", "new revision"]);
     let fresh = fresh["issue_id"].as_str().unwrap();
     let observation = actor_observation(&url, fresh);
     let changed = actor_take(&url, fresh, "activate", 1, &observation, &[]);
@@ -939,6 +943,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
         spec["transitions"][0]["requirements"] = json!([{"kind":kind,"name":"assessment"}]);
         fs::write(&definition, spec.to_string()).unwrap();
         let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+        select_fixture_definition(&url, &definition);
         route_wait_state(&url, INTAKE);
         let issue = imported(&url, "assess");
         let other = imported(&url, "other");
@@ -1214,6 +1219,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
     )
     .unwrap();
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&path));
+    select_fixture_definition(&url, &path);
     allow_fixed_pair(&url, "default", BUILD);
     route_wait_state(&url, CHECK);
     let issue = imported(&url, "ordinary decision");
@@ -1492,6 +1498,7 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
     }));
     fs::write(&definition, graph.to_string()).unwrap();
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    select_fixture_definition(&url, &definition);
     allow_fixed_pair(&url, "default", BUILD);
     route_wait_state(&url, CHECK);
     let issue = imported(&url, "mixed gate trace");
@@ -1879,6 +1886,7 @@ fn backup_rejects_gated_transition_beyond_current_issue_version() {
     graph["transitions"][0]["requirements"] = json!([{"kind":"file","name":"assessment"}]);
     fs::write(&definition, graph.to_string()).unwrap();
     let (mut server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    select_fixture_definition(&url, &definition);
     route_wait_state(&url, INTAKE);
     let issue = imported(&url, "gated cutoff");
     let evidence = publish_gate_artifact(&url, &issue, 1, "assessment", "file", "saved");

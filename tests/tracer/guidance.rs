@@ -680,6 +680,7 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
     );
 
     let (server, url) = f.server("base");
+    select_fixture_definition(&url, &definition);
     allow_fixed_pair(&url, "default", &implement.to_string());
     install_routing_policy(
         &url,
@@ -689,10 +690,7 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id ==
 destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         ),
     );
-    let created = cli(
-        &url,
-        &["create", "--task", "imported", "--workflow-revision", "13"],
-    );
+    let created = cli(&url, &["create", "--task", "imported"]);
     let issue = created["issue_id"].as_str().unwrap();
     let ready = observed(&url, issue);
     assert_eq!(cli(&url, &["show", issue])["workflow_state"], json!(intake));
@@ -733,9 +731,8 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         ))["version"],
         1
     );
-    let version = cli(&url, &["show", issue])["version"].to_string();
-    let output = proposal_command(&url, key, run, &execution_text, issue, &version)
-        .args(["--task", "proposed prerequisite", "--blocks-parent"])
+    let output = proposal_command(&url, key, run, &execution_text)
+        .args(["--task", "proposed prerequisite", "--blocks", issue])
         .output()
         .unwrap();
     assert!(
@@ -825,6 +822,7 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
     stop(&url, next, &next_execution.to_string());
     drop(stream);
 
+    select_fixture_workflow(&url, "default", "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
     new_issue(&url, "starter");
     let (_stream, starter) = launch_fixture(&url);
     let starter_run = starter["run_id"].as_str().unwrap();
@@ -1274,16 +1272,8 @@ fn canonical_required_context_holds_admission_before_the_command_can_start() {
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     allow_fixed_pair(&url, "default", &state.to_string());
     install_agent_policy(&url);
-    cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "required context bounds",
-            "--workflow-revision",
-            "80",
-        ],
-    );
+    select_fixture_definition(&url, &definition);
+    cli(&url, &["create", "--task", "required context bounds"]);
     let mut stream = availability_stream(&url, WAIT);
     let offer = frame(&mut stream);
     assert_eq!(offer["workflow"], workflow.to_string());

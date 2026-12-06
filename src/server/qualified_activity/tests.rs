@@ -43,7 +43,7 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
                 CreateIssue {
                     task: "qualified activity fixture".into(),
                     request_id: Uuid::new_v4(),
-                    workflow_revision: None,
+
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,
@@ -424,7 +424,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
                 CreateIssue {
                     task: task.into(),
                     request_id: Uuid::new_v4(),
-                    workflow_revision: None,
+
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,

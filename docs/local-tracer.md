@@ -362,7 +362,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 59 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 60 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Pause runner pickup
 
@@ -528,17 +528,16 @@ Changing a duplicate can remove an issue or a dependent from an agent queue. An 
 
 ## Propose work, review it and confirm a handoff
 
-The trusted executor-side client uses the run key in `SHUNT_API_KEY` and the injected `SHUNT_AGENT_RUN` and `SHUNT_AGENT_EXECUTION`. Keep the credential within the trusted command and its Shunt client. Read the parent version while its claim is live. Set `issue_uuid` to the parent UUID and `request_id` to a fresh UUID.
+The trusted executor-side client uses the run key in `SHUNT_API_KEY` and the injected `SHUNT_AGENT_RUN` and `SHUNT_AGENT_EXECUTION`. Keep the credential within the trusted command and its Shunt client. Set `issue_uuid` to an issue you want the new issue to block. Set `request_id` to a fresh UUID.
 
 ```bash
-parent_version=$(SHUNT_SERVER="$url" "$bin" issue actions "$issue_uuid" | jq -er .version)
-SHUNT_SERVER="$url" "$bin" issue create --parent "$issue_uuid" --base-version "$parent_version" \
-    --request-id "$request_id" --task 'Review this proposed prerequisite' --blocks-parent
+SHUNT_SERVER="$url" "$bin" issue create --request-id "$request_id" \
+    --task 'Review this proposed prerequisite' --blocks "$issue_uuid"
 ```
 
-Save the returned child ID. Omit `--blocks-parent` to propose a child without a blocker edge. Use `--requested-state` with a state UUID from the parent issue’s workflow. The default is that workflow’s initial state. Retry with the same request ID, parent version, and fields to recover the original child while the execution remains authorized.
+Save the returned issue ID. Use `--blocked-by` for an existing prerequisite, or omit both flags for a standalone issue. Both flags accept an issue UUID, a bare number in the run’s project, or `PROJECT/NUMBER` in that same project. Neither requires a claim. Retry with the same request ID and fields to recover the original issue while the run remains authorized.
 
-Each child starts in quarantine. Its requested state is visible in `issue show`, and its first workflow entry starts on approval. A proposal requesting a terminal state can hold its parent while pending. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
+Each child starts in quarantine. Its first workflow entry starts on approval in the workflow’s current initial state. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
 
 ```bash
 issue "$decision" "$child" --base-version "$child_version"
@@ -676,7 +675,7 @@ Additional projects support owner issue creation, list, detail, and task edits. 
 
 Use the direct owner key. Run `shunt --project NAME project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt --project NAME project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. The selector accepts the exact project name or ID. Omitting it uses `SHUNT_PROJECT` or the sole accessible project. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
 
-The default applies to new owner-created issues that omit `--workflow-revision`. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID, project, task, links, and workflow selector. If the original used the default workflow, omit `--workflow-revision` again.
+New owner-created issues use the current revision of the project default. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID, project, task, and links.
 
 The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base_revision` and `workflow_id`.
 

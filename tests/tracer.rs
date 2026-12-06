@@ -153,6 +153,40 @@ struct Fixture {
     revision: String,
 }
 
+fn select_fixture_workflow(url: &str, project: &str, workflow: &str) {
+    let path = format!("{url}/v1/projects/{project}");
+    let current: Value = http()
+        .get(format!("{path}/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    if current["default_workflow_id"] != workflow {
+        let response = http()
+            .put(format!("{path}/default-workflow"))
+            .bearer_auth(USER)
+            .json(&json!({
+                "base_revision":current["default_workflow_revision"],"workflow_id":workflow
+            }))
+            .send()
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "select {workflow} for {project}: {} {}",
+            response.status(),
+            response.text().unwrap()
+        );
+    }
+}
+
+fn select_fixture_definition(url: &str, definition: &Path) {
+    let graph: Value = serde_json::from_slice(&fs::read(definition).unwrap()).unwrap();
+    select_fixture_workflow(url, "default", graph["id"].as_str().unwrap());
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();

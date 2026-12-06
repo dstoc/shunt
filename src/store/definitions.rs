@@ -470,9 +470,7 @@ impl Store {
 const LIVE_STATE_REFERENCES: &str = "
     SELECT i.workflow_id,i.workflow_state AS state,'issue' AS kind,i.id AS reference
     FROM issues i WHERE i.workflow_state IS NOT NULL
-    UNION ALL
-    SELECT i.workflow_id,p.requested_state,'pending proposal',i.id
-    FROM issues i JOIN proposals p ON p.child=i.id WHERE p.decision IS NULL
+
     UNION ALL
     SELECT r.agent_workflow,r.agent_state,'unsettled run',r.id
     FROM runs r WHERE r.issue_id IS NULL AND r.finish IS NULL AND r.recovery IS NULL
@@ -1010,21 +1008,6 @@ mod tests {
         assert!(matches!(
             store.edit_workflow(USER, workflow, &serde_json::to_vec(&published)?),
             Err(Error::MissingWorkflow)
-        ));
-        assert!(matches!(
-            store.create(
-                USER,
-                None,
-                CreateIssue {
-                    workflow_revision: Some(revision),
-                    request_id: Uuid::new_v4(),
-                    task: "retired selector".into(),
-                    blocked_by: Default::default(),
-                    blocks: Default::default(),
-                    duplicate_of: None,
-                }
-            ),
-            Err(Error::Invalid("unknown current workflow revision"))
         ));
         assert!(matches!(
             store.set_project_default_workflow(

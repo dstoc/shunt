@@ -213,16 +213,8 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
     .unwrap();
     let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(&url, ACTOR);
-    let created = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "routed work",
-            "--workflow-revision",
-            "13",
-        ],
-    );
+    select_fixture_definition(&url, &definition);
+    let created = cli(&url, &["create", "--task", "routed work"]);
     let issue = created["issue_id"].as_str().unwrap();
     let active = observed(&url, issue);
     assert_eq!(active["available_actions"], json!(["complete"]));
@@ -438,18 +430,15 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
         assert_eq!(running["workflow_state"], WorkflowStateId::DONE.as_str());
         assert!(running["claim"].is_null());
         assert_eq!(agent_history(&url, &agent.id)["stop_pending"], true);
-        for (path, body) in [
-            (
-                super::quarantine::proposal_path(&url, &agent.id, &issue),
-                json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"late proposal","blocks_parent":false,"parent_base_version":running["version"]}),
-            ),
-            (
-                format!("{url}/v1/agents/{}/issues/{issue}/handoff", agent.id),
+        assert_eq!(
+            post(
+                &format!("{url}/v1/agents/{}/issues/{issue}/handoff", agent.id),
+                &agent.key,
                 json!({"execution_id":agent.execution,"base_version":running["version"]}),
-            ),
-        ] {
-            assert_eq!(post(&path, &agent.key, body).status(), 403);
-        }
+            )
+            .status(),
+            403
+        );
         assert_eq!(cli(&url, &["show", &issue]), running);
         fs::write(release, "").unwrap();
         assert!(executor.wait_for_exit().success());

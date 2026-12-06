@@ -493,7 +493,6 @@ mod tests {
         store.create_in_project(
             "ops",
             CreateIssue {
-                workflow_revision: None,
                 request_id: Uuid::new_v4(),
                 task: "Sibling pair fixture".into(),
                 blocked_by: Default::default(),

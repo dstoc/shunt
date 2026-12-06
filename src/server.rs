@@ -249,10 +249,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             post(change_duplicate),
         )
         .route("/v1/issues/{id}/review", post(review_proposal))
-        .route(
-            "/v1/agents/{id}/issues/{parent}/proposals",
-            post(propose_child),
-        )
+        .route("/v1/agents/{id}/issues", post(propose_issue))
         .route(
             "/v1/agents/{id}/executions/{execution}/issues/{issue}/artifacts",
             post(artifacts::upload_for_agent).layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
@@ -655,17 +652,14 @@ async fn change_duplicate(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn propose_child(
+async fn propose_issue(
     State(app): State<App>,
-    Path((id, parent)): Path<(Uuid, Uuid)>,
+    Path(id): Path<Uuid>,
     h: HeaderMap,
-    Json(req): Json<ProposeChild>,
+    Json(req): Json<ProposeIssue>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
-    Ok(Json(
-        app.change(move |db| db.propose(id, &key, parent, req))
-            .await?,
-    ))
+    Ok(Json(app.change(move |db| db.propose(id, &key, req)).await?))
 }
 
 async fn confirm_handoff(
@@ -1418,7 +1412,7 @@ mod tests {
             CreateIssue {
                 task: "new sibling".into(),
                 request_id: Uuid::new_v4(),
-                workflow_revision: None,
+
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,
@@ -1493,7 +1487,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let issue = || CreateIssue {
             task: "routing fixture".into(),
             request_id: Uuid::new_v4(),
-            workflow_revision: None,
+
             blocked_by: Default::default(),
             blocks: Default::default(),
             duplicate_of: None,
@@ -1602,7 +1596,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                     CreateIssue {
                         task: task.into(),
                         request_id: Uuid::new_v4(),
-                        workflow_revision: None,
+
                         blocked_by: Default::default(),
                         blocks: Default::default(),
                         duplicate_of: None,

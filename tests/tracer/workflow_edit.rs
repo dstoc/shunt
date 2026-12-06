@@ -53,7 +53,9 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     let claimed = create("claimed");
     let candidate = create("candidate");
     let routed = create("actor");
+    select_fixture_workflow(&url, "default", IMPORTED);
     let unrelated = activation::imported(&url, "unaffected");
+    select_fixture_workflow(&url, "default", STARTER);
     let other_before = head(&url, IMPORTED);
     let unaffected_route = observed(&url, &unrelated);
     let actor_before = observed(&url, &routed);
@@ -1188,10 +1190,10 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     let agent = blockers::Agent::start(&url);
     agent.claim(&url, &parent);
     let issue: Value = quarantine::post(
-        &quarantine::proposal_path(&url, agent.id(), &parent),
+        &quarantine::proposal_path(&url, agent.id()),
         agent.key(),
         json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
-            "task":"Pending destination","requested_state":target,"parent_base_version":1}),
+            "task":"Pending issue"}),
     )
     .error_for_status()
     .unwrap()
@@ -1200,7 +1202,6 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     let issue = issue["issue_id"].as_str().unwrap();
     let pending = cli(&url, &["show", issue]);
     assert!(pending["workflow_state"].is_null());
-    assert_eq!(pending["proposal"]["requested_state"], target);
     let mut removal = original.clone();
     removal["states"]
         .as_array_mut()
@@ -1215,7 +1216,6 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         );
         assert_eq!(head(&url, STARTER), original);
     };
-    refused("pending proposal", issue);
     assert_eq!(cli(&url, &["show", issue]), pending);
     quarantine::post(
         &format!("{url}/v1/issues/{issue}/review"),
@@ -1323,7 +1323,6 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     assert_eq!(declarations::agent_history(&url, &run), settled);
     let rejected = cli(&url, &["show", issue]);
     assert_eq!(rejected["proposal"]["decision"], "rejected");
-    assert_eq!(rejected["proposal"]["requested_state"], target);
     drop(stream);
 
     let restored = restore::restore_copy(&f, server);
@@ -1418,14 +1417,12 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     let agent = blockers::Agent::start(&url);
     agent.claim(&url, &parent);
     let denied = quarantine::post(
-        &quarantine::proposal_path(&url, agent.id(), &parent),
+        &quarantine::proposal_path(&url, agent.id()),
         agent.key(),
         json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
-            "task":"Removed destination","requested_state":target,
-            "parent_base_version":cli(&url, &["show", &parent])["version"]}),
+            "task":"Removed destination","requested_state":target}),
     );
     assert_eq!(denied.status(), 422);
-    assert_eq!(denied.text().unwrap(), "unknown requested workflow state");
     let denied = http()
         .put(format!(
             "{url}/v1/projects/default/context/items/{}",

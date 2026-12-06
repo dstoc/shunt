@@ -467,7 +467,6 @@ mod tests {
         let create = |store: &mut Store, project, label: &str| {
             let request = Uuid::new_v4();
             let body = || CreateIssue {
-                workflow_revision: None,
                 request_id: request,
                 task: label.into(),
                 blocked_by: Default::default(),
@@ -610,25 +609,15 @@ mod tests {
             )
             .unwrap();
         let request_id = Uuid::new_v4();
-        let body = || ProposeChild {
-            parent_base_version: 1,
+        let body = || ProposeIssue {
             execution_id: execution,
             request_id,
             task: "scoped child".into(),
-            requested_state: None,
-            blocks_parent: true,
+            blocked_by: Default::default(),
+            blocks: [sibling_first.to_string()].into(),
         };
-        let child = store
-            .propose(run, &key, sibling_first, body())
-            .unwrap()
-            .issue_id;
-        assert_eq!(
-            store
-                .propose(run, &key, sibling_first, body())
-                .unwrap()
-                .issue_id,
-            child
-        );
+        let child = store.propose(run, &key, body()).unwrap().issue_id;
+        assert_eq!(store.propose(run, &key, body()).unwrap().issue_id, child);
         let lookup = page(&store, sibling, json!({"number":3})).unwrap();
         assert_eq!(lookup.items.len(), 1);
         assert_eq!(lookup.items[0].issue_id, child.to_string());

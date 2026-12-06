@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
-    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeChild,
+    ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue,
     Review, ReviewDecision, TakeClaimAction,
 };
 use uuid::Uuid;
@@ -362,21 +362,6 @@ enum Issue {
     Create {
         #[arg(long)]
         task: String,
-        /// Parent issue UUID for an agent proposal.
-        #[arg(long)]
-        parent: Option<Uuid>,
-        /// Parent issue version from issue show or issue actions.
-        #[arg(long)]
-        base_version: Option<i64>,
-        /// Requested workflow state ID. Defaults to the workflow's initial state.
-        #[arg(long)]
-        requested_state: Option<String>,
-        /// Make the proposed child block its parent.
-        #[arg(long)]
-        blocks_parent: bool,
-        /// Pin the issue to an installed workflow revision.
-        #[arg(long)]
-        workflow_revision: Option<u32>,
         /// Existing prerequisite, repeatable.
         #[arg(long)]
         blocked_by: Vec<IssueReference>,
@@ -890,63 +875,40 @@ fn main() -> Result<()> {
                 }
                 Issue::Create {
                     task,
-                    workflow_revision,
                     request_id,
                     blocked_by,
                     blocks,
                     duplicate_of,
-                    parent,
-                    base_version,
-                    requested_state,
-                    blocks_parent,
                 } => {
                     if agent_issue_selected() {
                         let (run, execution_id, key) = require_agent_work_credentials()?;
                         anyhow::ensure!(
-                            cli.project.is_none()
-                                && workflow_revision.is_none()
-                                && blocked_by.is_empty()
-                                && blocks.is_empty()
-                                && duplicate_of.is_none(),
-                            "agent issue create does not accept owner project, workflow revision, or relation options"
+                            cli.project.is_none() && duplicate_of.is_none(),
+                            "agent issue create does not accept --project or --duplicate-of"
                         );
-                        let (Some(parent), Some(parent_base_version)) = (parent, base_version)
-                        else {
-                            anyhow::bail!(
-                                "agent issue create requires --parent and --base-version"
-                            );
+                        let run_relations = |refs: Vec<IssueReference>| {
+                            refs.into_iter()
+                                .map(IssueReference::into_wire_reference)
+                                .collect()
                         };
-                        anyhow::ensure!(
-                            parent_base_version > 0,
-                            "expected a positive parent issue version"
-                        );
                         let bytes = client::request_action(api.post(
-                            &format!("/v1/agents/{run}/issues/{parent}/proposals"),
+                            &format!("/v1/agents/{run}/issues"),
                             &key,
-                            &ProposeChild {
+                            &ProposeIssue {
                                 execution_id,
                                 request_id,
-                                parent_base_version,
                                 task,
-                                requested_state: requested_state.map(Into::into),
-                                blocks_parent,
+                                blocked_by: run_relations(blocked_by),
+                                blocks: run_relations(blocks),
                             },
                         ))?;
                         print_json(&bytes)?;
                         eprintln!("Submitted for approval.");
                         return Ok(());
                     }
-                    anyhow::ensure!(
-                        parent.is_none()
-                            && base_version.is_none()
-                            && requested_state.is_none()
-                            && !blocks_parent,
-                        "agent proposal options require an admitted run"
-                    );
                     let path = project.owner_collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
                         task,
-                        workflow_revision,
                         duplicate_of: duplicate_of
                             .map(|issue| {
                                 project.resolve_create_relation("--duplicate-of", &issue, &path)

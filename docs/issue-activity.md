@@ -52,7 +52,7 @@ For a direct blocker edit, both endpoint streams report `blocking_relations_adde
 
 A related projection omits the other issue’s transition details and run ID. If a run completed the prerequisite, the dependent receives the actor label `run`. For a run-authored blocker edit, each endpoint outside the assigned issue receives the actor label `run` and a null run ID. Use the direct user's `issue show` to inspect its current blocker list.
 
-A proposed child has no workflow state until approval. Its stream records `issue_proposed` with actor `run` and omits the parent run ID. If the child blocks its parent, the parent stream records the new link at the same sequence and attributes it to the parent run. Approval emits `proposal_approved` and enters the requested state. Rejection emits `proposal_rejected` and leaves the child outside the workflow. A dependent whose blocker projection changes receives `blocker_resolution_changed` at the review sequence.
+An agent-created issue has no workflow state until approval. Its stream records `issue_proposed` with actor `run` and omits the run ID. Explicit blocker links appear in the linked issues’ streams at the same sequence. Approval emits `proposal_approved` and enters the current initial state. Rejection emits `proposal_rejected` and leaves the issue outside the workflow. A dependent whose blocker projection changes receives `blocker_resolution_changed` at the review sequence.
 
 ## Follow the external actor's queue
 

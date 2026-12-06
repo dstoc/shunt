@@ -87,7 +87,6 @@ CREATE TABLE issues (
     workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
     create_task TEXT,
-    create_workflow_id TEXT REFERENCES workflow_heads(id) CHECK(create_workflow_id IS NULL OR request_id IS NOT NULL),
     initial_links TEXT NOT NULL DEFAULT '[[],[],null]',
     duplicate_of TEXT REFERENCES issues(id) CHECK(duplicate_of != id),
     workflow_id TEXT NOT NULL DEFAULT '66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d' REFERENCES workflow_heads(id),
@@ -244,11 +243,8 @@ CREATE TABLE pending_cancellations (
 
 CREATE TABLE proposals (
     child TEXT PRIMARY KEY REFERENCES issues(id), creator_run TEXT NOT NULL REFERENCES runs(id),
-    creator_claim TEXT NOT NULL REFERENCES claims(id),
-    request_id TEXT NOT NULL, initial_task TEXT NOT NULL, requested_state TEXT NOT NULL,
-    requested_state_input TEXT,
-    parent_base_version INTEGER NOT NULL CHECK (parent_base_version > 0),
-    blocks_parent INTEGER NOT NULL CHECK(blocks_parent IN (0,1)),
+    request_id TEXT NOT NULL, initial_task TEXT NOT NULL,
+    initial_links TEXT NOT NULL CHECK (json_valid(initial_links) AND json_type(initial_links)='array'),
     decision TEXT CHECK(decision IN ('approved','rejected')), reviewer TEXT,
     CHECK ((decision IS NULL) = (reviewer IS NULL)), UNIQUE(creator_run,request_id)
 ) STRICT;
@@ -430,6 +426,9 @@ CREATE INDEX issues_availability_tail ON issues(workflow_id,workflow_state,proje
     WHERE manually_parked=0;
 
 CREATE INDEX project_agent_candidates ON issues(project_id,number) WHERE manually_parked=0;
+
+CREATE INDEX proposed_issue_activity ON activity(issue_id,sequence) WHERE kind='issue_proposed';
+CREATE INDEX agent_start_activity ON activity(run_id,sequence) WHERE kind='agent_started';
 
 CREATE INDEX issue_execution_history ON activity(issue_id,sequence)
     WHERE kind IN ('issue_manually_parked','issue_manual_park_cleared');

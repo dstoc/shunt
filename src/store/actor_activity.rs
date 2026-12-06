@@ -928,7 +928,7 @@ mod tests {
             CreateIssue {
                 task: "qualified work".into(),
                 request_id: Uuid::new_v4(),
-                workflow_revision: None,
+
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,

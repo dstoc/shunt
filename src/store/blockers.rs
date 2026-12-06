@@ -182,7 +182,11 @@ fn fence_unstarted(tx: &Transaction<'_>, issue: &str) -> Result<Option<String>> 
     ).optional()?)
 }
 
-fn record_blocked_reservation(tx: &Transaction<'_>, issue: &str, actor: &str) -> Result<()> {
+pub(super) fn record_blocked_reservation(
+    tx: &Transaction<'_>,
+    issue: &str,
+    actor: &str,
+) -> Result<()> {
     if let Some(run) = fence_unstarted(tx, issue)? {
         event(tx, "run_blocked_before_start", actor, issue, Some(&run))?;
         record_settlement(tx, &run, tx.last_insert_rowid())?;
@@ -358,6 +362,29 @@ fn edit_blocker(
     Ok(expired)
 }
 
+pub(super) fn insert_create_blockers(
+    tx: &Transaction<'_>,
+    project: &str,
+    issue: &str,
+    blocked_by: &std::collections::BTreeSet<Uuid>,
+    blocks: &std::collections::BTreeSet<Uuid>,
+) -> Result<()> {
+    for prerequisite in blocked_by {
+        let peer = prerequisite.to_string();
+        issues::require_project_issue(tx, project, &peer)?;
+        insert(tx, issue, &peer)?;
+    }
+    for dependent in blocks {
+        let peer = dependent.to_string();
+        issues::require_project_issue(tx, project, &peer)?;
+        insert(tx, &peer, issue)?;
+    }
+    if !blocked_by.is_empty() || !blocks.is_empty() {
+        validate(tx, issue)?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn create(
         &mut self,
@@ -378,39 +405,15 @@ impl Store {
         let intention =
             serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
         let tx = self.db.transaction()?;
-        // Resolve explicit selectors using immutable revisions. An omitted
-        // selector remains omitted when comparing the original create intent.
-        let selected = match request.workflow_revision {
-            Some(revision) => tx
-                .query_row(
-                    "SELECT workflow_id FROM workflow_definitions WHERE revision=?",
-                    [revision],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?,
-            None => None,
-        };
         let existing = tx
             .query_row(
-                "SELECT id,create_task,initial_links,create_workflow_id FROM issues WHERE project_id=? AND request_id=?",
+                "SELECT id,create_task,initial_links FROM issues WHERE project_id=? AND request_id=?",
                 params![project, request.request_id.to_string()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
             .optional()?;
-        let unknown_selector = request.workflow_revision.is_some() && selected.is_none();
-        if let Some((id, task, links, original_selector)) = existing {
-            if unknown_selector
-                || selected != original_selector
-                || task != request.task
-                || intention != links
-            {
+        if let Some((id, task, links)) = existing {
+            if task != request.task || intention != links {
                 return Err(Error::Conflict(
                     "request ID already used for a different create",
                 ));
@@ -420,17 +423,17 @@ impl Store {
             });
         }
         project_archive::allow_write(&tx, project)?;
-        if unknown_selector {
-            return Err(Error::Invalid("unknown workflow revision"));
-        }
-        let workflow = match &selected {
-            Some(workflow) => workflow.clone(),
-            None => tx.query_row(
-                "SELECT default_workflow_id FROM projects WHERE id=?",
+        let (workflow, initial): (String, String) = tx
+            .query_row(
+                "SELECT h.id,d.initial FROM projects p
+                 JOIN active_workflow_heads h ON h.id=p.default_workflow_id
+                 JOIN workflow_definitions d ON d.revision=h.revision
+                 WHERE p.id=?",
                 [project],
-                |row| row.get(0),
-            )?,
-        };
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::Invalid("project has no active default workflow"))?;
         let expired = !request.blocks.is_empty() && recovery::expire(&tx, (self.clock)())?;
         let issue_id = Uuid::new_v4();
         let issue = issue_id.to_string();
@@ -438,40 +441,19 @@ impl Store {
         if let Some(target) = &duplicate {
             issues::require_project_issue(&tx, project, target)?;
         }
-        let initial: String = tx
-            .query_row(
-                "SELECT d.initial FROM active_workflow_heads h JOIN workflow_definitions d ON d.revision=h.revision
-                 WHERE h.id=? AND (?2 IS NULL OR h.revision=?2)",
-                params![workflow, request.workflow_revision],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(Error::Invalid("unknown current workflow revision"))?;
         let number = issues::next_issue_number(&tx, project)?;
         tx.execute(
-            "INSERT INTO issues(project_id,number,id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state,create_workflow_id,create_task)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO issues(project_id,number,id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state,create_task)
+             VALUES (?,?,?,?,?,?,?,?,?,?)",
             params![
                 project, number, issue,
                 request.request_id.to_string(),
                 request.task,
                 intention,
-                duplicate, workflow, initial, selected, request.task
+                duplicate, workflow, initial, request.task
             ],
         )?;
-        for prerequisite in &request.blocked_by {
-            let peer = prerequisite.to_string();
-            issues::require_project_issue(&tx, project, &peer)?;
-            insert(&tx, &issue, &peer)?;
-        }
-        for dependent in &request.blocks {
-            let peer = dependent.to_string();
-            issues::require_project_issue(&tx, project, &peer)?;
-            insert(&tx, &peer, &issue)?;
-        }
-        if !request.blocked_by.is_empty() || !request.blocks.is_empty() {
-            validate(&tx, &issue)?;
-        }
+        insert_create_blockers(&tx, project, &issue, &request.blocked_by, &request.blocks)?;
         event(&tx, "issue_created", "user", &issue, None)?;
         let sequence = tx.last_insert_rowid();
         for peer_id in request.blocked_by.union(&request.blocks) {
@@ -768,7 +750,6 @@ mod tests {
                 .create_in_project(
                     SIBLING,
                     CreateIssue {
-                        workflow_revision: None,
                         request_id: Uuid::new_v4(),
                         task: "Sibling fixture".into(),
                         blocked_by: Default::default(),

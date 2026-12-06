@@ -2052,7 +2052,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
             CreateIssue {
                 task: "Same issue and policy across restores".into(),
                 request_id: Uuid::new_v4(),
-                workflow_revision: None,
+
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,
@@ -2236,7 +2236,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 CreateIssue {
                     task: "actor work".into(),
                     request_id: Uuid::new_v4(),
-                    workflow_revision: None,
+
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,

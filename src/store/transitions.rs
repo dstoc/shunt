@@ -670,7 +670,7 @@ mod tests {
                 CreateIssue {
                     task: "parked sibling".into(),
                     request_id: Uuid::new_v4(),
-                    workflow_revision: None,
+
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,

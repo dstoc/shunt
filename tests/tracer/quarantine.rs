@@ -22,32 +22,18 @@ fn ok(output: std::process::Output) -> Value {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 }
-pub(super) fn proposal_command(
-    url: &str,
-    key: &str,
-    run: &str,
-    execution: &str,
-    issue: &str,
-    version: &str,
-) -> Command {
+pub(super) fn proposal_command(url: &str, key: &str, run: &str, execution: &str) -> Command {
     let mut cli = command();
     cli.env("SHUNT_API_KEY", key)
         .env("SHUNT_AGENT_RUN", run)
         .env("SHUNT_AGENT_EXECUTION", execution)
         .env("SHUNT_SERVER", url)
-        .args([
-            "issue",
-            "create",
-            "--parent",
-            issue,
-            "--base-version",
-            version,
-        ]);
+        .args(["issue", "create"]);
     cli
 }
 
-pub(super) fn proposal_path(url: &str, run: &str, issue: &str) -> String {
-    format!("{url}/v1/agents/{run}/issues/{issue}/proposals")
+pub(super) fn proposal_path(url: &str, run: &str) -> String {
+    format!("{url}/v1/agents/{run}/issues")
 }
 
 pub(super) fn handoff_cli(
@@ -143,155 +129,144 @@ fn claim_issue(url: &str, agent: &Value, execution: Uuid, issue: &str) -> String
 mod claim_handoff;
 
 #[test]
-fn quarantine_guards_authority_workflow_membership_and_terminal_destinations() {
+fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
-    let parent = new_issue(&url, "creator");
-    let peer = new_issue(&url, "another claim");
-    let (_stream, agent, exec) = admit_agent(&url);
+    let dependent = new_issue(&url, "depends on proposal");
+    let prerequisite = new_issue(&url, "blocks proposal");
+    let default: Value = http()
+        .get(format!("{url}/v1/projects/default/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"sibling","name":"Sibling Project",
+        "workflow_id":default["default_workflow_id"],"workflow_revision":2}),
+    )
+    .error_for_status()
+    .unwrap();
+    let foreign: Value = post(
+        &format!("{url}/v1/projects/sibling/issues"),
+        USER,
+        json!({"request_id":Uuid::new_v4(),"task":"another project"}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let (_stream, agent, execution) = admit_agent(&url);
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
-    let endpoint = claim_issue(&url, &agent, exec, &parent);
-    claim_issue(&url, &agent, exec, &peer);
-    let proposal = proposal_path(&url, run, &parent);
-    let request = json!({"parent_base_version":1,"request_id":Uuid::new_v4(),"execution_id":exec,"task":"terminal proposed child","requested_state":WorkflowStateId::DONE.as_str()});
-    let unrelated = proposal_path(&url, run, &Uuid::new_v4().to_string());
-    assert_eq!(post(&unrelated, key, request.clone()).status(), 403);
-    assert_eq!(
-        post(&format!("{endpoint}/proposals"), key, request.clone()).status(),
-        404
-    );
-    let mut wrong_execution = request.clone();
-    wrong_execution["execution_id"] = json!(Uuid::new_v4());
-    assert_eq!(post(&proposal, key, wrong_execution).status(), 403);
-    let mut wrong_state = request.clone();
-    wrong_state["requested_state"] = json!(Uuid::new_v4());
-    assert_eq!(post(&proposal, key, wrong_state).status(), 422);
+    let endpoint = proposal_path(&url, run);
+    let request_id = Uuid::new_v4();
+    let body = json!({"request_id":request_id,"execution_id":execution,"task":"new issue",
+                      "blocks":[dependent],"blocked_by":[prerequisite]});
     for role in [USER, RUNNER, EXTERNAL] {
-        assert_eq!(post(&proposal, role, request.clone()).status(), 403);
+        assert_eq!(post(&endpoint, role, body.clone()).status(), 403);
     }
-    let parent_before = cli(&url, &["show", &parent]);
-    let mut stale = request.clone();
-    stale["parent_base_version"] = json!(2);
-    assert_eq!(post(&proposal, key, stale).status(), 409);
-    assert_eq!(cli(&url, &["show", &parent]), parent_before);
+    let mut invalid = body.clone();
+    invalid["execution_id"] = json!(Uuid::new_v4());
+    assert_eq!(post(&endpoint, key, invalid).status(), 403);
+    let mut invalid = body.clone();
+    invalid["requested_state"] = json!(WorkflowStateId::DONE.as_str());
+    assert_eq!(post(&endpoint, key, invalid).status(), 422);
+    let mut missing = body.clone();
+    missing["blocks"] = json!([dependent, Uuid::new_v4()]);
+    let before = cli(&url, &["show", &dependent]);
+    assert_eq!(post(&endpoint, key, missing).status(), 404);
+    assert_eq!(cli(&url, &["show", &dependent]), before);
+    for reference in [
+        foreign["issue_id"].as_str().unwrap(),
+        "sibling/1",
+        "Sibling Project/1",
+    ] {
+        let mut invalid = body.clone();
+        invalid["blocked_by"] = json!([reference]);
+        assert_eq!(post(&endpoint, key, invalid).status(), 404);
+    }
     let submit = || {
-        let output = proposal_command(&url, key, run, &exec.to_string(), &parent, "1")
+        ok(proposal_command(&url, key, run, &execution.to_string())
             .args([
                 "--task",
-                "terminal proposed child",
-                "--requested-state",
-                WorkflowStateId::DONE.as_str(),
+                "new issue",
                 "--request-id",
-                request["request_id"].as_str().unwrap(),
+                &request_id.to_string(),
+                "--blocks",
+                "1",
+                "--blocked-by",
+                "default/2",
             ])
             .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr).trim(),
-            "Submitted for approval."
-        );
-        ok(output)
+            .unwrap())
     };
-    let receipt = submit();
-    let child = receipt["issue_id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        post(&proposal_path(&url, run, &peer), key, request.clone()).status(),
-        409
-    );
-    let mut changed = request.clone();
-    changed["requested_state"] = json!(WorkflowStateId::IMPLEMENT.as_str());
-    assert_eq!(post(&proposal, key, changed).status(), 409);
-    let r = format!("{url}/v1/issues/{child}/review");
-    let workflow = format!("{url}/v1/integration/issues/{child}/transition/complete");
-    assert_eq!(
-        post(
-            &workflow,
-            EXTERNAL,
-            json!({"base_version":1,"workflow_revision":2})
-        )
-        .status(),
-        409
-    );
-    let held = cli(&url, &["show", &child]);
+    let created = submit();
+    let child = created["issue_id"].as_str().unwrap();
+    let held = cli(&url, &["show", child]);
     assert_eq!(held["status"], "quarantined");
     assert!(held["state_entry_version"].is_null());
+    assert_eq!(held["blocks"], json!([dependent]));
+    assert_eq!(held["blockers"][0]["issue_id"], prerequisite);
+    let origin = issue_activity(&url, child, 0)
+        .into_iter()
+        .find(|event| event["kind"] == "issue_proposed")
+        .unwrap();
+    for peer in [&dependent, &prerequisite] {
+        let edge = issue_activity(&url, peer, 0)
+            .into_iter()
+            .find(|event| event["kind"] == "blocking_relations_added")
+            .unwrap();
+        assert_eq!(edge["sequence"], origin["sequence"]);
+        assert_eq!(edge["actor"], "run");
+        assert!(edge["run_id"].is_null());
+    }
+    let mut different = body.clone();
+    different["blocked_by"] = json!([]);
+    assert_eq!(post(&endpoint, key, different).status(), 409);
+    assert_eq!(submit(), created);
     assert_eq!(
-        held["proposal"]["requested_state"],
-        WorkflowStateId::DONE.as_str()
+        post(&endpoint, key, body.clone()).json::<Value>().unwrap(),
+        created
     );
-    assert_eq!(
-        cli(&url, &["show", &parent])["version"],
-        parent_before["version"]
-    );
-    let mut stream = sse_stream(
-        &format!(
-            "{url}/v1/issues/{child}/activity?state={}&snapshot=true",
-            WorkflowStateId::DONE.as_str()
-        ),
-        EXTERNAL,
-        WAIT,
-    );
-    assert!(frame(&mut stream)["issue"].is_null());
-    let blocker = new_issue(&url, "ordinary open issue");
-    assert_eq!(set(&url, reqwest::Method::PUT, &child, &blocker, USER), 204);
-    assert_eq!(cli(&url, &["show", &child])["status"], "quarantined");
-    let approval = json!({"base_version":2,"decision":"approve"});
+    let review = format!("{url}/v1/issues/{child}/review");
     for role in [key, RUNNER, EXTERNAL] {
-        assert_eq!(post(&r, role, approval.clone()).status(), 403);
+        assert_eq!(
+            post(
+                &review,
+                role,
+                json!({"base_version":1,"decision":"approve"})
+            )
+            .status(),
+            403
+        );
     }
     assert_eq!(
-        post(&r, USER, json!({"base_version":1,"decision":"approve"})).status(),
+        post(
+            &review,
+            USER,
+            json!({"base_version":2,"decision":"approve"})
+        )
+        .status(),
         409
     );
     ok(invoke(
         &url,
         USER,
-        &["issue", "approve", &child, "--base-version", "2"],
+        &["issue", "approve", child, "--base-version", "1"],
     ));
-    let entered = loop {
-        let msg = frame(&mut stream);
-        if msg["type"] == "tail" {
-            break msg["event"].clone();
-        }
-    };
-    assert_eq!(entered["kind"], "proposal_approved");
-    assert_eq!(entered["membership"], "entered");
-    assert_eq!(entered["workflow_state"], WorkflowStateId::DONE.as_str());
-    assert_eq!(entered["actor"], "user");
-    let final_view = cli(&url, &["show", &child]);
-    assert_eq!(final_view["state_entry_version"], 3);
-    assert_eq!(final_view["workflow_state"], WorkflowStateId::DONE.as_str());
-    assert_eq!(final_view["proposal"]["reviewer"], "user");
-    assert!(final_view["run"].is_null());
+    let approved = cli(&url, &["show", child]);
     assert_eq!(
-        post(&r, USER, json!({"base_version":3,"decision":"reject"})).status(),
-        409
+        approved["workflow_state"],
+        WorkflowStateId::IMPLEMENT.as_str()
     );
-    assert_eq!(
-        post(&proposal, key, request.clone())
-            .json::<Value>()
-            .unwrap()["issue_id"],
-        child
-    );
-    let current = cli(&url, &["show", &parent])["version"].clone();
-    post(
-        &format!("{endpoint}/action"),
-        key,
-        json!({"execution_id":exec,"action":"complete","body":{"base_version":current,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}}),
-    )
-    .error_for_status()
-    .unwrap();
-    assert_eq!(submit(), receipt);
-    assert_eq!(
-        post(
-            &proposal,
-            key,
-            json!({"request_id":Uuid::new_v4(),"execution_id":exec,"task":"released claim","parent_base_version":current.as_i64().unwrap()+1}),
-        )
-        .status(),
-        403
-    );
+    assert_eq!(approved["state_entry_version"], 2);
+    assert_eq!(approved["proposal"]["decision"], "approved");
+    assert_eq!(submit(), created);
 }
 
 #[test]
@@ -304,9 +279,9 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
     claim_issue(&url, &agent, owner, &parent);
     let run = agent["run_id"].as_str().unwrap();
     let child = post(
-        &proposal_path(&url, run, &parent),
+        &proposal_path(&url, run),
         key,
-        json!({"parent_base_version":1,"execution_id":owner,"request_id":Uuid::new_v4(),"task":"child","blocks_parent":true}),
+        json!({"execution_id":owner,"request_id":Uuid::new_v4(),"task":"child","blocks":[parent]}),
     )
     .error_for_status()
     .unwrap()
@@ -473,12 +448,11 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     .unwrap();
     claim_issue(&url, &agent, execution, parent);
     let propose = |blocks_parent| {
-        let version = cli(&url, &["show", "Ops Team/1"])["version"].clone();
         let child: Value = post(
-            &proposal_path(&url, run, parent),
+            &proposal_path(&url, run),
             key,
-            json!({"parent_base_version":version,"execution_id":execution,"request_id":Uuid::new_v4(),
-                "task":"proposed child","requested_state":backlog,"blocks_parent":blocks_parent}),
+            json!({"execution_id":execution,"request_id":Uuid::new_v4(),
+                "task":"proposed child","blocks":if blocks_parent { vec![parent] } else { vec![] }}),
         )
         .error_for_status()
         .unwrap()
@@ -536,9 +510,9 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     };
     review("approve", "Ops Team/2");
     let approved = show(2);
-    assert_eq!(approved["workflow_state"], backlog.to_string());
+    assert_eq!(approved["workflow_state"], work.to_string());
     assert_eq!(approved["state_entry_version"], 2);
-    assert_eq!(approved["status"], "backlog");
+
     assert_eq!(approved["proposal"]["reviewer"], "user");
     assert_eq!(post(&target(&approve), USER, body.clone()).status(), 409);
 
@@ -567,11 +541,11 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
             .iter()
             .any(|row| row["issue"] == parent)
     });
-    assert!(
+    wait_until(|| {
         queue(&url, &agent, execution)
             .iter()
-            .all(|row| row["issue"] != approve)
-    );
+            .any(|row| row["issue"] == approve)
+    });
 
     post(
         &format!("{url}/v1/runs/{run}/finish"),
@@ -606,13 +580,13 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
 fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
-    let parent = new_issue(&url, "creator");
+    new_issue(&url, "creator");
     let (_stream, agent, execution) = admit_agent(&url);
     let key = agent["run_key"].as_str().unwrap();
-    claim_issue(&url, &agent, execution, &parent);
     let run = agent["run_id"].as_str().unwrap();
-    let body = json!({"parent_base_version":1,"execution_id":execution,"request_id":Uuid::new_v4(),"task":"await supervisor"});
-    let created = post(&proposal_path(&url, run, &parent), key, body)
+    let body =
+        json!({"execution_id":execution,"request_id":Uuid::new_v4(),"task":"await supervisor"});
+    let created = post(&proposal_path(&url, run), key, body)
         .error_for_status()
         .unwrap()
         .json::<Value>()
@@ -652,7 +626,7 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     let approved = cli(&url, &["show", child]);
     assert_eq!(approved["state_entry_version"], 2);
     assert_eq!(
-        approved["proposal"]["requested_state"],
+        approved["workflow_state"],
         WorkflowStateId::IMPLEMENT.as_str()
     );
     assert_eq!(approved["proposal"]["decision"], "approved");
@@ -661,7 +635,7 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
 }
 
 #[test]
-fn proposal_uses_the_claimed_issues_workflow_for_default_and_named_destinations() {
+fn proposal_uses_the_runs_configured_workflow_without_a_claim() {
     const BUILD: &str = "10000000-0000-4000-8000-000000000002";
     const SHIPPED: &str = "10000000-0000-4000-8000-000000000003";
     let f = Fixture::new();
@@ -683,44 +657,34 @@ fn proposal_uses_the_claimed_issues_workflow_for_default_and_named_destinations(
     .unwrap();
     let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     allow_fixed_pair(&url, "default", BUILD);
-    let parent = super::activation::imported(&url, "configured parent");
+    select_fixture_definition(&url, &definition);
+    super::activation::imported(&url, "configured issue");
     let (_stream, agent, execution) = admit_agent(&url);
     let key = agent["run_key"].as_str().unwrap();
-    claim_issue(&url, &agent, execution, &parent);
     let run = agent["run_id"].as_str().unwrap();
-    let propose = |requested_state: Option<&str>| {
-        post(
-            &proposal_path(&url, run, &parent),
-            key,
-            json!({"parent_base_version":1,"execution_id":execution,"request_id":Uuid::new_v4(),"task":"imported prerequisite",
-            "requested_state":requested_state}),
-        )
-    };
-    assert_eq!(
-        propose(Some(WorkflowStateId::IMPLEMENT.as_str())).status(),
-        422
-    );
-    for (requested, expected) in [(None, BUILD), (Some(SHIPPED), SHIPPED)] {
-        let child = propose(requested)
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .unwrap();
-        let issue = child["issue_id"].as_str().unwrap();
-        let before = cli(&url, &["show", issue]);
-        assert_eq!(before["status"], "quarantined");
-        assert_eq!(before["proposal"]["requested_state"], expected);
-        post(
-            &format!("{url}/v1/issues/{issue}/review"),
-            USER,
-            json!({"base_version":1,"decision":"approve"}),
-        )
-        .error_for_status()
-        .unwrap();
-        let after = cli(&url, &["show", issue]);
-        assert_eq!(after["workflow_revision"], 13);
-        assert_eq!(after["workflow_state"], expected);
-    }
+    let created: Value = post(
+        &proposal_path(&url, run),
+        key,
+        json!({
+            "execution_id":execution,"request_id":Uuid::new_v4(),"task":"imported prerequisite"
+        }),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let issue = created["issue_id"].as_str().unwrap();
+    assert_eq!(cli(&url, &["show", issue])["status"], "quarantined");
+    post(
+        &format!("{url}/v1/issues/{issue}/review"),
+        USER,
+        json!({"base_version":1,"decision":"approve"}),
+    )
+    .error_for_status()
+    .unwrap();
+    let after = cli(&url, &["show", issue]);
+    assert_eq!(after["workflow_revision"], 13);
+    assert_eq!(after["workflow_state"], BUILD);
 }
 
 #[test]
@@ -743,10 +707,10 @@ fn failed_parent_activity_rolls_back_proposal_and_link() {
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
     claim_issue(&url, &agent, execution, &parent);
-    let proposal_suffix = proposal_path("", run, &parent);
+    let proposal_suffix = proposal_path("", run);
     let request_id = Uuid::new_v4();
-    let body = json!({"parent_base_version":1,"execution_id":execution,"request_id":request_id,
-        "task":"transactional proposal","blocks_parent":true});
+    let body = json!({"execution_id":execution,"request_id":request_id,
+        "task":"transactional proposal","blocks":[parent]});
     let before = cli(&url, &["show", &parent]);
     assert_eq!(
         post(&format!("{url}{proposal_suffix}"), key, body.clone()).status(),
@@ -805,7 +769,8 @@ fn failed_parent_activity_rolls_back_proposal_and_link() {
     let linked = parent_events.last().unwrap();
     assert_eq!(linked["kind"], "blocking_relations_added");
     assert_eq!(linked["sequence"], child_events[0]["sequence"]);
-    assert_eq!(linked["run_id"], run);
+    assert_eq!(linked["actor"], "run");
+    assert!(linked["run_id"].is_null());
 }
 
 #[test]
