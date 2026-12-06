@@ -83,6 +83,7 @@ CREATE TABLE issues (
     task TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     strikes INTEGER NOT NULL DEFAULT 0,
+    manually_parked INTEGER NOT NULL DEFAULT 0 CHECK (manually_parked IN (0,1)),
     workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
     create_task TEXT,
@@ -356,6 +357,9 @@ CREATE TABLE activity (
             AND from_entry_version IS NULL AND workflow_revision IS NULL
         WHEN kind IN ('context_item_updated','context_item_deleted','journal_updated')
             THEN issue_id IS NULL AND run_id IS NULL
+        WHEN kind IN ('issue_manually_parked','issue_manual_park_cleared') THEN
+            issue_id IS NOT NULL AND actor='user' AND issue_version IS NOT NULL AND issue_version>1
+            AND workflow_state IS NOT NULL AND run_id IS NULL AND claim_id IS NULL AND action IS NULL
         WHEN kind IN ('agent_registered','agent_started','agent_cancelled')
             THEN issue_id IS NULL AND run_id IS NOT NULL
         WHEN kind IN ('run_finished','local_stop_verified','log_appended')
@@ -422,7 +426,13 @@ CREATE TABLE activity_related (
 
 CREATE INDEX actor_activity_sequence ON activity_related(sequence, issue_id);
 
-CREATE INDEX issues_availability_tail ON issues(workflow_id,workflow_state,project_id,number);
+CREATE INDEX issues_availability_tail ON issues(workflow_id,workflow_state,project_id,number)
+    WHERE manually_parked=0;
+
+CREATE INDEX project_agent_candidates ON issues(project_id,number) WHERE manually_parked=0;
+
+CREATE INDEX issue_execution_history ON activity(issue_id,sequence)
+    WHERE kind IN ('issue_manually_parked','issue_manual_park_cleared');
 
 CREATE INDEX usage_settlement_time ON runs(agent_project,settlement_timestamp,settlement_sequence,id,issue_id)
     WHERE issue_id IS NULL AND settlement_sequence IS NOT NULL;

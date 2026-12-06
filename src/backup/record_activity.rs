@@ -1,3 +1,4 @@
+use crate::store::agents::CLAIM_LIFETIMES;
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
@@ -139,25 +140,6 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
     crate::store::agents::verify_handoff_selectors(db)?;
     verify_handoff_blockers(db)
 }
-
-// The open and close events delimit the authority carried by the exact claim.
-const CLAIM_LIFETIMES: &str = "
-             SELECT a.claim_id,
-                    count(*) FILTER (WHERE a.kind='issue_claimed') AS starts,
-                    min(a.sequence) FILTER (WHERE a.kind='issue_claimed'
-                        AND a.actor=c.run_id AND a.issue_version=c.observed_version) AS opened,
-                    count(*) FILTER (WHERE a.kind<>'issue_claimed') AS ends,
-                    min(a.sequence) FILTER (WHERE a.kind=CASE c.outcome
-                        WHEN 'transitioned' THEN 'issue_transitioned'
-                        WHEN 'handed_off' THEN 'claim_handoff_confirmed'
-                        WHEN 'revoked' THEN 'claim_revoked'
-                        WHEN 'expired' THEN 'claim_expired'
-                        WHEN 'stalled' THEN 'claim_stalled' END) AS closed
-             FROM activity a JOIN claims c ON c.id=a.claim_id
-             WHERE a.kind IN ('issue_claimed','issue_transitioned','claim_handoff_confirmed',
-                              'claim_revoked','claim_expired','claim_stalled')
-               AND a.run_id=c.run_id AND a.issue_id=c.issue_id
-             GROUP BY a.claim_id";
 
 const TYPED_AGENT_STARTS: &str = "
     SELECT run_id,min(sequence) AS sequence,min(timestamp) AS timestamp

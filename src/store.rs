@@ -19,6 +19,7 @@ pub(crate) mod folders;
 pub(crate) mod gates;
 mod guidance;
 pub(crate) mod integration_keys;
+pub(crate) mod issue_parking;
 pub(crate) mod issues;
 pub(crate) mod journals;
 #[cfg(test)]
@@ -96,7 +97,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 58;
+pub(crate) const SCHEMA_VERSION: u32 = 59;
 
 #[cfg(test)]
 enum RunAccess {
@@ -131,6 +132,7 @@ pub(crate) struct OwnerIssueDetail {
     workflow_revision: u32,
     status: &'static str,
     hold_reason: Option<String>,
+    manually_parked: bool,
     claim: Option<IssueClaim>,
     recent_claims: Vec<RecentIssueClaim>,
     run: Option<IssueBoundAttempt>,
@@ -329,6 +331,7 @@ impl Store {
         definitions::verify(&tx)?;
         definitions::verify_project_references(&tx)?;
         agents::verify_startup_project_scope(&tx)?;
+        issue_parking::verify(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;
         runner_pickup::verify(&tx)?;
@@ -772,11 +775,12 @@ impl Store {
             kind,
             state_name,
             workflow,
+            manually_parked,
         ) = self
             .db
             .query_row(
                 "SELECT i.number,i.task,i.version,i.strikes,i.workflow_state,i.state_entry_version,
-                        i.duplicate_of,h.revision,s.kind,s.name,i.workflow_id
+                        i.duplicate_of,h.revision,s.kind,s.name,i.workflow_id,i.manually_parked
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.revision,i.workflow_state)
                  WHERE i.id=? AND i.project_id=?",
@@ -794,6 +798,7 @@ impl Store {
                         r.get::<_, Option<String>>(8)?,
                         r.get::<_, Option<String>>(9)?,
                         r.get::<_, String>(10)?,
+                        r.get::<_, bool>(11)?,
                     ))
                 },
             )
@@ -947,7 +952,7 @@ impl Store {
             },
             has_live_claim: claim.is_some(),
             has_effective_blocker: blockers.iter().any(blockers::Blocker::holds),
-            parked: strikes >= STALL_LIMIT.get(),
+            parked: manually_parked || strikes >= STALL_LIMIT.get(),
         }
         .effective_status();
         match effective {
@@ -969,7 +974,17 @@ impl Store {
                 status = "blocked";
                 hold = Some("open direct prerequisite".into());
             }
-            IssueStatus::Parked => (status, hold) = ("parked", Some("retry_parked".into())),
+            IssueStatus::Parked => {
+                status = "parked";
+                hold = Some(
+                    if manually_parked {
+                        "manual_park"
+                    } else {
+                        "retry_parked"
+                    }
+                    .into(),
+                );
+            }
             _ => {}
         }
         let recent_claims = self
@@ -1004,6 +1019,7 @@ impl Store {
             workflow_revision: revision,
             status,
             hold_reason: hold,
+            manually_parked,
             claim,
             recent_claims,
             run: view,

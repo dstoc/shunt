@@ -621,7 +621,7 @@ impl Store {
                 "SELECT r.agent_project,i.workflow_id,h.revision,i.workflow_state,p.revision,i.state_entry_version
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                  JOIN runs r ON r.id=?1 CROSS JOIN routing_policy p
-                 WHERE i.id=?2 AND i.version=?3
+                 WHERE i.id=?2 AND i.version=?3 AND i.manually_parked=0
                  AND (i.project_id,i.workflow_id,i.workflow_state)=(r.agent_project,r.agent_workflow,r.agent_state)
                  AND p.singleton=1
                  AND NOT EXISTS(SELECT 1 FROM claims WHERE issue_id=i.id AND outcome IS NULL)",
@@ -773,7 +773,7 @@ pub(super) fn live_claim_for_issue(tx: &Transaction<'_>, run: &str, issue: &str)
     tx.query_row(
         "SELECT c.id FROM claims c JOIN issues i ON i.id=c.issue_id
          WHERE c.issue_id=? AND c.run_id=? AND c.outcome IS NULL
-           AND c.state_entry=i.state_entry_version",
+           AND c.state_entry=i.state_entry_version AND i.manually_parked=0",
         params![issue, run],
         |row| row.get(0),
     )
@@ -793,7 +793,7 @@ fn take_claim_action(
     }
     let intent = serde_json::to_string(&(action, &body))?;
     let (issue, outcome, prior, receipt, current, revision): (String, Option<String>, Option<String>, Option<String>, bool, u32) = tx.query_row(
-        "SELECT c.issue_id,c.outcome,c.action_intent,c.action_receipt,c.state_entry IS i.state_entry_version,h.revision
+        "SELECT c.issue_id,c.outcome,c.action_intent,c.action_receipt,(c.state_entry IS i.state_entry_version AND i.manually_parked=0),h.revision
          FROM claims c JOIN issues i ON i.id=c.issue_id
          JOIN workflow_heads h ON h.id=i.workflow_id WHERE c.id=? AND c.run_id=?",
         params![claim, run], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
@@ -858,7 +858,8 @@ fn inspect_claim_issue(tx: &Transaction<'_>, project: &str, issue: &str) -> Resu
 pub(super) fn current_claim(tx: &Transaction<'_>, run: &str, claim: &str) -> Result<(String, i64)> {
     tx.query_row(
         "SELECT i.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
-         WHERE c.id=? AND c.run_id=? AND c.outcome IS NULL AND c.state_entry=i.state_entry_version",
+         WHERE c.id=? AND c.run_id=? AND c.outcome IS NULL
+           AND c.state_entry=i.state_entry_version AND i.manually_parked=0",
         params![claim, run],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
@@ -901,6 +902,25 @@ pub(crate) const INVALID_LIFECYCLE: &str = "
     ))
     OR (CASE WHEN r.execution_id IS NOT NULL AND NOT r.stop_pending
         THEN e.stops=1 AND e.stopped IS NOT NULL ELSE coalesce(e.stops,0)=0 END) IS NOT TRUE";
+
+// The open and close events delimit the authority carried by the exact claim.
+pub(crate) const CLAIM_LIFETIMES: &str = "
+             SELECT a.claim_id,
+                    count(*) FILTER (WHERE a.kind='issue_claimed') AS starts,
+                    min(a.sequence) FILTER (WHERE a.kind='issue_claimed'
+                        AND a.actor=c.run_id AND a.issue_version=c.observed_version) AS opened,
+                    count(*) FILTER (WHERE a.kind<>'issue_claimed') AS ends,
+                    min(a.sequence) FILTER (WHERE a.kind=CASE c.outcome
+                        WHEN 'transitioned' THEN 'issue_transitioned'
+                        WHEN 'handed_off' THEN 'claim_handoff_confirmed'
+                        WHEN 'revoked' THEN 'claim_revoked'
+                        WHEN 'expired' THEN 'claim_expired'
+                        WHEN 'stalled' THEN 'claim_stalled' END) AS closed
+             FROM activity a JOIN claims c ON c.id=a.claim_id
+             WHERE a.kind IN ('issue_claimed','issue_transitioned','claim_handoff_confirmed',
+                              'claim_revoked','claim_expired','claim_stalled')
+               AND a.run_id=c.run_id AND a.issue_id=c.issue_id
+             GROUP BY a.claim_id";
 
 pub(super) fn run_event(tx: &Transaction<'_>, kind: &str, actor: &str, run: &str) -> Result<()> {
     tx.execute(

@@ -35,7 +35,7 @@ CARGO_NET_OFFLINE=true scripts/all-checks.sh
 
 ## First end-to-end milestone
 
-For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh schema 58 database, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. This schema has no migration from earlier databases.
+For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh schema 59 database, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. This schema has no migration from earlier databases.
 
 The [installed command check](first-release-acceptance.md#run-the-installed-command-check) adds a canonical startup graph, a claimed agent action, external acceptance at an observed route and workflow revision, exact evidence, and held restore. The regular tracer suite tests these failure boundaries against local processes and SQLite:
 
@@ -66,7 +66,7 @@ In a separate run, create a single proposed blocker and confirm the parent's han
 
 Install a destination program and verify ready issues enter the agent or external actor queue indicated by the program. Before installation and on invalid output, inspect the hold and verify there is no pickup fallback. Change a routing input and check the affected queue exits and entries. Attempt to claim or take a routed action with the stale observation while the issue version is otherwise unchanged. Verify that the accepted launch retains its registered model and effort and that an existing live claim stays fenced to its admitted agent.
 
-Exercise equally acceptable model and effort choices and an unavailable pair. Use two eligible agents to race a claim for one issue and require one live claim. Broader deployments also need consent and instance-isolation checks, including opt-out before reservation and two instances contending for one runner slot. Record the committed claim and the durable reservation count before and after restart.
+Exercise equally acceptable model and effort choices and an unavailable pair. Use two eligible agents to race a claim for one issue and require one live claim. Exercise [manual issue parking](local-tracer.md#park-and-resume-an-issue) before reservation, during admission, and with multiple live claims on one run. Verify manual parking revokes only the target claim without a strike, resume requires a fresh claim, that neither queue dispatches a parked issue, and that both backup verification and restored pickup honor the recorded choice. Broader deployments also need instance-isolation checks, including two instances contending for one runner slot. Record the committed claim and the durable reservation count before and after restart.
 
 ### Integration and recovery
 

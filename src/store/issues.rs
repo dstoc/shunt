@@ -21,7 +21,7 @@ const CLAIM_LIST_SQL: &str = "SELECT c.rowid,i.id,i.task,i.version,h.revision,i.
             AND (?4 IS NULL OR i.workflow_state IS ?4)
             AND (?5 IS NULL OR h.revision=?5)
             AND (?9 IS NULL OR i.number=?9)
-            AND i.project_id=?7 AND c.state_entry IS i.state_entry_version,i.number
+            AND i.project_id=?7 AND c.state_entry IS i.state_entry_version AND i.manually_parked=0,i.number
      FROM claims c INDEXED BY run_live_claims
      CROSS JOIN issues i ON i.id=c.issue_id
      CROSS JOIN workflow_heads h ON h.id=i.workflow_id
@@ -88,10 +88,14 @@ impl Store {
         issues::require_project_issue(&tx, project, &issue)?;
         project_archive::allow_write(&tx, project)?;
         restore::allow_work(&tx)?;
-        let version: i64 = tx
-            .query_row("SELECT version FROM issues WHERE id=?", [&issue], |r| {
-                r.get(0)
-            })
+        let (version, manual, strikes, category): (i64, bool, i64, Option<String>) = tx
+            .query_row(
+                "SELECT i.version,i.manually_parked,i.strikes,s.kind FROM issues i
+                 LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(i.workflow_id,i.workflow_state)
+                 WHERE i.id=?",
+                [&issue],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .optional()?
             .ok_or(Error::Missing)?;
         if version != base_version {
@@ -100,6 +104,25 @@ impl Store {
         let next = version
             .checked_add(1)
             .ok_or(Error::Conflict("issue version exhausted"))?;
+        if manual {
+            if !matches!(category.as_deref(), Some("backlog" | "active")) {
+                return Err(Error::Conflict("only a parked issue can resume"));
+            }
+            // Keep real sub-threshold stall evidence. Resuming a park for
+            // both reasons clears both and lets routing run again.
+            let strikes = if strikes >= i64::from(STALL_LIMIT.get()) {
+                0
+            } else {
+                strikes
+            };
+            tx.execute(
+                "UPDATE issues SET manually_parked=0,strikes=?2,version=?3 WHERE id=?1",
+                params![issue, strikes, next],
+            )?;
+            event(&tx, "issue_manual_park_cleared", "user", &issue, None)?;
+            tx.commit()?;
+            return Ok(());
+        }
         let changed = tx.execute(
             &format!(
                 "UPDATE issues SET strikes=0,version=?2 WHERE id=?1 AND version=?3

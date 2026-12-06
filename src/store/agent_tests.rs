@@ -3122,3 +3122,135 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
     }
     Ok(())
 }
+
+#[test]
+fn parking_history_rejects_a_claim_started_or_left_live_during_manual_park() -> anyhow::Result<()> {
+    use super::issue_parking::verify;
+
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let target = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let first = store.claim_issue(run, &key, execution, request(target), |_, _| Ok(None))?;
+    let before = activity::high_water(&store.db)?;
+    store.db.execute_batch(
+        "CREATE TEMP TRIGGER stop_consent_revoke BEFORE INSERT ON activity
+         WHEN NEW.kind='claim_revoked' BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )?;
+    assert!(store.park_issue("test-user", None, target, Ok(1)).is_err());
+    assert_eq!(activity::high_water(&store.db)?, before);
+    assert_eq!(
+        store.db.query_row(
+            "SELECT i.version,i.manually_parked,c.outcome
+             FROM claims c JOIN issues i ON i.id=c.issue_id WHERE c.id=?",
+            [first.to_string()],
+            |r| Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, bool>(1)?,
+                r.get::<_, Option<String>>(2)?
+            )),
+        )?,
+        (1, false, None)
+    );
+    store.db.execute_batch("DROP TRIGGER stop_consent_revoke")?;
+    store.park_issue("test-user", None, target, Ok(1))?;
+    store.resume_issue("test-user", None, target, 2)?;
+    store.claim_issue(
+        run,
+        &key,
+        execution,
+        agents::ClaimRequest {
+            version: 3,
+            ..request(target)
+        },
+        |_, _| Ok(None),
+    )?;
+    verify(&store.db)?;
+    for corruption in [
+        "UPDATE activity SET actor=run_id WHERE kind='claim_revoked'",
+        "UPDATE activity SET sequence=sequence+100 WHERE kind='claim_revoked'",
+        "UPDATE activity SET sequence=sequence+100 WHERE kind='issue_manual_park_cleared'",
+    ] {
+        let tx = store.db.unchecked_transaction()?;
+        assert_eq!(tx.execute(corruption, [])?, 1);
+        assert!(
+            verify(&tx)
+                .unwrap_err()
+                .to_string()
+                .contains("claim history violates"),
+            "{corruption}"
+        );
+        tx.rollback()?;
+    }
+    verify(&store.db)?;
+    drop(store);
+
+    // A matching outer checksum does not authenticate consent provenance.
+    let bundle = fixture.path().with_file_name("consent-backup");
+    let refused = fixture.path().with_file_name("refused-restore");
+    let reference = schema_reference()?;
+    crate::backup::backup(&fixture.path(), &bundle, &reference)?;
+    crate::backup::verify(&bundle, &reference)?;
+    let image = bundle.join("shunt.sqlite");
+    let db = Connection::open(&image)?;
+    assert_eq!(
+        db.execute(
+            "UPDATE activity SET actor=run_id WHERE kind='claim_revoked'",
+            [],
+        )?,
+        1
+    );
+    drop(db);
+    let bytes = std::fs::read(&image)?;
+    let manifest_path = bundle.join("manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    manifest["bytes"] = serde_json::json!(bytes.len());
+    manifest["sha256"] = serde_json::json!(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &bytes,
+    )));
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    for result in [
+        crate::backup::verify(&bundle, &reference),
+        crate::backup::restore(&bundle, &refused, &reference),
+    ] {
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("claim history violates"),
+            "{error:#}"
+        );
+    }
+    assert!(!refused.exists());
+    Ok(())
+}
+
+#[test]
+fn manual_and_retry_parking_share_resume_without_inventing_strikes() -> anyhow::Result<()> {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    for (strikes, expected) in [(1, 1), (STALL_LIMIT.get(), 0)] {
+        let id = issue(&mut store);
+        let read = |db: &Connection| {
+            db.query_row(
+                "SELECT version,strikes,manually_parked FROM issues WHERE id=?",
+                [id.to_string()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, u32>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+        };
+        store.db.execute(
+            "UPDATE issues SET strikes=? WHERE id=?",
+            params![strikes, id.to_string()],
+        )?;
+        store.park_issue("test-user", None, id, Ok(1))?;
+        assert_eq!(read(&store.db)?, (2, strikes, true));
+        store.resume_issue("test-user", None, id, 2)?;
+        assert_eq!(read(&store.db)?, (3, expected, false));
+    }
+    Ok(())
+}
