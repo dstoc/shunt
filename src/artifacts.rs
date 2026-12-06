@@ -200,12 +200,12 @@ impl Command {
         match self {
             Self::Folder { command } => command.run(&project),
             Self::List { issue, query, json } => {
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let bytes = client::request(
-                    api.get(&format!("/v1/issues/{issue}/artifacts/names"), &key)
+                    api.get(&format!("{path}/artifacts/names"), &key)
                         .query(&query),
                 )
-                .with_context(|| format!("list file artifacts on issue {issue}"))?;
+                .with_context(|| format!("list file artifacts at {path}"))?;
                 if json {
                     return crate::print_json(&bytes);
                 }
@@ -227,12 +227,12 @@ impl Command {
                 Ok(())
             }
             Self::Show { issue, query, json } => {
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let bytes = client::request(
-                    api.get(&format!("/v1/issues/{issue}/artifacts/versions"), &key)
+                    api.get(&format!("{path}/artifacts/versions"), &key)
                         .query(&query),
                 )
-                .with_context(|| format!("show file artifact {:?} on issue {issue}", query.name))?;
+                .with_context(|| format!("show file artifact {:?} at {path}", query.name))?;
                 if json {
                     return crate::print_json(&bytes);
                 }
@@ -308,12 +308,12 @@ impl Command {
                 ))?)
             }
             Self::Current { issue, name } => {
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let query = FindVersion {
                     name,
                     version: None,
                 };
-                crate::print_json(&read_version(&project, issue, &query)?)
+                crate::print_json(&read_version(&project, &path, &query)?)
             }
             Self::Get {
                 issue,
@@ -323,9 +323,10 @@ impl Command {
             } => {
                 let issue = project.resolve(&issue)?;
                 let query = FindVersion { name, version };
-                let bytes = read_version(&project, issue, &query).with_context(|| {
-                    format!("find file artifact {:?} on issue {issue}", query.name)
-                })?;
+                let bytes = read_version(&project, &format!("/v1/issues/{issue}"), &query)
+                    .with_context(|| {
+                        format!("find file artifact {:?} on issue {issue}", query.name)
+                    })?;
                 let receipt: Receipt = serde_json::from_slice(&bytes)?;
                 let resolved =
                     Uuid::parse_str(&receipt.version_id).context("invalid artifact version ID")?;
@@ -349,13 +350,13 @@ impl Command {
 
 fn read_version(
     project: &ConfiguredProject<'_>,
-    issue: Uuid,
+    issue_path: &str,
     query: &FindVersion,
 ) -> Result<Vec<u8>> {
     client::request(
         project
             .api
-            .get(&format!("/v1/issues/{issue}/artifacts"), project.owner_key)
+            .get(&format!("{issue_path}/artifacts"), project.owner_key)
             .query(query),
     )
 }

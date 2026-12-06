@@ -536,11 +536,11 @@ SHUNT_SERVER="$url" "$bin" artifact list "$id"
 SHUNT_SERVER="$url" "$bin" artifact show "$id" test-output --json
 ```
 
-Both commands accept the issue UUID or its number in the configured project. Use `--json` for machine-readable metadata. Pass an exact, case-sensitive name to `artifact show`. Use a returned version UUID with `artifact download`.
+The owner commands `artifact list`, `artifact show`, and `artifact current` accept a qualified reference such as `PROJECT/NUMBER`. A bare number uses `SHUNT_PROJECT` or the sole accessible project. A bare UUID uses the configured-project endpoint. Use `--json` for machine-readable metadata. Pass an exact, case-sensitive name to `artifact show`. Use a returned version UUID with `artifact download`.
 
 `artifact list` returns up to 32 names in ascending order, with the current version UUID and issue version at publication for each name. Pass `next_after` to `--after` for the next page. `artifact show` returns the current version and up to 32 older versions in descending issue version order. Pass `next_before` to `--before` for the next history page. The current version reflects the latest publication when each page is read. A null continuation value means the page reached the end.
 
-The owner-only HTTP endpoints are `GET /v1/issues/{id}/artifacts/names` with optional `after` and `GET /v1/issues/{id}/artifacts/versions` with `name` and optional `before`. They return file metadata.
+For a selected project, use `GET /v1/projects/{project}/issues/{id}/artifacts/names` with optional `after` or `GET /v1/projects/{project}/issues/{id}/artifacts/versions` with `name` and optional `before`. For the configured project, the same reads are available under `/v1/issues/{id}/artifacts`.
 
 ### Download a file by name
 
@@ -551,7 +551,7 @@ SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --version "$version_id
 
 `artifact get` accepts an issue UUID or its number in the configured project. It resolves the current version of the exact name before downloading. With `--version`, the version UUID must belong to that issue and name. Use a fresh destination path. The command creates the file after receiving all the bytes and leaves an existing destination intact.
 
-The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current version receipt. Add `version` to look up an exact version UUID for that name. Download the returned version from `GET /v1/issues/{id}/artifacts/{version_id}`.
+The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current version receipt. Add `version` to look up an exact version UUID for that name. The same lookup is available at `GET /v1/projects/{project}/issues/{id}/artifacts` for a selected project. Download the returned version from `GET /v1/issues/{id}/artifacts/{version_id}`.
 
 ## Publish a folder snapshot
 
@@ -597,9 +597,9 @@ shunt --project 'Ops / Night Shift' issue list
 
 Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name match. For owner issue list and create, context, usage export, and project settings, `--project` overrides the environment. Without either selector, the CLI chooses the sole accessible project. If the registry lists zero projects or shows more than one, choose explicitly after checking `shunt project list`.
 
-For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload and download, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload, download, list, show, and current, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
-Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including moves, resume, claim revoke, duplicate edits, file metadata and reaffirmation, and folders. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. UUID handling is unchanged.
+Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including moves, resume, claim revoke, duplicate edits, file download by name and reaffirmation, and folders. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. UUID handling is unchanged.
 
 Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
 

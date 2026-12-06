@@ -40,7 +40,17 @@ pub(super) fn routes() -> Router<App> {
         )
         .route(
             "/v1/projects/{project}/issues/{id}/artifacts",
-            post(artifacts::upload_selected).layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
+            get(artifacts::find_version)
+                .post(artifacts::upload_selected)
+                .layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
+        )
+        .route(
+            "/v1/projects/{project}/issues/{id}/artifacts/names",
+            get(artifacts::names),
+        )
+        .route(
+            "/v1/projects/{project}/issues/{id}/artifacts/versions",
+            get(artifacts::versions),
         )
         .route(
             "/v1/projects/{project}/issues/{id}/artifacts/{version}",
