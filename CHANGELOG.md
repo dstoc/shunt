@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.2.3](https://github.com/dstoc/shunt/compare/v0.2.2...v0.2.3) (2026-12-06)
+
+
+### Features
+
+* **agent:** list active runs ([#233](https://github.com/dstoc/shunt/issues/233)) ([bba1919](https://github.com/dstoc/shunt/commit/bba1919b418588b9f7621a1fbb7924aa28e201f0))
+* **agents:** simplify queue and claim candidates ([#192](https://github.com/dstoc/shunt/issues/192)) ([eb6d145](https://github.com/dstoc/shunt/commit/eb6d1453fe1cd4f5ed507f923cea84d6ba2326fc))
+* **artifacts:** allow live claims to publish file evidence ([#205](https://github.com/dstoc/shunt/issues/205)) ([89dcef2](https://github.com/dstoc/shunt/commit/89dcef24d2790d2026e0ae0a2470114879f35ee3))
+* **artifacts:** publish typed workflow evidence ([#232](https://github.com/dstoc/shunt/issues/232)) ([195fa4d](https://github.com/dstoc/shunt/commit/195fa4d5babd6fc636a3e8cb1d7f0d2936137250))
+* **artifacts:** qualify folder read paths by project ([#224](https://github.com/dstoc/shunt/issues/224)) ([33eb9ba](https://github.com/dstoc/shunt/commit/33eb9ba2e2a7d30ed002b88d9e0e303f00c5c753))
+* **artifacts:** qualify folder uploads by project ([#225](https://github.com/dstoc/shunt/issues/225)) ([4eed826](https://github.com/dstoc/shunt/commit/4eed8264e2b1735cd4699549e51e3cedd25b344e))
+* **artifacts:** qualify owner file metadata reads ([#215](https://github.com/dstoc/shunt/issues/215)) ([a4dc6d5](https://github.com/dstoc/shunt/commit/a4dc6d526aaacec313dff310ac3284da76cb2751))
+* **artifacts:** qualify owner file reaffirmation ([#217](https://github.com/dstoc/shunt/issues/217)) ([430b15c](https://github.com/dstoc/shunt/commit/430b15c3bb2e035e6ab8da82813836432739c606))
+* **artifacts:** scope file downloads by name to the selected project ([#216](https://github.com/dstoc/shunt/issues/216)) ([27806c2](https://github.com/dstoc/shunt/commit/27806c276338866f1769271dffe8a318ea7163d0))
+* **artifacts:** support folder evidence across projects ([#229](https://github.com/dstoc/shunt/issues/229)) ([1914193](https://github.com/dstoc/shunt/commit/1914193a414cc553d798e87466dff68e2f977951))
+* **auth:** manage integration project grants ([#228](https://github.com/dstoc/shunt/issues/228)) ([ce9915d](https://github.com/dstoc/shunt/commit/ce9915d034b5a74291d95a779154476761a2c37e))
+* **auth:** scope integration activity and transitions by project ([#182](https://github.com/dstoc/shunt/issues/182)) ([9906f61](https://github.com/dstoc/shunt/commit/9906f61f34c6a2a24e57c684845d3c9d1cc67ac1))
+* **cli:** create quarantined issues from agent claims ([279abd6](https://github.com/dstoc/shunt/commit/279abd644f40eec5fbb82efae52833c33436f958))
+* **cli:** expose project-scoped issue reads to runs ([e506926](https://github.com/dstoc/shunt/commit/e50692615c75d6bc78e90d7a6f6cf7d2be57063e))
+* **cli:** select owner projects with SHUNT_PROJECT ([#211](https://github.com/dstoc/shunt/issues/211)) ([bde2fdc](https://github.com/dstoc/shunt/commit/bde2fdcecadca71c9f7815aab25c5c2809a41999))
+* **cli:** share issue actions across credentials ([2f44047](https://github.com/dstoc/shunt/commit/2f44047fe1b8ba49a2fd5cabbf52f079bfac3393))
+* **cli:** unify issue commands for agents and integrations ([fbd80a4](https://github.com/dstoc/shunt/commit/fbd80a46a580dd1953baddd70ff3e57592a503e7))
+* **comments:** support owner-qualified issue references ([#214](https://github.com/dstoc/shunt/issues/214)) ([cfe6715](https://github.com/dstoc/shunt/commit/cfe6715abc280d5a1bcc4867593a86a26f96043a))
+* **integration:** manage the configured key lifecycle ([#236](https://github.com/dstoc/shunt/issues/236)) ([dfd6513](https://github.com/dstoc/shunt/commit/dfd651367ec1161470b71baf3c1afb0964b83acb))
+* **issue:** list a run's outstanding claims ([#235](https://github.com/dstoc/shunt/issues/235)) ([79ca6b5](https://github.com/dstoc/shunt/commit/79ca6b53ffdc9b3b1b89fe20af357971e354559c))
+* **issues:** allow claim-scoped duplicate edits ([6d64ace](https://github.com/dstoc/shunt/commit/6d64acea00ab115e8c03c74b386728af0e9aa485))
+* **issues:** qualify duplicate edits by project ([#226](https://github.com/dstoc/shunt/issues/226)) ([fe75001](https://github.com/dstoc/shunt/commit/fe75001f0b1ba06b40a19671e2b1afc6f04e6a83))
+* **issues:** scope claim revocation to the selected project ([#223](https://github.com/dstoc/shunt/issues/223)) ([de02403](https://github.com/dstoc/shunt/commit/de02403d2a78eb10fac77113cd1fa7bd11d419a4))
+* **issues:** scope run history to the selected project ([99b9968](https://github.com/dstoc/shunt/commit/99b9968f47c46319a1a399cca3f91e1a09bbb153))
+* **issues:** support project-qualified owner moves ([ce28194](https://github.com/dstoc/shunt/commit/ce28194c87cac705e797a638ff91bbd44fcf18e9))
+* **issues:** support project-qualified owner resume ([19d3822](https://github.com/dstoc/shunt/commit/19d38229681413d45bea3fc3ef80c87b366b6897))
+* **runner:** pause and resume pickup ([#234](https://github.com/dstoc/shunt/issues/234)) ([f6967b9](https://github.com/dstoc/shunt/commit/f6967b93ba6d3002b4dbfdfb62df9e38ecd248dc))
+* **runner:** prepare zero or more context repositories ([#231](https://github.com/dstoc/shunt/issues/231)) ([fdcf39e](https://github.com/dstoc/shunt/commit/fdcf39eee895142f67f9fc4c9d625ec9618b8af2))
+* **usage:** scope issue run usage to the selected project ([c68601d](https://github.com/dstoc/shunt/commit/c68601dac1e97582351a234711a024661d78a25a))
+
 ## [0.2.2](https://github.com/dstoc/shunt/compare/v0.2.1...v0.2.2) (2026-12-05)
 
 
