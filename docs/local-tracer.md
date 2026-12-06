@@ -226,7 +226,7 @@ original receipt. The HTTP equivalent is
 `POST /v1/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
 `source_version`, `base_version`, and `request_id`.
 
-For an owner reaffirming a file, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The corresponding HTTP route is `POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with the stable project ID and issue UUID. Bare UUIDs and folder reaffirmation use the configured project.
+For an owner reaffirming a file, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The corresponding HTTP route is `POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with the stable project ID and issue UUID. The qualified route accepts files in selected projects. In the configured project, folders can use either the qualified or legacy route. Bare UUIDs use the legacy route.
 
 ## Follow qualified project activity
 

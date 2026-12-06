@@ -1768,7 +1768,8 @@ fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history()
     );
     let new_file: Value = serde_json::from_slice(&file_result.stdout).unwrap();
     let folder = request("results", &source_folder, base + 1);
-    let new_folder: Value = reaffirm(&url, USER, &folder)
+    let qualified = format!("{url}/v1/projects/default/issues/{issue}/artifacts/reaffirm");
+    let new_folder: Value = quarantine::post(&qualified, USER, folder.clone())
         .error_for_status()
         .unwrap()
         .json()
