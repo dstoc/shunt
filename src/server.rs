@@ -547,7 +547,7 @@ impl App {
             else {
                 continue;
             };
-            self.evaluate_destination(project, work).await?;
+            self.evaluate_destination(project, work, false).await?;
             worked = true;
         }
         if self.stopped.is_stopped() {
@@ -575,7 +575,7 @@ impl App {
             ActorRouteTurn::Done => (),
             ActorRouteTurn::Continue => worked = true,
             ActorRouteTurn::Evaluate(project, work) => {
-                self.evaluate_destination(project, *work).await?;
+                self.evaluate_destination(project, *work, false).await?;
                 worked = true;
             }
         }
@@ -589,19 +589,43 @@ impl App {
         &self,
         project: String,
         work: crate::store::agent_routes::Evaluation,
+        notify: bool,
     ) -> Result<(), ApiError> {
         let result = tokio::task::spawn_blocking(move || work.evaluate())
             .await
             .map_err(|_| ApiError::Internal)?
             .ok_or(ApiError::Busy)?;
         let stopped = self.stopped.clone();
+        let notify = notify.then(|| (self.wake.clone(), self.delivery.clone()));
         self.db(move |db| {
             if stopped.is_stopped() {
                 return Ok(());
             }
-            db.publish_destination(&project, result)
+            db.publish_destination(&project, result)?;
+            // Unlike the dispatch loop, a request may disappear after commit.
+            if let Some((wake, delivery)) = notify {
+                wake.send_replace(());
+                delivery.send_replace(Delivery::Ready);
+            }
+            Ok(())
         })
         .await
+    }
+
+    async fn refresh_direct_issue_route(
+        &self,
+        project: &str,
+        issue: &str,
+        key: &str,
+    ) -> Result<(), ApiError> {
+        let (project, issue, key) = (project.to_owned(), issue.to_owned(), key.to_owned());
+        if let Some((project, work)) = self
+            .db(move |db| db.observe_direct_issue_route(&issue, &key, &project))
+            .await?
+        {
+            self.evaluate_destination(project, work, true).await?;
+        }
+        Ok(())
     }
 
     // A request may disappear after SQLite commits. Wake from the same

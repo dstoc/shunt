@@ -267,7 +267,8 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
              JOIN workflow_states destination ON (destination.revision,destination.id)=(e.revision,e.destination)
              WHERE (e.revision,e.source,e.action,e.destination)=
                    (a.workflow_revision,a.from_state,a.action,a.workflow_state)
-             AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active')))",
+             AND e.user_action AND (source.kind='active'
+               OR (source.kind IN ('backlog','terminal') AND destination.kind='active')))))",
         [], |r| r.get(0))?;
     ensure!(consistent, ERROR);
     Ok(())

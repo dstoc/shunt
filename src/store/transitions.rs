@@ -1,8 +1,9 @@
-//! Both credential domains commit the same versioned workflow operation.
+//! Configured workflow actions share one versioned state and evidence writer.
 
 use super::*;
 use shunt::workflow::{Actor, StateEntry, TransitionError};
 use shunt::workflow_graph::MAX_REQUIREMENTS;
+use shunt_policy::Destination;
 
 // Authorization and activity attribution travel together to the writer.
 pub(super) enum ActionAuthor<'a> {
@@ -19,6 +20,7 @@ pub(super) enum ActionAuthor<'a> {
         credential: Uuid,
     },
     User(&'a str),
+    RoutedUser(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -45,16 +47,43 @@ impl<'a> OwnerLifecycle<'a> {
 }
 
 fn is_backlog(db: &Connection, view: &WorkflowView) -> Result<bool> {
+    entry_is(db, view, "backlog")
+}
+
+fn entry_is(db: &Connection, view: &WorkflowView, kind: &str) -> Result<bool> {
     let Some(entry) = view.entry.as_ref() else {
         return Ok(false);
     };
     Ok(db.query_row(
         "SELECT EXISTS(
-           SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind='backlog'
+           SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind=?
          )",
-        params![view.workflow_revision, entry.state.as_str()],
+        params![view.workflow_revision, entry.state.as_str(), kind],
         |row| row.get(0),
     )?)
+}
+
+fn direct_route_allows(
+    tx: &Transaction<'_>,
+    issue: Uuid,
+    project: &str,
+    principal: &execution_access::Principal,
+) -> Result<bool> {
+    use agent_routes::RouteView::Routed;
+
+    Ok(
+        match agent_routes::inspect(tx, issue, project, agent_work::route_status(tx, issue)?)? {
+            Routed {
+                destination: Destination::User { user_id },
+                ..
+            } => user_id == principal.route_id(tx)?,
+            Routed {
+                destination: Destination::AnyUser | Destination::AnyActor,
+                ..
+            } => true,
+            _ => false,
+        },
+    )
 }
 
 fn owner_workflow_issue(
@@ -108,18 +137,22 @@ impl Store {
         key: &str,
         selected: Option<&str>,
     ) -> Result<ExternalWorkflow> {
-        let (project, _) = self.work_project(key, selected)?;
+        let project = selected.unwrap_or(agent_work::PROJECT);
         let tx = self.db.transaction()?;
+        let principal = execution_access::direct_principal(&tx, &self.keys, key)?;
         let issue = owner_workflow_issue(&tx, project, selected.is_some(), reference)?;
         let mut view = workflow(&tx, &issue, Actor::User)?;
-        // The existing non-backlog owner lifecycle endpoint is configured-project-only.
-        let permitted = project == agent_work::PROJECT || is_backlog(&tx, &view)?;
-        if !permitted
-            || project_archive::archived(&tx, project)?
-            || restore::identity(&tx)?.is_some()
-        {
+        if project_archive::archived(&tx, project)? || restore::identity(&tx)?.is_some() {
             view.available_actions.clear();
         } else {
+            if selected.is_some() && entry_is(&tx, &view, "active")? {
+                if direct_route_allows(&tx, view.issue_id, project, &principal)? {
+                    view = workflow_for_routed_user(&tx, &issue)?;
+                }
+            // The existing terminal reopening behavior is configured-project-only.
+            } else if project != agent_work::PROJECT && !is_backlog(&tx, &view)? {
+                view.available_actions.clear();
+            }
             gates::preflight(&tx, &issue, &mut view)?;
         }
         tx.commit()?;
@@ -127,6 +160,74 @@ impl Store {
             view,
             route_decision: None,
         })
+    }
+
+    /// Authorize before observing a known issue. A sibling project's policy can be
+    /// evaluated without a connected runner or a matching integration grant.
+    pub(crate) fn observe_direct_issue_route(
+        &mut self,
+        reference: &str,
+        key: &str,
+        project: &str,
+    ) -> Result<Option<(String, agent_routes::Evaluation)>> {
+        let tx = self.db.transaction()?;
+        execution_access::direct_principal(&tx, &self.keys, key)?;
+        let issue = issues::resolve_project_path_issue(&tx, project, reference)?;
+        if project_archive::archived(&tx, project)? || restore::identity(&tx)?.is_some() {
+            return Ok(None);
+        }
+        let route =
+            agent_routes::inspect(&tx, issue, project, agent_work::route_status(&tx, issue)?)?;
+        if route != agent_routes::RouteView::Held(agent_routes::Hold::Pending) {
+            return Ok(None);
+        }
+        Ok(Self::observe_destination(&tx, issue, project)?.map(|work| (project.to_owned(), work)))
+    }
+
+    pub(crate) fn direct_workflow_action(
+        &mut self,
+        reference: &str,
+        key: &str,
+        project: &str,
+        action: &str,
+        body: LifecycleAction,
+    ) -> Result<WorkflowView> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let principal = execution_access::direct_principal(&tx, &self.keys, key)?;
+        let issue = issues::resolve_project_path_issue(&tx, project, reference)?.to_string();
+        restore::allow_work(&tx)?;
+        project_archive::allow_write(&tx, project)?;
+        let current = workflow(&tx, &issue, Actor::User)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
+        let author = if entry_is(&tx, &current, "active")? {
+            if !direct_route_allows(&tx, current.issue_id, project, &principal)? {
+                return Err(Error::Conflict(
+                    "issue is not currently routed to this user",
+                ));
+            }
+            ActionAuthor::RoutedUser(principal.id())
+        } else {
+            // Terminal reopening keeps its existing configured-project endpoint.
+            if !is_backlog(&tx, &current)? {
+                return Err(Error::Conflict("activation requires a backlog entry"));
+            }
+            ActionAuthor::User(principal.id())
+        };
+        let view = change_state(
+            &tx,
+            &issue,
+            author,
+            None,
+            action,
+            TakeAction {
+                base_version: body.base_version,
+                evidence_versions: body.evidence_versions,
+            },
+        )?;
+        tx.commit()?;
+        Ok(view)
     }
 
     pub(crate) fn actor_action(
@@ -531,7 +632,7 @@ fn check_versions(view: &WorkflowView, revision: u32, version: i64) -> Result<()
 }
 
 pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<WorkflowView> {
-    workflow_as(db, issue, actor, None)
+    workflow_as(db, issue, actor, None, false)
 }
 
 pub(super) fn workflow_for_external(
@@ -539,7 +640,11 @@ pub(super) fn workflow_for_external(
     issue: &str,
     name: &str,
 ) -> Result<WorkflowView> {
-    workflow_as(db, issue, Actor::External, Some(name))
+    workflow_as(db, issue, Actor::External, Some(name), false)
+}
+
+fn workflow_for_routed_user(db: &Connection, issue: &str) -> Result<WorkflowView> {
+    workflow_as(db, issue, Actor::User, None, true)
 }
 
 fn workflow_as(
@@ -547,6 +652,7 @@ fn workflow_as(
     issue: &str,
     actor: Actor,
     external_name: Option<&str>,
+    routed_user: bool,
 ) -> Result<WorkflowView> {
     let (state, entry_version, version, revision, status) = db
         .query_row(
@@ -569,10 +675,11 @@ fn workflow_as(
                 ((?3 AND e.run) OR (?4 AND (e.actors_unrestricted OR EXISTS(
                        SELECT 1 FROM workflow_edge_external_actors allowed
                        WHERE (allowed.revision,allowed.edge_id,allowed.name)=(e.revision,e.id,?6)))) OR
-                 (?5 AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active'))
+                 (?5 AND e.user_action AND ((NOT ?7 AND source.kind IN ('backlog','terminal')
+                   AND destination.kind='active') OR (?7 AND source.kind='active'))))
              ORDER BY e.action",
         )?
-        .query_map(params![revision,state,actor == Actor::Run,actor == Actor::External,actor == Actor::User,external_name], |r| r.get(0))?
+        .query_map(params![revision,state,actor == Actor::Run,actor == Actor::External,actor == Actor::User,external_name,routed_user], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let state = state.map(WorkflowStateId::from);
     Ok(WorkflowView {
@@ -615,9 +722,10 @@ pub(super) fn change_state(
             external = format!("external:{actor}");
             (Actor::External, external.as_str(), None)
         }
-        ActionAuthor::User(user) => (Actor::User, user, None),
+        ActionAuthor::User(user) | ActionAuthor::RoutedUser(user) => (Actor::User, user, None),
     };
     let current = match author {
+        ActionAuthor::RoutedUser(_) => workflow_for_routed_user(tx, issue)?,
         ActionAuthor::QualifiedExternal { actor, .. } => workflow_for_external(tx, issue, actor)?,
         #[cfg(test)]
         ActionAuthor::External { actor, .. } => workflow_for_external(tx, issue, actor)?,
@@ -753,7 +861,7 @@ pub(super) fn change_state(
     let mut result = workflow(tx, issue, role)?;
     // The old route was withdrawn by the state write. An integration
     // must inspect the new route before it can take another action.
-    if role == Actor::External {
+    if role == Actor::External || matches!(author, ActionAuthor::RoutedUser(_)) {
         result.available_actions.clear();
     }
     Ok(result)

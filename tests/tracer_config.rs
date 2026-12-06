@@ -611,7 +611,34 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     parse_report(bounded_output(transition).await);
     expect(&[(
         Method::POST,
-        "/v1/projects/ops-7/issues/42/activation/complete",
+        "/v1/projects/ops-7/issues/42/transition/complete",
+    )]);
+    let mut by_uuid = owner();
+    by_uuid
+        .env("SHUNT_PROJECT", "ignored")
+        .args(["--project", "ops-7", "issue", "actions", ISSUE]);
+    parse_report(bounded_output(by_uuid).await);
+    expect(&[(
+        Method::GET,
+        &format!("/v1/projects/ops-7/issues/{ISSUE}/workflow"),
+    )]);
+    let mut by_uuid = owner();
+    by_uuid.env("SHUNT_PROJECT", "ignored").args([
+        "--project",
+        "ops-7",
+        "issue",
+        "transition",
+        ISSUE,
+        "complete",
+        "--base-version",
+        "2",
+        "--workflow-revision",
+        "3",
+    ]);
+    parse_report(bounded_output(by_uuid).await);
+    expect(&[(
+        Method::POST,
+        &format!("/v1/projects/ops-7/issues/{ISSUE}/transition/complete"),
     )]);
     for (args, method, suffix) in [
         (
@@ -1991,7 +2018,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --project"));
     let output = bounded_output(render(
         owner,
-        &["--project", "default", "issue", "actions", id],
+        &["--project", "default", "issue", "comments", id],
     ))
     .await;
     assert!(!output.status.success());

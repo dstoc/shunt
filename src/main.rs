@@ -536,6 +536,8 @@ fn main() -> Result<()> {
                             | Issue::Approve { .. }
                             | Issue::Reject { .. }
                             | Issue::Show { run: None, .. }
+                            | Issue::Actions { .. }
+                            | Issue::Transition { .. }
                     }
                     | Command::Project {
                         command: project_pause::Command::Show
@@ -548,7 +550,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, journal, usage export, issue list/create/show/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, journal, usage export, issue list/create/show/actions/transition/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     client::select_instance(cli.instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
@@ -662,6 +664,12 @@ fn main() -> Result<()> {
                     ))?);
                 }
                 Issue::Actions { issue } => {
+                    anyhow::ensure!(
+                        cli.project.is_none()
+                            || api_key::Kind::from_env() == Some(api_key::Kind::Owner)
+                                && !agent_issue_selected(),
+                        "--project is only supported for direct-user issue actions"
+                    );
                     if agent_issue_selected() {
                         let (run, execution_id, key) = require_agent_work_credentials()?;
                         let (issue, project) = issue.relation_path_operand();
@@ -680,7 +688,7 @@ fn main() -> Result<()> {
                             api: &api,
                             owner_key: &key,
                         }
-                        .owner_show_path(&issue, None)?
+                        .owner_show_path(&issue, cli.project.as_deref())?
                     } else {
                         let IssueReference::Id(issue) = issue else {
                             anyhow::bail!("this key requires an issue UUID");
@@ -698,6 +706,12 @@ fn main() -> Result<()> {
                     workflow_revision,
                     evidence_versions,
                 } => {
+                    anyhow::ensure!(
+                        cli.project.is_none()
+                            || api_key::Kind::from_env() == Some(api_key::Kind::Owner)
+                                && !agent_issue_selected(),
+                        "--project is only supported for direct-user issue transitions"
+                    );
                     if api_key::Kind::from_env() == Some(api_key::Kind::Owner) {
                         anyhow::ensure!(
                             shunt::workflow::valid_id(&action),
@@ -708,14 +722,19 @@ fn main() -> Result<()> {
                             api: &api,
                             owner_key: &key,
                         };
-                        let path = project.owner_show_path(&issue, None)?;
+                        let path = project.owner_show_path(&issue, cli.project.as_deref())?;
+                        let operation = if path.starts_with("/v1/projects/") {
+                            "transition"
+                        } else {
+                            "activation"
+                        };
                         let body = LifecycleAction {
                             base_version,
                             workflow_revision,
                             evidence_versions,
                         };
                         return print_json(&client::request_action(api.post(
-                            &format!("{path}/activation/{action}"),
+                            &format!("{path}/{operation}/{action}"),
                             &key,
                             &body,
                         ))
