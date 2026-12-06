@@ -670,15 +670,17 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
 }
 
 pub(crate) fn verify_project_references(db: &Connection) -> anyhow::Result<()> {
-    let (configured, collision): (bool, bool) = db.query_row(
+    let (configured, collision, reserved): (bool, bool, bool) = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM configured_project JOIN projects USING(id)
                        WHERE id='default' AND projects.name='default'),
                 EXISTS(SELECT 1 FROM projects named JOIN projects identified
-                       ON identified.id=named.name WHERE named.id<>identified.id)",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+                       ON identified.id=named.name WHERE named.id<>identified.id),
+                EXISTS(SELECT 1 FROM projects WHERE id=?1)",
+        [super::project_registry::AUTO_PROJECT_ID],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     anyhow::ensure!(configured, "expected only the configured default project");
+    anyhow::ensure!(!reserved, "project ID auto is reserved");
     anyhow::ensure!(!collision, "inconsistent project name and ID namespace");
     super::project_registry::verify_names(db)?;
     super::blockers::verify_project_endpoints(db)?;

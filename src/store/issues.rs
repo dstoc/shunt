@@ -43,44 +43,62 @@ pub(crate) struct AgentIssueView {
 }
 
 impl Store {
-    pub(crate) fn resolve_issue_for_agent(
+    /// Resolve a project only after authenticating the admitted execution.
+    pub(super) fn with_run_project<T>(
         &mut self,
         key: &str,
         (run, execution): (Uuid, Uuid),
-        reference: &str,
-    ) -> Result<Uuid> {
+        operation: impl FnOnce(&Transaction<'_>, &str) -> Result<T>,
+    ) -> Result<T> {
         self.agent_transaction(run, key, execution, |tx, run| {
             let (project, _) = agents::agent_scope(tx, run)?;
-            resolve_scoped_issue(tx, &project, reference)
+            operation(tx, &project)
+        })
+    }
+
+    pub(crate) fn resolve_issue_for_agent(
+        &mut self,
+        key: &str,
+        actor: (Uuid, Uuid),
+        reference: &str,
+    ) -> Result<Uuid> {
+        self.with_run_project(key, actor, |tx, project| {
+            resolve_scoped_issue(tx, project, reference)
+        })
+    }
+
+    pub(crate) fn show_project_issue(
+        &self,
+        key: &str,
+        project: &str,
+        reference: &str,
+    ) -> Result<Value> {
+        let project = self.owner_registry_project(key, project)?;
+        let id = resolve_project_path_issue(&self.db, project, reference)?;
+        self.show_in_project(project, id)
+    }
+
+    pub(crate) fn show_project_issue_for_agent(
+        &mut self,
+        key: &str,
+        actor: (Uuid, Uuid),
+        reference: &str,
+    ) -> Result<AgentIssueView> {
+        self.with_run_project(key, actor, |tx, project| {
+            let id = resolve_project_path_issue(tx, project, reference)?;
+            read_agent_issue(tx, id)
         })
     }
 
     pub(crate) fn show_for_agent(
         &mut self,
         key: &str,
-        (run, execution): (Uuid, Uuid),
+        actor: (Uuid, Uuid),
         id: Uuid,
     ) -> Result<AgentIssueView> {
-        self.agent_transaction(run, key, execution, |tx, run| {
-            let issue = id.to_string();
-            require_agent_issue(tx, run, &issue)?;
-            Ok(tx.query_row(
-                "SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,i.description,
-                        EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
-                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=?",
-                [&issue],
-                |row| Ok(AgentIssueView {
-                    issue_id: id,
-                    number: row.get(0)?,
-                    title: row.get(1)?,
-                    description: row.get(6)?,
-                    version: row.get(2)?,
-                    workflow_state: row.get(3)?,
-                    state_entry_version: row.get(4)?,
-                    workflow_revision: row.get(5)?,
-                    claimed: row.get(7)?,
-                }),
-            )?)
+        self.with_run_project(key, actor, |tx, project| {
+            require_project_issue(tx, project, &id.to_string())?;
+            read_agent_issue(tx, id)
         })
     }
 
@@ -418,15 +436,48 @@ impl Store {
     }
 }
 
+fn read_agent_issue(db: &Connection, id: Uuid) -> Result<AgentIssueView> {
+    Ok(db.query_row(
+        "SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,i.description,
+                EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
+         FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=?",
+        [id.to_string()],
+        |row| {
+            Ok(AgentIssueView {
+                issue_id: id,
+                number: row.get(0)?,
+                title: row.get(1)?,
+                description: row.get(6)?,
+                version: row.get(2)?,
+                workflow_state: row.get(3)?,
+                state_entry_version: row.get(4)?,
+                workflow_revision: row.get(5)?,
+                claimed: row.get(7)?,
+            })
+        },
+    )?)
+}
+
+fn resolve_project_path_issue(db: &Connection, project: &str, reference: &str) -> Result<Uuid> {
+    // The path already provides the project, so the operand cannot qualify it again.
+    match reference.parse() {
+        Ok(reference @ (IssueReference::Id(_) | IssueReference::Number { project: None, .. })) => {
+            lookup_scoped_issue(db, project, reference)
+        }
+        _ => Err(Error::Invalid("expected an issue UUID or positive number")),
+    }
+}
+
 pub(super) fn resolve_scoped_issue(
     db: &Connection,
     project: &str,
     reference: &str,
 ) -> Result<Uuid> {
-    match reference
-        .parse::<IssueReference>()
-        .map_err(Error::Invalid)?
-    {
+    lookup_scoped_issue(db, project, reference.parse().map_err(Error::Invalid)?)
+}
+
+fn lookup_scoped_issue(db: &Connection, project: &str, reference: IssueReference) -> Result<Uuid> {
+    match reference {
         IssueReference::Id(id) => {
             require_project_issue(db, project, &id.to_string())?;
             Ok(id)
@@ -435,17 +486,23 @@ pub(super) fn resolve_scoped_issue(
             project: selected,
             number,
         } => {
-            let id: String = db
-                .query_row(
+            let id: String = match selected {
+                None => db.query_row(
+                    "SELECT id FROM issues WHERE project_id=?1 AND number=?2",
+                    params![project, number],
+                    |row| row.get(0),
+                ),
+                Some(selected) => db.query_row(
                     "SELECT id FROM issues WHERE project_id=?1 AND number=?2
-                     AND (?3 IS NULL OR ?1=coalesce(
+                     AND ?1=coalesce(
                          (SELECT id FROM projects WHERE id=?3),
-                         (SELECT id FROM projects WHERE name=?3)))",
+                         (SELECT id FROM projects WHERE name=?3))",
                     params![project, number, selected],
                     |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(Error::Missing)?;
+                ),
+            }
+            .optional()?
+            .ok_or(Error::Missing)?;
             parse_id(&id)
         }
     }
@@ -486,6 +543,33 @@ pub(super) fn require_agent_issue(tx: &Transaction<'_>, run: &str, issue: &str) 
 mod tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    #[test]
+    fn project_path_treats_simple_numeric_uuid_as_uuid() -> anyhow::Result<()> {
+        let db = schema_reference()?;
+        let uuid = Uuid::from_u128(0x1234);
+        let other = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO issues(number,id,task) VALUES(1234,?1,'number'),(2,?2,'uuid')",
+            params![other.to_string(), uuid.to_string()],
+        )?;
+        assert_eq!(resolve_project_path_issue(&db, "default", "1234")?, other);
+        let numeric_uuid = uuid.simple().to_string();
+        assert!(numeric_uuid.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(
+            resolve_project_path_issue(&db, "default", &numeric_uuid)?,
+            uuid
+        );
+        assert!(matches!(
+            resolve_project_path_issue(&db, "default", "default/1"),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            resolve_project_path_issue(&db, "wrong", &uuid.simple().to_string()),
+            Err(Error::Missing)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn project_numbers_lookup_cursors_and_proposals_stay_in_scope() {

@@ -1,6 +1,8 @@
 //! Internal project records and their initial workflow assignment.
 use super::*;
 
+pub(crate) const AUTO_PROJECT_ID: &str = "auto";
+
 // Even at six JSON bytes per input byte, a name fits in the create body cap
 // and a full 32-entry page fits in the CLI response cap with room for metadata.
 const NAME_MAX_BYTES: usize = 512;
@@ -30,6 +32,9 @@ pub(super) fn create(
     observed_revision: u32,
 ) -> Result<()> {
     shunt::context::validate_id(id, "invalid project ID").map_err(Error::Invalid)?;
+    if id == AUTO_PROJECT_ID {
+        return Err(Error::Invalid("project ID auto is reserved"));
+    }
     validate_name(name.as_bytes()).map_err(Error::Invalid)?;
     let write = tx.savepoint()?;
     let revision = definitions::workflow_head(&write, workflow)?;

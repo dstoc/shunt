@@ -1225,6 +1225,13 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
             .unwrap()
     };
     assert!(create_project("ops", project_name).status().is_success());
+    assert_eq!(create_project("auto", "Reserved ID").status(), 422);
+    let label: Value = create_project("label-only", "auto")
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(label["name"], "auto");
     // A display name cannot shadow an existing canonical ID.
     assert_eq!(create_project("other", "ops").status(), 409);
     http()
@@ -1264,6 +1271,29 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let id = run["run_id"].as_str().unwrap();
     let key = run["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4().to_string();
+    let web = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let detail = |project: &str, reference: &str, bearer: &str, actor: Option<(&str, &str)>| {
+        let mut endpoint = reqwest::Url::parse(&url).unwrap();
+        endpoint
+            .path_segments_mut()
+            .unwrap()
+            .extend(["v1", "projects", project, "issues", reference]);
+        let request = web.get(endpoint).bearer_auth(bearer);
+        let request = match actor {
+            Some((run, execution)) => {
+                request.query(&[("run_id", run), ("execution_id", execution)])
+            }
+            None => request,
+        };
+        request.send().unwrap()
+    };
+    let admitted = Some((id, execution.as_str()));
+    assert_eq!(detail("auto", "1", key, admitted).status(), 403);
     let lookup = |reference: &str, key: &str, execution: &str| {
         http()
             .get(format!("{url}/v1/agents/{id}/issues/resolve"))
@@ -1319,6 +1349,48 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         serde_json::from_slice(&output.stdout).unwrap()
     };
     let show = value(&["issue", "show", first]);
+    for reference in ["1", first] {
+        let agent: Value = detail("auto", reference, key, admitted)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(agent, show);
+        assert!(agent.get("previous_attempts").is_none());
+        assert_eq!(detail("ops", reference, key, admitted).status(), 403);
+        let owner: Value = detail("ops", reference, USER, None)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(owner["issue_id"], first);
+        assert_eq!(owner["title"], "first ops issue");
+        assert!(owner["previous_attempts"].is_array());
+    }
+    assert_eq!(detail(project_name, "1", USER, None).status(), 404);
+    assert_eq!(detail("auto", "1", USER, None).status(), 403);
+    assert_eq!(detail("auto", "1", key, None).status(), 403);
+    for unauthorized in [USER, RUNNER, EXTERNAL, "sk-shr-dummy"] {
+        assert_eq!(detail("auto", "1", unauthorized, admitted).status(), 403);
+    }
+    for (bad_run, bad_execution) in [
+        (Uuid::new_v4().to_string(), execution.clone()),
+        (id.to_owned(), Uuid::new_v4().to_string()),
+    ] {
+        assert_eq!(
+            detail("auto", "1", key, Some((&bad_run, &bad_execution))).status(),
+            403
+        );
+    }
+    assert_eq!(detail("default", first, USER, None).status(), 404);
+    assert_eq!(detail("ops", "9999", USER, None).status(), 404);
+    assert_eq!(detail("auto", default, key, admitted).status(), 404);
+    assert_eq!(detail("auto", "9999", key, admitted).status(), 404);
+    for invalid in ["0", "-1", "9223372036854775808", "ops/1"] {
+        assert_eq!(detail("ops", invalid, USER, None).status(), 422);
+        assert_eq!(detail("auto", invalid, key, admitted).status(), 422);
+    }
+
     assert_eq!(show["issue_id"], first);
     for reference in ["1", "ops/1", &qualified] {
         assert_eq!(value(&["issue", "show", reference]), show);
@@ -1398,4 +1470,12 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         value(&["issue", "show", first])["workflow_state"],
         WorkflowStateId::DONE.as_str()
     );
+    quarantine::post(
+        &format!("{url}/v1/runs/{id}/finish"),
+        key,
+        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
+    ).error_for_status().unwrap();
+    for reference in ["1", first] {
+        assert_eq!(detail("auto", reference, key, admitted).status(), 403);
+    }
 }

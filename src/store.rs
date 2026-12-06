@@ -29,6 +29,7 @@ mod pending_cancel;
 pub(crate) mod project_archive;
 pub(crate) mod project_pause;
 mod project_registry;
+pub(crate) use project_registry::AUTO_PROJECT_ID;
 mod proposals;
 pub(crate) mod restore;
 pub(crate) mod runner_pickup;
