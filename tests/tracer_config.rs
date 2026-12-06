@@ -2756,7 +2756,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
                         }
                         view
                     } else {
-                        json!({"scope":"none","project_ids":[],"direct_move":false,"create_issue":false,"review_proposals":false,"edit_context":false,"edit_journal":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
+                        json!({"scope":"none","project_ids":[],"capabilities":[],"version":format!("v1.{BINDING}.0.-")})
                     };
                     sent.send((method, path, body)).unwrap();
                     Json(reply)
@@ -2870,40 +2870,80 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
     }
 
     let grant_path = format!("/v1/integrations/{ACTOR}/grant");
-    for (verb, flags, grant, generation, grant_id) in [
+    let initial = format!("v1.{BINDING}.0.-");
+    let current = format!("v1.{BINDING}.1.{GRANT}");
+    for (verb, flags, grant, version) in [
         (
             "set",
-            &["ops", "ship", "--review-proposals"][..],
-            json!({"scope":"selected","project_ids":["ops","ship"],"review_proposals":true}),
-            "0",
-            "none",
+            &[
+                "ops",
+                "ship",
+                "--capability",
+                "review-proposals",
+                "--capability",
+                "manage-journals",
+                "--capability",
+                "review-proposals",
+            ][..],
+            json!({"scope":"selected","project_ids":["ops","ship"],"capabilities":["manage-journals","review-proposals"]}),
+            initial.as_str(),
         ),
-        ("set", &["--all"][..], json!({"scope":"all"}), "1", GRANT),
-        ("revoke", &[][..], json!({"scope":"revoked"}), "1", GRANT),
+        (
+            "set",
+            &["--all"][..],
+            json!({"scope":"all","capabilities":[]}),
+            current.as_str(),
+        ),
+        (
+            "revoke",
+            &[][..],
+            json!({"scope":"revoked"}),
+            current.as_str(),
+        ),
     ] {
         let mut args = vec!["grant", verb, ACTOR];
         args.extend(flags);
-        args.extend([
-            "--base-binding",
-            BINDING,
-            "--base-generation",
-            generation,
-            "--base-grant-id",
-            grant_id,
-        ]);
+        args.extend(["--base-version", version]);
         parse_report(bounded_output(run(&args)).await);
         assert_eq!(
             seen.try_recv().unwrap(),
             (
                 Method::PUT,
                 grant_path.clone(),
-                Some(json!({
-                    "expected":{"binding":BINDING,"generation":generation.parse::<i64>().unwrap(),"grant_id":(grant_id != "none").then_some(grant_id)},
-                    "grant":grant
-                }))
+                Some(json!({"expected":version,"grant":grant}))
             )
         );
         assert!(seen.try_recv().is_err(), "{verb} made an extra request");
+    }
+
+    for args in [
+        &[
+            "grant",
+            "set",
+            ACTOR,
+            "--all",
+            "--base-version",
+            &initial,
+            "--capability",
+            "unknown",
+        ][..],
+        &["grant", "revoke", ACTOR, "--base-version", "invalid"][..],
+        &[
+            "grant",
+            "set",
+            ACTOR,
+            "--all",
+            "--base-version",
+            &current,
+            "--edit-journal",
+        ][..],
+    ] {
+        let output = bounded_output(run(args)).await;
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            seen.try_recv().is_err(),
+            "invalid command reached the server"
+        );
     }
 
     let output = bounded_output(run(&["key", "register", ACTOR, "--key-out", &first])).await;

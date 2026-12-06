@@ -1,5 +1,6 @@
 //! Authority for project context and journals, independent of issue routing.
 use super::*;
+use crate::integration_grant::Capability as IntegrationCapability;
 use external_project_grants::{GrantObservation, ProjectGrant};
 
 #[derive(Clone, Copy)]
@@ -11,8 +12,12 @@ pub(super) enum Capability {
 impl Capability {
     fn granted(self, grant: &GrantObservation) -> bool {
         match self {
-            Self::Context => grant.edit_context,
-            Self::Journal => grant.edit_journal,
+            Self::Context => grant
+                .capabilities
+                .contains(&IntegrationCapability::ManageContext),
+            Self::Journal => grant
+                .capabilities
+                .contains(&IntegrationCapability::ManageJournals),
         }
     }
 }

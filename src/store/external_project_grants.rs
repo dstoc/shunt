@@ -3,7 +3,9 @@
 //! A grant is bound to the principal, not its current bearer incarnation.
 
 use super::*;
-use crate::integration_grant::{DesiredGrant, GrantVersion, GrantView, MAX_PROJECTS, Scope};
+use crate::integration_grant::{
+    Capabilities, Capability, DesiredGrant, GrantVersion, GrantView, MAX_PROJECTS, Scope,
+};
 use std::collections::BTreeSet;
 
 #[cfg(test)]
@@ -47,11 +49,7 @@ pub(crate) struct GrantObservation {
     pub key_audit_id: Uuid,
     pub sequence: i64,
     pub scope: GrantScope,
-    pub direct_move: bool,
-    pub create_issue: bool,
-    pub review_proposals: bool,
-    pub edit_context: bool,
-    pub edit_journal: bool,
+    pub capabilities: Capabilities,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -86,11 +84,11 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     r.get::<_, String>(2)?,
                     r.get(3)?,
                     r.get::<_, String>(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(8)?,
+                    r.get::<_, bool>(9)?,
                 ))
             },
         )
@@ -120,24 +118,20 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                 key_audit_id: parse_id(&key_audit_id)?,
                 sequence,
                 scope,
-                direct_move,
-                create_issue,
-                review_proposals,
-                edit_context,
-                edit_journal,
+                capabilities: [
+                    (direct_move, Capability::DirectMove),
+                    (create_issue, Capability::CreateIssue),
+                    (review_proposals, Capability::ReviewProposals),
+                    (edit_context, Capability::ManageContext),
+                    (edit_journal, Capability::ManageJournals),
+                ]
+                .into_iter()
+                .filter_map(|(enabled, capability)| enabled.then_some(capability))
+                .collect(),
             })
         },
     )
     .transpose()
-}
-
-#[derive(Default)]
-struct Capabilities {
-    direct_move: bool,
-    create_issue: bool,
-    review_proposals: bool,
-    edit_context: bool,
-    edit_journal: bool,
 }
 
 fn write(
@@ -157,7 +151,7 @@ fn write(
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
         "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move,create_issue,review_proposals,edit_context,edit_journal) VALUES(?1,?2,?3,?4,?1,?5,?6,?7,?8,?9,?10)",
-        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.direct_move, capabilities.create_issue, capabilities.review_proposals, capabilities.edit_context, capabilities.edit_journal],
+        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), capabilities.contains(&Capability::DirectMove), capabilities.contains(&Capability::CreateIssue), capabilities.contains(&Capability::ReviewProposals), capabilities.contains(&Capability::ManageContext), capabilities.contains(&Capability::ManageJournals)],
     )?;
     for project in projects {
         tx.execute(
@@ -171,11 +165,7 @@ fn write(
         key_audit_id: audit_id,
         sequence,
         scope,
-        direct_move: capabilities.direct_move,
-        create_issue: capabilities.create_issue,
-        review_proposals: capabilities.review_proposals,
-        edit_context: capabilities.edit_context,
-        edit_journal: capabilities.edit_journal,
+        capabilities,
     })
 }
 
@@ -213,11 +203,7 @@ fn view(db: &Connection, binding: Uuid, grant: Option<&GrantObservation>) -> Res
             version,
             scope: Scope::None,
             project_ids: Vec::new(),
-            direct_move: false,
-            create_issue: false,
-            review_proposals: false,
-            edit_context: false,
-            edit_journal: false,
+            capabilities: Capabilities::new(),
         });
     };
     let (scope, project_ids) = match grant.scope {
@@ -237,11 +223,7 @@ fn view(db: &Connection, binding: Uuid, grant: Option<&GrantObservation>) -> Res
         version,
         scope,
         project_ids,
-        direct_move: grant.direct_move,
-        create_issue: grant.create_issue,
-        review_proposals: grant.review_proposals,
-        edit_context: grant.edit_context,
-        edit_journal: grant.edit_journal,
+        capabilities: grant.capabilities.clone(),
     })
 }
 
@@ -278,46 +260,16 @@ impl Store {
     ) -> Result<GrantView> {
         self.owner_issue_project(user, None)?;
         let (scope, projects, capabilities) = match request {
-            DesiredGrant::All {
-                direct_move,
-                create_issue,
-                review_proposals,
-                edit_context,
-                edit_journal,
-            } => (
-                GrantScope::All,
-                Vec::new(),
-                Capabilities {
-                    direct_move,
-                    create_issue,
-                    review_proposals,
-                    edit_context,
-                    edit_journal,
-                },
-            ),
-            DesiredGrant::Revoked {} => (GrantScope::Revoked, Vec::new(), Capabilities::default()),
+            DesiredGrant::All { capabilities } => (GrantScope::All, Vec::new(), capabilities),
+            DesiredGrant::Revoked {} => (GrantScope::Revoked, Vec::new(), Capabilities::new()),
             DesiredGrant::Selected {
                 project_ids,
-                direct_move,
-                create_issue,
-                review_proposals,
-                edit_context,
-                edit_journal,
+                capabilities,
             } => {
                 if project_ids.is_empty() {
                     return Err(Error::Invalid("selected grant needs at least one project"));
                 }
-                (
-                    GrantScope::Selected,
-                    project_ids,
-                    Capabilities {
-                        direct_move,
-                        create_issue,
-                        review_proposals,
-                        edit_context,
-                        edit_journal,
-                    },
-                )
+                (GrantScope::Selected, project_ids, capabilities)
             }
         };
         if projects.len() > MAX_PROJECTS {
@@ -362,11 +314,7 @@ impl Store {
             if let Some(grant) = current.as_ref()
                 && grant.scope == scope
                 && grant.key_audit_id == audit_id
-                && grant.direct_move == capabilities.direct_move
-                && grant.create_issue == capabilities.create_issue
-                && grant.review_proposals == capabilities.review_proposals
-                && grant.edit_context == capabilities.edit_context
-                && grant.edit_journal == capabilities.edit_journal
+                && grant.capabilities == capabilities
             {
                 let current_view = view(&tx, binding, Some(grant))?;
                 if current_view
@@ -408,19 +356,11 @@ impl Store {
         };
         let request = match request {
             GrantRequest::All => DesiredGrant::All {
-                direct_move: false,
-                create_issue: false,
-                review_proposals: false,
-                edit_context: false,
-                edit_journal: false,
+                capabilities: Capabilities::new(),
             },
             GrantRequest::Selected([]) => DesiredGrant::Revoked {},
             GrantRequest::Selected(projects) => DesiredGrant::Selected {
-                direct_move: false,
-                create_issue: false,
-                review_proposals: false,
-                edit_context: false,
-                edit_journal: false,
+                capabilities: Capabilities::new(),
                 project_ids: projects.to_vec(),
             },
         };
@@ -786,11 +726,7 @@ mod tests {
                 "qa",
                 ci_baseline,
                 DesiredGrant::All {
-                    direct_move: false,
-                    create_issue: false,
-                    review_proposals: false,
-                    edit_context: false,
-                    edit_journal: false,
+                    capabilities: Capabilities::new(),
                 }
             ),
             Err(Error::Conflict("stale external project grant version"))
@@ -800,11 +736,7 @@ mod tests {
             "ci",
             ci_baseline,
             DesiredGrant::Selected {
-                direct_move: false,
-                create_issue: false,
-                review_proposals: false,
-                edit_context: false,
-                edit_journal: false,
+                capabilities: Capabilities::new(),
                 project_ids: vec!["ops".into()],
             },
         )?;
@@ -813,11 +745,7 @@ mod tests {
             "qa",
             qa_baseline,
             DesiredGrant::All {
-                direct_move: false,
-                create_issue: false,
-                review_proposals: false,
-                edit_context: false,
-                edit_journal: false,
+                capabilities: Capabilities::new(),
             },
         )?;
         assert_eq!(ci_grant.version.generation, qa_grant.version.generation);
@@ -1395,11 +1323,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 "other",
                 observed,
                 DesiredGrant::All {
-                    direct_move: false,
-                    create_issue: false,
-                    review_proposals: false,
-                    edit_context: false,
-                    edit_journal: false,
+                    capabilities: Capabilities::new(),
                 },
             )?
             .version
@@ -1517,11 +1441,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             "revoked",
             revoked_start,
             DesiredGrant::All {
-                direct_move: false,
-                create_issue: false,
-                review_proposals: false,
-                edit_context: false,
-                edit_journal: false,
+                capabilities: Capabilities::new(),
             },
         )?;
         let revoked = store.set_external_project_grant(
@@ -1544,11 +1464,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                     actor,
                     stale,
                     DesiredGrant::All {
-                        direct_move: false,
-                        create_issue: false,
-                        review_proposals: false,
-                        edit_context: false,
-                        edit_journal: false,
+                        capabilities: Capabilities::new(),
                     }
                 ),
                 Err(Error::Conflict("stale external project grant version"))
@@ -1587,11 +1503,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 actor,
                 observed,
                 DesiredGrant::All {
-                    direct_move: false,
-                    create_issue: false,
-                    review_proposals: false,
-                    edit_context: false,
-                    edit_journal: false,
+                    capabilities: Capabilities::new(),
                 },
             )?;
             assert_eq!(grant.scope, Scope::All);
@@ -1647,11 +1559,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(held_version.generation, revoked.generation);
         assert_eq!(held_version.grant_id, Some(revoked.grant_id));
         let selected = || DesiredGrant::Selected {
-            direct_move: false,
-            create_issue: false,
-            review_proposals: false,
-            edit_context: false,
-            edit_journal: false,
+            capabilities: Capabilities::new(),
             project_ids: vec!["ops".into()],
         };
         assert!(matches!(

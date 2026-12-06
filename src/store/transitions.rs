@@ -251,7 +251,12 @@ impl Store {
                         )?;
                         let scope =
                             external_project_grants::project_grant_for(&tx, principal, project_id)?
-                                .filter(|scope| scope.grant.direct_move)
+                                .filter(|scope| {
+                                    scope
+                                        .grant
+                                        .capabilities
+                                        .contains(&crate::integration_grant::Capability::DirectMove)
+                                })
                                 .ok_or(Error::Unauthorized)?;
                         let name = integration_keys::actor_name(&tx, principal.integration)?;
                         (

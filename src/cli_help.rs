@@ -142,7 +142,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                 grant.mut_subcommands(|sub| match sub.get_name() {
                     "show" | "set" | "revoke" => typed_help::<GrantView>(
                         sub,
-                        "JSON Output\nA null grant_id means access has never been set.",
+                        "JSON Output\nPass version back unchanged when replacing or revoking the grant.",
                         None,
                     ),
                     _ => sub,

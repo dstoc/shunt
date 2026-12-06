@@ -248,7 +248,12 @@ impl Store {
                     integration_keys::Proof::Bearer(user),
                 )?;
                 let grant = external_project_grants::project_grant_for(&tx, principal, project)?
-                    .filter(|scope| scope.grant.review_proposals)
+                    .filter(|scope| {
+                        scope
+                            .grant
+                            .capabilities
+                            .contains(&crate::integration_grant::Capability::ReviewProposals)
+                    })
                     .ok_or(Error::Unauthorized)?;
                 let name = integration_keys::actor_name(&tx, principal.integration)?;
                 (

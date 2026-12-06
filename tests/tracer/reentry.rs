@@ -1629,7 +1629,7 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
             .bearer_auth(USER)
             .json(&json!({
                 "expected": get_grant()["version"],
-                "grant": {"scope":"selected","project_ids":["default"],"direct_move":enable},
+                "grant": {"scope":"selected","project_ids":["default"],"capabilities":if enable { vec!["direct-move"] } else { Vec::new() }},
             }))
             .send()
             .unwrap()
@@ -1651,7 +1651,7 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
         403
     );
     let grant = set_grant(true);
-    assert_eq!(grant["direct_move"], true);
+    assert_eq!(grant["capabilities"], json!(["direct-move"]));
     assert_eq!(
         request(&url, "other", EXTERNAL, payload.clone()).status(),
         403
@@ -1815,7 +1815,7 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
             13,
             latest["revision"].as_u64().unwrap() as u32,
             old_claim,
-            grant["version"]["grant_id"].as_str().unwrap().into(),
+            super::integration_grant::grant_audit_id(&grant).into(),
             observed["version"]["credential_id"]
                 .as_str()
                 .unwrap()
