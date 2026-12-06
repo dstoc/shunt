@@ -446,23 +446,19 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
         ),
         ("actions", Owner) => typed_help::<ExternalWorkflow>(
             command,
-            "JSON Output\nroute_decision is null with an owner key.",
+            "JSON Output\nUse the action ID, issue version, and workflow revision with issue activate for a backlog issue. Pass --evidence-version once per gate in definition order.\nroute_decision is null with an owner key.",
             None,
         ),
         ("actions", Integration) => typed_help::<ExternalWorkflow>(
-            command,
+            command.mut_arg("issue", |arg| arg.help("Issue UUID.")),
             "JSON Output\nroute_decision is the current actor route UUID, or null when unavailable.",
             None,
         ),
         ("actions", Run) => typed_help::<ClaimWorkflow>(
-            command,
+            command.mut_arg("issue", |arg| arg.help("Issue UUID.")),
             "JSON Output\nRun-key responses omit route_decision.",
             None,
         ),
-        ("workflow", Owner) => {
-            let guidance = command.get_after_help().map(ToString::to_string).unwrap_or_default();
-            typed_help::<WorkflowView>(command, &format!("{guidance}\n\nJSON Output"), None)
-        }
         ("activate", Owner) => command.after_long_help(format!(
             "JSON Output\n\n{}",
             json_types::<WorkflowView>(None),

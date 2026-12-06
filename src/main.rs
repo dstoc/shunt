@@ -250,10 +250,10 @@ enum Issue {
         #[arg(long, default_value_t=Uuid::new_v4())]
         request_id: Uuid,
     },
-    /// Show the issue workflow and actions for the current credential.
+    #[command(about = "Show available workflow actions.")]
     Actions {
-        /// Issue UUID.
-        issue: Uuid,
+        /// Issue UUID, or a project-qualified or bare number with an owner key.
+        issue: IssueReference,
     },
     /// Take a workflow action as an admitted agent or an integration.
     ///
@@ -292,21 +292,13 @@ enum Issue {
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
-    #[command(
-        about = "Show how to activate a backlog issue.",
-        after_help = "Use the direct owner key. Copy the action ID, issue version, and workflow revision into issue activate. Pass --evidence-version once per required gate in definition order."
-    )]
-    Workflow {
-        /// Issue UUID, project/number, or number in the selected project.
-        id: IssueReference,
-    },
     /// Activate a backlog issue.
     ///
-    /// Use the direct owner key and the observations from issue workflow.
+    /// Use the direct owner key and the observations from issue actions.
     Activate {
         /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
-        /// Exact action slug from issue workflow (lowercase ASCII letters, digits, _ or -).
+        /// Exact action slug from issue actions (lowercase ASCII letters, digits, _ or -).
         action: String,
         #[arg(long)]
         base_version: i64,
@@ -637,6 +629,9 @@ fn main() -> Result<()> {
                 }
                 Issue::Actions { issue } => {
                     if agent_issue_selected() {
+                        let IssueReference::Id(issue) = issue else {
+                            anyhow::bail!("agent action inspection requires an issue UUID");
+                        };
                         let (run, execution_id, key) = require_agent_work_credentials()?;
                         return print_json(&client::request_action(
                             api.get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
@@ -644,8 +639,20 @@ fn main() -> Result<()> {
                         )?);
                     }
                     let key = api_key::read()?;
+                    let path = if api_key::Kind::of(&key) == Some(api_key::Kind::Owner) {
+                        ConfiguredProject {
+                            api: &api,
+                            owner_key: &key,
+                        }
+                        .owner_issue_path(&issue)?
+                    } else {
+                        let IssueReference::Id(issue) = issue else {
+                            anyhow::bail!("only owner keys can inspect actions by issue number");
+                        };
+                        format!("/v1/issues/{issue}")
+                    };
                     return print_json(&client::request(
-                        api.get(&format!("/v1/issues/{issue}/workflow"), &key),
+                        api.get(&format!("{path}/workflow"), &key),
                     )?);
                 }
                 Issue::Transition {
@@ -762,10 +769,6 @@ fn main() -> Result<()> {
                     })?;
                     return Ok(());
                 }
-                Issue::Workflow { id } => {
-                    let path = project.owner_issue_path(&id)?;
-                    client::request(api.get(&format!("{path}/activation"), &key))?
-                }
                 Issue::Activate {
                     id,
                     action,
@@ -787,9 +790,7 @@ fn main() -> Result<()> {
                             evidence_versions,
                         },
                     ))
-                    .context(
-                        "activation failed; inspect the same issue with shunt issue workflow",
-                    )?
+                    .context("activation failed; inspect the same issue with shunt issue actions")?
                 }
                 Issue::Move {
                     id,

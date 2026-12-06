@@ -80,6 +80,19 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     );
     assert!(original["route_decision"].is_null());
     assert_eq!(workflow(&issue, EXTERNAL)["available_actions"], json!([]));
+    assert_eq!(cli(&url, &["actions", &issue]), original);
+    let integration = command()
+        .env("SHUNT_API_KEY", EXTERNAL)
+        .env("SHUNT_PROJECT", "ignored")
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "actions", &issue])
+        .output()
+        .unwrap();
+    assert!(integration.status.success(), "{integration:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&integration.stdout).unwrap(),
+        workflow(&issue, EXTERNAL)
+    );
     for wrong in [EXTERNAL, RUNNER, "unauthorized fixture key"] {
         assert_eq!(
             action(&issue, "activate", wrong, update(&original, None)).status(),
@@ -191,12 +204,27 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     assert_eq!(queue[0]["issue"], issue);
     assert_ne!(queue[0]["issue"], waiting);
     let claim = claim_fixture(&url, run, key, execution);
+    let run_actions = command()
+        .env("SHUNT_API_KEY", key)
+        .env("SHUNT_PROJECT", "ignored")
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", execution.to_string())
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "actions", &issue])
+        .output()
+        .unwrap();
+    assert!(run_actions.status.success(), "{run_actions:?}");
+    let run_actions: Value = serde_json::from_slice(&run_actions.stdout).unwrap();
+    assert_eq!(run_actions["issue_id"], issue);
+    assert_eq!(run_actions["available_actions"], json!(["complete"]));
+    assert!(run_actions.get("route_decision").is_none());
     post(&format!("{url}/v1/agents/{run}/claims/{claim}/action"),key,
         json!({"execution_id":execution,"action":"complete","body":{"base_version":changed_version,"workflow_revision":80}}))
         .error_for_status().unwrap();
     let done = workflow(&issue, USER);
     assert_eq!(done["workflow_state"], terminal.to_string());
     assert_eq!(done["available_actions"], json!(["reopen"]));
+    assert_eq!(cli(&url, &["actions", "default/1"]), done);
     assert_eq!(
         action(&issue, "reopen-external", USER, update(&done, None)).status(),
         409
@@ -253,6 +281,10 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     let waiting = cli(&url, &["show", &waiting]);
     assert_eq!(waiting["status"], "backlog");
     let waiting_id = waiting["issue_id"].as_str().unwrap();
+    assert_eq!(
+        cli(&url, &["actions", waiting_id])["available_actions"],
+        json!([])
+    );
     assert_eq!(
         post(
             &format!("{url}/v1/issues/{waiting_id}/workflow/activate-open"),
@@ -339,17 +371,22 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     agent.stop(&url, agent.execution);
     drop(stream);
 
-    let inspect = |url: &str| cli(url, &["workflow", reference]);
+    let inspect = |url: &str| cli(url, &["actions", reference]);
     let current = inspect(&url);
     let unblocked = cli(&url, &["show", reference]);
     assert_eq!(unblocked["status"], "backlog");
     assert_eq!(unblocked["blockers"][0]["complete"], true);
     assert_eq!(current["workflow_state"], backlog.to_string());
     assert_eq!(current["available_actions"], json!(["activate", slug]));
-    assert!(current.get("route_decision").is_none());
+    assert_eq!(current.get("route_decision"), Some(&Value::Null));
+    assert_eq!(
+        issue_cli(&url, Some("Ops / Night"), &["actions", "1"]),
+        current
+    );
     let path = format!("/v1/projects/ops/issues/{issue}/activation");
+    let preview = format!("/v1/projects/ops/issues/{issue}/workflow");
     let http_view: Value = http()
-        .get(format!("{url}{path}"))
+        .get(format!("{url}{preview}"))
         .bearer_auth(USER)
         .send()
         .unwrap()
@@ -366,14 +403,24 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
         )
     };
     assert_eq!(request(&url, &path, EXTERNAL, slug, &current).status(), 403);
-    assert_eq!(
+    let get = |path: &str, key: &str| {
         http()
             .get(format!("{url}{path}"))
-            .bearer_auth(RUNNER)
+            .bearer_auth(key)
             .send()
             .unwrap()
-            .status(),
-        403
+    };
+    for key in [RUNNER, EXTERNAL, agent.key.as_str()] {
+        assert_eq!(get(&preview, key).status(), 403);
+    }
+    assert_eq!(get(&path, USER).status(), 404);
+    assert_eq!(
+        get(&format!("/v1/issues/{issue}/activation"), USER).status(),
+        404
+    );
+    assert_eq!(
+        get(&format!("/v1/issues/{issue}/workflow"), USER).status(),
+        404
     );
     let wrong_project = format!("/v1/projects/default/issues/{issue}/activation");
     assert_eq!(
@@ -381,12 +428,19 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
         404
     );
     assert_eq!(
-        http()
-            .get(format!("{url}{wrong_project}"))
-            .bearer_auth(USER)
-            .send()
-            .unwrap()
-            .status(),
+        get(
+            &format!("/v1/projects/default/issues/{issue}/workflow"),
+            USER
+        )
+        .status(),
+        404
+    );
+    assert_eq!(
+        get(
+            &format!("/v1/projects/missing/issues/{issue}/workflow"),
+            USER
+        )
+        .status(),
         404
     );
     let mut stale = current.clone();
@@ -483,7 +537,9 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
             "available_actions": [],
         })
     );
-    assert_eq!(inspect(&url), response);
+    let mut after = response;
+    after["route_decision"] = Value::Null;
+    assert_eq!(inspect(&url), after);
     assert_eq!(
         cli(&url, &["show", "default/1"])["workflow_state"],
         shunt::workflow::WorkflowStateId::DONE.as_str()
@@ -664,7 +720,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
         &approved["version"].to_string(),
     ]))
     .unwrap();
-    let observed = cli(&url, &["workflow", reference]);
+    let observed = cli(&url, &["actions", reference]);
     assert_eq!(observed["version"], receipt["issue_version"]);
     assert_eq!(
         observed["state_entry_version"],
@@ -699,6 +755,9 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     let completed = cli(&url, &["show", reference]);
     assert_eq!(detail(), completed.to_string());
     assert_eq!(completed["workflow_state"], terminal.to_string());
+    let terminal_actions = cli(&url, &["actions", reference]);
+    assert_eq!(terminal_actions["workflow_state"], terminal.to_string());
+    assert_eq!(terminal_actions["available_actions"], json!([]));
     let pin = &completed["transition_evidence"];
     assert_eq!(pin["actor"], "user");
     assert_eq!(pin["action"], "activate");
