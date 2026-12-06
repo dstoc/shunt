@@ -11,7 +11,7 @@ use super::*;
 
 const WORK: &str = "00000000-0000-0000-0000-000000000064";
 const CHECK: &str = "00000000-0000-0000-0000-000000000065";
-const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
+pub(super) const ACCEPTED: &str = "00000000-0000-0000-0000-000000000066";
 
 fn call(url: &str, key: &str, args: &[&str]) -> std::process::Output {
     command()
@@ -79,19 +79,7 @@ impl Drop for InstalledBinary {
     }
 }
 
-#[test]
-#[ignore = "operator release check using SHUNT_ACCEPTANCE_BIN"]
-fn installed_command_acceptance() {
-    let path =
-        PathBuf::from(std::env::var_os("SHUNT_ACCEPTANCE_BIN").expect("set SHUNT_ACCEPTANCE_BIN"));
-    assert!(
-        path.is_absolute() && path.is_file(),
-        "supply the installed binary's absolute path"
-    );
-    INSTALLED_BINARY.with(|binary| *binary.borrow_mut() = Some(path));
-    let _installed = InstalledBinary;
-
-    let mut fixture = Fixture::new();
+pub(super) fn check_workflow(fixture: &Fixture) -> (Process, String) {
     let definition = fixture.root.path().join("workflow.json");
     fs::write(
         &definition,
@@ -121,7 +109,6 @@ fn installed_command_acceptance() {
     .unwrap();
 
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
-    declare_fixture_repository(&url, &fixture.repo, &fixture.revision, "source");
     allow_fixed_pair(&url, "default", WORK);
     install_routing_policy(
         &url,
@@ -133,6 +120,24 @@ fn installed_command_acceptance() {
         ),
     );
     select_fixture_definition(&url, &definition);
+    (server, url)
+}
+
+#[test]
+#[ignore = "operator release check using SHUNT_ACCEPTANCE_BIN"]
+fn installed_command_acceptance() {
+    let path =
+        PathBuf::from(std::env::var_os("SHUNT_ACCEPTANCE_BIN").expect("set SHUNT_ACCEPTANCE_BIN"));
+    assert!(
+        path.is_absolute() && path.is_file(),
+        "supply the installed binary's absolute path"
+    );
+    INSTALLED_BINARY.with(|binary| *binary.borrow_mut() = Some(path));
+    let _installed = InstalledBinary;
+
+    let mut fixture = Fixture::new();
+    let (server, url) = check_workflow(&fixture);
+    declare_fixture_repository(&url, &fixture.repo, &fixture.revision, "source");
     let issue = cli(&url, &["create", "--title", "Verify installed workflow"]);
     let id = issue["issue_id"].as_str().unwrap();
     let dependent = cli(

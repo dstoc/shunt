@@ -76,6 +76,8 @@ mod runner_multiple;
 mod runner_pickup;
 #[path = "tracer/runner_registry.rs"]
 mod runner_registry;
+#[path = "tracer/self_development.rs"]
+mod self_development;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
 #[path = "tracer/state_agent_configuration.rs"]
