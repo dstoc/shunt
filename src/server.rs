@@ -304,7 +304,9 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route(
             crate::runner_registration::PATH,
-            post(register_runner).layer(DefaultBodyLimit::max(1024)),
+            get(list_runners)
+                .post(register_runner)
+                .layer(DefaultBodyLimit::max(1024)),
         )
         .route("/v1/runner/holds", get(holds))
         .route(
@@ -1078,6 +1080,14 @@ async fn replace_declaration(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn list_runners(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<crate::store::runner_registry::RunnerInfo>>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(app.db(move |db| db.list_runners(&key)).await?))
+}
+
 async fn register_runner(
     State(app): State<App>,
     headers: HeaderMap,
@@ -1090,14 +1100,18 @@ async fn register_runner(
 
 async fn runner_pickup(
     State(app): State<App>,
+    Path(runner): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<crate::runner_pickup::Pickup>, ApiError> {
     let key = bearer(&headers)?;
-    Ok(Json(app.db(move |db| db.runner_pickup(&key)).await?))
+    Ok(Json(
+        app.db(move |db| db.runner_pickup(&key, runner)).await?,
+    ))
 }
 
 async fn set_runner_pickup(
     State(app): State<App>,
+    Path(runner): Path<Uuid>,
     headers: HeaderMap,
     Json(body): Json<crate::runner_pickup::SetPickup>,
 ) -> Result<Json<crate::runner_pickup::Pickup>, ApiError> {
@@ -1105,7 +1119,7 @@ async fn set_runner_pickup(
     let wake = app.wake.clone();
     Ok(Json(
         app.db(move |db| {
-            let (setting, changed) = db.set_runner_pickup(&key, body)?;
+            let (setting, changed) = db.set_runner_pickup(&key, runner, body)?;
             if changed {
                 wake.send_replace(());
             }
@@ -1139,7 +1153,7 @@ async fn work_availability(
         loop {
             match app.db(move |db| {
                 if !db.active_runner_generation(runner, generation) { return Ok((false,None)); }
-                Ok((true, db.availability(generation)?))
+                Ok((true, db.availability_for(runner, generation)?))
             }).await {
                 Ok((false, _)) => {
                     yield Ok(Event::default().comment("superseded"));

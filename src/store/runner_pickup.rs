@@ -1,4 +1,4 @@
-//! Persistent pickup setting for the instance's one owned runner.
+//! Persistent pickup settings for owned runners.
 use super::*;
 use crate::runner_pickup::{Pickup, SetPickup};
 use rusqlite::TransactionBehavior;
@@ -30,17 +30,17 @@ pub(super) fn allow_pickup(db: &Connection, runner: Uuid) -> Result<()> {
 }
 
 impl Store {
-    pub(crate) fn runner_pickup(&self, key: &str) -> Result<Pickup> {
+    pub(crate) fn runner_pickup(&self, key: &str, runner: Uuid) -> Result<Pickup> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        let runner = runner_registry::id(&self.db)?.ok_or(Error::Missing)?;
         read(&self.db, runner)
     }
 
     pub(crate) fn set_runner_pickup(
         &mut self,
         key: &str,
+        runner: Uuid,
         body: SetPickup,
     ) -> Result<(Pickup, bool)> {
         if !self.keys.user(key) {
@@ -52,7 +52,6 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let runner = runner_registry::id(&tx)?.ok_or(Error::Missing)?;
         let current = read(&tx, runner)?;
         let next = body.base_revision.checked_add(1);
         // Like project pickup, a no-op or the exact one-flip replay succeeds.

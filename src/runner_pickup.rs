@@ -1,9 +1,14 @@
-//! Owner controls for the configured runner's pickup setting.
+//! Owner controls for registered runners.
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{client, print_json};
 
-pub(crate) const PATH: &str = "/v1/runner/pickup";
+pub(crate) const PATH: &str = "/v1/runners/{id}/pickup";
+
+fn path(id: Uuid) -> String {
+    format!("/v1/runners/{id}/pickup")
+}
 
 #[derive(Serialize, ts_rs::TS)]
 pub(crate) struct Pickup {
@@ -28,16 +33,25 @@ pub(crate) enum Command {
         #[arg(long)]
         key_file: std::path::PathBuf,
     },
+    /// List registered runners.
+    List,
     /// Show whether runner pickup is paused.
-    Show,
+    Show {
+        /// Runner ID.
+        runner: Uuid,
+    },
     /// Pause new work on the runner.
     Pause {
+        /// Runner ID.
+        runner: Uuid,
         /// Revision from runner show.
         #[arg(long)]
         base_revision: i64,
     },
     /// Resume new work on the runner.
     Resume {
+        /// Runner ID.
+        runner: Uuid,
         /// Revision from runner show.
         #[arg(long)]
         base_revision: i64,
@@ -53,9 +67,17 @@ impl Command {
         let key = crate::api_key::read()?;
         let request = match self {
             Self::Register { .. } => unreachable!(),
-            Self::Show => api.get(PATH, &key),
-            Self::Pause { base_revision } | Self::Resume { base_revision } => api
-                .request(reqwest::Method::PUT, PATH, &key)
+            Self::List => api.get(crate::runner_registration::PATH, &key),
+            Self::Show { runner } => api.get(&path(runner), &key),
+            Self::Pause {
+                runner,
+                base_revision,
+            }
+            | Self::Resume {
+                runner,
+                base_revision,
+            } => api
+                .request(reqwest::Method::PUT, &path(runner), &key)
                 .json(&SetPickup {
                     base_revision,
                     paused: matches!(self, Self::Pause { .. }),

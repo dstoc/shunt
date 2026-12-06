@@ -375,12 +375,14 @@ impl Store {
                 reference,
             });
         }
-        if let Some(scope) = self.connection.declaration().and_then(|declaration| {
-            declaration
-                .enabled_agents()?
-                .iter()
-                .find(|scope| scope.workflow == workflow)
-        }) {
+        if let Some(scope) = self
+            .connections
+            .values()
+            .filter_map(RunnerConnection::declaration)
+            .filter_map(|d| d.enabled_agents())
+            .flatten()
+            .find(|scope| scope.workflow == workflow)
+        {
             return Err(Error::WorkflowInUse {
                 workflow: id,
                 kind: "runner declaration for project".into(),
@@ -442,7 +444,7 @@ impl Store {
             if removed.next().is_some() {
                 return Err(Error::Invalid("remove at most one state per edit"));
             }
-            require_unused_state(&tx, &self.connection, id, state.id)?;
+            require_unused_state(&tx, self.connections.values(), id, state.id)?;
         }
         validate_install(&tx, &definition)?;
         check_response_bound(&mut definition)?;
@@ -496,9 +498,9 @@ const LIVE_STATE_REFERENCES: &str = "
     WHERE json_array_length(s.pairs)>0
 ";
 
-fn require_unused_state(
+fn require_unused_state<'a>(
     tx: &Transaction<'_>,
-    runner: &RunnerConnection,
+    runners: impl Iterator<Item = &'a RunnerConnection>,
     workflow: Uuid,
     state: Uuid,
 ) -> Result<()> {
@@ -521,12 +523,12 @@ fn require_unused_state(
             reference,
         });
     }
-    if let Some(scope) = runner.declaration().and_then(|declaration| {
-        declaration
-            .enabled_agents()?
-            .iter()
-            .find(|scope| scope.workflow == workflow && scope.state == id)
-    }) {
+    if let Some(scope) = runners
+        .filter_map(RunnerConnection::declaration)
+        .filter_map(|d| d.enabled_agents())
+        .flatten()
+        .find(|scope| scope.workflow == workflow && scope.state == id)
+    {
         return Err(Error::WorkflowStateInUse {
             state,
             kind: "runner declaration for project".into(),

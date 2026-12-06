@@ -457,31 +457,38 @@ fn route_event(
     Ok(())
 }
 
+fn runner_projects(scopes: Option<&[EnabledAgent]>) -> Vec<String> {
+    let Some(scopes) = scopes else {
+        return vec![PROJECT.into()];
+    };
+    let mut projects: Vec<_> = scopes
+        .iter()
+        .map(|scope| scope.project_id.clone())
+        .collect();
+    projects.sort_unstable_by(|a, b| (a != PROJECT, a).cmp(&(b != PROJECT, b)));
+    projects.dedup();
+    projects
+}
+
 impl Store {
     pub(crate) fn active_runner_generation(&self, runner: Uuid, generation: Uuid) -> bool {
-        self.connected_runner == Some(runner)
-            && self
-                .connection
-                .revision()
-                .is_some_and(|(id, _)| id == generation)
+        self.connections
+            .get(&runner)
+            .and_then(RunnerConnection::revision)
+            .is_some_and(|(id, _)| id == generation)
     }
 
     pub(crate) fn dispatch_projects(&self) -> Vec<String> {
-        let mut projects = vec![PROJECT.to_owned()];
-        if let Some(scopes) = self
-            .connection
-            .declaration()
-            .and_then(|d| d.enabled_agents())
-        {
-            projects.extend(
-                scopes
-                    .iter()
-                    .filter(|scope| scope.project_id != PROJECT)
-                    .map(|scope| scope.project_id.clone()),
-            );
-            projects[1..].sort_unstable();
-            projects.dedup();
-        }
+        let mut projects: Vec<_> = std::iter::once(PROJECT.to_owned())
+            .chain(
+                self.connections
+                    .values()
+                    .filter_map(RunnerConnection::declaration)
+                    .flat_map(|d| runner_projects(d.enabled_agents())),
+            )
+            .collect();
+        projects.sort_unstable_by(|a, b| (a != PROJECT, a).cmp(&(b != PROJECT, b)));
+        projects.dedup();
         projects
     }
 
@@ -692,10 +699,12 @@ impl Store {
     pub(super) fn project_supports_pickup(&self, project: &str) -> bool {
         project == PROJECT
             || self
-                .connection
-                .declaration()
-                .and_then(|d| d.enabled_agents())
-                .is_some_and(|scopes| scopes.iter().any(|scope| scope.project_id == project))
+                .connections
+                .values()
+                .filter_map(RunnerConnection::declaration)
+                .filter_map(Declaration::enabled_agents)
+                .flatten()
+                .any(|scope| scope.project_id == project)
     }
 
     pub(super) fn route_hold(
@@ -725,32 +734,44 @@ impl Store {
             if project_pause::paused(&tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
-            if agent
-                && let Some(runner) = runner_registry::id(&tx)?
-                && runner_pickup::paused(&tx, runner)?
-            {
+            let mut declared = Vec::new();
+            let mut matching = 0;
+            let mut unpaused = 0;
+            for (runner, connection) in self.connections.iter() {
+                if !connection
+                    .declaration()
+                    .is_some_and(|d| permits_agent(d, project, workflow, state))
+                {
+                    continue;
+                }
+                let pairs = available_pairs(connection, &[]);
+                if agent_settings::accepts_any(&tx, project, state, &pairs)? {
+                    matching += 1;
+                    if !runner_pickup::paused(&tx, *runner)? {
+                        unpaused += 1;
+                    }
+                }
+                declared.extend(pairs);
+            }
+            let all_paused = if agent && self.connections.is_empty() {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runners) AND NOT EXISTS(SELECT 1 FROM runners WHERE paused=0)",
+                    [], |row| row.get::<_, bool>(0),
+                )?
+            } else {
+                matching > 0 && unpaused == 0
+            };
+            if agent && all_paused {
                 return Ok(Some("runner_pickup_paused"));
             }
-            let declared = self
-                .connection
-                .declaration()
-                .map(|d| {
-                    d.capabilities()
-                        .filter(|p| self.connection.claim_group(*p, &[]).is_some())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(|| vec![FIXED_CHOICE]);
+            if project != PROJECT && declared.is_empty() {
+                return Ok(Some("runner_unavailable"));
+            }
+            if self.connections.is_empty() {
+                declared.push(FIXED_CHOICE);
+            }
             if agent && let Some(hold) = agent_settings::hold(&tx, project, state, &declared)? {
                 return Ok(Some(hold));
-            }
-            if project != PROJECT
-                && (declared.is_empty()
-                    || !self
-                        .connection
-                        .declaration()
-                        .is_some_and(|d| permits_agent(d, project, workflow, state)))
-            {
-                return Ok(Some("runner_unavailable"));
             }
             if agent {
                 return self.repository_hold(&tx, project, state);
@@ -768,10 +789,20 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn availability(&self, generation: Uuid) -> Result<Option<Availability>> {
-        let Some(runner) = self
-            .connected_runner
-            .filter(|runner| self.active_runner_generation(*runner, generation))
+        self.availability_for(parse_id(RUNNER_ID)?, generation)
+    }
+
+    pub(crate) fn availability_for(
+        &self,
+        runner: Uuid,
+        generation: Uuid,
+    ) -> Result<Option<Availability>> {
+        let Some(connection) = self
+            .connections
+            .get(&runner)
+            .filter(|_| self.active_runner_generation(runner, generation))
         else {
             return Ok(None);
         };
@@ -784,19 +815,18 @@ impl Store {
             .iter()
             .map(dispatch::Reservation::charge)
             .collect();
-        let pairs = available_pairs(&self.connection, &charges);
+        let pairs = available_pairs(connection, &charges);
         if pairs.is_empty() {
             return Ok(None);
         }
-        let scopes = self
-            .connection
+        let scopes = connection
             .declaration()
-            .and_then(|d| d.enabled_agents());
+            .and_then(Declaration::enabled_agents);
         next_project_offer(
             &tx,
             runner,
             generation,
-            self.dispatch_projects(),
+            runner_projects(scopes),
             scopes,
             &pairs,
         )
@@ -810,11 +840,17 @@ impl Store {
             workflow,
             state,
         } = body.available;
-        if !self.active_runner_generation(runner, generation) {
-            return Err(Error::CapabilityUnavailable);
-        }
-        let connection = self.connection.clone();
-        let projects = self.dispatch_projects();
+        let connection = self
+            .connections
+            .get(&runner)
+            .filter(|_| self.active_runner_generation(runner, generation))
+            .cloned()
+            .ok_or(Error::CapabilityUnavailable)?;
+        let projects = runner_projects(
+            connection
+                .declaration()
+                .and_then(Declaration::enabled_agents),
+        );
         self.reserve_agent(
             key,
             body.request,
@@ -890,16 +926,17 @@ impl Store {
         key: &str,
         repositories: Result<Vec<agents::FrozenRepository>>,
     ) -> Result<()> {
-        let connection = self.connection.clone();
+        let connections = self.connections.clone();
         let id = plan.run.to_string();
-        let connected = self.connected_runner;
         self.finish_agent_admission(plan, key, repositories, |tx| {
             let (project, workflow, state): (String, String, String) = registered_scope(tx, &id)?;
             project_pause::allow_pickup(tx, &project)?;
             let runner = runner_registry::run_runner(tx, &id)?;
-            if connected != Some(runner)
-                || !pair_allowed(tx, &id, &project, &state, Some(&connection))?
-                || !dispatch::pending_can_start(tx, &connection, runner, &id)?
+            let connection = connections
+                .get(&runner)
+                .ok_or(Error::CapabilityUnavailable)?;
+            if !pair_allowed(tx, &id, &project, &state, Some(connection))?
+                || !dispatch::pending_can_start(tx, connection, runner, &id)?
             {
                 return Err(Error::CapabilityUnavailable);
             }
@@ -932,26 +969,22 @@ impl Store {
         run: Uuid,
         execution: Uuid,
     ) -> Result<Vec<Candidate>> {
-        let connection = self.connection.clone();
+        let connections = self.connections.clone();
         self.with_agent_launch(run, key, execution, |tx, _, _| {
             let (project, workflow, state): (String, String, String) =
                 registered_scope(tx, &run.to_string())?;
+            let runner = runner_registry::run_runner(tx, &run.to_string())?;
+            let connection = connections.get(&runner);
             if project_pause::paused(tx, &project)?
-                || runner_pickup::paused(tx, runner_registry::run_runner(tx, &run.to_string())?)?
-                || !pair_allowed(
-                    tx,
-                    &run.to_string(),
-                    &project,
-                    &state,
-                    connection.declaration().map(|_| &connection),
-                )?
+                || runner_pickup::paused(tx, runner)?
+                || !pair_allowed(tx, &run.to_string(), &project, &state, connection)?
             {
                 return Ok(Vec::new());
             }
             // A disconnect did not previously hide the queue. A declared
             // withdrawal still must hide it while the declaration is active.
             if connection
-                .declaration()
+                .and_then(RunnerConnection::declaration)
                 .is_some_and(|d| !permits_agent(d, &project, &workflow, &state))
             {
                 return Ok(Vec::new());
@@ -966,8 +999,7 @@ impl Store {
         run: Uuid,
         body: Claim,
     ) -> Result<Uuid> {
-        let connected = self.connected_runner;
-        let connection = self.connection.clone();
+        let connections = self.connections.clone();
         let c = body.candidate;
         self.claim_issue(
             run,
@@ -980,7 +1012,9 @@ impl Store {
             },
             |tx, stamp| {
                 project_pause::allow_pickup(tx, stamp.project)?;
-                if connected != Some(runner_registry::run_runner(tx, &run.to_string())?) || !pair_allowed(tx, &run.to_string(), stamp.project, stamp.state, Some(&connection))?
+                let runner = runner_registry::run_runner(tx, &run.to_string())?;
+                let connection = connections.get(&runner).ok_or(Error::CapabilityUnavailable)?;
+                if !pair_allowed(tx, &run.to_string(), stamp.project, stamp.state, Some(connection))?
                     || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
@@ -1465,6 +1499,7 @@ mod tests {
         let set_pickup = |store: &mut Store, paused, base_revision| {
             store.set_runner_pickup(
                 USER,
+                parse_id(RUNNER_ID)?,
                 crate::runner_pickup::SetPickup {
                     paused,
                     base_revision,

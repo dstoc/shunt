@@ -1,15 +1,18 @@
-//! The first release has one persisted runner owned by the direct owner.
+//! Independently authenticated runners owned by the direct owner.
 use super::*;
 use crate::runner_registration::{Register, Registered, valid_bearer, valid_name};
 
-pub(super) fn id(db: &Connection) -> Result<Option<Uuid>> {
-    db.query_row("SELECT id FROM runners WHERE singleton=1", [], |row| {
-        row.get::<_, String>(0)
-    })
-    .optional()?
-    .as_deref()
-    .map(parse_id)
-    .transpose()
+pub(super) fn only_id(db: &Connection) -> Result<Option<Uuid>> {
+    let mut db_query = db.prepare_cached("SELECT id FROM runners LIMIT 2")?;
+    let mut rows = db_query.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let first: String = row.get(0)?;
+    if rows.next()?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(parse_id(&first)?))
 }
 
 pub(super) fn run_runner(db: &Connection, run: &str) -> Result<Uuid> {
@@ -21,10 +24,11 @@ pub(super) fn run_runner(db: &Connection, run: &str) -> Result<Uuid> {
 }
 
 pub(super) fn authorize(db: &Connection, keys: &Keys, bearer: &str) -> Result<Uuid> {
+    let locator = keys.runner_locator(bearer);
     let row = db
         .query_row(
-            "SELECT id,verifier FROM runners WHERE singleton=1",
-            [],
+            "SELECT id,verifier FROM runners WHERE locator=?",
+            [locator.as_ref()],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
         )
         .optional()?;
@@ -36,38 +40,47 @@ pub(super) fn authorize(db: &Connection, keys: &Keys, bearer: &str) -> Result<Uu
 }
 
 fn insert(db: &Connection, keys: &Keys, id: Uuid, name: &str, bearer: &str) -> Result<()> {
+    let locator = keys.runner_locator(bearer);
     let verifier = keys.runner_verifier(id, bearer);
     db.execute(
-        "INSERT INTO runners(singleton,id,name,owner,seed_id,verifier) VALUES(1,?,?,'user',?,?)",
-        params![id.to_string(), name, keys.fingerprint(), verifier.as_ref()],
+        "INSERT INTO runners(id,name,owner,seed_id,locator,verifier) VALUES(?,?,'user',?,?,?)",
+        params![
+            id.to_string(),
+            name,
+            keys.fingerprint(),
+            locator.as_ref(),
+            verifier.as_ref()
+        ],
     )?;
     Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn fixture(db: &Connection, keys: &Keys, bearer: &str) -> Result<()> {
-    if id(db)?.is_none() {
-        insert(db, keys, parse_id(RUNNER_ID)?, "runner", bearer)?;
+    let runner = parse_id(RUNNER_ID)?;
+    let has_fixture: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runners WHERE id=?)",
+        [runner.to_string()],
+        |row| row.get(0),
+    )?;
+    if !has_fixture {
+        insert(db, keys, runner, "runner", bearer)?;
     }
     Ok(())
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
-    let current = db
-        .query_row(
-            "SELECT id,name,seed_id,owner FROM runners WHERE singleton=1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    if let Some((id, name, seed, owner)) = current {
+    let mut query = db.prepare("SELECT id,name,seed_id,owner FROM runners")?;
+    let rows = query.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, name, seed, owner) = row?;
         let parsed = Uuid::parse_str(&id)?;
         anyhow::ensure!(
             parsed.get_version_num() == 4
@@ -108,7 +121,42 @@ pub(super) fn verify_seed(db: &Connection, keys: &Keys) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize, ts_rs::TS)]
+pub(crate) struct RunnerInfo {
+    id: Uuid,
+    name: String,
+    paused: bool,
+    revision: i64,
+}
+
 impl Store {
+    pub(crate) fn list_runners(&self, key: &str) -> Result<Vec<RunnerInfo>> {
+        if !self.keys.user(key) {
+            return Err(Error::Unauthorized);
+        }
+        let mut query = self
+            .db
+            .prepare("SELECT id,name,paused,revision FROM runners ORDER BY name")?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, name, paused, revision) = row?;
+            Ok(RunnerInfo {
+                id: parse_id(&id)?,
+                name,
+                paused,
+                revision,
+            })
+        })
+        .collect()
+    }
+
     pub(crate) fn register_runner(&mut self, key: &str, request: Register) -> Result<Registered> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
@@ -119,18 +167,30 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some(id) = id(&tx)? {
-            let name: String = tx.query_row(
-                "SELECT name FROM runners WHERE id=?",
-                [id.to_string()],
-                |r| r.get(0),
-            )?;
-            if name != request.name
-                || !authorize(&tx, &self.keys, &request.bearer).is_ok_and(|owner| owner == id)
-            {
-                return Err(Error::Conflict("a runner is already registered"));
+        let existing = tx
+            .query_row(
+                "SELECT id FROM runners WHERE name=?",
+                [&request.name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            let id = parse_id(&id)?;
+            if !authorize(&tx, &self.keys, &request.bearer).is_ok_and(|owner| owner == id) {
+                return Err(Error::Conflict("runner name already registered"));
             }
-            return Ok(Registered { id, name });
+            return Ok(Registered {
+                id,
+                name: request.name,
+            });
+        }
+        let locator = self.keys.runner_locator(&request.bearer);
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runners WHERE locator=?)",
+            [locator.as_ref()],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(Error::Conflict("runner key already registered"));
         }
         restore::allow_work(&tx)?;
         let id = Uuid::new_v4();

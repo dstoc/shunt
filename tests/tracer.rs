@@ -60,6 +60,8 @@ mod quarantine;
 mod reentry;
 #[path = "tracer/restore.rs"]
 mod restore;
+#[path = "tracer/runner_multiple.rs"]
+mod runner_multiple;
 #[path = "tracer/runner_pickup.rs"]
 mod runner_pickup;
 #[path = "tracer/runner_registry.rs"]

@@ -530,7 +530,12 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     "JSON Output\nThe credential is only written to --key-file. Reuse that private file with the same name to retry.",
                     None,
                 ),
-                (_, "register") => verb.hide(true),
+                (Owner, "list") => typed_help::<Vec<crate::store::runner_registry::RunnerInfo>>(
+                    verb,
+                    "JSON Output",
+                    None,
+                ),
+                (_, "register" | "list") => verb.hide(true),
                 (Owner, "show" | "pause" | "resume") => typed_help::<Pickup>(
                     verb,
                     "JSON Output\nRevision changes only when pickup changes.",

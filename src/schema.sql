@@ -135,12 +135,12 @@ CREATE VIEW direct_blockers AS
     FROM issue_blockers b JOIN issue_roots p ON p.id=b.prerequisite JOIN issues root ON root.id=p.canonical
     LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(root.workflow_id,root.workflow_state);
 
--- One registered runner owned by the fixed direct owner.
+-- Independently registered runners owned by the fixed direct owner.
 CREATE TABLE runners (
-    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-    id TEXT NOT NULL UNIQUE,
-    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 64),
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 64),
     owner TEXT NOT NULL CHECK(owner='user'),
+    locator BLOB NOT NULL UNIQUE CHECK(length(locator)=32),
     verifier BLOB NOT NULL CHECK(length(verifier)=32),
     seed_id TEXT NOT NULL CHECK(length(seed_id)=64),
     paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),

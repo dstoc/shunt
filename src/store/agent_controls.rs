@@ -1,4 +1,4 @@
-//! Direct-owner controls for the single configured runner and its claims.
+//! Direct-owner controls for active agent runs and their claims.
 use super::*;
 use rusqlite::TransactionBehavior;
 
@@ -27,10 +27,7 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        let Some(runner) = runner_registry::id(&self.db)? else {
-            return Ok(Vec::new());
-        };
-        // Match the partial slot index, which bounds this read to the owned runner's
+        // Match the partial slot index, which bounds this read to all
         // occupied slots even when the runs table contains unbounded settled history.
         // An admitted execution already owes a stop report. Show the hold as its
         // status only after the run settles.
@@ -40,10 +37,11 @@ impl Store {
                     execution_id IS NOT NULL,
                     (finish IS NOT NULL OR recovery IS NOT NULL) AND stop_pending=1
              FROM runs INDEXED BY charged_runner_slots
-             WHERE runner=? AND issue_id IS NULL
-               AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)",
+             WHERE issue_id IS NULL
+               AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)
+             ORDER BY runner,id",
         )?;
-        let runs = query.query_map([runner.to_string()], |row| {
+        let runs = query.query_map([], |row| {
             let status = if row.get::<_, bool>(8)? {
                 ActiveAgentStatus::StopPending
             } else if row.get::<_, bool>(7)? {
@@ -76,11 +74,8 @@ impl Store {
         let (recovery, finished): (Option<String>, bool) = tx
             .query_row(
                 "SELECT recovery,finish IS NOT NULL FROM runs
-                 WHERE id=? AND runner=? AND issue_id IS NULL",
-                params![
-                    id,
-                    runner_registry::id(&tx)?.map(|runner| runner.to_string())
-                ],
+                 WHERE id=? AND issue_id IS NULL",
+                [&id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?

@@ -5,12 +5,18 @@ use super::transitions::{Agent, post};
 use super::*;
 use reqwest::{Method, StatusCode, blocking::Response};
 
+fn runner_id(url: &str) -> String {
+    owner(url, &["list"])[0]["id"].as_str().unwrap().to_owned()
+}
+
 fn owner(url: &str, args: &[&str]) -> Value {
+    let runner = matches!(args[0], "show" | "pause" | "resume").then(|| runner_id(url));
     let output = command()
         .env("SHUNT_SERVER", url)
         .env("SHUNT_API_KEY", USER)
         .arg("runner")
         .args(args)
+        .args(runner)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -25,7 +31,7 @@ fn pickup(url: &str, key: &str, body: Option<Value>) -> Response {
             } else {
                 Method::GET
             },
-            format!("{url}/v1/runner/pickup"),
+            format!("{url}/v1/runners/{}/pickup", runner_id(url)),
         )
         .bearer_auth(key);
     match body {
