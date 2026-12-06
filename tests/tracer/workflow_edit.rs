@@ -369,7 +369,7 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
     install_routing_policy(&url, ROUTING);
     let set_default = |workflow: &str, base: u32| {
         http()
-            .put(format!("{url}/v1/project/default-workflow"))
+            .put(format!("{url}/v1/projects/default/default-workflow"))
             .bearer_auth(USER)
             .json(&json!({"workflow_id": workflow, "base_revision": base}))
             .send()
@@ -864,7 +864,7 @@ fn owner_creates_shared_workflow_and_replays_original_after_edit_and_restore() {
     };
     assert_eq!(default()["default_workflow_id"], STARTER);
     http()
-        .put(format!("{url}/v1/project/default-workflow"))
+        .put(format!("{url}/v1/projects/default/default-workflow"))
         .bearer_auth(USER)
         .json(&json!({"workflow_id":id,"base_revision":1}))
         .send()

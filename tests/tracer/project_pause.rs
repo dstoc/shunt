@@ -616,7 +616,7 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     let claimed = inspect();
     let update = |url: &str, key: &str, version: i64, workflow: &str| {
         http()
-            .put(format!("{url}/v1/project/default-workflow"))
+            .put(format!("{url}/v1/projects/default/default-workflow"))
             .bearer_auth(key)
             .json(&json!({"base_revision":version,"workflow_id":workflow}))
             .send()
@@ -629,6 +629,14 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
         update(&url, USER, 1, &Uuid::new_v4().to_string()).status(),
         404
     );
+    assert_eq!(project(&url, &["show"]), initial);
+    let retired = http()
+        .put(format!("{url}/v1/project/default-workflow"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"workflow_id":ALTERNATE}))
+        .send()
+        .unwrap();
+    assert_eq!(retired.status(), 404);
     assert_eq!(project(&url, &["show"]), initial);
     let changed = project(
         &url,
@@ -760,7 +768,7 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
     assert_eq!(initial["archive_revision"], 1);
     let archive = |key, base, archived| {
         http()
-            .put(format!("{url}/v1/project/archive"))
+            .put(format!("{url}/v1/projects/default/archive"))
             .bearer_auth(key)
             .json(&json!({"base_revision":base,"archived":archived}))
             .send()
@@ -898,6 +906,16 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
         sibling_issue["issue_id"]
     );
     assert!(sibling_before["claims"][0]["outcome"].is_null());
+
+    let before_archive = project(&url, &["show"]);
+    let retired = http()
+        .put(format!("{url}/v1/project/archive"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"archived":true}))
+        .send()
+        .unwrap();
+    assert_eq!(retired.status(), 404);
+    assert_eq!(project(&url, &["show"]), before_archive);
 
     let archived = project(&url, &["archive", "--base-revision", "1"]);
     assert_eq!(archived["archived"], true);
