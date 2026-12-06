@@ -322,6 +322,7 @@ impl Store {
         if let Some((generation, bearer)) = next {
             insert_credential(&tx, &self.keys, runner, generation, bearer)?;
         }
+        runner_activity::disconnect(&tx, runner, (self.clock)())?;
         tx.commit()?;
         Arc::make_mut(&mut self.connections).remove(&runner);
         self.dispatch_changed = true;

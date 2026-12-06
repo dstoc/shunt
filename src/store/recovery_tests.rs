@@ -253,7 +253,7 @@ fn assignment(s: &mut Store) -> Option<Assignment> {
         dispatch::Delivery::Superseded => panic!("current generation superseded"),
     }
 }
-fn claim(s: &mut Store) -> Assignment {
+pub(super) fn claim(s: &mut Store) -> Assignment {
     assignment(s).unwrap()
 }
 fn start(s: &mut Store, a: &Assignment) -> Uuid {

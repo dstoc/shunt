@@ -219,6 +219,20 @@ CREATE TABLE runners (
     CHECK (paused=(revision%2=0))
 ) STRICT;
 
+-- Top-level connection and pickup changes are private to the runner owner.
+CREATE TABLE runner_activity (
+    user_id TEXT NOT NULL REFERENCES instance_users(id),
+    sequence INTEGER NOT NULL CHECK(sequence>0),
+    timestamp INTEGER NOT NULL CHECK(timestamp>=0),
+    runner_id TEXT NOT NULL REFERENCES runners(id),
+    kind TEXT NOT NULL CHECK(kind IN ('connected','disconnected','pickup_paused',
+                                      'pickup_resumed','capabilities_changed')),
+    PRIMARY KEY (user_id,sequence)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX runner_activity_by_runner ON runner_activity(runner_id,sequence);
+CREATE INDEX runner_activity_connections ON runner_activity(runner_id,sequence)
+    WHERE kind IN ('connected','disconnected');
+
 -- Runner identity survives replacement of the bearer. Retired credentials
 -- may reconcile only the stop holds created under their own generation.
 CREATE TABLE runner_credentials (
@@ -328,7 +342,8 @@ CREATE TABLE routing_policy (
 CREATE TABLE restore_control (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     restore_id TEXT,
-    routing_epoch TEXT NOT NULL DEFAULT ''
+    routing_epoch TEXT NOT NULL DEFAULT '',
+    runner_activity_epoch TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
 ) STRICT;
 
 CREATE TABLE pending_cancellations (

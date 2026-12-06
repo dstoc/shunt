@@ -148,6 +148,44 @@ impl Declaration {
             .find(|g| g.pairs.iter().any(|p| p.as_pair() == pair))
     }
 
+    /// Compare scheduling-visible declarations, not heartbeat sequence or list order.
+    pub fn same_advertised_capabilities(&self, other: &Self) -> bool {
+        type GroupShape<'a> = (&'a str, u16, Vec<ModelEffort<'a>>);
+        fn shape(d: &Declaration) -> (u16, Vec<GroupShape<'_>>) {
+            let mut groups = d
+                .groups
+                .iter()
+                .filter(|g| !g.pairs.is_empty() && g.slots != 0 && d.total_slots != 0)
+                .map(|g| {
+                    let mut pairs: Vec<_> = g.pairs.iter().map(Pair::as_pair).collect();
+                    pairs.sort_unstable();
+                    (g.id.as_str(), g.slots, pairs)
+                })
+                .collect::<Vec<_>>();
+            groups.sort_unstable();
+            // Withdrawn groups still charge the runner-wide ceiling while their
+            // reservations live, so the sum of advertised group slots is not its limit.
+            (d.total_slots, groups)
+        }
+        let own = shape(self);
+        let previous = shape(other);
+        let empty = |d: &Self, groups: &[GroupShape<'_>]| {
+            groups.is_empty() || d.enabled_agents().is_some_and(<[_]>::is_empty)
+        };
+        if empty(self, &own.1) && empty(other, &previous.1) {
+            return true;
+        }
+        own == previous
+            && self
+                .enabled_agents
+                .as_ref()
+                .map(|scopes| scopes.iter().collect::<BTreeSet<_>>())
+                == other
+                    .enabled_agents
+                    .as_ref()
+                    .map(|scopes| scopes.iter().collect::<BTreeSet<_>>())
+    }
+
     fn validate(&self, charges: &[Charge<'_>]) -> Result<(), Rejected> {
         if self.version != 1 {
             return Err(Rejected::UnsupportedVersion);
@@ -430,6 +468,32 @@ mod tests {
             .unwrap();
         assert_eq!(state.claim_group(B, &charges), None);
         assert!(!state.can_start_pending(run, &[run]));
+    }
+
+    #[test]
+    fn changing_total_capacity_counts_a_reserved_withdrawn_group() {
+        let mut state = RunnerConnection::default();
+        let generation = state.open(declaration(SHARED), &[]).unwrap();
+        let withdrawn = [Charge {
+            group: "a",
+            pair: HIGH,
+            state: ReservationState::Admitted,
+        }];
+        let limited = |sequence, slots| {
+            update(SHARED, sequence, |v| {
+                v["groups"][0]["pairs"] = json!([]);
+                v["groups"][1]["slots"] = json!(1);
+                v["total_slots"] = json!(slots);
+            })
+        };
+        state
+            .replace(generation, limited(2, 2), &withdrawn)
+            .unwrap();
+        assert_eq!(state.claim_group(B, &withdrawn), Some("b"));
+        let lower = limited(3, 1);
+        assert!(!lower.same_advertised_capabilities(state.declaration().unwrap()));
+        state.replace(generation, lower, &withdrawn).unwrap();
+        assert_eq!(state.claim_group(B, &withdrawn), None);
     }
 
     #[test]

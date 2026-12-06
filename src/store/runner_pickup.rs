@@ -69,6 +69,12 @@ impl Store {
             "UPDATE runners SET paused=?,revision=? WHERE id=?",
             params![body.paused, next, runner.to_string()],
         )?;
+        let event = if body.paused {
+            runner_activity::Kind::PickupPaused
+        } else {
+            runner_activity::Kind::PickupResumed
+        };
+        runner_activity::record(&tx, runner, (self.clock)(), event)?;
         tx.commit()?;
         Ok((
             Pickup {

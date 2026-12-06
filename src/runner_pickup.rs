@@ -54,6 +54,12 @@ pub(crate) enum Command {
     },
     /// List registered runners.
     List,
+    /// Read private activity for your runners.
+    Activity {
+        /// Cursor from the previous page.
+        #[arg(long)]
+        after: Option<String>,
+    },
     /// Show whether runner pickup is paused.
     Show {
         /// Runner ID.
@@ -106,6 +112,18 @@ impl Command {
             Self::RevokeKey { runner, generation } => api
                 .request(reqwest::Method::DELETE, &key_path(runner), &key)
                 .json(&RevokeKey { generation }),
+            Self::Activity { after } => {
+                anyhow::ensure!(
+                    crate::api_key::Kind::of(&key) == Some(crate::api_key::Kind::Owner),
+                    "runner activity requires a direct user key"
+                );
+                let request = api.get(crate::store::runner_activity::PATH, &key);
+                let request = match after {
+                    Some(cursor) => request.query(&[("after", cursor)]),
+                    None => request,
+                };
+                return print_json(&client::request_runner_activity(request)?);
+            }
             Self::List => api.get(crate::runner_registration::PATH, &key),
             Self::Show { runner } => api.get(&path(runner), &key),
             Self::Pause {

@@ -34,6 +34,7 @@ mod project_registry;
 pub(crate) use project_registry::AUTO_PROJECT_ID;
 mod proposals;
 pub(crate) mod restore;
+pub(crate) mod runner_activity;
 pub(crate) mod runner_pickup;
 pub(crate) mod runner_registry;
 mod transitions;
@@ -102,7 +103,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 70;
+pub(crate) const SCHEMA_VERSION: u32 = 71;
 
 #[cfg(test)]
 enum RunAccess {
@@ -224,11 +225,17 @@ pub(crate) struct IssueUsage {
     usage: Option<Value>,
 }
 
+pub(crate) struct Tick {
+    pub(crate) dispatch_changed: bool,
+    pub(crate) runner_activity_error: Option<Error>,
+}
+
 pub struct Store {
     db: Connection,
     clock: Box<dyn Fn() -> i64 + Send>,
     dispatch_changed: bool,
     connections: Arc<BTreeMap<Uuid, RunnerConnection>>,
+    pending_runner_disconnects: BTreeMap<Uuid, (Uuid, i64)>,
     keys: Keys,
     repository_lookup_failure: Option<(Uuid, Vec<shunt::context::ContextSource>)>,
     guidance: String,
@@ -345,6 +352,7 @@ impl Store {
         execution_access::verify(&tx)?;
         execution_access::verify_seed(&tx, &keys)?;
         runner_registry::verify(&tx)?;
+        runner_activity::verify(&tx)?;
         runner_registry::verify_seed(&tx, &keys)?;
         #[cfg(test)]
         if let Some(bearer) = keys.fixture_runner() {
@@ -375,6 +383,7 @@ impl Store {
         let offset = (floor - clock()).max(0);
         let clock = Box::new(move || clock() + offset);
         recovery::restart(&tx, clock())?;
+        runner_activity::restart(&tx, clock())?;
         let mismatch: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE finish IS NULL AND recovery IS NULL AND seed_id != ?)", [keys.fingerprint()], |r|r.get(0))?;
         anyhow::ensure!(
             !mismatch,
@@ -384,6 +393,7 @@ impl Store {
         Ok(Self {
             dispatch_changed: false,
             connections: Arc::default(),
+            pending_runner_disconnects: BTreeMap::new(),
             clock,
             db,
             keys,
@@ -400,9 +410,14 @@ impl Store {
         Ok(changes)
     }
 
-    pub fn tick(&mut self) -> Result<bool> {
+    pub(crate) fn tick(&mut self) -> Result<Tick> {
         self.sweep_at((self.clock)())?;
-        Ok(std::mem::take(&mut self.dispatch_changed))
+        // Recovery already committed. An unavailable audit write must not
+        // hide the scheduler wake; its exact generation remains queued.
+        Ok(Tick {
+            dispatch_changed: std::mem::take(&mut self.dispatch_changed),
+            runner_activity_error: self.retry_runner_disconnects().err(),
+        })
     }
 
     pub fn holds(&self, bearer: &str) -> Result<Vec<String>> {
