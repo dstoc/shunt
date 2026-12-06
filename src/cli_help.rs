@@ -450,7 +450,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run};
 
     match (command.get_name(), kind) {
-        ("create", Owner | Run) => typed_help::<Created>(command, "JSON Output", None),
+        ("create", Owner | Run | Integration) => typed_help::<Created>(command, "JSON Output", None),
         ("comment", Owner | Run) => typed_help::<CommentReceipt>(command, "JSON Output", None),
         ("comments", Owner) => typed_help::<CommentPage>(
             command,
@@ -634,7 +634,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
         .mut_subcommand("issue", |sub| {
             sub.mut_subcommands(|verb| {
                 let visible = match verb.get_name() {
-                    "create" | "list" | "show" | "comments" | "comment" | "block" | "unblock"
+                    "create" => matches!(kind, Owner | Run | Integration),
+                    "list" | "show" | "comments" | "comment" | "block" | "unblock"
                     | "duplicate" => {
                         matches!(kind, Owner | Run)
                     }

@@ -423,6 +423,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         "missing or inconsistent workflow activity provenance"
     );
 
+    verify_external_creation(db)?;
     member_keys::verify(db)?;
     let valid = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id='user' AND active=1)
@@ -442,8 +443,9 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
          ) AND NOT EXISTS(
             SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
             LEFT JOIN issues i ON i.id=a.issue_id
-            WHERE a.kind IN ('issue_created','issue_runner_opted_in','issue_runner_opted_out','issue_edited',
-                             'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed')
+            WHERE (a.kind='issue_created' AND i.create_integration IS NULL
+                   OR a.kind IN ('issue_runner_opted_in','issue_runner_opted_out','issue_edited',
+                             'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed'))
               AND (u.id IS NULL OR a.issue_id IS NULL OR a.run_id IS NOT NULL
                    OR (u.id<>'user' AND (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence))
                    OR (a.kind='issue_created' AND a.actor IS NOT i.create_actor))
@@ -494,6 +496,78 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         consent_valid,
         "runner consent does not match its recorded history"
     );
+    Ok(())
+}
+
+fn verify_external_creation(db: &Connection) -> anyhow::Result<()> {
+    let valid: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM issues i
+             LEFT JOIN external_issue_create_audit audit ON audit.issue_id=i.id
+             LEFT JOIN activity a ON a.sequence=audit.sequence
+             LEFT JOIN integration_key actor ON actor.id=i.create_integration
+             LEFT JOIN integration_key_history key ON key.credential_id=audit.credential_id
+             LEFT JOIN external_project_grants g ON g.grant_id=audit.grant_id
+             LEFT JOIN workflow_states initial_state
+               ON (initial_state.revision,initial_state.id)=(a.definition_revision,a.workflow_state)
+             LEFT JOIN workflow_definitions graph ON graph.revision=a.definition_revision
+             WHERE i.create_integration IS NOT NULL AND (
+               i.workflow_state IS NULL
+               OR EXISTS (SELECT 1 FROM proposals p WHERE p.child=i.id)
+               OR EXISTS (SELECT 1 FROM activity origin
+                          WHERE origin.issue_id=i.id AND origin.kind='issue_proposed')
+               OR a.kind IS NOT 'issue_created' OR a.issue_id IS NOT i.id OR a.issue_version IS NOT 1
+               OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR a.route_actor IS NOT NULL
+               OR a.actor IS NOT ('external:'||actor.actor)
+               OR a.workflow_state IS NOT graph.initial OR initial_state.kind IS NULL
+               OR graph.workflow_id IS NOT (
+                   SELECT selected.workflow_id FROM activity setting
+                   JOIN workflow_definitions selected ON selected.revision=setting.definition_revision
+                   WHERE setting.project_id=i.project_id
+                     AND setting.project_default_workflow_revision IS NOT NULL
+                     AND setting.sequence<a.sequence
+                   ORDER BY setting.sequence DESC LIMIT 1
+               )
+               OR graph.revision IS NOT (
+                   SELECT published.revision FROM activity publication
+                   JOIN workflow_definitions published ON published.revision=publication.definition_revision
+                   WHERE publication.kind='workflow_definition_published'
+                     AND published.workflow_id=graph.workflow_id AND publication.sequence<a.sequence
+                   ORDER BY publication.sequence DESC LIMIT 1
+               )
+               OR key.integration_id IS NOT actor.id OR g.integration_id IS NOT actor.id
+               OR g.create_issue IS NOT 1 OR key.sequence>=a.sequence OR g.sequence>=a.sequence
+               OR EXISTS (
+                   SELECT 1 FROM integration_key_history changed
+                   WHERE changed.integration_id=actor.id AND changed.sequence>key.sequence AND changed.sequence<a.sequence
+               )
+               OR EXISTS (
+                   SELECT 1 FROM external_project_grants changed
+                   WHERE changed.integration_id=actor.id AND changed.sequence>g.sequence AND changed.sequence<a.sequence
+               )
+               OR NOT EXISTS (
+                   SELECT 1 FROM activity created
+                   WHERE created.project_id=i.project_id AND created.kind='project_created'
+                     AND created.sequence<a.sequence
+               )
+               OR NOT (g.scope='all' OR (g.scope='selected' AND EXISTS (
+                   SELECT 1 FROM external_project_grant_members allowed
+                   WHERE allowed.grant_id=g.grant_id AND allowed.project_id=i.project_id
+               )))
+               OR (SELECT count(*) FROM activity origin
+                   WHERE origin.issue_id=i.id AND origin.kind='issue_created')<>1
+               OR i.initial_runner_user IS NOT CASE WHEN initial_state.kind='terminal' OR EXISTS (
+                     SELECT 1 FROM instance_users shared WHERE shared.grant_sequence<a.sequence
+                   ) THEN NULL ELSE 'user' END
+             )
+         ) AND NOT EXISTS (
+             SELECT 1 FROM external_issue_create_audit audit JOIN issues i ON i.id=audit.issue_id
+             WHERE i.create_integration IS NULL
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(valid, "inconsistent integration issue creation");
     Ok(())
 }
 

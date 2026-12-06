@@ -136,7 +136,8 @@ CREATE TABLE issues (
     manually_parked INTEGER NOT NULL DEFAULT 0 CHECK (manually_parked IN (0,1)),
     workflow_state TEXT DEFAULT 'b27b9e16-41d0-486a-90cf-b0681f9a0056',
     state_entry_version INTEGER DEFAULT 1 CHECK(state_entry_version BETWEEN 1 AND version),
-    create_actor TEXT NOT NULL DEFAULT 'user' REFERENCES instance_users(id),
+    create_actor TEXT DEFAULT 'user' REFERENCES instance_users(id),
+    create_integration TEXT REFERENCES integration_key(id),
     initial_runner_user TEXT REFERENCES instance_users(id),
     create_task TEXT,
     create_description TEXT CHECK (create_description IS NULL OR (request_id IS NOT NULL AND length(CAST(create_description AS BLOB))<=8192)),
@@ -147,6 +148,8 @@ CREATE TABLE issues (
     UNIQUE(project_id,number),
     UNIQUE(project_id,request_id),
     CHECK((request_id IS NULL) = (create_task IS NULL)),
+    CHECK((create_actor IS NULL) = (create_integration IS NOT NULL)),
+    CHECK(create_integration IS NULL OR request_id IS NOT NULL),
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
 
@@ -522,6 +525,7 @@ CREATE TABLE external_project_grants (
     key_audit_id TEXT NOT NULL REFERENCES integration_key(id),
     scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked')),
     direct_move INTEGER NOT NULL DEFAULT 0 CHECK(direct_move IN (0,1) AND (scope<>'revoked' OR NOT direct_move)),
+    create_issue INTEGER NOT NULL DEFAULT 0 CHECK(create_issue IN (0,1) AND (scope<>'revoked' OR NOT create_issue)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -529,6 +533,15 @@ CREATE TABLE external_project_grant_members (
     grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id),
     project_id TEXT NOT NULL REFERENCES projects(id),
     PRIMARY KEY(grant_id,project_id)
+) STRICT;
+
+-- Explicit integration creation does not consume a route. Preserve the
+-- credential and the exact capability grant used for the initial event.
+CREATE TABLE external_issue_create_audit (
+    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
+    issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
+    credential_id TEXT NOT NULL REFERENCES integration_key_history(credential_id),
+    grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)
 ) STRICT;
 
 -- A direct override is not a routing action. Record its actual source graph

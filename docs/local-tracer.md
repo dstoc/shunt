@@ -722,7 +722,19 @@ Restore withdraws every grant.
 
 `GET /v1/integrations/{actor}/grant` returns the current scope, sorted project
 IDs, and version. Use that version as `expected` in the matching `PUT`. Supply
-scope `selected` with project IDs, or scope `all` or `revoked` without project IDs. For an active scope, `direct_move` defaults to false.
+scope `selected` with project IDs, or scope `all` or `revoked` without project IDs. For an active scope, both `direct_move` and `create_issue` default to false.
+
+### Create issues with an integration
+
+Add `--create-issue` when setting a grant to allow that actor to create ordinary issues in the granted scope. The flag does not allow direct moves, changes to personal runner consent, or quarantine approval. Replacing the grant without `--create-issue` removes creation authority.
+
+```sh
+shunt --project ops issue create --title "Check the scheduled build" --blocked-by ops/42
+```
+
+The HTTP equivalent is `POST /v1/projects/{project}/issues`. Select a project explicitly and use references from that project. New issues start in its default workflow and do not enter quarantine. The request does not accept a requested state. A workflow cannot start in a terminal state, so this endpoint does not create done issues.
+
+In a never-shared instance, the owner's runners are opted in by default. In an instance that has been shared, the issue starts without runner consent. Each runner owner can opt in their own runners with a direct-user key. Use the same request ID and intent to retry. A replacement key for the same actor can recover the receipt only while it has current creation authority. The issue history retains the actor, credential, and grant used for the original creation.
 
 ## Pause project pickup
 
