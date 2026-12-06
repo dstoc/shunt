@@ -65,7 +65,8 @@ class InjectedFailure(AssertionError):
 
 
 def cli(url, *args):
-    return json.loads(subprocess.run([BIN, "issue", *args], env={**ENV, "SHUNT_SERVER": url, "SHUNT_API_KEY": USER},
+    return json.loads(subprocess.run([BIN, "--project", "default", "issue", *args],
+                                     env={**ENV, "SHUNT_SERVER": url, "SHUNT_API_KEY": USER},
                                      capture_output=True, check=True, timeout=15).stdout)
 
 
