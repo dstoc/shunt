@@ -44,11 +44,8 @@ impl FromStr for IssueReference {
 }
 
 impl IssueReference {
-    pub(crate) fn format_number(project: Option<&str>, number: i64) -> String {
-        match project {
-            Some(project) => format!("{project}/{number}"),
-            None => number.to_string(),
-        }
+    pub(crate) fn format_number(project: &str, number: i64) -> String {
+        format!("{project}/{number}")
     }
 
     pub(crate) fn run_scoped_id(&self) -> Result<Uuid> {
@@ -185,9 +182,23 @@ impl ConfiguredProject<'_> {
         match reference {
             IssueReference::Id(id) => Ok(format!("/v1/issues/{id}")),
             IssueReference::Number { project, number } => {
-                let (collection, selected) = self.owner_collection(project.as_deref())?;
-                let id = self.lookup_number(&collection, Some(&selected.id), *number)?;
+                let (collection, id) = self.resolve_owner_number(project.as_deref(), *number)?;
                 Ok(format!("{collection}/{id}"))
+            }
+        }
+    }
+
+    fn resolve_owner_number(&self, selector: Option<&str>, number: i64) -> Result<(String, Uuid)> {
+        let (path, selected) = self.owner_collection(selector)?;
+        let id = self.lookup_number(&path, Some(&selected.id), number)?;
+        Ok((path, id))
+    }
+
+    pub(crate) fn resolve_owner_issue(&self, reference: &IssueReference) -> Result<Uuid> {
+        match reference {
+            IssueReference::Id(id) => Ok(*id),
+            IssueReference::Number { project, number } => {
+                Ok(self.resolve_owner_number(project.as_deref(), *number)?.1)
             }
         }
     }
@@ -287,14 +298,9 @@ impl ConfiguredProject<'_> {
         argument: &str,
         reference: &IssueReference,
     ) -> Result<Uuid> {
-        let id = match reference {
-            IssueReference::Id(id) => Ok(*id),
-            IssueReference::Number { project, number } => {
-                let (path, selected) = self.owner_collection(project.as_deref())?;
-                self.lookup_number(&path, Some(&selected.id), *number)
-            }
-        }
-        .with_context(|| format!("resolve {argument}"))?;
+        let id = self
+            .resolve_owner_issue(reference)
+            .with_context(|| format!("resolve {argument}"))?;
         log_relation(argument, reference, id);
         Ok(id)
     }
@@ -308,7 +314,7 @@ fn log_relation(argument: &str, reference: &IssueReference, id: Uuid) {
         } => {
             eprintln!(
                 "Resolved {argument} issue reference {} to {id}",
-                IssueReference::format_number(Some(project), *number).escape_debug()
+                IssueReference::format_number(project, *number).escape_debug()
             );
         }
         IssueReference::Number {

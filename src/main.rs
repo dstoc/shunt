@@ -1006,12 +1006,15 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Usage { id, run } => {
-                    let id = project.resolve(&id)?;
+                    let id = project.resolve_owner_issue(&id)?;
                     client::request(api.get(&format!("/v1/issues/{id}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
                     let path = match run {
-                        Some(run) => format!("/v1/issues/{}/runs/{run}", project.resolve(&id)?),
+                        Some(run) => format!(
+                            "/v1/issues/{}/runs/{run}",
+                            project.resolve_owner_issue(&id)?
+                        ),
                         None => project.owner_issue_path(&id)?,
                     };
                     client::request(api.get(&path, &key))?

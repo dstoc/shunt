@@ -307,15 +307,16 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     let name = "Ops / Night Shift";
     let reference = format!("{name}/1");
-    let command_at = |url: &str, args: &[&str]| {
+    let command_in = |url: &str, ambient: &str, args: &[&str]| {
         command()
             .env("SHUNT_API_KEY", USER)
             .env("SHUNT_SERVER", url)
-            .env("SHUNT_PROJECT", "default")
+            .env("SHUNT_PROJECT", ambient)
             .args(args)
             .output()
             .unwrap()
     };
+    let command_at = |url: &str, args: &[&str]| command_in(url, "default", args);
     let read = |url: &str, args: &[&str]| -> Value {
         let output = command_at(url, args);
         assert!(output.status.success(), "{output:?}");
@@ -404,8 +405,12 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(before["hold_reason"], "runner_unavailable");
     assert!(before["claim"].is_null());
 
-    for selector in ["ops-7", name] {
-        let output = command_at(&url, &["--project", selector, "issue", "list"]);
+    for (ambient, selector, expected_ref, expected_issue, ambient_issue) in [
+        ("ops-7", "default", "default/1", root_id, sibling_id),
+        ("default", "ops-7", reference.as_str(), sibling_id, root_id),
+        ("default", name, reference.as_str(), sibling_id, root_id),
+    ] {
+        let output = command_in(&url, ambient, &["--project", selector, "issue", "list"]);
         assert!(
             output.status.success() && output.stderr.is_empty(),
             "{output:?}"
@@ -417,8 +422,14 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             ["REFERENCE", "STATE", "TASK"]
         );
         let printed = lines.next().unwrap().split_once("  ").unwrap().0;
-        assert_eq!(printed, reference);
-        assert_eq!(cli(&url, &["show", "--", printed])["issue_id"], sibling_id);
+        assert_eq!(printed, expected_ref);
+        let show = |reference: &str| {
+            let output = command_in(&url, ambient, &["issue", "show", "--", reference]);
+            assert!(output.status.success(), "{output:?}");
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        assert_eq!(show("1")["issue_id"], ambient_issue);
+        assert_eq!(show(printed)["issue_id"], expected_issue);
     }
     assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], root_id);
     assert_eq!(
@@ -938,15 +949,15 @@ destination := {"kind":"external_actor","actor":"tracer"}
     let mut lines = human.lines();
     assert_eq!(
         lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
-        ["NUMBER", "STATE", "TASK"]
+        ["REFERENCE", "STATE", "TASK"]
     );
     assert_eq!(
         lines.next(),
-        Some(format!("     1  {starter_active}  \"Read protocol notes\"").as_str())
+        Some(format!("default/1  {starter_active}  \"Read protocol notes\"").as_str())
     );
     assert_eq!(
         lines.next(),
-        Some(format!("     2  {starter_done}  \"Repair %_ & + routing\"").as_str())
+        Some(format!("default/2  {starter_done}  \"Repair %_ & + routing\"").as_str())
     );
     assert_eq!(
         lines.next().unwrap(),
@@ -967,7 +978,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
     assert_eq!(
         issue_text(&url, &["list", "--limit", "2", "--cursor", cursor]),
         format!(
-            "NUMBER  {:36}  TASK\n     3  {QUEUE_BUILD}  \"Repair intake\"\n",
+            "REFERENCE  {:36}  TASK\ndefault/3  {QUEUE_BUILD}  \"Repair intake\"\n",
             "STATE"
         )
     );
@@ -1011,7 +1022,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     assert_eq!(
         display,
         format!(
-            "NUMBER  {:36}  TASK\n     1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
+            "REFERENCE  {:36}  TASK\ndefault/1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
             "STATE"
         )
     );
@@ -1137,7 +1148,7 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     assert!(unentered["items"][0]["workflow_state"].is_null());
     assert_eq!(
         issue_text(&url, &["list", "--number", "130"]),
-        "NUMBER  STATE  TASK\n   130  -      \"proposed issue\"\n"
+        "  REFERENCE  STATE  TASK\ndefault/130  -      \"proposed issue\"\n"
     );
     for key in [
         None,
