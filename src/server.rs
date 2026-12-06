@@ -197,7 +197,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/issues/{id}/comments",
             get(comments::list)
                 .post(comments::append)
-                .layer(DefaultBodyLimit::max(32 * 1024)),
+                .layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
         )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(

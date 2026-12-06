@@ -432,6 +432,142 @@ fn comment_bounds_and_pagination_use_issue_version_order() {
 }
 
 #[test]
+fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let local = new_issue(&url, "local issue");
+    let configured: Value = http()
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let name = "Ops / Night";
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":name,"workflow_id":configured["default_workflow_id"],
+               "workflow_revision":shunt::workflow::WORKFLOW_REVISION}),
+    )
+    .error_for_status()
+    .unwrap();
+    let sibling = issue_cli(&url, Some(name), &["create", "--task", "sibling issue"]);
+    let sibling = sibling["issue_id"].as_str().unwrap();
+    let reference = "Ops / Night/1";
+    assert_eq!(cli(&url, &["show", reference])["issue_id"], sibling);
+    assert_eq!(default_issue_cli(&url, &["show", "1"])["issue_id"], local);
+
+    let default_receipt = cli(&url, &["comment", &local, "--blind", "--body", "local"]);
+    let request = Uuid::new_v4();
+    let note = "sibling observation";
+    let request_id = request.to_string();
+    let mut args = [
+        "comment",
+        reference,
+        "--base-version",
+        "1",
+        "--request-id",
+        &request_id,
+        "--body",
+        note,
+    ];
+    let receipt = default_issue_cli(&url, &args);
+    assert_eq!(receipt["issue_version"], 2);
+    args[1] = "1";
+    assert_eq!(issue_cli(&url, Some(name), &args), receipt);
+
+    let sibling_page = issue_cli(&url, Some(name), &["comments", "1"]);
+    assert_eq!(
+        sibling_page,
+        default_issue_cli(&url, &["comments", reference])
+    );
+    assert_eq!(sibling_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(sibling_page["items"][0]["body"], note);
+    assert_eq!(sibling_page["items"][0]["sequence"], receipt["sequence"]);
+    assert_eq!(
+        issue_cli(&url, Some(name), &["comments", "1", "--after", "2"])["items"],
+        json!([])
+    );
+    let local_page = cli(&url, &["comments", &local]);
+    assert_eq!(local_page, default_issue_cli(&url, &["comments", "1"]));
+    assert_eq!(local_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(local_page["items"][0]["body"], "local");
+    assert_eq!(
+        local_page["items"][0]["sequence"],
+        default_receipt["sequence"]
+    );
+
+    let scoped = format!("{url}/v1/projects/ops/issues/{sibling}/comments");
+    let read = |path: &str, key| http().get(path).bearer_auth(key).send().unwrap();
+    let retry = checked(request, 1, note);
+    for path in [
+        comments(&url, sibling),
+        format!("{url}/v1/projects/default/issues/{sibling}/comments"),
+        format!("{url}/v1/projects/ops/issues/{local}/comments"),
+    ] {
+        assert_eq!(read(&path, USER).status(), 404);
+        assert_eq!(post(&path, USER, retry.clone()).status(), 404);
+    }
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(read(&scoped, key).status(), 403);
+        assert_eq!(post(&scoped, key, retry.clone()).status(), 403);
+    }
+    let before = cli(&url, &["show", reference]);
+    let stale = post(&scoped, USER, checked(Uuid::new_v4(), 1, "stale"));
+    assert_eq!(stale.status(), 409);
+    let hint = stale.text().unwrap();
+    let recovery = hint
+        .strip_prefix("stale issue version. Fetch the current issue with GET ")
+        .unwrap();
+    assert_eq!(recovery, format!("/v1/projects/ops/issues/{sibling}"));
+    let recovered: Value = read(&format!("{url}{recovery}"), USER)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(recovered["issue_id"], sibling);
+    assert_eq!(recovered["version"], receipt["issue_version"]);
+    assert_eq!(recovered, before);
+
+    let stale_cli = comment_command(&url, reference)
+        .args(["--base-version", "1", "--body", "stale CLI"])
+        .output()
+        .unwrap();
+    assert!(!stale_cli.status.success() && stale_cli.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale_cli.stderr).contains(&format!("GET {recovery}")));
+    assert_eq!(cli(&url, &["show", reference]), before);
+    assert_eq!(cli(&url, &["comments", reference]), sibling_page);
+    http()
+        .put(format!("{url}/v1/projects/ops/pickup"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"paused":true}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    http()
+        .put(format!("{url}/v1/projects/ops/archive"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"archived":true}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(post(&scoped, USER, retry).json::<Value>().unwrap(), receipt);
+    assert_eq!(
+        post(&scoped, USER, checked(Uuid::new_v4(), 2, "archived")).status(),
+        409
+    );
+    let archived = read(&scoped, USER);
+    assert_eq!(archived.headers()["cache-control"], "no-store");
+    assert_eq!(archived.json::<Value>().unwrap(), sibling_page);
+    assert_eq!(cli(&url, &["comments", &local]), local_page);
+}
+
+#[test]
 fn owner_comments_remain_available_under_restore_hold() {
     let mut f = Fixture::new();
     let (server, url) = f.server("");
@@ -492,17 +628,19 @@ fn owner_comments_remain_available_under_restore_hold() {
     let hold = restore();
     assert!(hold["restore_id"].is_string());
     assert_eq!(cli(&url, &["comments", &issue]), expected);
-    let replay: Value = post(&comments(&url, &issue), USER, request)
+    let qualified = format!("{url}/v1/projects/default/issues/{issue}/comments");
+    assert_eq!(default_issue_cli(&url, &["comments", "1"]), expected);
+    let replay: Value = post(&qualified, USER, request)
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     assert_eq!(replay, first);
-    let next = cli(
+    let next = default_issue_cli(
         &url,
         &[
             "comment",
-            &issue,
+            "1",
             "--blind",
             "--body",
             "observation while held",
@@ -566,6 +704,18 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     )
     .error_for_status()
     .unwrap();
+
+    let qualified = format!("/v1/projects/default/issues/{issue}/comments");
+    assert_eq!(get(&url, &qualified, key, "").status(), 403);
+    assert_eq!(
+        post(&format!("{url}{qualified}"), key, request.clone()).status(),
+        403
+    );
+    assert_eq!(get(&url, &qualified, USER, &scope).status(), 422);
+    assert_eq!(
+        post(&format!("{url}{qualified}{scope}"), USER, request.clone()).status(),
+        422
+    );
 
     let wrong_run = format!("?run_id={}&execution_id={execution}", Uuid::new_v4());
     let wrong_execution = format!("?run_id={run}&execution_id={}", Uuid::new_v4());

@@ -185,6 +185,8 @@ SHUNT_SERVER="$url" "$bin" issue comment "$id" --base-version "$version" --reque
 SHUNT_SERVER="$url" "$bin" issue comments "$id"
 ```
 
+Use `PROJECT/NUMBER` for either command, or set `SHUNT_PROJECT` and pass the issue number. The owner-only HTTP route for a selected project is `/v1/projects/{project}/issues/{id}/comments`, with the stable project ID and issue UUID. Bare UUIDs on the CLI use the configured-project route.
+
 Use `--body -` to read a comment from a file redirection, pipe, or heredoc. For example, replace the text argument above with `--body - < note.txt`. Standard input must be noninteractive UTF-8 and at most 4096 bytes. It must contain nonblank text and no NUL bytes. The command preserves whitespace, including a final newline. Use `--body=-text` for an argument beginning with a dash. An argument such as `--body '@note.txt'` posts the literal text.
 
 Use `--blind` for an observation that does not depend on the issue version you saw. Every successful new append advances the issue version and records `comment_added`. The comment body is available through the owner’s comment read. Activity carries the change and its metadata.
@@ -595,9 +597,9 @@ shunt --project 'Ops / Night Shift' issue list
 
 Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name match. For owner issue list and create, context, usage export, and project settings, `--project` overrides the environment. Without either selector, the CLI chooses the sole accessible project. If the registry lists zero projects or shows more than one, choose explicitly after checking `shunt project list`.
 
-For owner issue show, edit, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload and download, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload and download, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
-Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including comments, moves, resume, claim revoke, duplicate edits, file metadata and reaffirmation, and folders. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. UUID handling is unchanged.
+Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including moves, resume, claim revoke, duplicate edits, file metadata and reaffirmation, and folders. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. UUID handling is unchanged.
 
 Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
 

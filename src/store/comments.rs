@@ -10,13 +10,24 @@ impl Store {
         id: Uuid,
         request: Result<AppendComment>,
     ) -> Result<CommentReceipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.append_comment_in_scope(key, None, id, request)
+    }
+
+    pub(crate) fn append_comment_in_scope(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        id: Uuid,
+        request: Result<AppendComment>,
+    ) -> Result<CommentReceipt> {
+        let project = match project {
+            Some(project) => self.owner_registry_project(key, project)?,
+            None => self.owner_issue_project(key, None)?,
+        };
         let request = request?;
         let tx = self.db.transaction()?;
         let issue = id.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&tx, project, &issue)?;
         let receipt = append_in(&tx, &issue, None, request)?;
         tx.commit()?;
         Ok(receipt)
@@ -42,12 +53,23 @@ impl Store {
         id: Uuid,
         query: Result<ListComments>,
     ) -> Result<CommentPage> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.list_comments_in_scope(key, None, id, query)
+    }
+
+    pub(crate) fn list_comments_in_scope(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        id: Uuid,
+        query: Result<ListComments>,
+    ) -> Result<CommentPage> {
+        let project = match project {
+            Some(project) => self.owner_registry_project(key, project)?,
+            None => self.owner_issue_project(key, None)?,
+        };
         let after = comment_after(query?)?;
         let issue = id.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project, &issue)?;
         comment_page(&self.db, &issue, after)
     }
 

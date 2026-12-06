@@ -33,6 +33,12 @@ pub(super) fn routes() -> Router<App> {
         )
         .route("/v1/projects/{project}/issues/{id}/review", post(review))
         .route(
+            "/v1/projects/{project}/issues/{id}/comments",
+            get(comments::list_selected)
+                .post(comments::append_selected)
+                .layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
+        )
+        .route(
             "/v1/projects/{project}/issues/{id}/artifacts",
             post(artifacts::upload_selected).layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
         )

@@ -727,18 +727,20 @@ fn main() -> Result<()> {
                 Issue::List(options) => return options.run(&project, cli.project.as_deref()),
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
-                    let id = project.resolve(&id)?;
-                    client::request(api.post(&format!("/v1/issues/{id}/comments"), &key, &comment))
-                        .with_context(|| {
-                            format!("comment failed. Inspect with `shunt issue show {id}`")
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.post(&format!("{path}/comments"), &key, &comment))
+                        .with_context(|| match path.strip_prefix("/v1/issues/") {
+                            Some(id) => {
+                                format!("comment failed. Inspect with `shunt issue show {id}`")
+                            }
+                            None => {
+                                format!("comment failed. Fetch the current issue with GET {path}")
+                            }
                         })?
                 }
                 Issue::Comments { id, page } => {
-                    let id = project.resolve(&id)?;
-                    client::request(
-                        api.get(&format!("/v1/issues/{id}/comments"), &key)
-                            .query(&page),
-                    )?
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.get(&format!("{path}/comments"), &key).query(&page))?
                 }
                 Issue::Edit { id, edit } => {
                     let path = project.owner_issue_path(&id)?;
