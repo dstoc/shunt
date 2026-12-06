@@ -306,16 +306,20 @@ mod tests {
     use ring::digest::{SHA256, digest};
 
     #[test]
-    fn owner_artifact_reads_and_writes_are_bound_to_the_configured_project() -> anyhow::Result<()> {
+    fn owner_artifact_reads_and_writes_are_bound_to_the_requested_project() -> anyhow::Result<()> {
         const USER: &str = "test-user";
         const NAME: &str = "proof";
         const MEMBER: &str = "test.txt";
         let fixture = Fixture::new();
         let mut store = fixture.open();
-        store.db.execute(
-            "INSERT INTO projects(id,name,default_workflow_id)
-             SELECT 'sibling','sibling',default_workflow_id FROM configured_project JOIN projects USING(id)",
-            [],
+        store.owner_create_project(
+            USER,
+            crate::project_pause::CreateProject {
+                id: "sibling".into(),
+                name: "Sibling".into(),
+                workflow_id: definitions::STARTER_WORKFLOW,
+                workflow_revision: WORKFLOW_REVISION,
+            },
         )?;
         let file_upload = |bytes: &'static [u8], base_version, request_id| {
             Upload {
@@ -344,10 +348,10 @@ mod tests {
             base_version,
             request_id,
         };
-        let mut seed = |bytes: &'static [u8]| -> anyhow::Result<_> {
+        let mut seed = |project: Option<&str>, bytes: &'static [u8]| -> anyhow::Result<_> {
             let issue = store
                 .create_in_project(
-                    agent_work::PROJECT,
+                    project.unwrap_or(agent_work::PROJECT),
                     CreateIssue {
                         workflow_revision: None,
                         request_id: Uuid::new_v4(),
@@ -360,16 +364,22 @@ mod tests {
                 .issue_id;
             let requests = std::array::from_fn(|_| Uuid::new_v4());
             let [file_request, folder_request, reaffirm_request] = requests;
-            let file = store.publish_artifact(USER, issue, file_upload(bytes, 1, file_request)?)?;
+            let file = store.publish_artifact_in_scope(
+                USER,
+                project,
+                issue,
+                file_upload(bytes, 1, file_request)?,
+            )?;
             let folder = store.publish_folder(
                 USER,
-                None,
+                project,
                 issue,
                 folder_upload(file.issue_version, folder_request),
                 folder_body(bytes)?,
             )?;
-            let confirmed = store.reaffirm_artifact(
+            let confirmed = store.reaffirm_artifact_in_scope(
                 USER,
+                project,
                 issue,
                 reaffirm(
                     Uuid::parse_str(&folder.version_id)?,
@@ -387,7 +397,7 @@ mod tests {
                 local_reaffirm_request,
             ],
             local_receipts,
-        ) = seed(b"local")?;
+        ) = seed(None, b"local")?;
         let (
             foreign,
             [
@@ -396,22 +406,13 @@ mod tests {
                 foreign_reaffirm_request,
             ],
             foreign_receipts,
-        ) = seed(b"sibling")?;
+        ) = seed(Some("sibling"), b"sibling")?;
         let [file, folder, _] = local_receipts
             .each_ref()
             .map(|receipt| Uuid::parse_str(&receipt.version_id).unwrap());
         let [foreign_file, foreign_folder, foreign_confirmed] = foreign_receipts
             .each_ref()
             .map(|receipt| Uuid::parse_str(&receipt.version_id).unwrap());
-        // Seed real receipts through the owner API, then move only the test issue.
-        assert_eq!(
-            store.db.execute(
-                "UPDATE issues SET project_id='sibling',number=1 WHERE id=?",
-                [foreign.to_string()]
-            )?,
-            1
-        );
-
         assert_eq!(store.artifact_content(USER, None, local, file)?, b"local");
         assert_eq!(
             store.folder_member(USER, None, local, folder, MEMBER.into())?,
@@ -450,32 +451,43 @@ mod tests {
             )
         };
         let sibling_before = sibling_snapshot(&store)?;
-        for (base, request, bytes) in [
-            (2, foreign_folder_request, b"sibling".as_slice()),
-            (4, fresh, b"new bytes".as_slice()),
-        ] {
-            assert!(matches!(
-                store.publish_folder(
-                    USER,
-                    Some("sibling"),
-                    foreign,
-                    folder_upload(base, request),
-                    folder_body(bytes)?,
-                ),
-                Err(Error::Missing)
-            ));
-        }
-
-        // This seeded sibling has a current folder and a historical folder receipt.
-        for request in [
-            reaffirm(foreign_confirmed, 4, fresh),
+        let published = store.publish_folder(
+            USER,
+            Some("sibling"),
+            foreign,
+            folder_upload(2, foreign_folder_request),
+            folder_body(b"sibling")?,
+        )?;
+        assert_eq!(published.version_id, foreign_receipts[1].version_id);
+        assert_eq!(published.issue_version, foreign_receipts[1].issue_version);
+        let replayed = store.reaffirm_artifact_in_scope(
+            USER,
+            Some("sibling"),
+            foreign,
             reaffirm(foreign_folder, 3, foreign_reaffirm_request),
-        ] {
-            assert!(matches!(
-                store.reaffirm_artifact_in_scope(USER, Some("sibling"), foreign, request),
-                Err(Error::MissingArtifact)
-            ));
-        }
+        )?;
+        assert_eq!(replayed.version_id, foreign_receipts[2].version_id);
+        assert_eq!(replayed.issue_version, foreign_receipts[2].issue_version);
+        assert_eq!(
+            store
+                .folder_current(USER, Some("sibling"), foreign, NAME.into())?
+                .version_id,
+            replayed.version_id
+        );
+        assert_eq!(
+            store.folder_manifest(USER, Some("sibling"), foreign, foreign_folder)?,
+            store.folder_manifest(USER, Some("sibling"), foreign, foreign_confirmed)?
+        );
+        assert_eq!(
+            store.folder_member(
+                USER,
+                Some("sibling"),
+                foreign,
+                foreign_confirmed,
+                MEMBER.into()
+            )?,
+            b"sibling"
+        );
         for issue in [foreign, Uuid::nil()] {
             for result in [
                 store.publish_artifact(
@@ -576,25 +588,6 @@ mod tests {
                     "{read} for {issue}: {result:?}"
                 );
             }
-        }
-        for result in [
-            store
-                .folder_current(USER, Some("sibling"), foreign, NAME.into())
-                .map(drop),
-            store
-                .folder_manifest(USER, Some("sibling"), foreign, foreign_folder)
-                .map(drop),
-            store
-                .folder_member(
-                    USER,
-                    Some("sibling"),
-                    foreign,
-                    foreign_folder,
-                    MEMBER.into(),
-                )
-                .map(drop),
-        ] {
-            assert!(matches!(result, Err(Error::Missing)), "{result:?}");
         }
         for result in [
             store
