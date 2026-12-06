@@ -47,6 +47,7 @@ pub(crate) struct GrantObservation {
     pub key_audit_id: Uuid,
     pub sequence: i64,
     pub scope: GrantScope,
+    pub direct_move: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,7 +72,7 @@ fn parse_grant_id(value: &str) -> Result<Uuid> {
 pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<GrantObservation>> {
     let row = db
         .query_row(
-            "SELECT generation,grant_id,key_audit_id,sequence,scope
+            "SELECT generation,grant_id,key_audit_id,sequence,scope,direct_move
              FROM external_project_grants WHERE integration_id=? ORDER BY generation DESC LIMIT 1",
             [integration.to_string()],
             |r| {
@@ -81,25 +82,29 @@ pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<
                     r.get::<_, String>(2)?,
                     r.get(3)?,
                     r.get::<_, String>(4)?,
+                    r.get(5)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(generation, grant_id, key_audit_id, sequence, scope)| {
-        let scope = match scope.as_str() {
-            "selected" => GrantScope::Selected,
-            "all" => GrantScope::All,
-            "revoked" => GrantScope::Revoked,
-            _ => return Err(Error::InvalidActivity),
-        };
-        Ok(GrantObservation {
-            generation,
-            grant_id: parse_grant_id(&grant_id)?,
-            key_audit_id: parse_id(&key_audit_id)?,
-            sequence,
-            scope,
-        })
-    })
+    row.map(
+        |(generation, grant_id, key_audit_id, sequence, scope, direct_move)| {
+            let scope = match scope.as_str() {
+                "selected" => GrantScope::Selected,
+                "all" => GrantScope::All,
+                "revoked" => GrantScope::Revoked,
+                _ => return Err(Error::InvalidActivity),
+            };
+            Ok(GrantObservation {
+                generation,
+                grant_id: parse_grant_id(&grant_id)?,
+                key_audit_id: parse_id(&key_audit_id)?,
+                sequence,
+                scope,
+                direct_move,
+            })
+        },
+    )
     .transpose()
 }
 
@@ -109,6 +114,7 @@ fn write(
     audit_id: Uuid,
     scope: GrantScope,
     projects: &BTreeSet<&str>,
+    direct_move: bool,
     actor: &str,
 ) -> Result<GrantObservation> {
     let generation = previous.checked_add(1).ok_or(Error::Conflict(
@@ -118,8 +124,8 @@ fn write(
     let kind = if scope.active() { GRANTED } else { REVOKED };
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
-        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope) VALUES(?1,?2,?3,?4,?1,?5)",
-        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str()],
+        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope,direct_move) VALUES(?1,?2,?3,?4,?1,?5,?6)",
+        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str(), direct_move],
     )?;
     for project in projects {
         tx.execute(
@@ -133,6 +139,7 @@ fn write(
         key_audit_id: audit_id,
         sequence,
         scope,
+        direct_move,
     })
 }
 
@@ -148,6 +155,7 @@ pub(crate) fn retire(tx: &Transaction<'_>, integration: Uuid, author: &str) -> R
             grant.key_audit_id,
             GrantScope::Revoked,
             &BTreeSet::new(),
+            false,
             author,
         )?;
     }
@@ -169,6 +177,7 @@ fn view(db: &Connection, binding: Uuid, grant: Option<&GrantObservation>) -> Res
             version,
             scope: Scope::None,
             project_ids: Vec::new(),
+            direct_move: false,
         });
     };
     let (scope, project_ids) = match grant.scope {
@@ -188,6 +197,7 @@ fn view(db: &Connection, binding: Uuid, grant: Option<&GrantObservation>) -> Res
         version,
         scope,
         project_ids,
+        direct_move: grant.direct_move,
     })
 }
 
@@ -223,14 +233,17 @@ impl Store {
         request: DesiredGrant,
     ) -> Result<GrantView> {
         self.owner_issue_project(user, None)?;
-        let (scope, projects) = match request {
-            DesiredGrant::All {} => (GrantScope::All, Vec::new()),
-            DesiredGrant::Revoked {} => (GrantScope::Revoked, Vec::new()),
-            DesiredGrant::Selected { project_ids } => {
+        let (scope, projects, direct_move) = match request {
+            DesiredGrant::All { direct_move } => (GrantScope::All, Vec::new(), direct_move),
+            DesiredGrant::Revoked {} => (GrantScope::Revoked, Vec::new(), false),
+            DesiredGrant::Selected {
+                project_ids,
+                direct_move,
+            } => {
                 if project_ids.is_empty() {
                     return Err(Error::Invalid("selected grant needs at least one project"));
                 }
-                (GrantScope::Selected, project_ids)
+                (GrantScope::Selected, project_ids, direct_move)
             }
         };
         if projects.len() > MAX_PROJECTS {
@@ -275,6 +288,7 @@ impl Store {
             if let Some(grant) = current.as_ref()
                 && grant.scope == scope
                 && grant.key_audit_id == audit_id
+                && grant.direct_move == direct_move
             {
                 let current_view = view(&tx, binding, Some(grant))?;
                 if current_view
@@ -288,7 +302,15 @@ impl Store {
             }
             audit_id
         };
-        let grant = write(&tx, version.generation, audit_id, scope, &selected, "user")?;
+        let grant = write(
+            &tx,
+            version.generation,
+            audit_id,
+            scope,
+            &selected,
+            direct_move,
+            "user",
+        )?;
         let updated = view(&tx, binding, Some(&grant))?;
         tx.commit()?;
         Ok(updated)
@@ -307,9 +329,10 @@ impl Store {
             ..self.external_project_grant(user, ACTOR_NAME)?.version
         };
         let request = match request {
-            GrantRequest::All => DesiredGrant::All {},
+            GrantRequest::All => DesiredGrant::All { direct_move: false },
             GrantRequest::Selected([]) => DesiredGrant::Revoked {},
             GrantRequest::Selected(projects) => DesiredGrant::Selected {
+                direct_move: false,
                 project_ids: projects.to_vec(),
             },
         };
@@ -670,7 +693,12 @@ mod tests {
         assert_eq!(ci_baseline.grant_id, qa_baseline.grant_id);
         assert_ne!(ci_baseline.binding, qa_baseline.binding);
         assert!(matches!(
-            store.set_external_project_grant(USER, "qa", ci_baseline, DesiredGrant::All {}),
+            store.set_external_project_grant(
+                USER,
+                "qa",
+                ci_baseline,
+                DesiredGrant::All { direct_move: false }
+            ),
             Err(Error::Conflict("stale external project grant version"))
         ));
         let ci_grant = store.set_external_project_grant(
@@ -678,11 +706,16 @@ mod tests {
             "ci",
             ci_baseline,
             DesiredGrant::Selected {
+                direct_move: false,
                 project_ids: vec!["ops".into()],
             },
         )?;
-        let qa_grant =
-            store.set_external_project_grant(USER, "qa", qa_baseline, DesiredGrant::All {})?;
+        let qa_grant = store.set_external_project_grant(
+            USER,
+            "qa",
+            qa_baseline,
+            DesiredGrant::All { direct_move: false },
+        )?;
         assert_eq!(ci_grant.version.generation, qa_grant.version.generation);
         assert_ne!(ci_grant.version.grant_id, qa_grant.version.grant_id);
         assert!(matches!(
@@ -1253,7 +1286,12 @@ destination := {"kind":"external_actor","actor":"tracer"}
         )?;
         let observed = store.external_project_grant(USER, "other")?.version;
         let foreign_grant = store
-            .set_external_project_grant(USER, "other", observed, DesiredGrant::All {})?
+            .set_external_project_grant(
+                USER,
+                "other",
+                observed,
+                DesiredGrant::All { direct_move: false },
+            )?
             .version
             .grant_id
             .unwrap()
@@ -1368,7 +1406,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             USER,
             "revoked",
             revoked_start,
-            DesiredGrant::All {},
+            DesiredGrant::All { direct_move: false },
         )?;
         let revoked = store.set_external_project_grant(
             USER,
@@ -1385,7 +1423,12 @@ destination := {"kind":"external_actor","actor":"tracer"}
             assert_ne!(stale.binding, before.binding);
             let sequence = activity::high_water(&store.db)?;
             assert!(matches!(
-                store.set_external_project_grant(USER, actor, stale, DesiredGrant::All {}),
+                store.set_external_project_grant(
+                    USER,
+                    actor,
+                    stale,
+                    DesiredGrant::All { direct_move: false }
+                ),
                 Err(Error::Conflict("stale external project grant version"))
             ));
             assert_eq!(store.external_project_grant(USER, actor)?.version, before);
@@ -1417,8 +1460,12 @@ destination := {"kind":"external_actor","actor":"tracer"}
             key_change(&mut store, actor, Operation::Register)?;
             assert_stale(&mut store, actor, stale)?;
             let observed = store.external_project_grant(USER, actor)?.version;
-            let grant =
-                store.set_external_project_grant(USER, actor, observed, DesiredGrant::All {})?;
+            let grant = store.set_external_project_grant(
+                USER,
+                actor,
+                observed,
+                DesiredGrant::All { direct_move: false },
+            )?;
             assert_eq!(grant.scope, Scope::All);
             assert_eq!(grant.version.binding, observed.binding);
         }
@@ -1472,6 +1519,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(held_version.generation, revoked.generation);
         assert_eq!(held_version.grant_id, Some(revoked.grant_id));
         let selected = || DesiredGrant::Selected {
+            direct_move: false,
             project_ids: vec!["ops".into()],
         };
         assert!(matches!(

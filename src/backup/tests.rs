@@ -914,10 +914,20 @@ fn backup_verifies_direct_move_endpoints_and_owner_attribution() -> Result<()> {
         rusqlite::params![shunt::workflow::WORKFLOW_REVISION, target],
     )?;
     source.execute(
+        "INSERT INTO activity(kind,issue_id,actor,workflow_state,issue_version)
+         SELECT 'issue_created',id,'user',workflow_state,1 FROM issues WHERE id='i'",
+        [],
+    )?;
+    source.execute(
         "INSERT INTO activity(kind,issue_id,actor,workflow_state,issue_version,
             from_state,from_entry_version,workflow_revision)
          SELECT 'issue_directly_moved',id,'user',?1,2,workflow_state,1,?2 FROM issues WHERE id='i'",
         rusqlite::params![target, shunt::workflow::WORKFLOW_REVISION],
+    )?;
+    source.execute(
+        "INSERT INTO direct_move_audit(sequence,issue_id,source_revision)
+         VALUES(last_insert_rowid(),'i',?1)",
+        [shunt::workflow::WORKFLOW_REVISION],
     )?;
     source.execute(
         "UPDATE issues SET workflow_state=?,version=2,state_entry_version=2 WHERE id='i'",

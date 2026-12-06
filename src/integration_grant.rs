@@ -33,6 +33,7 @@ pub(crate) enum Scope {
 pub(crate) struct GrantView {
     pub scope: Scope,
     pub project_ids: Vec<String>,
+    pub direct_move: bool,
     pub version: GrantVersion,
 }
 
@@ -46,9 +47,20 @@ pub(crate) struct Update {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DesiredGrant {
-    Selected { project_ids: Vec<String> },
-    All {},
+    Selected {
+        project_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        direct_move: bool,
+    },
+    All {
+        #[serde(default, skip_serializing_if = "is_false")]
+        direct_move: bool,
+    },
     Revoked {},
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Subcommand)]
@@ -82,6 +94,9 @@ pub(crate) enum Grant {
         /// Grant access to all projects, including future projects.
         #[arg(long)]
         all: bool,
+        /// Allow direct moves in the granted projects.
+        #[arg(long)]
+        direct_move: bool,
         #[command(flatten)]
         base: Observed,
     },
@@ -144,16 +159,20 @@ impl Command {
                 actor,
                 projects,
                 all,
+                direct_move,
                 base,
             } => {
                 let grant = if all {
-                    DesiredGrant::All {}
+                    DesiredGrant::All { direct_move }
                 } else {
                     for id in &projects {
                         explicit_project_id(id)?;
                     }
                     let project_ids = projects;
-                    DesiredGrant::Selected { project_ids }
+                    DesiredGrant::Selected {
+                        project_ids,
+                        direct_move,
+                    }
                 };
                 (
                     actor,

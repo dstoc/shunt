@@ -175,6 +175,92 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 }
 
 #[tokio::test]
+async fn scoped_move_uses_one_request_for_owner_and_integration() {
+    const STATE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const WORKFLOW: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                let sender = sender.clone();
+                async move {
+                    sender
+                        .send((
+                            method,
+                            uri.to_string(),
+                            headers["authorization"].clone(),
+                            body,
+                        ))
+                        .unwrap();
+                    StatusCode::NO_CONTENT
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    for (key, explicit, reference) in [
+        ("sk-shu-fixture-only", false, "ops/42"),
+        ("sk-she-fixture-only", true, "42"),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "wrong");
+        if explicit {
+            command.args(["--project", "ops"]);
+        }
+        command.args([
+            "issue",
+            "move",
+            reference,
+            "--state",
+            STATE,
+            "--base-version",
+            "2",
+            "--workflow-id",
+            WORKFLOW,
+        ]);
+        let out = bounded_output(command).await;
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let (method, path, auth, body) = received.try_recv().unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(path, "/v1/projects/ops/issues/42/move");
+        assert_eq!(auth, format!("Bearer {key}"));
+        assert_eq!(
+            body,
+            json!({"state":STATE,"base_version":2,"workflow_id":WORKFLOW})
+        );
+        assert!(received.try_recv().is_err());
+    }
+    let mut stale = cli();
+    stale
+        .env("SHUNT_API_KEY", "sk-she-fixture-only")
+        .env("SHUNT_SERVER", &origin)
+        .args([
+            "issue",
+            "move",
+            "ops/42",
+            "--state",
+            STATE,
+            "--base-version",
+            "2",
+            "--workflow-revision",
+            "1",
+        ]);
+    let out = bounded_output(stale).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert!(received.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
 async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     const NAME: &str = "Ops / Night Shift";
     const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
@@ -849,8 +935,6 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                 FOREIGN,
                 "--base-version",
                 "2",
-                "--workflow-revision",
-                "3",
             ][..],
             "move",
         ),
@@ -2518,7 +2602,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
                         }
                         view
                     } else {
-                        json!({"scope":"none","project_ids":[],"version":{"generation":0,"grant_id":null,"binding":BINDING}})
+                        json!({"scope":"none","project_ids":[],"direct_move":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
                     };
                     sent.send((method, path, body)).unwrap();
                     Json(reply)

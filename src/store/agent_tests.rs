@@ -1424,7 +1424,7 @@ fn owner_revocation_during_grace(destination: Option<Uuid>) {
                     DirectMove {
                         state,
                         base_version: 1,
-                        workflow_revision: WORKFLOW_REVISION,
+                        workflow_id: None,
                     },
                 )
                 .unwrap();
@@ -2216,7 +2216,7 @@ fn legacy_direct_move_and_resume_are_configured_only() -> anyhow::Result<()> {
     let movement = || DirectMove {
         state: target,
         base_version: 1,
-        workflow_revision: WORKFLOW_REVISION,
+        workflow_id: None,
     };
     let reject_foreign_and_missing = |store: &mut Store| {
         for id in [moved, Uuid::nil()] {
@@ -2313,7 +2313,7 @@ fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
     let body = || DirectMove {
         state: target,
         base_version: 1,
-        workflow_revision: WORKFLOW_REVISION,
+        workflow_id: None,
     };
     assert!(store.move_issue("test-user", None, moved, body()).is_err());
     assert_eq!(store.show("test-user", moved).unwrap(), before);
@@ -2386,7 +2386,7 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
             DirectMove {
                 state: target,
                 base_version: 1,
-                workflow_revision: WORKFLOW_REVISION,
+                workflow_id: None,
             },
         )
         .unwrap();
@@ -2417,6 +2417,58 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(events, ["claim_expired", "issue_directly_moved"]);
+}
+
+#[test]
+fn a_closed_claim_moved_to_another_workflow_requires_its_historical_open() -> anyhow::Result<()> {
+    const OWNER: &str = "test-user";
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let issue = issue(&mut store);
+    let (run, key, execution) = launch(&mut store);
+    let claim = store.claim_issue(run, &key, execution, request(issue), |_, _| Ok(None))?;
+    let workflow = Uuid::new_v4();
+    let state = Uuid::new_v4();
+    store.create_workflow(
+        OWNER,
+        &serde_json::to_vec(&json!({
+            "id":workflow, "name":"Target", "initial_state_id":state,
+            "states":[{"id":state,"name":"Current","category":"active","position":0}],
+            "transitions":[]
+        }))?,
+    )?;
+    store.move_issue(
+        OWNER,
+        Some(agent_work::PROJECT),
+        issue,
+        DirectMove {
+            state,
+            base_version: 1,
+            workflow_id: Some(workflow),
+        },
+    )?;
+    assert_eq!(
+        store.show(OWNER, issue)?["workflow_state"],
+        state.to_string()
+    );
+    crate::backup::verify_persisted_runs(&store.db)?;
+
+    let edit = store.db.transaction()?;
+    assert_eq!(
+        edit.execute(
+            "DELETE FROM activity WHERE kind='issue_claimed' AND claim_id=?",
+            [claim.to_string()],
+        )?,
+        1
+    );
+    assert_eq!(
+        crate::backup::verify_persisted_runs(&edit)
+            .unwrap_err()
+            .to_string(),
+        "inconsistent claim activity"
+    );
+    edit.rollback()?;
+    Ok(())
 }
 
 #[test]
@@ -2475,12 +2527,12 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
             "dispatch_changed": store.dispatch_changed,
         }))
     };
-    let body = |state, base_version, workflow_revision| DirectMove {
+    let body = |state, base_version, workflow_id| DirectMove {
         state,
         base_version,
-        workflow_revision,
+        workflow_id,
     };
-    let valid = || body(destination, 1, WORKFLOW_REVISION);
+    let valid = || body(destination, 1, None);
     let before = snapshot(&store)?;
     assert_eq!(before["run"]["claims"][0]["id"], claim.to_string());
     assert!(before["run"]["claims"][0]["outcome"].is_null());
@@ -2493,16 +2545,16 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
 
     for (body, expected) in [
         (
-            body(destination, 0, WORKFLOW_REVISION),
-            "stale base_version. GET the workflow again",
+            body(destination, 0, None),
+            shunt::protocol::STALE_ISSUE_MOVE,
         ),
         (
-            body(destination, 1, WORKFLOW_REVISION + 1),
-            "stale workflow_revision. GET the workflow again",
+            body(destination, 1, Some(Uuid::nil())),
+            "direct move requires distinct active source and destination",
         ),
         (
-            body(Uuid::nil(), 1, WORKFLOW_REVISION),
-            "direct move requires two distinct active states in the current workflow",
+            body(Uuid::nil(), 1, None),
+            "direct move requires distinct active source and destination",
         ),
     ] {
         assert!(matches!(

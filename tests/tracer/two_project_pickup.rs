@@ -1624,33 +1624,19 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     let base = before["version"].as_i64().unwrap();
     let issue_path = format!("/v1/projects/ops/issues/{issue}");
     let qualified = format!("{url}{issue_path}/move");
-    let move_body = |base, revision| json!({"state":destination,"base_version":base,"workflow_revision":revision});
+    let move_body = |base| json!({"state":destination,"base_version":base});
     for denied in [EXTERNAL, RUNNER, key] {
-        assert_eq!(
-            post(&qualified, denied, move_body(base, revision)).status(),
-            403
-        );
+        assert_eq!(post(&qualified, denied, move_body(base)).status(), 403);
     }
     let wrong = format!("{url}/v1/projects/default/issues/{issue}/move");
-    assert_eq!(post(&wrong, USER, move_body(base, revision)).status(), 404);
+    assert_eq!(post(&wrong, USER, move_body(base)).status(), 404);
     let legacy = format!("{url}/v1/issues/{issue}/move");
-    assert_eq!(post(&legacy, USER, move_body(base, revision)).status(), 404);
+    assert_eq!(post(&legacy, USER, move_body(base)).status(), 404);
     let unscoped_number = format!("{url}/v1/issues/1/move");
-    assert_eq!(
-        post(&unscoped_number, USER, move_body(base, revision)).status(),
-        400
-    );
-    for (base, revision, stale_field) in [
-        (base - 1, revision, "base_version"),
-        (base, revision - 1, "workflow_revision"),
-    ] {
-        let response = post(&qualified, USER, move_body(base, revision));
-        assert_eq!(response.status(), 409);
-        assert_eq!(
-            response.text().unwrap(),
-            format!("stale {stale_field}. Fetch the current issue with GET {issue_path}")
-        );
-    }
+    assert_eq!(post(&unscoped_number, USER, move_body(base)).status(), 400);
+    let response = post(&qualified, USER, move_body(base - 1));
+    assert_eq!(response.status(), 409);
+    assert_eq!(response.text().unwrap(), shunt::protocol::STALE_ISSUE_MOVE);
     assert_eq!(show("ops/1"), before);
 
     let move_cli = |ambient: &str, reference: &str, state: &str, version: i64| {
@@ -1666,24 +1652,17 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
                 state,
                 "--base-version",
                 &version.to_string(),
-                "--workflow-revision",
-                &revision.to_string(),
             ])
             .output()
             .unwrap()
     };
-    for (reference, hint) in [
-        (
-            "ops/1",
-            "Fetch the current issue with GET /v1/projects/ops/issues/1".to_owned(),
-        ),
-        (issue, format!("Inspect with `shunt issue show {issue}`")),
-    ] {
-        let output = move_cli("default", reference, &destination, base - 1);
-        assert!(!output.status.success(), "{output:?}");
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(&hint), "{stderr}");
-    }
+    let refused = move_cli("default", "ops/1", &destination, base - 1);
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        stderr.contains(shunt::protocol::STALE_ISSUE_MOVE),
+        "{stderr}"
+    );
     let output = move_cli("default", "ops/1", &destination, base);
     assert!(output.status.success(), "{output:?}");
     let moved = show("ops/1");

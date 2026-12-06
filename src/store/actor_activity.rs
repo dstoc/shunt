@@ -215,12 +215,20 @@ pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
          AND NOT EXISTS(
              SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
              LEFT JOIN workflow_definitions d ON d.revision=a.definition_revision
-             WHERE d.workflow_id IS NOT i.workflow_id
+             WHERE d.workflow_id IS NOT coalesce((
+                   SELECT source.workflow_id FROM direct_move_audit move
+                   JOIN workflow_definitions source ON source.revision=move.source_revision
+                   WHERE move.issue_id=a.issue_id AND move.sequence>a.sequence
+                   ORDER BY move.sequence LIMIT 1),i.workflow_id)
                  OR (a.workflow_revision IS NOT NULL AND a.workflow_revision IS NOT d.revision))
          AND NOT EXISTS(
              SELECT 1 FROM activity_related a JOIN issues i ON i.id=a.issue_id
              LEFT JOIN workflow_definitions d ON d.revision=a.definition_revision
-             WHERE d.workflow_id IS NOT i.workflow_id)
+             WHERE d.workflow_id IS NOT coalesce((
+                   SELECT source.workflow_id FROM direct_move_audit move
+                   JOIN workflow_definitions source ON source.revision=move.source_revision
+                   WHERE move.issue_id=a.issue_id AND move.sequence>a.sequence
+                   ORDER BY move.sequence LIMIT 1),i.workflow_id))
          AND NOT EXISTS (
              SELECT 1 FROM activity_related r JOIN activity a ON a.sequence=r.sequence
              WHERE a.issue_id IS NULL AND (a.kind<>'project_unarchived' OR r.kind<>a.kind)

@@ -1340,11 +1340,11 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     let sibling_claim = claim(&url, &agent, &sibling);
     let sibling_before = show(&url, &sibling);
 
-    let request = |url: &str, id: &str, key: &str, state: &str, base: i64, revision: u32| {
+    let request = |url: &str, id: &str, key: &str, state: &str, base: i64| {
         post(
             &format!("{url}/v1/issues/{id}/move"),
             key,
-            json!({"state":state,"base_version":base,"workflow_revision":revision}),
+            json!({"state":state,"base_version":base}),
         )
         .status()
     };
@@ -1358,20 +1358,19 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     .json()
     .unwrap();
     let child = child["issue_id"].as_str().unwrap();
-    assert_eq!(request(&url, child, USER, CHECK, 1, 13), 409);
+    assert_eq!(request(&url, child, USER, CHECK, 1), 409);
     assert_eq!(show(&url, child)["status"], "quarantined");
     let before = show(&url, &issue);
     let base = before["version"].as_i64().unwrap();
     let history_before = issue_activity(&url, &issue, 0);
 
     for key in [EXTERNAL, RUNNER, &agent.key] {
-        assert_eq!(request(&url, &issue, key, CHECK, base, 13), 403);
+        assert_eq!(request(&url, &issue, key, CHECK, base), 403);
     }
     for state in [BUILD, DONE, WorkflowStateId::IMPLEMENT.as_str()] {
-        assert_eq!(request(&url, &issue, USER, state, base, 13), 409);
+        assert_eq!(request(&url, &issue, USER, state, base), 409);
     }
-    assert_eq!(request(&url, &issue, USER, CHECK, base + 1, 13), 409);
-    assert_eq!(request(&url, &issue, USER, CHECK, base, 12), 409);
+    assert_eq!(request(&url, &issue, USER, CHECK, base + 1), 409);
     assert_eq!(show(&url, &issue), before);
     assert_eq!(issue_activity(&url, &issue, 0), history_before);
 
@@ -1387,14 +1386,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", &url)
         .args(["issue", "move", &before["number"].to_string()])
-        .args([
-            "--state",
-            CHECK,
-            "--base-version",
-            &base.to_string(),
-            "--workflow-revision",
-            "13",
-        ])
+        .args(["--state", CHECK, "--base-version", &base.to_string()])
         .output()
         .unwrap();
     assert!(
@@ -1402,7 +1394,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(request(&url, &issue, USER, CHECK, base, 13), 409);
+    assert_eq!(request(&url, &issue, USER, CHECK, base), 409);
     let moved = frame(&mut source);
     let moved = &moved["event"];
     assert_eq!(moved["kind"], "issue_directly_moved");
@@ -1459,7 +1451,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
         issue_action(&url, &issue, "rework", json!({"base_version":base+1})).status(),
         409
     );
-    assert_eq!(request(&url, &issue, USER, BUILD, base + 1, 13), 204);
+    assert_eq!(request(&url, &issue, USER, BUILD, base + 1), 204);
     let mut exit = frame(&mut queue);
     while exit["type"] == "checkpoint" {
         exit = frame(&mut queue);
@@ -1490,7 +1482,6 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     assert_ne!(new_revision, 13);
     let after_edit = show(&url, &issue);
     assert_eq!(after_edit["version"], base + 2);
-    assert_eq!(request(&url, &issue, USER, CHECK, base + 2, 13), 409);
     assert_eq!(show(&url, &issue), after_edit);
 
     let proof = publish(&url, &issue);
@@ -1511,10 +1502,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     assert_eq!(review["workflow_state"], CHECK);
     let pin = &review["transition_evidence"];
     assert_eq!(pin["artifacts"][0]["version_id"], proof);
-    assert_eq!(
-        request(&url, &issue, USER, BUILD, review_version, new_revision),
-        204
-    );
+    assert_eq!(request(&url, &issue, USER, BUILD, review_version), 204);
     let moved_version = review_version + 1;
     let moved = show(&url, &issue);
     assert_eq!(moved["workflow_state"], BUILD);
@@ -1534,10 +1522,7 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     let (server, restored) = f.server("");
     let restored_view = show(&restored, &issue);
     assert_eq!(&restored_view["transition_evidence"], pin);
-    assert_eq!(
-        request(&restored, &issue, USER, CHECK, moved_version, new_revision),
-        409
-    );
+    assert_eq!(request(&restored, &issue, USER, CHECK, moved_version), 409);
     assert_eq!(show(&restored, &issue), restored_view);
     assert_eq!(agent_history(&restored, &agent.id)["stop_pending"], true);
     super::restore::stop_server(server);
@@ -1559,6 +1544,284 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
     assert_eq!(moves[0].0, BUILD);
     assert_eq!(moves[1], (CHECK.into(), BUILD.into()));
     assert_eq!(moves[2], (CHECK.into(), BUILD.into()));
+}
+
+#[test]
+fn scoped_external_move_preserves_source_claim_and_authorization_through_restore() {
+    let mut f = Fixture::new();
+    let (process, url) = server(&f);
+    install_routing_policy(&url, ROUTES);
+    select_fixture_workflow(&url, "default", "00000000-0000-0000-0000-000000000061");
+    let issue = create(&url, &[]);
+    for (action, expected_version) in [("park", "1"), ("resume", "2")] {
+        let output = command()
+            .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
+            .args([
+                "issue",
+                action,
+                "default/1",
+                "--base-version",
+                expected_version,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let (stream, registered) = launch_fixture(&url);
+    let agent = Agent::registered(&registered);
+    assert_eq!(agent.start(&url).status(), 204);
+    let old_claim = claim(&url, &agent, &issue);
+    let before = show(&url, &issue);
+    let base = before["version"].as_i64().unwrap();
+    let target = Uuid::new_v4();
+    let state = Uuid::new_v4();
+    let terminal = Uuid::new_v4();
+    let graph = post(
+        &format!("{url}/v1/workflows"),
+        USER,
+        json!({
+            "id": target, "name": "Handoff workflow", "initial_state_id": state,
+            "states":[
+                {"id":state,"name":"Ready","category":"active","position":0},
+                {"id":terminal,"name":"Done","category":"terminal","position":1}
+            ], "transitions":[]
+        }),
+    )
+    .error_for_status()
+    .unwrap()
+    .json::<Value>()
+    .unwrap();
+    let mut update = graph.clone();
+    update["description"] = json!("The move uses this current head.");
+    let latest: Value = http()
+        .put(format!("{url}/v1/workflows/{target}"))
+        .bearer_auth(USER)
+        .json(&update)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(latest["revision"], graph["revision"]);
+
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"other","name":"Other","workflow_id":target,"workflow_revision":latest["revision"]}),
+    ).error_for_status().unwrap();
+    let grant_path = format!("{url}/v1/integrations/tracer/grant");
+    let get_grant = || {
+        http()
+            .get(&grant_path)
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let set_grant = |enable| {
+        http()
+            .put(&grant_path)
+            .bearer_auth(USER)
+            .json(&json!({
+                "expected": get_grant()["version"],
+                "grant": {"scope":"selected","project_ids":["default"],"direct_move":enable},
+            }))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let request = |origin: &str, project: &str, key: &str, body: Value| {
+        post(
+            &format!("{origin}/v1/projects/{project}/issues/{issue}/move"),
+            key,
+            body,
+        )
+    };
+    let payload = json!({"state":state,"workflow_id":target,"base_version":base});
+    assert_eq!(
+        request(&url, "default", EXTERNAL, payload.clone()).status(),
+        403
+    );
+    let grant = set_grant(true);
+    assert_eq!(grant["direct_move"], true);
+    assert_eq!(
+        request(&url, "other", EXTERNAL, payload.clone()).status(),
+        403
+    );
+    assert_eq!(
+        request(&url, "default", &agent.key, payload.clone()).status(),
+        403
+    );
+    let mut stale = payload.clone();
+    stale["base_version"] = json!(base - 1);
+    let rejected = request(&url, "default", EXTERNAL, stale);
+    assert_eq!(rejected.status(), 409);
+    assert_eq!(rejected.text().unwrap(), shunt::protocol::STALE_ISSUE_MOVE);
+    let mut prohibited = payload.clone();
+    prohibited["state"] = json!(terminal);
+    assert_eq!(request(&url, "default", EXTERNAL, prohibited).status(), 409);
+    let mut override_revision = payload.clone();
+    override_revision["workflow_revision"] = graph["revision"].clone();
+    assert!(
+        request(&url, "default", EXTERNAL, override_revision)
+            .status()
+            .is_client_error()
+    );
+    assert_eq!(
+        post(&format!("{url}/v1/issues/{issue}/move"), EXTERNAL, payload).status(),
+        403
+    );
+    let unmoved = show(&url, &issue);
+    assert_eq!(unmoved["version"], base);
+    assert_eq!(unmoved["claim"]["id"], old_claim);
+
+    let move_cli = |version: i64| {
+        command()
+            .env("SHUNT_API_KEY", EXTERNAL)
+            .env("SHUNT_SERVER", &url)
+            .args([
+                "issue",
+                "move",
+                "default/1",
+                "--state",
+                &state.to_string(),
+                "--workflow-id",
+                &target.to_string(),
+                "--base-version",
+                &version.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let stale = move_cli(base - 1);
+    assert!(!stale.status.success(), "{stale:?}");
+    let stderr = String::from_utf8(stale.stderr).unwrap();
+    assert!(
+        stderr.contains(shunt::protocol::STALE_ISSUE_MOVE),
+        "{stderr}"
+    );
+    let out = move_cli(base);
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let moved = show(&url, &issue);
+    assert_eq!(moved["workflow_state"], state.to_string());
+    assert_eq!(moved["workflow_revision"], latest["revision"]);
+    assert_eq!(moved["version"], base + 1);
+    assert_eq!(moved["strikes"], before["strikes"]);
+    assert!(moved["claim"].is_null());
+    assert!(
+        agent_history(&url, &agent.id)["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|claim| claim["id"] == old_claim && claim["outcome"] == "revoked")
+    );
+    assert!(
+        agent
+            .action(&url, &old_claim, "submit", base + 1, 13)
+            .status()
+            .is_client_error()
+    );
+    policy(&url, 2, ACTOR);
+    wait_until(|| !observed_as(&url, &issue, EXTERNAL)["route_decision"].is_null());
+    let back = json!({
+        "state": BUILD, "workflow_id": "00000000-0000-0000-0000-000000000061", "base_version":base+1
+    });
+    assert_eq!(
+        request(&url, "default", EXTERNAL, back.clone()).status(),
+        204
+    );
+    assert_eq!(show(&url, &issue)["workflow_state"], BUILD);
+    assert_eq!(request(&url, "default", EXTERNAL, back).status(), 409);
+    let key_path = format!("{url}/v1/integrations/tracer/key");
+    let observed: Value = http()
+        .get(&key_path)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let rotated: Value = http()
+        .put(&key_path)
+        .bearer_auth(USER)
+        .json(&json!({
+            "operation":"rotate", "expected": observed["version"],
+        }))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let replacement = rotated["bearer"].as_str().unwrap();
+    let forward_again = json!({"state":state,"workflow_id":target,"base_version":base+2});
+    assert_eq!(
+        request(&url, "default", EXTERNAL, forward_again.clone()).status(),
+        403
+    );
+    assert_eq!(get_grant()["version"], grant["version"]);
+    let removed = set_grant(false);
+    assert_ne!(removed["version"], grant["version"]);
+    assert_eq!(
+        request(&url, "default", replacement, forward_again.clone()).status(),
+        403
+    );
+
+    assert_eq!(request(&url, "default", USER, forward_again).status(), 204);
+    drop(stream);
+    f.db = super::restore::restore_copy(&f, process).join("shunt.sqlite");
+    let (server, restored) = f.server("");
+    let after_restore = show(&restored, &issue);
+    assert_eq!(after_restore["workflow_state"], state.to_string());
+    assert_eq!(after_restore["workflow_revision"], latest["revision"]);
+    assert!(
+        agent_history(&restored, &agent.id)["stop_pending"]
+            .as_bool()
+            .unwrap()
+    );
+    super::restore::stop_server(server);
+    let db = Connection::open(&f.db).unwrap();
+    let record: (String, u32, u32, String, String, String) = db
+        .query_row(
+            "SELECT a.actor,m.source_revision,a.workflow_revision,m.revoked_claim,m.external_grant,m.external_credential
+         FROM direct_move_audit m JOIN activity a USING(sequence) WHERE m.issue_id=? AND m.revoked_claim IS NOT NULL",
+            [&issue],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap();
+    let exit_revision: u32 = db
+        .query_row(
+            "SELECT definition_revision FROM activity
+         WHERE issue_id=? AND kind='route_exited' AND workflow_state=?",
+            [&issue, &state.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(exit_revision, latest["revision"].as_u64().unwrap() as u32);
+    assert_eq!(
+        record,
+        (
+            "external:tracer".into(),
+            13,
+            latest["revision"].as_u64().unwrap() as u32,
+            old_claim,
+            grant["version"]["grant_id"].as_str().unwrap().into(),
+            observed["version"]["credential_id"]
+                .as_str()
+                .unwrap()
+                .into()
+        )
+    );
 }
 
 #[test]
@@ -1866,7 +2129,7 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     quarantine::post(
         &format!("{url}/v1/projects/ops/issues/{id}/move"),
         USER,
-        json!({"state":CHECK,"base_version":2,"workflow_revision":start["workflow_revision"]}),
+        json!({"state":CHECK,"base_version":2}),
     )
     .error_for_status()
     .unwrap();

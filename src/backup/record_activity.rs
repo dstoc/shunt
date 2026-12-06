@@ -72,14 +72,27 @@ fn verify_settlements(db: &Connection) -> Result<()> {
 
 pub(super) fn verify_claims(db: &Connection) -> Result<()> {
     verify_agent_launch_scopes(db)?;
-    // Issue project and workflow IDs are fixed at creation. If issues can
-    // move across either boundary, verify ownership against event-time data.
+    // Project does not change. Closed claims and proposals retain the
+    // workflow recorded at their creation rather than the issue's new one.
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (
             SELECT 1 FROM claims c LEFT JOIN runs r ON r.id=c.run_id
             JOIN issues i ON i.id=c.issue_id
             WHERE r.id IS NULL OR r.issue_id IS NOT NULL OR r.execution_id IS NULL
-               OR r.agent_project IS NOT i.project_id OR r.agent_workflow IS NOT i.workflow_id
+               OR r.agent_project IS NOT i.project_id
+               OR EXISTS (
+                   SELECT 1 FROM activity opened LEFT JOIN workflow_definitions d
+                     ON d.revision=opened.definition_revision
+                   WHERE opened.kind='issue_claimed' AND opened.claim_id=c.id
+                     AND d.workflow_id IS NOT r.agent_workflow)
+               OR (r.agent_workflow IS NOT i.workflow_id AND (
+                   c.outcome IS NULL OR NOT EXISTS (
+                       SELECT 1 FROM activity opened JOIN workflow_definitions d
+                         ON d.revision=opened.definition_revision
+                       WHERE opened.kind='issue_claimed' AND opened.claim_id=c.id
+                         AND opened.run_id=r.id AND opened.actor=r.id
+                         AND opened.issue_id=i.id AND opened.issue_version=c.observed_version
+                         AND d.workflow_id=r.agent_workflow)))
                OR (c.outcome IS NULL AND (r.finish IS NOT NULL OR r.recovery IS NOT NULL))
         ) AND NOT EXISTS (
             SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
@@ -105,7 +118,12 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                           OR (a.actor IS NOT c.run_id AND NOT EXISTS(
                               SELECT 1 FROM instance_users u WHERE u.id=a.actor
                               AND (u.id='user' OR (u.grant_sequence<a.sequence
-                                   AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))))))
+                                   AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))))
+                              AND NOT EXISTS(
+                                SELECT 1 FROM direct_move_audit m JOIN activity move USING(sequence)
+                                WHERE m.revoked_claim=c.id AND m.issue_id=a.issue_id
+                                  AND move.sequence+1=a.sequence AND move.actor=a.actor
+                                  AND move.issue_version=a.issue_version))))
                       OR (a.kind='claim_expired' AND c.outcome IS NOT 'expired')
                       OR (a.kind='claim_stalled' AND c.outcome IS NOT 'stalled')
                       OR (a.kind='claim_handoff_confirmed' AND (
@@ -138,7 +156,10 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
             JOIN issues child ON child.id=p.child
             LEFT JOIN runs r ON r.id=p.creator_run
             WHERE r.id IS NULL OR r.issue_id IS NOT NULL OR r.execution_id IS NULL
-               OR child.workflow_id IS NOT r.agent_workflow
+               OR r.agent_workflow IS NOT (
+                   SELECT d.workflow_id FROM activity origin JOIN workflow_definitions d
+                     ON d.revision=origin.definition_revision
+                   WHERE origin.kind='issue_proposed' AND origin.issue_id=p.child)
                OR child.project_id IS NOT r.agent_project
                OR (SELECT count(*) FROM activity a
                    WHERE a.kind='issue_proposed' AND a.issue_id=p.child)<>1

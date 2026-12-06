@@ -273,23 +273,98 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
 
 fn verify_direct_moves(db: &Connection) -> Result<()> {
     let consistent: bool = db.query_row(
-        "SELECT NOT EXISTS (
-           SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
-           LEFT JOIN workflow_states source ON (source.revision,source.id)=(a.workflow_revision,a.from_state)
-           LEFT JOIN workflow_states target ON (target.revision,target.id)=(a.workflow_revision,a.workflow_state)
-           WHERE a.kind='issue_directly_moved' AND (
-               NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor
-                      AND (u.id='user' OR (u.grant_sequence<a.sequence
-                           AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) OR a.action IS NOT NULL
-               OR a.route_actor IS NOT NULL
-               OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
-               OR source.kind IS NOT 'active' OR target.kind IS NOT 'active'
-               OR a.from_state IS a.workflow_state
-               OR a.from_entry_version IS NULL OR a.from_entry_version<1
-               OR a.issue_version IS NULL OR a.issue_version<=a.from_entry_version
-               OR a.issue_version>i.version
-           )
-        )",
+        &format!(
+            "WITH lifetimes AS MATERIALIZED ({}),
+             published AS MATERIALIZED (
+               SELECT d.revision,d.workflow_id,a.sequence,h.retired_sequence,
+                      lead(a.sequence) OVER (PARTITION BY d.workflow_id ORDER BY d.revision) AS next
+               FROM workflow_definitions d JOIN activity a
+                 ON a.kind='workflow_definition_published' AND a.definition_revision=d.revision
+               JOIN workflow_heads h ON h.id=d.workflow_id
+             )
+             SELECT NOT EXISTS (
+               SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
+               LEFT JOIN direct_move_audit m ON m.sequence=a.sequence
+               LEFT JOIN published psrc ON psrc.revision=m.source_revision
+               LEFT JOIN published pdst ON pdst.revision=a.workflow_revision
+               LEFT JOIN workflow_states source ON (source.revision,source.id)=(m.source_revision,a.from_state)
+               LEFT JOIN workflow_states target ON (target.revision,target.id)=(a.workflow_revision,a.workflow_state)
+               LEFT JOIN integration_key_history key ON key.credential_id=m.external_credential
+               LEFT JOIN integration_key actor ON actor.id=key.integration_id
+               LEFT JOIN external_project_grants grant_scope ON grant_scope.grant_id=m.external_grant
+               LEFT JOIN member_credentials member ON member.locator=m.member_credential
+               WHERE a.kind='issue_directly_moved' AND (
+                   m.issue_id IS NOT a.issue_id
+                   OR a.action IS NOT NULL OR a.route_actor IS NOT NULL
+                   OR a.external_credential_id IS NOT NULL
+                   OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
+                   OR source.kind IS NOT 'active' OR target.kind IS NOT 'active'
+                   OR psrc.sequence IS NULL OR pdst.sequence IS NULL
+                   OR psrc.sequence>=a.sequence OR psrc.next<=a.sequence
+                   OR pdst.sequence>=a.sequence OR pdst.next<=a.sequence
+                   OR (psrc.workflow_id=pdst.workflow_id AND a.from_state=a.workflow_state)
+                   OR psrc.retired_sequence<=a.sequence OR pdst.retired_sequence<=a.sequence
+                   OR (a.from_entry_version,a.from_state,psrc.workflow_id) IS NOT (
+                       SELECT entry.issue_version,entry.workflow_state,d.workflow_id
+                       FROM activity entry JOIN workflow_definitions d
+                         ON d.revision=entry.definition_revision
+                       WHERE entry.issue_id=i.id AND entry.sequence<a.sequence
+                         AND entry.kind IN ('issue_created','proposal_approved',
+                                            'issue_transitioned','issue_directly_moved')
+                       ORDER BY entry.issue_version DESC LIMIT 1)
+                   OR a.from_entry_version IS NULL OR a.from_entry_version<1
+                   OR a.issue_version IS NULL OR a.issue_version<=a.from_entry_version
+                   OR a.issue_version>i.version
+                   OR m.revoked_claim IS NOT (
+                     SELECT c.id FROM claims c JOIN lifetimes l ON l.claim_id=c.id
+                     WHERE c.issue_id=i.id AND c.state_entry=a.from_entry_version
+                       AND l.opened<a.sequence AND (l.closed IS NULL OR l.closed>a.sequence)
+                   )
+                   OR (m.revoked_claim IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM activity r JOIN claims c ON c.id=r.claim_id
+                     WHERE c.id=m.revoked_claim AND c.outcome='revoked'
+                       AND r.kind='claim_revoked' AND r.sequence=a.sequence+1
+                       AND r.actor=a.actor AND r.issue_version=a.issue_version
+                   ))
+                   OR CASE WHEN m.external_credential IS NOT NULL THEN (
+                       a.actor IS NOT ('external:'||actor.actor) OR actor.id IS NULL
+                       OR key.sequence>=a.sequence
+                       OR EXISTS (
+                         SELECT 1 FROM integration_key_history newer
+                         WHERE newer.integration_id=key.integration_id
+                           AND newer.sequence>key.sequence AND newer.sequence<a.sequence)
+                       OR grant_scope.integration_id IS NOT actor.id OR grant_scope.direct_move IS NOT 1
+                       OR grant_scope.sequence>=a.sequence
+                       OR EXISTS (
+                         SELECT 1 FROM external_project_grants newer
+                         WHERE newer.integration_id=actor.id AND newer.sequence>grant_scope.sequence
+                           AND newer.sequence<a.sequence)
+                       OR NOT (grant_scope.scope='all' OR EXISTS (
+                         SELECT 1 FROM external_project_grant_members selected
+                         WHERE selected.grant_id=grant_scope.grant_id AND selected.project_id=i.project_id))
+                   ) WHEN m.member_credential IS NOT NULL THEN (
+                       member.user_id IS NOT a.actor OR NOT EXISTS (
+                         SELECT 1 FROM instance_users u WHERE u.id=a.actor AND u.grant_sequence<a.sequence
+                           AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence))
+                       OR (m.member_key_through<>0 AND NOT EXISTS (
+                         SELECT 1 FROM member_key_events e WHERE e.sequence=m.member_key_through))
+                       OR (NOT (member.name='default' AND member.generation=1) AND NOT EXISTS (
+                         SELECT 1 FROM member_key_events e
+                         WHERE e.target=member.locator AND e.kind IN ('add','rotate')
+                           AND e.sequence<=m.member_key_through))
+                       OR EXISTS (
+                         SELECT 1 FROM member_key_events e
+                         WHERE ((e.kind='revoke' AND e.target=member.locator)
+                               OR (e.kind='rotate' AND e.previous=member.locator))
+                           AND e.sequence<=m.member_key_through)
+                   ) ELSE a.actor IS NOT 'user' END
+               )
+             ) AND NOT EXISTS (
+               SELECT 1 FROM direct_move_audit m JOIN activity a USING(sequence)
+               WHERE a.kind<>'issue_directly_moved'
+             )",
+            crate::store::agents::CLAIM_LIFETIMES
+        ),
         [],
         |row| row.get(0),
     )?;

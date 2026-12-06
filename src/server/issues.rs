@@ -137,25 +137,9 @@ pub(super) async fn move_issue(
     let body = body
         .map(|Json(body)| body)
         .map_err(|_| Error::Invalid("invalid issue move"));
-    let path = project
-        .as_ref()
-        .map(|project| format!("/v1/projects/{project}/issues/{id}"));
-    let result = app
-        .change(move |db| db.move_issue(&key, project.as_deref(), id.as_str(), body?))
-        .await;
-    if let (Some(path), Err(ApiError::Domain(Error::Conflict(reason)))) = (path, &result)
-        && let Some(reason) = reason.strip_suffix(" GET the workflow again")
-    {
-        return Ok((
-            StatusCode::CONFLICT,
-            format!(
-                "{}. Fetch the current issue with GET {path}",
-                reason.trim_end_matches(['.', ';'])
-            ),
-        )
-            .into_response());
-    }
-    result.map(|()| StatusCode::NO_CONTENT.into_response())
+    app.change(move |db| db.move_issue(&key, project.as_deref(), id.as_str(), body?))
+        .await
+        .map(|()| StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(serde::Deserialize)]

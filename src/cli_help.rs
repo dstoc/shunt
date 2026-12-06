@@ -516,7 +516,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run, Runner};
 
     command
-        .mut_arg("project", |arg| arg.hide(kind != Owner))
+        .mut_arg("project", |arg| arg.hide(!matches!(kind, Owner | Integration)))
         .mut_subcommands(|sub| {
             let visible = match sub.get_name() {
                 "backup" | "config" | "help" => true,
@@ -635,6 +635,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     "handoff" | "queue" | "claim" => kind == Run,
                     "actions" => matches!(kind, Owner | Run | Integration),
                     "transition" => matches!(kind, Owner | Run | Integration),
+                    "move" => matches!(kind, Owner | Integration),
                     _ => kind == Owner,
                 };
                 verb.hide(!visible)
