@@ -67,7 +67,7 @@ enum Command {
         #[command(subcommand)]
         command: owner_context::Command,
     },
-    /// Manage the live state journal.
+    /// Manage project state journals.
     Journal {
         #[command(subcommand)]
         command: owner_journal::Command,
@@ -515,6 +515,7 @@ fn main() -> Result<()> {
             || matches!(
                 &cli.command,
                 Command::Context { .. }
+                    | Command::Journal { .. }
                     | Command::Usage { .. }
                     | Command::Issue {
                         command: Issue::List(_)
@@ -535,7 +536,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, usage export, issue list/create/show/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, journal, usage export, issue list/create/show/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
@@ -555,7 +556,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Config(options) => options.run(server()?, server_source),
         Command::Context { command } => command.run(server()?, cli.project.as_deref()),
-        Command::Journal { command } => command.run(server()?),
+        Command::Journal { command } => command.run(server()?, cli.project.as_deref()),
         Command::Artifact { command } => command.run(server()?),
         Command::Backup { command } => command.run(),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()

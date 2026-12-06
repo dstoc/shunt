@@ -93,20 +93,20 @@ Each `(project_id, state_id)` pair has at most one live journal row in `journals
 
 ### Maintain a live journal as owner
 
-Use the direct owner key in `SHUNT_API_KEY` and the stable state UUID. The server selects the configured project.
+Select the project by ID with `--project` or `SHUNT_PROJECT` and the state by UUID. The same workflow state has a separate journal in each project.
 
 ```sh
 state=b27b9e16-41d0-486a-90cf-b0681f9a0056
-shunt journal show --state "$state"
-shunt journal append --state "$state" --request-id 1b377b25-d3cc-4fd8-a735-a861ab4fb7bf --file entry.txt
-shunt journal history --state "$state"
-shunt journal show --state "$state" --version 1
-shunt journal rewrite --state "$state" --request-id e27f5a23-8f0a-4779-bcd1-e085e10b9473 --base-version 1 --file replacement.txt
+shunt --project ops journal show --state "$state"
+shunt --project ops journal append --state "$state" --request-id 1b377b25-d3cc-4fd8-a735-a861ab4fb7bf --file entry.txt
+shunt --project ops journal history --state "$state"
+shunt --project ops journal show --state "$state" --version 1
+shunt --project ops journal rewrite --state "$state" --request-id e27f5a23-8f0a-4779-bcd1-e085e10b9473 --base-version 1 --file replacement.txt
 ```
 
 The owner and active agents in the same scope see the same live journal. History returns up to 32 versions of metadata per page. Pass `next_cursor` unchanged as `--cursor` for the same project and state to continue through the version observed on the first page. Use `show --version` to read a retained body.
 
-The API uses `GET /v1/journals/by-state/{state}` for the live journal and accepts a `version` query for an exact read. Use `GET /v1/journals/by-state/{state}/versions` for history and pass `next_cursor` as the `cursor` query. Send `request_id` and `entry` to the journal path with `POST`, or `request_id`, `base_version`, and `body` with `PUT`. Keep the same request ID and text when recovering a lost response. The same ID with a different writer or intent returns HTTP 409.
+The API uses `GET /v1/projects/{project}/states/{state}/journal` for the live journal and accepts a `version` query for an exact read. Use `GET /v1/projects/{project}/states/{state}/journal/versions` for history and pass `next_cursor` as the `cursor` query. Send `request_id` and `entry` to the journal path with `POST`, or `request_id`, `base_version`, and `body` with `PUT`. Keep the same request ID and text when recovering a lost response. The same ID with a different writer or intent returns HTTP 409.
 
 New writes require a current state and wait for owner activation on a held restore. Owner reads and exact retries of that owner's committed writes remain available while held.
 

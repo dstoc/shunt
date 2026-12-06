@@ -1446,7 +1446,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     assert_eq!(denied.status(), 422);
     assert_eq!(denied.text().unwrap(), "unknown current workflow state");
     let denied = quarantine::post(
-        &format!("{url}/v1/journals/by-state/{target}"),
+        &format!("{url}/v1/projects/default/states/{target}/journal"),
         USER,
         json!({"request_id":Uuid::new_v4(),"entry":"Stale state"}),
     );

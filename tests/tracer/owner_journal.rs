@@ -28,6 +28,7 @@ pub(super) fn journal_cli(url: &str, state: &str, verb: &str, args: &[&str]) -> 
     let output = command()
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", url)
+        .env("SHUNT_PROJECT", "default")
         .args(["journal", verb, "--state", state])
         .args(args)
         .output()
@@ -46,7 +47,7 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     let (server, url) = f.server("base guidance");
     install_agent_policy(&url);
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
-    let route = format!("{url}/v1/journals/by-state/{state}");
+    let route = format!("{url}/v1/projects/default/states/{state}/journal");
     let append_id = Uuid::new_v4();
     let entry = "operator journal entry";
     let first_body = json!({"request_id":append_id,"entry":entry});
@@ -134,7 +135,7 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
         );
     }
     for invalid in [Uuid::nil(), Uuid::new_v4()] {
-        let invalid = format!("{url}/v1/journals/by-state/{invalid}");
+        let invalid = format!("{url}/v1/projects/default/states/{invalid}/journal");
         assert_eq!(
             write(Method::POST, &invalid, USER, &first_body).status(),
             422
@@ -247,7 +248,7 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     drop(stream);
     f.db = super::restore::restore_copy(&f, server).join("shunt.sqlite");
     let (_server, url) = f.server("base guidance");
-    let route = format!("{url}/v1/journals/by-state/{state}");
+    let route = format!("{url}/v1/projects/default/states/{state}/journal");
     assert_eq!(journal_cli(&url, state, "history", &[]), history);
     assert_eq!(
         journal_cli(&url, state, "show", &["--version", "2"]),
@@ -289,7 +290,7 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
-    let path = format!("{url}/v1/journals/by-state/{state}");
+    let path = format!("{url}/v1/projects/default/states/{state}/journal");
     let append = || {
         ok(write(
             Method::POST,
@@ -325,7 +326,7 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
         34
     );
     let wrong = shunt::workflow::WorkflowStateId::DONE.as_str();
-    let wrong = format!("{url}/v1/journals/by-state/{wrong}/versions");
+    let wrong = format!("{url}/v1/projects/default/states/{wrong}/journal/versions");
     assert_eq!(
         get(&wrong, USER)
             .query(&[("cursor", cursor)])
@@ -347,4 +348,151 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
             .status(),
         422
     );
+}
+
+#[test]
+fn owner_journals_keep_shared_state_history_and_replay_in_the_selected_project() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
+    let project = format!("{url}/v1/projects");
+    let workflow = ok(get(&format!("{project}/default/pickup"), USER)
+        .send()
+        .unwrap());
+    let create = command()
+        .env("SHUNT_API_KEY", USER)
+        .env("SHUNT_SERVER", &url)
+        .args([
+            "project",
+            "create",
+            "ops",
+            "--name",
+            "Operations",
+            "--workflow-id",
+            workflow["default_workflow_id"].as_str().unwrap(),
+            "--workflow-revision",
+            &shunt::workflow::WORKFLOW_REVISION.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "{create:?}");
+
+    let path =
+        |url: &str, project: &str| format!("{url}/v1/projects/{project}/states/{state}/journal");
+    let default = path(&url, "default");
+    let ops = path(&url, "ops");
+    for (id, route) in [("default", &default), ("ops", &ops)] {
+        let live = ok(get(route, USER).send().unwrap());
+        assert_eq!(live["project_id"], id);
+        assert_eq!(live["version"], 0);
+    }
+    for invalid in ["missing", "auto", "Operations"] {
+        assert_eq!(
+            get(&path(&url, invalid), USER).send().unwrap().status(),
+            404
+        );
+    }
+    for key in [RUNNER, EXTERNAL] {
+        assert_eq!(get(&ops, key).send().unwrap().status(), 403);
+        assert_eq!(
+            get(&format!("{ops}/versions"), key)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+        for (method, body) in [
+            (
+                Method::POST,
+                json!({"request_id":Uuid::new_v4(),"entry":"not authorized"}),
+            ),
+            (
+                Method::PUT,
+                json!({"request_id":Uuid::new_v4(),"base_version":0,"body":"not authorized"}),
+            ),
+        ] {
+            assert_eq!(write(method, &ops, key, &body).status(), 403);
+        }
+    }
+
+    // Request IDs are scoped by project as well as state. Neither exact reads nor
+    // history may pick the other project's data at the same version number.
+    let append_id = Uuid::new_v4();
+    let rewrite_id = Uuid::new_v4();
+    let mut expected = Vec::new();
+    for (project, route) in [("default", default), ("ops", ops)] {
+        let entry = format!("{project} entry");
+        let rewritten = format!("{project} replacement");
+        let append = json!({"request_id":append_id,"entry":entry});
+        let rewrite = json!({"request_id":rewrite_id,"base_version":1,"body":rewritten});
+        let one = ok(write(Method::POST, &route, USER, &append));
+        let two = ok(write(Method::PUT, &route, USER, &rewrite));
+        assert_eq!(one["project_id"], project);
+        assert_eq!(one["version"], 1);
+        assert_eq!(two["project_id"], project);
+        assert_eq!(two["version"], 2);
+        let history = ok(get(&format!("{route}/versions"), USER).send().unwrap());
+        assert_eq!(history["project_id"], project);
+        assert_eq!(history["versions"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            history["versions"][0]["activity_sequence"],
+            one["activity_sequence"]
+        );
+        assert_eq!(
+            history["versions"][1]["activity_sequence"],
+            two["activity_sequence"]
+        );
+        assert_eq!(
+            ok(get(&format!("{route}?version=1"), USER).send().unwrap())["body"],
+            entry
+        );
+        assert_eq!(ok(get(&route, USER).send().unwrap())["body"], rewritten);
+        expected.push((project, append, rewrite, one, two, history));
+    }
+    assert_ne!(
+        expected[0].3["activity_sequence"],
+        expected[1].3["activity_sequence"]
+    );
+
+    for (endpoint, field) in [("pickup", "paused"), ("archive", "archived")] {
+        let body = json!({"base_revision":1,(field):true});
+        write(
+            Method::PUT,
+            &format!("{project}/ops/{endpoint}"),
+            USER,
+            &body,
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    let fresh = json!({"request_id":Uuid::new_v4(),"entry":"new entry"});
+    let ops = path(&url, "ops");
+    let archived = write(Method::POST, &ops, USER, &fresh);
+    assert_eq!(archived.status(), 409);
+    assert_eq!(archived.text().unwrap(), "project is archived");
+    assert_eq!(
+        ok(write(Method::POST, &ops, USER, &expected[1].1)),
+        expected[1].3
+    );
+
+    f.db = super::restore::restore_copy(&f, server).join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    for (project, append, rewrite, one, two, history) in expected {
+        let route = path(&url, project);
+        assert_eq!(
+            ok(get(&format!("{route}/versions"), USER).send().unwrap()),
+            history
+        );
+        assert_eq!(
+            ok(get(&format!("{route}?version=1"), USER).send().unwrap())["body"],
+            append["entry"]
+        );
+        assert_eq!(
+            ok(get(&route, USER).send().unwrap())["body"],
+            rewrite["body"]
+        );
+        assert_eq!(ok(write(Method::POST, &route, USER, &append)), one);
+        assert_eq!(ok(write(Method::PUT, &route, USER, &rewrite)), two);
+        assert_eq!(write(Method::POST, &route, USER, &fresh).status(), 409);
+    }
 }

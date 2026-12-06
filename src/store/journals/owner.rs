@@ -19,8 +19,22 @@ pub(crate) struct JournalPage {
     next_cursor: Option<String>,
 }
 
-fn owner_project(db: &Connection) -> Result<String> {
-    Ok(db.query_row("SELECT id FROM configured_project", [], |row| row.get(0))?)
+fn owner_project(
+    db: &Connection,
+    keys: &crate::auth::Keys,
+    key: &str,
+    project: &str,
+) -> Result<execution_access::Principal> {
+    let principal = execution_access::direct_principal(db, keys, key)?;
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+        [project],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(Error::Missing);
+    }
+    Ok(principal)
 }
 
 fn current_state(db: &Connection, state: Uuid) -> Result<bool> {
@@ -31,8 +45,8 @@ fn current_state(db: &Connection, state: Uuid) -> Result<bool> {
     )?)
 }
 
-fn fresh_owner_write(tx: &Transaction<'_>, state: Uuid) -> Result<()> {
-    project_archive::allow_write(tx, &owner_project(tx)?)?;
+fn fresh_owner_write(tx: &Transaction<'_>, project: &str, state: Uuid) -> Result<()> {
+    project_archive::allow_write(tx, project)?;
     restore::allow_work(tx)?;
     if !current_state(tx, state)? {
         return Err(Error::Invalid("unknown current workflow state"));
@@ -96,10 +110,14 @@ fn history_bounds(
 }
 
 impl Store {
-    pub(crate) fn owner_live_journal(&self, key: &str, state: Uuid) -> Result<LiveJournal> {
-        execution_access::direct_principal(&self.db, &self.keys, key)?;
-        let project = owner_project(&self.db)?;
-        let journal = read_journal(&self.db, &project, state)?;
+    pub(crate) fn owner_live_journal(
+        &self,
+        key: &str,
+        project: &str,
+        state: Uuid,
+    ) -> Result<LiveJournal> {
+        owner_project(&self.db, &self.keys, key, project)?;
+        let journal = read_journal(&self.db, project, state)?;
         if journal.version == 0 && !current_state(&self.db, state)? {
             return Err(Error::Missing);
         }
@@ -109,23 +127,23 @@ impl Store {
     pub(crate) fn owner_journal_version(
         &self,
         key: &str,
+        project: &str,
         state: Uuid,
         version: i64,
     ) -> Result<JournalVersionRecord> {
-        execution_access::direct_principal(&self.db, &self.keys, key)?;
-        let project = owner_project(&self.db)?;
-        read_journal_version(&self.db, &project, state, version)
+        owner_project(&self.db, &self.keys, key, project)?;
+        read_journal_version(&self.db, project, state, version)
     }
 
     pub(crate) fn owner_journal_history(
         &self,
         key: &str,
+        project: &str,
         state: Uuid,
         cursor: Option<&str>,
     ) -> Result<JournalPage> {
-        execution_access::direct_principal(&self.db, &self.keys, key)?;
-        let project_id = owner_project(&self.db)?;
-        self.journal_history_in(&project_id, state, cursor)
+        owner_project(&self.db, &self.keys, key, project)?;
+        self.journal_history_in(project, state, cursor)
     }
 
     fn journal_history_in(
@@ -182,24 +200,25 @@ impl Store {
     pub(crate) fn owner_append_journal(
         &mut self,
         key: &str,
+        project: &str,
         state_id: Uuid,
         request_id: Uuid,
         entry: String,
     ) -> Result<JournalWriteReceipt> {
-        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let principal = owner_project(&tx, &self.keys, key, project)?;
         let receipt = append_in(
             &tx,
             JournalAppendRequest {
-                project_id: owner_project(&tx)?,
+                project_id: project.to_owned(),
                 state_id,
                 actor: principal.id().into(),
                 request_id,
                 entry,
             },
-            || fresh_owner_write(&tx, state_id),
+            || fresh_owner_write(&tx, project, state_id),
         )?;
         tx.commit()?;
         Ok(receipt)
@@ -208,26 +227,27 @@ impl Store {
     pub(crate) fn owner_rewrite_journal(
         &mut self,
         key: &str,
+        project: &str,
         state_id: Uuid,
         request_id: Uuid,
         base_version: i64,
         body: String,
     ) -> Result<JournalWriteReceipt> {
-        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let principal = owner_project(&tx, &self.keys, key, project)?;
         let receipt = rewrite_in(
             &tx,
             JournalRewriteRequest {
-                project_id: owner_project(&tx)?,
+                project_id: project.to_owned(),
                 state_id,
                 actor: principal.id().into(),
                 request_id,
                 base_version,
                 body,
             },
-            || fresh_owner_write(&tx, state_id),
+            || fresh_owner_write(&tx, project, state_id),
         )?;
         tx.commit()?;
         Ok(receipt)
@@ -243,7 +263,7 @@ mod tests {
         const OWNER: &str = "test-user";
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
-        let project = owner_project(&store.db)?;
+        let project = agent_work::PROJECT;
         let state = parse_canonical_uuid(WorkflowStateId::IMPLEMENT.as_str()).unwrap();
         store.db.execute(
             "INSERT INTO projects(id,name,default_workflow_id)
@@ -251,24 +271,24 @@ mod tests {
             [&project],
         )?;
         for _ in 0..=JOURNAL_PAGE_LIMIT {
-            store.owner_append_journal(OWNER, state, Uuid::new_v4(), "local entry".into())?;
-            let tx = store.db.transaction()?;
-            append_in(
-                &tx,
-                JournalAppendRequest {
-                    project_id: "sibling".into(),
-                    state_id: state,
-                    actor: "user".into(),
-                    request_id: Uuid::new_v4(),
-                    entry: "sibling entry".into(),
-                },
-                || Ok(()),
+            store.owner_append_journal(
+                OWNER,
+                project,
+                state,
+                Uuid::new_v4(),
+                "local entry".into(),
             )?;
-            tx.commit()?;
+            store.owner_append_journal(
+                OWNER,
+                "sibling",
+                state,
+                Uuid::new_v4(),
+                "sibling entry".into(),
+            )?;
         }
 
-        let local = store.owner_journal_history(OWNER, state, None)?;
-        let sibling = store.journal_history_in("sibling", state, None)?;
+        let local = store.owner_journal_history(OWNER, project, state, None)?;
+        let sibling = store.owner_journal_history(OWNER, "sibling", state, None)?;
         assert_eq!(local.through_version, sibling.through_version);
         assert_eq!(
             local.versions.last().unwrap().version,
@@ -278,7 +298,7 @@ mod tests {
         let sibling_cursor = sibling.next_cursor.as_deref().unwrap();
         let invalid = |cursor| {
             matches!(
-                store.owner_journal_history(OWNER, state, Some(cursor)),
+                store.owner_journal_history(OWNER, project, state, Some(cursor)),
                 Err(Error::Invalid("invalid journal history cursor"))
             )
         };
@@ -287,13 +307,14 @@ mod tests {
         assert_ne!(sibling_cursor, relabelled);
         assert!(invalid(&relabelled));
         assert!(matches!(
-            store.owner_journal_history("test-runner", state, Some(local_cursor)),
+            store.owner_journal_history("test-runner", project, state, Some(local_cursor)),
             Err(Error::Unauthorized)
         ));
 
-        let sibling_rest = store.journal_history_in("sibling", state, Some(sibling_cursor))?;
-        store.owner_append_journal(OWNER, state, Uuid::new_v4(), "after cutoff".into())?;
-        let rest = store.owner_journal_history(OWNER, state, Some(local_cursor))?;
+        let sibling_rest =
+            store.owner_journal_history(OWNER, "sibling", state, Some(sibling_cursor))?;
+        store.owner_append_journal(OWNER, project, state, Uuid::new_v4(), "after cutoff".into())?;
+        let rest = store.owner_journal_history(OWNER, project, state, Some(local_cursor))?;
         assert_eq!(rest.project_id, project);
         assert_eq!(rest.through_version, local.through_version);
         assert_eq!(rest.versions.len(), 1);
