@@ -1,6 +1,8 @@
 //! Native evaluation of owner-authorized Shunt routing policies.
 mod destination;
-pub use destination::{Destination, DestinationError, evaluate_destination, validate_destination};
+pub use destination::{
+    Destination, DestinationError, evaluate_destination, valid_actor_name, validate_destination,
+};
 mod subset;
 
 use std::collections::{BTreeMap, BTreeSet};

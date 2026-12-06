@@ -1,18 +1,19 @@
-//! Owner management of the configured integration's project access.
+//! Owner management of a named integration's project access.
 
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{client, issue_reference::explicit_project_id, print_json};
+use crate::{client, integration_key::ActorName, issue_reference::explicit_project_id, print_json};
 
-pub(crate) const PATH: &str = "/v1/integration/grant";
+pub(crate) const PATH: &str = "/v1/integrations/{actor}/grant";
 pub(crate) const MAX_PROJECTS: usize = 32;
 pub(crate) const MAX_BODY: usize = 4096;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ts_rs::TS)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GrantVersion {
+    pub binding: Uuid,
     pub generation: i64,
     // Require the field even when it is explicitly null.
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -52,12 +53,12 @@ pub(crate) enum DesiredGrant {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    /// Manage the configured integration credential.
+    /// Manage credentials for a named external actor.
     Key {
         #[command(subcommand)]
         command: crate::integration_key::Command,
     },
-    /// Manage explicit project access for the configured integration.
+    /// Manage explicit project access for a named external actor.
     Grant {
         #[command(subcommand)]
         command: Grant,
@@ -67,9 +68,14 @@ pub(crate) enum Command {
 #[derive(Subcommand)]
 pub(crate) enum Grant {
     /// Show explicit project access and its current version.
-    Show,
+    Show {
+        /// External actor name.
+        actor: ActorName,
+    },
     /// Replace explicit project access.
     Set {
+        /// External actor name.
+        actor: ActorName,
         /// Project IDs.
         #[arg(required_unless_present = "all", conflicts_with = "all", num_args = 1..=MAX_PROJECTS)]
         projects: Vec<String>,
@@ -81,6 +87,8 @@ pub(crate) enum Grant {
     },
     /// Revoke explicit project access.
     Revoke {
+        /// External actor name.
+        actor: ActorName,
         #[command(flatten)]
         base: Observed,
     },
@@ -88,6 +96,9 @@ pub(crate) enum Grant {
 
 #[derive(Args)]
 pub(crate) struct Observed {
+    /// Binding from integration grant show.
+    #[arg(long)]
+    base_binding: Uuid,
     /// Generation from integration grant show.
     #[arg(long)]
     base_generation: i64,
@@ -110,6 +121,7 @@ fn parse_grant_id(value: &str) -> Result<BaseGrantId, String> {
 impl From<Observed> for GrantVersion {
     fn from(base: Observed) -> Self {
         Self {
+            binding: base.base_binding,
             generation: base.base_generation,
             grant_id: base.base_grant_id.0,
         }
@@ -126,9 +138,10 @@ impl Command {
             Self::Grant { command } => command,
             Self::Key { command } => return command.run(endpoint),
         };
-        let request = match command {
-            Grant::Show => api.get(PATH, &key),
+        let (actor, update) = match command {
+            Grant::Show { actor } => (actor, None),
             Grant::Set {
+                actor,
                 projects,
                 all,
                 base,
@@ -142,15 +155,26 @@ impl Command {
                     let project_ids = projects;
                     DesiredGrant::Selected { project_ids }
                 };
-                api.request(Method::PUT, PATH, &key).json(&Update {
-                    expected: base.into(),
-                    grant,
-                })
+                (
+                    actor,
+                    Some(Update {
+                        expected: base.into(),
+                        grant,
+                    }),
+                )
             }
-            Grant::Revoke { base } => api.request(Method::PUT, PATH, &key).json(&Update {
-                expected: base.into(),
-                grant: DesiredGrant::Revoked {},
-            }),
+            Grant::Revoke { actor, base } => (
+                actor,
+                Some(Update {
+                    expected: base.into(),
+                    grant: DesiredGrant::Revoked {},
+                }),
+            ),
+        };
+        let path = PATH.replace("{actor}", actor.as_str());
+        let request = match update {
+            None => api.get(&path, &key),
+            Some(update) => api.request(Method::PUT, &path, &key).json(&update),
         };
         print_json(&client::request_bounded(request, MAX_BODY as u64)?)
     }

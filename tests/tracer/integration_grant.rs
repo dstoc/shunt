@@ -1,11 +1,15 @@
 use super::*;
 
 #[test]
-fn owner_manages_configured_integration_grant_with_observed_version() {
+fn owner_manages_named_integration_grant_with_observed_version() {
     let fixture = Fixture::new();
-    let (server, url) = fixture.server("");
+    let (server, url) =
+        fixture.server_unprovisioned_with_command(command(), "", "127.0.0.1:0", None);
+    register_fixture_runner(&url, RUNNER).unwrap();
+    let (_, integration) =
+        super::integration_key::register(&url, &fixture.root.path().join("grant-actor.key"));
     let client = http();
-    let path = format!("{url}/v1/integration/grant");
+    let path = format!("{url}/v1/integrations/tracer/grant");
     let get = |key| client.get(&path).bearer_auth(key).send().unwrap();
     let put = |key, expected: &Value, grant| {
         client
@@ -28,7 +32,8 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
             .env("SHUNT_SERVER", &url)
             .env("SHUNT_PROJECT", "ignored-for-integration")
             .args(["integration", "grant"])
-            .args(args)
+            .args([args[0], "tracer"])
+            .args(&args[1..])
             .output()
             .unwrap()
     };
@@ -50,21 +55,36 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
     let qualified_access = |project: &str| {
         client
             .get(format!("{url}/v1/projects/{project}/activity"))
-            .bearer_auth(EXTERNAL)
+            .bearer_auth(&integration)
             .send()
             .unwrap()
             .status()
     };
 
+    for (actor, code) in [("not-registered", 404), ("Uppercase", 422)] {
+        assert_eq!(
+            client
+                .get(format!("{url}/v1/integrations/{actor}/grant"))
+                .bearer_auth(USER)
+                .send()
+                .unwrap()
+                .status()
+                .as_u16(),
+            code
+        );
+    }
+
     let empty = cli_view(&["show"]);
+    let zero = &empty["version"];
+    let binding = zero["binding"].as_str().unwrap();
+    assert!(Uuid::parse_str(binding).is_ok());
     assert_eq!(
         empty,
-        json!({"scope":"none","project_ids":[],"version":{"generation":0,"grant_id":null}})
+        json!({"scope":"none","project_ids":[],"version":{"generation":0,"grant_id":null,"binding":binding}})
     );
-    let zero = &empty["version"];
     for key in [
         RUNNER,
-        EXTERNAL,
+        integration.as_str(),
         "sk-shr-synthetic-invalid",
         "sk-shu-synthetic-invalid",
     ] {
@@ -73,7 +93,21 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
     }
     assert_eq!(get(USER).status(), 200);
     assert_eq!(
-        put(USER, &json!({"generation":0}), json!({"scope":"all"})).status(),
+        put(
+            USER,
+            &json!({"generation":0,"binding":binding}),
+            json!({"scope":"all"})
+        )
+        .status(),
+        422
+    );
+    assert_eq!(
+        put(
+            USER,
+            &json!({"generation":0,"grant_id":null}),
+            json!({"scope":"all"})
+        )
+        .status(),
         422
     );
     assert_eq!(
@@ -96,6 +130,8 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
     assert_eq!(
         cli_view(&[
             "revoke",
+            "--base-binding",
+            binding,
             "--base-generation",
             "0",
             "--base-grant-id",
@@ -139,6 +175,8 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
         "set",
         "ops",
         "default",
+        "--base-binding",
+        binding,
         "--base-generation",
         "0",
         "--base-grant-id",
@@ -159,9 +197,10 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
     let same = || json!({"scope":"selected","project_ids":["ops","default"]});
     for stale in [
         zero.clone(),
-        json!({"generation":1,"grant_id":null}),
-        json!({"generation":1,"grant_id":Uuid::nil()}),
-        json!({"generation":0,"grant_id":id}),
+        json!({"generation":1,"grant_id":null,"binding":binding}),
+        json!({"generation":1,"grant_id":Uuid::nil(),"binding":binding}),
+        json!({"generation":0,"grant_id":id,"binding":binding}),
+        json!({"generation":1,"grant_id":id,"binding":Uuid::nil()}),
     ] {
         assert_eq!(put(USER, &stale, same()).status(), 409);
         assert_eq!(put(USER, &stale, json!({"scope":"revoked"})).status(), 409);
@@ -171,6 +210,8 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
     let all = cli_view(&[
         "set",
         "--all",
+        "--base-binding",
+        binding,
         "--base-generation",
         "1",
         "--base-grant-id",
@@ -184,7 +225,15 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
     create("future", "Future");
     assert_eq!(qualified_access("future"), 200);
 
-    let revoked = cli_view(&["revoke", "--base-generation", "2", "--base-grant-id", id]);
+    let revoked = cli_view(&[
+        "revoke",
+        "--base-binding",
+        binding,
+        "--base-generation",
+        "2",
+        "--base-grant-id",
+        id,
+    ]);
     let three = &revoked["version"];
     assert_eq!(three["generation"], 3);
     assert_eq!(
@@ -200,11 +249,11 @@ fn owner_manages_configured_integration_grant_with_observed_version() {
     assert_eq!(
         client
             .get(format!("{url}/v1/activity"))
-            .bearer_auth(EXTERNAL)
+            .bearer_auth(&integration)
             .send()
             .unwrap()
             .status(),
-        200
+        403
     );
     drop(server);
     assert_eq!(grant_events(), 3);

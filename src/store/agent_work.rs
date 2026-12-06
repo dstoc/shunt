@@ -473,14 +473,14 @@ fn next_project_offer(
     Ok(None)
 }
 
-pub(crate) const ACTOR_NAME: &str = "tracer";
+#[cfg(test)]
+pub(crate) const ACTOR_NAME: &str = integration_keys::ACTOR;
 
 const ACTOR_ROUTE_PAGE: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct ActorRouteScan {
-    grant_id: Option<Uuid>,
-    project_cutoff: i64,
+    project_cutoff: Option<i64>,
     after_project: String,
     // Each project keeps its first turn's upper bound until the pass ends.
     // None marks a project exhausted for this pass.
@@ -498,16 +498,21 @@ pub(crate) enum ActorRouteTurn {
     Evaluate(String, Box<Evaluation>),
 }
 
-pub(super) fn actor_route(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Uuid>> {
-    if project_archive::archived(tx, PROJECT)? {
+pub(super) fn actor_route(
+    tx: &Transaction<'_>,
+    issue: Uuid,
+    project: &str,
+    actor_name: &str,
+) -> Result<Option<Uuid>> {
+    if project_archive::archived(tx, project)? {
         return Ok(None);
     }
     Ok(
-        match agent_routes::inspect(tx, issue, PROJECT, route_status(tx, issue)?)? {
+        match agent_routes::inspect(tx, issue, project, route_status(tx, issue)?)? {
             RouteView::Routed {
                 decision,
                 destination: Destination::ExternalActor { actor },
-            } if actor == ACTOR_NAME => Some(decision),
+            } if actor == actor_name => Some(decision),
             RouteView::Routed {
                 decision,
                 destination: Destination::AnyActor,
@@ -525,21 +530,13 @@ fn route_event(
 ) -> Result<()> {
     let actor = match membership.destination {
         Destination::ExternalActor { actor } => Some(actor),
-        Destination::AnyActor => Some(ACTOR_NAME.into()),
+        Destination::AnyActor => Some("*".into()),
         _ => None,
     };
     tx.execute(
-        "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,
-                              route_project_id,route_grant_id)
-         SELECT ?1,'server',id,?2,version,?3,?4,?5 FROM issues WHERE id=?6",
-        params![
-            kind,
-            membership.state,
-            actor,
-            membership.grant_id.map(|_| membership.project),
-            membership.grant_id.map(|id| id.to_string()),
-            issue.to_string(),
-        ],
+        "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+         SELECT ?1,'server',id,?2,version,?3 FROM issues WHERE id=?4",
+        params![kind, membership.state, actor, issue.to_string(),],
     )?;
     Ok(())
 }
@@ -589,30 +586,22 @@ impl Store {
             .optional()?;
         let Some(issue) = next else { return Ok(None) };
         let issue = parse_id(&issue)?;
-        let grant_id = Self::actor_grant_id(&tx, project)?;
-        Self::observe_destination(&tx, issue, project, grant_id)
-    }
-
-    fn actor_grant_id(tx: &Transaction<'_>, project: &str) -> Result<Option<Uuid>> {
-        if project == PROJECT {
-            return Ok(None);
-        }
-        Ok(
-            external_project_grants::configured_project_grant(tx, project)?
-                .map(|scope| scope.grant.grant_id),
-        )
+        Self::observe_destination(&tx, issue, project)
     }
 
     fn observe_destination(
         tx: &Transaction<'_>,
         issue: Uuid,
         project: &str,
-        grant_id: Option<Uuid>,
     ) -> Result<Option<Evaluation>> {
-        Ok(
-            agent_routes::observe(tx, issue, project, IssueStatus::Ready, &[], &json!({}))?
-                .map(|work| work.with_grant(grant_id)),
-        )
+        Ok(agent_routes::observe(
+            tx,
+            issue,
+            project,
+            IssueStatus::Ready,
+            &[],
+            &json!({}),
+        )?)
     }
 
     // One project gets one turn per pass, even when an earlier project has
@@ -622,39 +611,42 @@ impl Store {
         scan: &mut ActorRouteScan,
     ) -> Result<ActorRouteTurn> {
         let tx = self.db.transaction()?;
-        let Some(grant) = external_project_grants::configured_grant(&tx)? else {
-            return Ok(ActorRouteTurn::Done);
+        let cutoff = match scan.project_cutoff {
+            Some(value) => value,
+            None => {
+                let value = activity::high_water(&tx)?;
+                scan.project_cutoff = Some(value);
+                value
+            }
         };
-        if scan.grant_id != Some(grant.grant_id) {
-            *scan = ActorRouteScan {
-                grant_id: Some(grant.grant_id),
-                project_cutoff: activity::high_water(&tx)?,
-                ..Default::default()
-            };
-        }
-        let project: Option<String> = match grant.scope {
-            external_project_grants::GrantScope::All => tx
-                .query_row(
-                    "SELECT p.id FROM projects p WHERE p.id>?1 AND EXISTS(
-                         SELECT 1 FROM activity a WHERE a.project_id=p.id
-                           AND a.project_default_workflow_revision=1 AND a.kind='project_created'
-                           AND a.sequence<=?2
-                     ) ORDER BY p.id LIMIT 1",
-                    params![scan.after_project, scan.project_cutoff],
-                    |row| row.get(0),
-                )
-                .optional()?,
-            external_project_grants::GrantScope::Selected => tx
-                .query_row(
-                    "SELECT project_id FROM external_project_grant_members
-                 WHERE generation=?1 AND project_id>?2 ORDER BY project_id LIMIT 1",
-                    params![grant.generation, scan.after_project],
-                    |row| row.get(0),
-                )
-                .optional()?,
-            external_project_grants::GrantScope::Revoked => return Ok(ActorRouteTurn::Done),
-        };
+        let project: Option<String> = tx
+            .query_row(
+                "SELECT p.id FROM projects p WHERE p.id>?1 AND p.archived=0 AND EXISTS(
+                 SELECT 1 FROM effective_actor_grant_projects g WHERE g.project_id=p.id
+             ) AND EXISTS(
+                 SELECT 1 FROM activity a WHERE a.project_id=p.id
+                 AND a.project_default_workflow_revision=1 AND a.kind='project_created'
+                 AND a.sequence<=?2
+             ) ORDER BY p.id LIMIT 1",
+                params![scan.after_project, cutoff],
+                |row| row.get(0),
+            )
+            .optional()?;
         let Some(project) = project else {
+            // A project can lose its last grant or be archived while a
+            // bounded scan still has a saved page. That page can no longer
+            // be reached by the project seek above, so retire it.
+            let mut eligible = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM effective_actor_grant_projects g JOIN projects p
+                 ON p.id=g.project_id WHERE p.id=? AND p.archived=0)",
+            )?;
+            for (project, page) in &mut scan.issue_pages {
+                if page.is_some()
+                    && !eligible.query_row([project.as_str()], |row| row.get::<_, bool>(0))?
+                {
+                    *page = None;
+                }
+            }
             if scan.issue_pages.values().any(Option::is_some) {
                 scan.after_project.clear();
                 return Ok(ActorRouteTurn::Continue);
@@ -674,10 +666,6 @@ impl Store {
             }
         };
         let Some(page) = position else {
-            return Ok(ActorRouteTurn::Continue);
-        };
-        let Some(grant_id) = Self::actor_grant_id(&tx, &project)? else {
-            *position = None;
             return Ok(ActorRouteTurn::Continue);
         };
         if project_archive::archived(&tx, &project)? {
@@ -709,7 +697,7 @@ impl Store {
             page.after = row.get(1)?;
             if row.get::<_, bool>(2)? {
                 let issue = parse_id(&row.get::<_, String>(0)?)?;
-                let work = Self::observe_destination(&tx, issue, &project, Some(grant_id))?;
+                let work = Self::observe_destination(&tx, issue, &project)?;
                 return Ok(match work {
                     Some(work) => ActorRouteTurn::Evaluate(project, Box::new(work)),
                     None => ActorRouteTurn::Continue,
@@ -732,10 +720,6 @@ impl Store {
         if project_archive::archived(&tx, project)? {
             return Ok(());
         }
-        let grant_id = Self::actor_grant_id(&tx, project)?;
-        let Some(evaluated) = evaluated.qualify_actor(PROJECT, ACTOR_NAME, grant_id) else {
-            return Ok(());
-        };
         if let Published::Current(Some(change)) =
             agent_routes::publish(&tx, project, route_status(&tx, issue)?, evaluated)?
         {
@@ -871,7 +855,6 @@ impl Store {
             RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
             RouteView::Held(Hold::Invalid) => Some("route_invalid"),
             RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
-            RouteView::Held(Hold::ActorPickupUnsupported) => Some("actor_pickup_unsupported"),
             RouteView::Routed { .. } | RouteView::Ineligible => None,
         })
     }
@@ -2018,9 +2001,14 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
             "INSERT INTO issues(project_id,number,id,task) VALUES (?,2,?,'later agent work')",
             params![SIBLING, later_issue.to_string()],
         )?;
-        for (base_revision, destination) in [
-            (2, r#"{"kind":"any_actor"}"#),
-            (3, r#"{"kind":"external_actor","actor":"tracer"}"#),
+        for (base_revision, destination, outcome, target) in [
+            (2, r#"{"kind":"any_actor"}"#, "any_actor", None),
+            (
+                3,
+                r#"{"kind":"external_actor","actor":"tracer"}"#,
+                "external_actor",
+                Some("tracer"),
+            ),
         ] {
             store.install_destination(
                 "test-user",
@@ -2040,22 +2028,27 @@ destination := {{"kind":"agent"}} if input.issue.task != "shared state and issue
             let held = |db: &Connection| -> Result<(String, i64, Option<String>)> {
                 Ok(db.query_row(
                     "SELECT decision_id,policy_revision,target FROM agent_routes
-                     WHERE issue_id=? AND project_id=? AND outcome='actor_pickup_unsupported'",
-                    params![sibling_issue.to_string(), SIBLING],
+                     WHERE issue_id=? AND project_id=? AND outcome=? AND target IS ?",
+                    params![sibling_issue.to_string(), SIBLING, outcome, target],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )?)
             };
             let before = held(&store.db)?;
             assert_eq!(before.1, base_revision + 1);
-            assert_eq!(before.2, None);
+            assert_eq!(before.2.as_deref(), target);
             store.publish_destination(SIBLING, replay)?;
             assert_eq!(held(&store.db)?, before);
             {
                 let tx = store.db.unchecked_transaction()?;
-                assert_eq!(
+                assert!(matches!(
                     agent_routes::inspect(&tx, sibling_issue, SIBLING, IssueStatus::Ready)?,
-                    RouteView::Held(Hold::ActorPickupUnsupported)
-                );
+                    RouteView::Routed { .. }
+                ));
+                assert!(!tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM actor_route_projection WHERE issue_id=?)",
+                    [sibling_issue.to_string()],
+                    |row| row.get::<_, bool>(0)
+                )?);
             }
 
             let agent = evaluate(&mut store, SIBLING, later_issue)?;
@@ -2064,11 +2057,7 @@ destination := {{"kind":"agent"}} if input.issue.task != "shared state and issue
             assert_eq!(
                 routes(&store.db)?,
                 [
-                    (
-                        sibling_issue.to_string(),
-                        SIBLING.into(),
-                        "actor_pickup_unsupported".into()
-                    ),
+                    (sibling_issue.to_string(), SIBLING.into(), outcome.into()),
                     (later_issue.to_string(), SIBLING.into(), "agent".into()),
                 ]
             );
@@ -2089,7 +2078,7 @@ destination := {{"kind":"agent"}} if input.issue.task != "shared state and issue
         );
 
         let actor_events: i64 = store.db.query_row(
-            "SELECT count(*) FROM activity WHERE issue_id=? AND route_actor IS NOT NULL",
+            "SELECT count(*) FROM actor_route_activity WHERE issue_id=?",
             [sibling_issue.to_string()],
             |row| row.get(0),
         )?;
@@ -2154,7 +2143,8 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
             store
                 .db
                 .query_row(
-                    "SELECT decision_id,grant_id FROM agent_routes WHERE issue_id=?",
+                    "SELECT a.decision_id,p.grant_id FROM agent_routes a JOIN actor_route_projection p USING(issue_id)
+                     WHERE a.issue_id=? AND p.route_actor='tracer'",
                     [issue.to_string()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -2180,7 +2170,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
                 [],
                 |row| row.get::<_, String>(0),
             )?,
-            "actor_pickup_unsupported"
+            "any_actor"
         );
 
         let capture =
@@ -2193,30 +2183,31 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
                 Ok(store
                     .db
                     .query_row(
-                        "SELECT route_actor,route_project_id,route_grant_id FROM activity
-                 WHERE sequence=? AND route_actor IS NOT NULL",
+                        "SELECT k.actor,p.project_id,p.grant_id FROM actor_route_activity p
+                          JOIN external_project_grants g USING(grant_id)
+                          JOIN integration_key k ON k.id=g.integration_id WHERE p.sequence=?",
                         [store.db.last_insert_rowid()],
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?)
             };
-        let project_event =
-            |store: &Store, issue: Uuid| -> anyhow::Result<_> {
-                capture(store, foreign)?;
-                let sequence = store.db.last_insert_rowid();
-                store.db.execute(
+        let project_event = |store: &Store, issue: Uuid| -> anyhow::Result<_> {
+            capture(store, foreign)?;
+            let sequence = store.db.last_insert_rowid();
+            store.db.execute(
                 "INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version)
                  SELECT ?1,id,'blocker_changed',workflow_state,version FROM issues WHERE id=?2",
                 params![sequence, issue.to_string()],
             )?;
-                let attribution = store.db.query_row(
-                "SELECT route_actor,route_project_id,route_grant_id FROM route_activity_related
-                 WHERE sequence=? AND issue_id=?",
+            let attribution = store.db.query_row(
+                "SELECT k.actor,p.project_id,p.grant_id FROM actor_route_activity p
+                          JOIN external_project_grants g USING(grant_id)
+                          JOIN integration_key k ON k.id=g.integration_id WHERE p.sequence=? AND p.issue_id=?",
                 params![sequence, issue.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?;
-                Ok((sequence, attribution))
-            };
+            Ok((sequence, attribution))
+        };
         let lineage =
             |grant: Uuid| Some((ACTOR_NAME.to_owned(), "ops".to_owned(), grant.to_string()));
         assert_eq!(capture(&store, issue)?, lineage(original.grant_id));
@@ -2224,39 +2215,35 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         assert!(capture(&store, foreign)?.is_none());
         let (related_event, related_lineage) = project_event(&store, issue)?;
         assert_eq!(related_lineage, lineage(original.grant_id));
-        assert!(
-            store
-                .open_actor_activity("sk-she-test", true, None, None)?
-                .issues
-                .is_empty()
-        );
+        assert!(matches!(
+            store.open_actor_activity("sk-she-test", true, None, None),
+            Err(Error::Unauthorized)
+        ));
 
         store.fixture_set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
         assert!(route(&store, issue)?.is_none());
         assert!(capture(&store, issue)?.is_none());
         assert!(project_event(&store, issue)?.1.is_none());
         let tx = store.db.unchecked_transaction()?;
-        assert_eq!(
+        assert!(matches!(
             agent_routes::inspect(&tx, issue, "ops", IssueStatus::Ready)?,
-            RouteView::Held(Hold::Pending)
-        );
+            RouteView::Routed { .. }
+        ));
         tx.commit()?;
         let regrant = store
             .fixture_set_external_project_grant(USER, 2, GrantRequest::All)?
             .unwrap();
         store.publish_destination("ops", stale)?;
-        assert!(route(&store, issue)?.is_none());
+        assert_eq!(
+            route(&store, issue)?.unwrap().1,
+            regrant.grant_id.to_string()
+        );
 
         let later = create(&mut store, "later")?;
-        assert!(matches!(
-            store.next_actor_destination(&mut scan)?,
-            ActorRouteTurn::Continue
-        ));
-        assert_eq!(scan.grant_id, Some(regrant.grant_id));
         drain(&mut store)?;
         let fresh = route(&store, issue)?.unwrap();
         assert_eq!(fresh.1, regrant.grant_id.to_string());
-        assert_ne!(fresh.0, first.0);
+        assert_eq!(fresh.0, first.0);
         assert_eq!(
             route(&store, later)?.unwrap().1,
             regrant.grant_id.to_string()
@@ -2268,8 +2255,9 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         assert_eq!(capture(&store, issue)?, lineage(regrant.grant_id));
         assert_eq!(
             store.db.query_row(
-                "SELECT route_actor,route_project_id,route_grant_id FROM activity
-                 WHERE sequence=? AND route_actor IS NOT NULL",
+                "SELECT k.actor,p.project_id,p.grant_id FROM actor_route_activity p
+                 JOIN external_project_grants g USING(grant_id)
+                 JOIN integration_key k ON k.id=g.integration_id WHERE p.sequence=?",
                 [original_event],
                 |row| Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
             )?,
@@ -2285,8 +2273,9 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         )?;
         assert_eq!(
             store.db.query_row(
-                "SELECT route_actor,route_project_id,route_grant_id FROM activity
-             WHERE issue_id=? AND kind='route_exited'",
+                "SELECT k.actor,p.project_id,p.grant_id FROM actor_route_activity p
+                  JOIN activity a ON a.sequence=p.sequence JOIN external_project_grants g USING(grant_id)
+                  JOIN integration_key k ON k.id=g.integration_id WHERE p.issue_id=? AND a.kind='route_exited'",
                 [issue.to_string()],
                 |row| Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
             )?,
@@ -2297,12 +2286,12 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
                 SELECT kind FROM activity WHERE issue_id=? AND kind IN ('route_entered','route_exited')
                 ORDER BY sequence
              )", [issue.to_string()], |row| row.get::<_, String>(0),
-        )?, "route_entered,route_entered,route_exited");
+        )?, "route_entered,route_exited");
         external_project_grants::verify(&store.db)?;
         let tamper = store.db.unchecked_transaction()?;
         assert_eq!(
             tamper.execute(
-                "UPDATE route_activity_related SET route_grant_id=? WHERE sequence=?",
+                "UPDATE actor_route_activity SET grant_id=? WHERE sequence=?",
                 params![regrant.grant_id.to_string(), related_event],
             )?,
             1
@@ -2376,12 +2365,17 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let source_grant = source
             .fixture_set_external_project_grant(USER, 2, GrantRequest::All)?
             .unwrap();
-        let stale = source
-            .next_destination(SIBLING)?
-            .unwrap()
-            .evaluate()
-            .unwrap();
-        let issue = stale.issue();
+        let issue = parse_id(&source.db.query_row(
+            "SELECT id FROM issues WHERE project_id=?",
+            [SIBLING],
+            |row| row.get::<_, String>(0),
+        )?)?;
+        let stale = {
+            let tx = source.db.transaction()?;
+            let work = Store::observe_destination(&tx, issue, SIBLING)?.unwrap();
+            tx.commit()?;
+            work.evaluate().unwrap()
+        };
         let route_inputs = |store: &Store| -> rusqlite::Result<String> {
             store.db.query_row(
                 "SELECT json_array(i.version,i.state_entry_version,i.project_id,i.workflow_id,
@@ -2415,7 +2409,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store
                 .db
                 .query_row(
-                    "SELECT grant_id FROM agent_routes WHERE issue_id=?",
+                    "SELECT grant_id FROM actor_route_projection WHERE issue_id=? AND route_actor='tracer'",
                     [issue.to_string()],
                     |row| row.get(0),
                 )
@@ -2431,6 +2425,90 @@ destination := {"kind":"external_actor","actor":"tracer"}
         store.publish_destination(SIBLING, fresh)?;
         assert_eq!(route_id(&store)?, Some(grant.grant_id.to_string()));
         Ok(())
+    }
+
+    fn actor_scan_finishes_when_project_loses_eligibility(archive: bool) -> anyhow::Result<()> {
+        use external_project_grants::GrantRequest;
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        for project in ["ops", "peer"] {
+            store.owner_create_project(
+                "test-user",
+                crate::project_pause::CreateProject {
+                    id: project.into(),
+                    name: project.into(),
+                    workflow_id: definitions::STARTER_WORKFLOW,
+                    workflow_revision: WORKFLOW_REVISION,
+                },
+            )?;
+            store.db.execute(
+                "INSERT INTO issues(project_id,number,id,task) VALUES(?1,1,?2,'first'),(?1,2,?3,'second')",
+                params![project,Uuid::new_v4().to_string(),Uuid::new_v4().to_string()],
+            )?;
+        }
+        store.install_destination(
+            "test-user",
+            ReplacePolicy {
+                base_revision: 1,
+                source: "package shunt.routing\ndestination := {\"kind\":\"any_actor\"}".into(),
+            },
+        )?;
+        let initially = if archive {
+            vec!["ops".into(), "peer".into()]
+        } else {
+            vec!["ops".into()]
+        };
+        store.fixture_set_external_project_grant(
+            "test-user",
+            0,
+            GrantRequest::Selected(&initially),
+        )?;
+        let mut scan = ActorRouteScan::default();
+        assert!(matches!(store.next_actor_destination(&mut scan)?,
+            ActorRouteTurn::Evaluate(project,_) if project=="ops"));
+        if archive {
+            store.set_project_pickup(
+                "test-user",
+                Some("ops"),
+                crate::project_pause::SetPickup {
+                    base_revision: 1,
+                    paused: true,
+                },
+            )?;
+            store.set_project_archived("test-user", Some("ops"), 1, true)?;
+        } else {
+            store.fixture_set_external_project_grant(
+                "test-user",
+                1,
+                GrantRequest::Selected(&["peer".into()]),
+            )?;
+        }
+        let mut peer = false;
+        for _ in 0..8 {
+            match store.next_actor_destination(&mut scan)? {
+                ActorRouteTurn::Done => {
+                    assert!(peer);
+                    return Ok(());
+                }
+                ActorRouteTurn::Continue => (),
+                ActorRouteTurn::Evaluate(project, evaluation) => {
+                    assert_eq!(project, "peer");
+                    peer = true;
+                    store.publish_destination(&project, evaluation.evaluate().unwrap())?;
+                }
+            }
+        }
+        anyhow::bail!("withdrawn project kept the scan alive")
+    }
+
+    #[test]
+    fn actor_scan_finishes_if_an_unfinished_project_loses_its_grant() -> anyhow::Result<()> {
+        actor_scan_finishes_when_project_loses_eligibility(false)
+    }
+
+    #[test]
+    fn actor_scan_finishes_if_an_unfinished_project_is_archived() -> anyhow::Result<()> {
+        actor_scan_finishes_when_project_loses_eligibility(true)
     }
 
     #[test]

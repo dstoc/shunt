@@ -96,7 +96,7 @@ fn sse_frame(frame: Frame<'_>) -> std::io::Result<Event> {
 async fn frame_still_authorized(app: &App, subscription: Arc<Feed>) -> Result<(), ApiError> {
     app.db(move |db| match subscription.as_ref() {
         Feed::Issue(s) => db.check_issue_subscription(s),
-        Feed::Actor(s) => db.check_integration_subscription(s.principal),
+        Feed::Actor(s) => db.check_actor_activity(s),
     })
     .await
 }
@@ -128,18 +128,23 @@ async fn subscribe_feed(
         })
         .await?,
     );
-    let high_water = match subscription.as_ref() {
-        Feed::Issue(subscription) => subscription.high_water,
-        Feed::Actor(subscription) => subscription.high_water,
+    let (high_water, replay_floor) = match subscription.as_ref() {
+        Feed::Issue(subscription) => (subscription.high_water, subscription.replay_floor),
+        Feed::Actor(subscription) => (subscription.high_water, subscription.replay_floor),
     };
     let history_end = options.history_through.unwrap_or(high_water);
     let history_requested = options.after.is_some()
         || options.since.is_some()
         || options.until.is_some()
         || options.history_through.is_some();
-    let mut cursor = options
-        .after
-        .unwrap_or(if history_requested { 0 } else { high_water });
+    // Zero starts a new replay at the earliest permitted boundary. A
+    // nonzero checkpoint predating the current grant must be re-snapshotted.
+    let mut cursor = match options.after {
+        Some(0) => replay_floor,
+        Some(after) => after,
+        None if history_requested => replay_floor,
+        None => high_water,
+    };
     if cursor < 0
         || history_end < 0
         || options
@@ -148,6 +153,11 @@ async fn subscribe_feed(
             .is_some_and(|(a, b)| a >= b)
     {
         return Err(ApiError::Domain(Error::Invalid("invalid activity bounds")));
+    }
+    if cursor < replay_floor || history_end < replay_floor {
+        return Err(ApiError::Domain(Error::Conflict(
+            "activity cursor predates current grant; request a fresh snapshot",
+        )));
     }
     if cursor > high_water || history_end > high_water {
         return Err(ApiError::Domain(Error::Conflict(

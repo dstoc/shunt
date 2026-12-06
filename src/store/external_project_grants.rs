@@ -1,4 +1,4 @@
-//! Durable qualified grants for the one configured integration.
+//! Durable qualified grants for independently named integrations.
 //!
 //! A grant is bound to the principal, not its current bearer incarnation.
 
@@ -6,7 +6,9 @@ use super::*;
 use crate::integration_grant::{DesiredGrant, GrantVersion, GrantView, MAX_PROJECTS, Scope};
 use std::collections::BTreeSet;
 
-use integration_keys::{ACTOR as ACTOR_NAME, Principal, Proof};
+#[cfg(test)]
+use integration_keys::ACTOR as ACTOR_NAME;
+use integration_keys::{Principal, Proof};
 const GRANTED: &str = "external_project_granted";
 const REVOKED: &str = "external_project_revoked";
 
@@ -66,12 +68,12 @@ fn parse_grant_id(value: &str) -> Result<Uuid> {
     Ok(id)
 }
 
-fn latest(db: &Connection) -> Result<Option<GrantObservation>> {
+pub(super) fn latest_grant(db: &Connection, integration: Uuid) -> Result<Option<GrantObservation>> {
     let row = db
         .query_row(
             "SELECT generation,grant_id,key_audit_id,sequence,scope
-             FROM external_project_grants ORDER BY generation DESC LIMIT 1",
-            [],
+             FROM external_project_grants WHERE integration_id=? ORDER BY generation DESC LIMIT 1",
+            [integration.to_string()],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -116,13 +118,13 @@ fn write(
     let kind = if scope.active() { GRANTED } else { REVOKED };
     let sequence = activity::record_instance_event(tx, kind, actor)?;
     tx.execute(
-        "INSERT INTO external_project_grants(generation,grant_id,sequence,key_audit_id,scope) VALUES(?,?,?,?,?)",
-        params![generation, grant_id.to_string(), sequence, audit_id.to_string(), scope.as_str()],
+        "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope) VALUES(?1,?2,?3,?4,?1,?5)",
+        params![audit_id.to_string(), generation, grant_id.to_string(), sequence, scope.as_str()],
     )?;
     for project in projects {
         tx.execute(
-            "INSERT INTO external_project_grant_members(generation,project_id) VALUES(?,?)",
-            params![generation, project],
+            "INSERT INTO external_project_grant_members(grant_id,project_id) VALUES(?,?)",
+            params![grant_id.to_string(), project],
         )?;
     }
     Ok(GrantObservation {
@@ -136,8 +138,8 @@ fn write(
 
 // Credential revocation and offline restore pass no active principal and
 // retire the grant in the same transaction as credential invalidation.
-pub(crate) fn retire(tx: &Transaction<'_>, author: &str) -> Result<()> {
-    if let Some(grant) = latest(tx)?
+pub(crate) fn retire(tx: &Transaction<'_>, integration: Uuid, author: &str) -> Result<()> {
+    if let Some(grant) = latest_grant(tx, integration)?
         && grant.scope.active()
     {
         write(
@@ -152,19 +154,19 @@ pub(crate) fn retire(tx: &Transaction<'_>, author: &str) -> Result<()> {
     Ok(())
 }
 
-impl GrantObservation {
-    fn version(&self) -> GrantVersion {
-        GrantVersion {
-            generation: self.generation,
-            grant_id: Some(self.grant_id),
-        }
+fn version(binding: Uuid, grant: Option<&GrantObservation>) -> GrantVersion {
+    GrantVersion {
+        binding,
+        generation: grant.map_or(0, |grant| grant.generation),
+        grant_id: grant.map(|grant| grant.grant_id),
     }
 }
 
-fn view(db: &Connection, grant: Option<&GrantObservation>) -> Result<GrantView> {
+fn view(db: &Connection, binding: Uuid, grant: Option<&GrantObservation>) -> Result<GrantView> {
+    let version = version(binding, grant);
     let Some(grant) = grant else {
         return Ok(GrantView {
-            version: GrantVersion::default(),
+            version,
             scope: Scope::None,
             project_ids: Vec::new(),
         });
@@ -172,10 +174,10 @@ fn view(db: &Connection, grant: Option<&GrantObservation>) -> Result<GrantView> 
     let (scope, project_ids) = match grant.scope {
         GrantScope::Selected => {
             let mut query = db.prepare(
-                "SELECT project_id FROM external_project_grant_members WHERE generation=? ORDER BY project_id",
+                "SELECT project_id FROM external_project_grant_members WHERE grant_id=? ORDER BY project_id",
             )?;
             let ids = query
-                .query_map([grant.generation], |r| r.get::<_, String>(0))?
+                .query_map([grant.grant_id.to_string()], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<_>>()?;
             (Scope::Selected, ids)
         }
@@ -183,22 +185,40 @@ fn view(db: &Connection, grant: Option<&GrantObservation>) -> Result<GrantView> 
         GrantScope::Revoked => (Scope::Revoked, Vec::new()),
     };
     Ok(GrantView {
-        version: grant.version(),
+        version,
         scope,
         project_ids,
     })
 }
 
 impl Store {
-    pub(crate) fn external_project_grant(&self, user: &str) -> Result<GrantView> {
+    #[cfg(test)]
+    pub(crate) fn fixture_grant_default_actor(&mut self, owner: &str) -> Result<()> {
+        let revision = self
+            .external_project_grant(owner, integration_keys::ACTOR)?
+            .version
+            .generation;
+        self.fixture_set_external_project_grant(
+            owner,
+            revision,
+            GrantRequest::Selected(&[agent_work::PROJECT.to_owned()]),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn external_project_grant(&self, user: &str, actor: &str) -> Result<GrantView> {
         self.owner_issue_project(user, None)?;
-        let current = latest(&self.db)?;
-        view(&self.db, current.as_ref())
+        let tx = self.db.unchecked_transaction()?;
+        let integration = integration_keys::integration_id(&tx, actor)?;
+        let binding = integration_keys::grant_binding(&tx, integration)?;
+        let current = latest_grant(&tx, integration)?;
+        view(&tx, binding, current.as_ref())
     }
 
     pub(crate) fn set_external_project_grant(
         &mut self,
         user: &str,
+        actor: &str,
         expected: GrantVersion,
         request: DesiredGrant,
     ) -> Result<GrantView> {
@@ -224,16 +244,16 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
-        let current = latest(&tx)?;
-        let version = current
-            .as_ref()
-            .map_or_else(GrantVersion::default, GrantObservation::version);
+        let integration = integration_keys::integration_id(&tx, actor)?;
+        let binding = integration_keys::grant_binding(&tx, integration)?;
+        let current = latest_grant(&tx, integration)?;
+        let version = version(binding, current.as_ref());
         if expected != version {
             return Err(Error::Conflict("stale external project grant version"));
         }
         let audit_id = if scope == GrantScope::Revoked {
             let Some(grant) = current.as_ref().filter(|grant| grant.scope.active()) else {
-                return view(&tx, current.as_ref());
+                return view(&tx, binding, current.as_ref());
             };
             grant.key_audit_id
         } else {
@@ -249,14 +269,14 @@ impl Store {
                     return Err(Error::Missing);
                 }
             }
-            let audit_id = integration_keys::active(&tx)?
+            let audit_id = integration_keys::active(&tx, actor)?
                 .map(|principal| principal.integration)
                 .ok_or(Error::Conflict("no external credential configured"))?;
             if let Some(grant) = current.as_ref()
                 && grant.scope == scope
                 && grant.key_audit_id == audit_id
             {
-                let current_view = view(&tx, Some(grant))?;
+                let current_view = view(&tx, binding, Some(grant))?;
                 if current_view
                     .project_ids
                     .iter()
@@ -269,7 +289,7 @@ impl Store {
             audit_id
         };
         let grant = write(&tx, version.generation, audit_id, scope, &selected, "user")?;
-        let updated = view(&tx, Some(&grant))?;
+        let updated = view(&tx, binding, Some(&grant))?;
         tx.commit()?;
         Ok(updated)
     }
@@ -281,10 +301,10 @@ impl Store {
         expected_generation: i64,
         request: GrantRequest<'_>,
     ) -> Result<Option<GrantObservation>> {
-        let current = latest(&self.db)?;
+        let integration = integration_keys::integration_id(&self.db, ACTOR_NAME)?;
         let expected = GrantVersion {
             generation: expected_generation,
-            grant_id: current.as_ref().map(|grant| grant.grant_id),
+            ..self.external_project_grant(user, ACTOR_NAME)?.version
         };
         let request = match request {
             GrantRequest::All => DesiredGrant::All {},
@@ -294,11 +314,11 @@ impl Store {
             },
         };
         let revoke = matches!(request, DesiredGrant::Revoked {});
-        let result = self.set_external_project_grant(user, expected, request)?;
+        let result = self.set_external_project_grant(user, ACTOR_NAME, expected, request)?;
         if revoke && result.version == expected {
             return Ok(None);
         }
-        latest(&self.db)
+        latest_grant(&self.db, integration)
     }
 }
 
@@ -312,41 +332,20 @@ pub(crate) fn explicit_grant(
     actor: &str,
     project: &str,
 ) -> Result<Option<ProjectGrant>> {
-    if actor != ACTOR_NAME {
+    let principal = integration_keys::authorize(db, keys, Proof::Bearer(key))?;
+    if integration_keys::actor_name(db, principal.integration)? != actor {
         return Err(Error::Unauthorized);
     }
-    configured_for(
-        db,
-        integration_keys::authorize(db, keys, Proof::Bearer(key))?,
-        project,
-    )
+    project_grant_for(db, principal, project)
 }
 
-pub(super) fn configured_grant(db: &Connection) -> Result<Option<GrantObservation>> {
-    let Some(principal) = integration_keys::active(db)? else {
-        return Ok(None);
-    };
-    Ok(latest(db)?
-        .filter(|grant| grant.scope.active() && principal.integration == grant.key_audit_id))
-}
-
-pub(super) fn configured_project_grant(
-    db: &Connection,
-    project: &str,
-) -> Result<Option<ProjectGrant>> {
-    let Some(principal) = integration_keys::active(db)? else {
-        return Ok(None);
-    };
-    configured_for(db, principal, project)
-}
-
-fn configured_for(
+pub(super) fn project_grant_for(
     db: &Connection,
     principal: Principal,
     project: &str,
 ) -> Result<Option<ProjectGrant>> {
-    let Some(grant) = latest(db)?
-        .filter(|grant| grant.scope.active() && principal.integration == grant.key_audit_id)
+    integration_keys::assert_current(db, principal)?;
+    let Some(grant) = latest_grant(db, principal.integration)?.filter(|grant| grant.scope.active())
     else {
         return Ok(None);
     };
@@ -355,9 +354,13 @@ fn configured_for(
             "SELECT a.sequence FROM projects p JOIN activity a ON a.project_id=p.id
              WHERE p.id=?1 AND a.project_default_workflow_revision=1 AND a.kind='project_created'
                AND (?2 OR EXISTS(
-                  SELECT 1 FROM external_project_grant_members WHERE generation=?3 AND project_id=p.id
+                  SELECT 1 FROM external_project_grant_members WHERE grant_id=?3 AND project_id=p.id
                ))",
-            params![project, grant.scope == GrantScope::All, grant.generation],
+            params![
+                project,
+                grant.scope == GrantScope::All,
+                grant.grant_id.to_string()
+            ],
             |r| r.get(0),
         )
         .optional()?;
@@ -369,9 +372,20 @@ fn configured_for(
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
+    let held = restore::identity(db)?.is_some();
+    let active_without_credential: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM external_project_grants g
+            JOIN integration_key k ON k.id=g.integration_id
+            WHERE g.scope<>'revoked' AND (?1 OR k.credential_id IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM external_project_grants newer
+                           WHERE newer.integration_id=g.integration_id AND newer.generation>g.generation)
+         )",
+        [held],
+        |r| r.get(0),
+    )?;
     anyhow::ensure!(
-        !latest(db)?.is_some_and(|grant| grant.scope.active())
-            || integration_keys::active(db)?.is_some(),
+        !active_without_credential,
         "active project grant has no active integration credential"
     );
     let invalid: bool = db.query_row(
@@ -382,18 +396,21 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                   lag(g.key_audit_id) OVER revisions AS previous_key,
                   lag(a.kind) OVER revisions AS previous_kind
            FROM external_project_grants g LEFT JOIN activity a ON a.sequence=g.sequence
-           WINDOW revisions AS (ORDER BY g.generation)
+           WINDOW revisions AS (PARTITION BY g.integration_id ORDER BY g.generation)
          ), member_counts AS (
-           SELECT generation, count(*) AS projects
-           FROM external_project_grant_members GROUP BY generation
+           SELECT grant_id, count(*) AS projects
+           FROM external_project_grant_members GROUP BY grant_id
          )
          SELECT EXISTS(
-           SELECT 1 FROM history h LEFT JOIN member_counts m USING(generation)
-           WHERE generation<>ordinal OR sequence<=previous_sequence OR valid_subject IS NOT 1
+           SELECT 1 FROM history h LEFT JOIN member_counts m USING(grant_id)
+           WHERE h.integration_id<>h.key_audit_id OR generation<>ordinal OR sequence<=previous_sequence OR valid_subject IS NOT 1
              OR kind NOT IN ('external_project_granted','external_project_revoked')
              OR (kind='external_project_granted' AND (
                   NOT ((scope='selected' AND coalesce(m.projects,0) BETWEEN 1 AND ?1)
                     OR (scope='all' AND m.projects IS NULL))
+                  OR (SELECT k.credential_id FROM integration_key_history k
+                      WHERE k.integration_id=h.integration_id AND k.sequence<h.sequence
+                      ORDER BY k.generation DESC LIMIT 1) IS NULL
                   OR (previous_kind='external_project_granted' AND previous_key<>key_audit_id)))
              OR (kind='external_project_revoked' AND (
                   scope<>'revoked' OR m.projects IS NOT NULL OR previous_kind IS NOT 'external_project_granted'
@@ -403,7 +420,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
            WHERE a.kind IN ('external_project_granted','external_project_revoked') AND g.generation IS NULL
          ) OR EXISTS(
            SELECT 1 FROM external_project_grant_members m
-           LEFT JOIN external_project_grants g USING(generation)
+           LEFT JOIN external_project_grants g USING(grant_id)
            LEFT JOIN activity created ON created.project_id=m.project_id
              AND created.project_default_workflow_revision=1 AND created.kind='project_created'
            WHERE g.sequence IS NULL OR created.sequence IS NULL OR created.sequence>=g.sequence
@@ -430,86 +447,144 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             "invalid external key audit ID"
         );
     }
-    let invalid_route: bool = db.query_row(
+    // A canonical policy result is deliberately independent of live grants,
+    // but must still belong to the issue's project.
+    let invalid_route_project: bool = db.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM agent_routes r WHERE r.grant_id IS NOT NULL
-              AND NOT EXISTS(SELECT 1 FROM current_qualified_route_grants g
-                             WHERE g.issue_id=r.issue_id)
+            SELECT 1 FROM agent_routes r LEFT JOIN issues i ON i.id=r.issue_id
+            WHERE i.id IS NULL OR r.project_id IS NOT i.project_id
          )",
         [],
         |r| r.get(0),
     )?;
-    anyhow::ensure!(!invalid_route, "invalid persisted qualified actor route");
+    anyhow::ensure!(
+        !invalid_route_project,
+        "invalid persisted qualified actor route"
+    );
     // Historical events retain their grant after withdrawal or held restore.
     // Check the projected issue, the grant's lifetime and the project's birth.
+    // Ordinary and related rows follow the last route boundary of the
+    // projected issue, which may differ from the primary event's subject.
     let invalid_lineage: bool = db.query_row(
-        "WITH provenance AS (
-            SELECT sequence,issue_id,route_actor,route_project_id,route_grant_id FROM activity
-            WHERE route_actor IS NOT NULL OR route_project_id IS NOT NULL OR route_grant_id IS NOT NULL
-            UNION ALL
-            SELECT sequence,issue_id,route_actor,route_project_id,route_grant_id
-            FROM route_activity_related
-         )
-         SELECT EXISTS(
-            SELECT 1 FROM provenance r
+        "SELECT EXISTS(
+            SELECT 1 FROM actor_route_activity r
             LEFT JOIN issues i ON i.id=r.issue_id
-            LEFT JOIN external_project_grants g ON g.grant_id=r.route_grant_id
-            LEFT JOIN external_project_grants next ON next.generation=g.generation+1
+            LEFT JOIN activity a ON a.sequence=r.sequence
+            LEFT JOIN activity_related related ON (related.issue_id,related.sequence)=(r.issue_id,r.sequence)
+            LEFT JOIN external_project_grants g ON g.grant_id=r.grant_id
+            LEFT JOIN integration_key k ON k.id=g.integration_id
+            LEFT JOIN activity boundary ON boundary.sequence=(
+                SELECT b.sequence FROM activity b
+                WHERE b.issue_id=r.issue_id AND b.sequence<r.sequence
+                  AND b.kind IN ('route_entered','route_exited')
+                ORDER BY b.sequence DESC LIMIT 1)
+            LEFT JOIN external_project_grants next ON next.integration_id=g.integration_id
+              AND next.generation=g.generation+1
             LEFT JOIN activity created ON created.project_id=i.project_id
               AND created.project_default_workflow_revision=1 AND created.kind='project_created'
-            WHERE i.id IS NULL
-              OR (i.project_id='default' AND (r.route_project_id IS NOT NULL OR r.route_grant_id IS NOT NULL))
-              OR (i.project_id<>'default' AND (
-                   r.route_actor IS NOT 'tracer' OR r.route_project_id IS NOT i.project_id
-                   OR g.sequence IS NULL OR r.sequence<=g.sequence
-                   OR created.sequence IS NULL OR r.sequence<=created.sequence
-                   OR r.sequence>=next.sequence
-                   OR NOT (g.scope='all' OR (g.scope='selected' AND EXISTS(
-                        SELECT 1 FROM external_project_grant_members m
-                        WHERE (m.generation,m.project_id)=(g.generation,i.project_id))))))
+            WHERE i.id IS NULL OR r.project_id IS NOT i.project_id
+               OR (r.related=0 AND a.issue_id IS NOT r.issue_id)
+               OR (r.related=1 AND related.issue_id IS NULL)
+               OR a.kind IN ('issue_runner_opted_in','issue_runner_opted_out')
+               OR (CASE WHEN r.related=0 AND a.kind IN ('route_entered','route_exited')
+                     THEN (a.route_actor IS '*' OR a.route_actor IS k.actor)
+                     ELSE (boundary.kind IS 'route_entered'
+                       AND (boundary.route_actor IS '*' OR boundary.route_actor IS k.actor))
+                   END) IS NOT TRUE
+               OR g.sequence IS NULL OR r.sequence<=g.sequence
+               OR created.sequence IS NULL OR r.sequence<=created.sequence
+               OR r.sequence>=next.sequence
+               OR (SELECT v.credential_id FROM integration_key_history v
+                   WHERE v.integration_id=g.integration_id AND v.sequence<r.sequence
+                   ORDER BY v.generation DESC LIMIT 1) IS NULL
+               OR NOT (g.scope='all' OR (g.scope='selected' AND EXISTS(
+                    SELECT 1 FROM external_project_grant_members m
+                    WHERE (m.grant_id,m.project_id)=(g.grant_id,r.project_id))))
          )",
         [],
         |r| r.get(0),
     )?;
     anyhow::ensure!(!invalid_lineage, "invalid qualified actor activity lineage");
-    // The state write withdraws the authorized route immediately before
-    // recording the transition. The two rows must agree on the grant and
-    // issue change even when a later grant has replaced it.
+    // Canonical route changes encode their audience explicitly. Unlike
+    // ordinary issue events, a missing route audience is reconstructible:
+    // we have the actor selector and exact event-time grant/key histories.
+    let missing_route_audience: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
+            JOIN integration_key k ON (a.route_actor='*' OR a.route_actor=k.actor)
+            JOIN external_project_grants g ON g.integration_id=k.id
+               AND g.generation=(SELECT max(v.generation) FROM external_project_grants v
+                                 WHERE v.integration_id=k.id AND v.sequence<a.sequence)
+            JOIN activity created ON created.project_id=i.project_id
+              AND created.project_default_workflow_revision=1 AND created.kind='project_created'
+            WHERE a.kind IN ('route_entered','route_exited') AND a.route_actor IS NOT NULL
+              AND created.sequence<a.sequence
+              AND (g.scope='all' OR (g.scope='selected' AND EXISTS(
+                    SELECT 1 FROM external_project_grant_members m
+                    WHERE (m.grant_id,m.project_id)=(g.grant_id,i.project_id))))
+              AND (SELECT v.credential_id FROM integration_key_history v
+                   WHERE v.integration_id=k.id AND v.sequence<a.sequence
+                   ORDER BY v.generation DESC LIMIT 1) IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM actor_route_activity r
+                  WHERE (r.sequence,r.issue_id,r.grant_id,r.project_id)
+                     =(a.sequence,i.id,g.grant_id,i.project_id) AND r.related=0)
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(
+        !missing_route_audience,
+        "invalid qualified actor activity lineage"
+    );
+    // A state write withdraws the exact authorized route immediately
+    // before recording its transition. The projection supplies the audience
+    // for that exit; do not accept a matching row from an earlier batch.
     let invalid_action: bool = db.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM activity a JOIN issues i ON i.id=a.issue_id
              LEFT JOIN activity exit ON exit.sequence=a.sequence-1
+             LEFT JOIN external_project_grants g ON g.grant_id=a.route_grant_id
+             LEFT JOIN integration_key k ON k.id=g.integration_id
+             LEFT JOIN integration_key_history key ON key.credential_id=a.external_credential_id
              WHERE a.kind='issue_transitioned'
-               AND (a.route_grant_id IS NOT NULL
-                    OR (i.project_id<>'default' AND a.actor='external:'||?1))
-               AND (a.actor IS NOT ('external:'||?1) OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
+               AND (a.route_grant_id IS NOT NULL OR substr(a.actor,1,9)='external:')
+               AND (a.actor IS NOT ('external:'||k.actor)
+                    OR a.route_actor IS NOT k.actor
+                    OR key.integration_id IS NOT g.integration_id
+                    OR key.credential_id IS NOT (
+                        SELECT active.credential_id FROM integration_key_history active
+                        WHERE active.integration_id=k.id AND active.sequence<a.sequence
+                        ORDER BY active.generation DESC LIMIT 1)
+                    OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL
                     OR a.route_grant_id IS NULL OR a.route_project_id IS NOT i.project_id
                     OR exit.kind IS NOT 'route_exited' OR exit.actor IS NOT 'server'
                     OR exit.issue_id IS NOT a.issue_id OR exit.issue_version IS NOT a.issue_version
                     OR exit.workflow_state IS NOT a.from_state
                     OR exit.definition_revision IS NOT a.workflow_revision
+                    OR NOT EXISTS(
+                        SELECT 1 FROM actor_route_activity audience
+                        WHERE (audience.sequence,audience.issue_id,audience.grant_id,audience.project_id)
+                           IS (exit.sequence,a.issue_id,a.route_grant_id,a.route_project_id)
+                          AND audience.related=0)
                     OR a.definition_revision IS NOT a.workflow_revision
                     OR (a.from_entry_version>0 AND a.from_entry_version<a.issue_version
                         AND a.issue_version<=i.version) IS NOT TRUE
-                    OR exit.route_project_id IS NOT a.route_project_id
-                    OR exit.route_grant_id IS NOT a.route_grant_id
                     OR NOT EXISTS (
                         SELECT 1 FROM workflow_edges e JOIN workflow_states source
                           ON (source.revision,source.id)=(e.revision,e.source)
                         WHERE (e.revision,e.source,e.action,e.destination)=
                               (a.workflow_revision,a.from_state,a.action,a.workflow_state)
-                          AND e.external AND source.kind='active'))
+                          AND (e.actors_unrestricted OR EXISTS(
+                                SELECT 1 FROM workflow_edge_external_actors allowed
+                                WHERE (allowed.revision,allowed.edge_id,allowed.name)=(e.revision,e.id,k.actor)))
+                          AND source.kind='active'))
          )",
-        [ACTOR_NAME],
+        [],
         |row| row.get(0),
     )?;
     anyhow::ensure!(
         !invalid_action,
         "invalid qualified actor transition attribution"
-    );
-    anyhow::ensure!(
-        restore::identity(db)?.is_none() || !latest(db)?.is_some_and(|grant| grant.scope.active()),
-        "held restore contains an active explicit external project grant"
     );
     Ok(())
 }
@@ -563,6 +638,141 @@ mod tests {
     }
 
     #[test]
+    fn named_keys_and_grants_are_independent_through_rotation_and_restore() -> anyhow::Result<()> {
+        use crate::integration_key::{Change, Mutation, Operation};
+
+        let root = tempfile::tempdir()?;
+        let mut store = open(&root.path().join("db"), None)?;
+        project(&mut store, "ops", "Operations");
+        let register = |store: &mut Store, actor| -> anyhow::Result<_> {
+            let Mutation::Provisioned(key) = store.change_integration_key(
+                USER,
+                actor,
+                Change {
+                    expected: None,
+                    operation: Operation::Register,
+                },
+            )?
+            else {
+                anyhow::bail!("expected a credential")
+            };
+            Ok(key)
+        };
+        let ci = register(&mut store, "ci")?;
+        let qa = register(&mut store, "qa")?;
+        assert_ne!(ci.view.integration_id, qa.view.integration_id);
+        assert!(register(&mut store, "ci").is_err());
+        assert!(store.integration_key(USER, "tracer").is_err());
+
+        let ci_baseline = store.external_project_grant(USER, "ci")?.version;
+        let qa_baseline = store.external_project_grant(USER, "qa")?.version;
+        assert_eq!(ci_baseline.generation, qa_baseline.generation);
+        assert_eq!(ci_baseline.grant_id, qa_baseline.grant_id);
+        assert_ne!(ci_baseline.binding, qa_baseline.binding);
+        assert!(matches!(
+            store.set_external_project_grant(USER, "qa", ci_baseline, DesiredGrant::All {}),
+            Err(Error::Conflict("stale external project grant version"))
+        ));
+        let ci_grant = store.set_external_project_grant(
+            USER,
+            "ci",
+            ci_baseline,
+            DesiredGrant::Selected {
+                project_ids: vec!["ops".into()],
+            },
+        )?;
+        let qa_grant =
+            store.set_external_project_grant(USER, "qa", qa_baseline, DesiredGrant::All {})?;
+        assert_eq!(ci_grant.version.generation, qa_grant.version.generation);
+        assert_ne!(ci_grant.version.grant_id, qa_grant.version.grant_id);
+        assert!(matches!(
+            store.set_external_project_grant(
+                USER,
+                "qa",
+                ci_grant.version,
+                DesiredGrant::Revoked {}
+            ),
+            Err(Error::Conflict(_))
+        ));
+
+        let grant = |store: &Store, bearer, actor, project| {
+            explicit_grant(&store.db, &store.keys, bearer, actor, project)
+        };
+        assert!(grant(&store, &ci.bearer, "ci", "default")?.is_none());
+        assert!(matches!(
+            grant(&store, &ci.bearer, "qa", "ops"),
+            Err(Error::Unauthorized)
+        ));
+        assert!(grant(&store, &qa.bearer, "qa", "default")?.is_some());
+        let old = grant(&store, &ci.bearer, "ci", "ops")?.unwrap().principal;
+        let Mutation::Provisioned(new_ci) = store.change_integration_key(
+            USER,
+            "ci",
+            Change {
+                expected: Some(ci.view.version),
+                operation: Operation::Rotate,
+            },
+        )?
+        else {
+            anyhow::bail!("expected a replacement credential")
+        };
+        assert!(matches!(
+            store.check_integration_subscription(old),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(
+            store.external_project_grant(USER, "ci")?.version,
+            ci_grant.version
+        );
+        assert!(grant(&store, &new_ci.bearer, "ci", "ops")?.is_some());
+        assert!(grant(&store, &qa.bearer, "qa", "ops")?.is_some());
+
+        store.change_integration_key(
+            USER,
+            "ci",
+            Change {
+                expected: Some(new_ci.view.version),
+                operation: Operation::Revoke,
+            },
+        )?;
+        assert!(matches!(
+            grant(&store, &new_ci.bearer, "ci", "ops"),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(
+            store.external_project_grant(USER, "ci")?.scope,
+            Scope::Revoked
+        );
+        assert_eq!(
+            store.external_project_grant(USER, "qa")?.version,
+            qa_grant.version
+        );
+        integration_keys::verify(&store.db)?;
+        verify(&store.db)?;
+
+        let tx = store.db.transaction()?;
+        integration_keys::retire_for_restore(&tx)?;
+        assert_eq!(
+            latest_grant(&tx, qa.view.integration_id)?.unwrap().scope,
+            GrantScope::Revoked
+        );
+        assert_eq!(
+            latest_grant(&tx, ci.view.integration_id)?
+                .unwrap()
+                .generation,
+            2
+        );
+        integration_keys::verify(&tx)?;
+        verify(&tx)?;
+        tx.commit()?;
+        assert!(matches!(
+            grant(&store, &qa.bearer, "qa", "default"),
+            Err(Error::Unauthorized)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn explicit_sets_are_generation_checked_and_historical() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("source");
@@ -602,7 +812,7 @@ mod tests {
 
         assert_eq!(
             first.key_audit_id,
-            store.integration_key(USER)?.integration_id
+            store.integration_key(USER, ACTOR_NAME)?.integration_id
         );
         assert_eq!(
             set(&mut store, 1, &["default", "ops"])?.as_ref(),
@@ -638,7 +848,13 @@ mod tests {
         drop(store);
 
         let store = open(&path, Some(KEY))?;
-        assert_eq!(latest(&store.db)?, Some(revoked));
+        assert_eq!(
+            latest_grant(
+                &store.db,
+                integration_keys::integration_id(&store.db, ACTOR_NAME)?
+            )?,
+            Some(revoked)
+        );
         assert!(read(&store, KEY, "ops")?.is_none());
         Ok(())
     }
@@ -666,6 +882,10 @@ mod tests {
             .issue_id;
         let selected = set(&mut store, 0, &["default"])?.unwrap();
         assert_eq!(selected.scope, GrantScope::Selected);
+        assert_eq!(
+            store.actor_workflow(default_issue, KEY)?.view.issue_id,
+            default_issue
+        );
 
         let all = store
             .fixture_set_external_project_grant(USER, 1, GrantRequest::All)?
@@ -714,14 +934,14 @@ mod tests {
         let revoked = set(&mut store, 3, &[])?.unwrap();
         assert_eq!(revoked.scope, GrantScope::Revoked);
         assert!(read(&store, KEY, "ops")?.is_none());
-        assert_eq!(
-            store.actor_workflow(default_issue, KEY)?.view.issue_id,
-            default_issue
-        );
+        assert!(matches!(
+            store.actor_workflow(default_issue, KEY),
+            Err(Error::Unauthorized)
+        ));
         verify(&store.db)?;
         let malformed = store.db.transaction()?;
         malformed.execute(
-            "INSERT INTO external_project_grant_members VALUES(2,'default')",
+            "INSERT INTO external_project_grant_members SELECT grant_id,'default' FROM external_project_grants WHERE generation=2",
             [],
         )?;
         assert!(verify(&malformed).is_err());
@@ -738,11 +958,12 @@ mod tests {
         let original = store
             .fixture_set_external_project_grant(USER, 0, GrantRequest::All)?
             .unwrap();
-        let old = store.integration_key(USER)?;
+        let old = store.integration_key(USER, ACTOR_NAME)?;
         let Mutation::Provisioned(new) = store.change_integration_key(
             USER,
+            ACTOR_NAME,
             Change {
-                expected: old.version,
+                expected: Some(old.version),
                 operation: Operation::Rotate,
             },
         )?
@@ -757,8 +978,9 @@ mod tests {
         assert_eq!(read(&store, &new.bearer, "ops")?.unwrap().grant, original);
         store.change_integration_key(
             USER,
+            ACTOR_NAME,
             Change {
-                expected: new.view.version,
+                expected: Some(new.view.version),
                 operation: Operation::Revoke,
             },
         )?;
@@ -766,12 +988,21 @@ mod tests {
             read(&store, &new.bearer, "ops"),
             Err(Error::Unauthorized)
         ));
-        assert_eq!(latest(&store.db)?.unwrap().scope, GrantScope::Revoked);
-        let inactive = store.integration_key(USER)?;
+        assert_eq!(
+            latest_grant(
+                &store.db,
+                integration_keys::integration_id(&store.db, ACTOR_NAME)?
+            )?
+            .unwrap()
+            .scope,
+            GrantScope::Revoked
+        );
+        let inactive = store.integration_key(USER, ACTOR_NAME)?;
         let Mutation::Provisioned(next) = store.change_integration_key(
             USER,
+            ACTOR_NAME,
             Change {
-                expected: inactive.version,
+                expected: Some(inactive.version),
                 operation: Operation::Register,
             },
         )?
@@ -791,7 +1022,7 @@ mod tests {
         project(&mut fixture, "ops", "Operations");
         fixture.fixture_set_external_project_grant(USER, 0, GrantRequest::All)?;
         fixture.db.execute(
-            "UPDATE integration_key SET credential_id=NULL, verifier=NULL",
+            "UPDATE integration_key SET credential_id=NULL, locator=NULL, verifier=NULL",
             [],
         )?;
         assert!(
@@ -854,13 +1085,15 @@ destination := {"kind":"external_actor","actor":"tracer"}
             agent_work::ActorRouteTurn::Done
         ));
         assert!(restored_store.db.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM agent_routes WHERE grant_id IS NOT NULL)",
+            "SELECT NOT EXISTS(SELECT 1 FROM agent_routes)
+                AND NOT EXISTS(SELECT 1 FROM actor_route_projection)",
             [],
             |row| row.get::<_, bool>(0),
         )?);
         assert_eq!(
             restored_store.db.query_row(
-                "SELECT route_grant_id FROM activity WHERE kind='route_entered' AND route_project_id='ops'",
+                "SELECT r.grant_id FROM actor_route_activity r JOIN activity a USING(sequence)
+                 WHERE a.kind='route_entered' AND r.project_id='ops'",
                 [],
                 |row| row.get::<_, String>(0),
             )?,
@@ -874,16 +1107,10 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let metadata = std::fs::read(&manifest_path)?;
         for (case, defect, expected) in [
             (
-                "historical route grant",
-                "UPDATE agent_routes SET grant_id=
-                  (SELECT grant_id FROM external_project_grants WHERE generation=1)",
-                ERROR,
-            ),
-            (
                 "out of scope",
                 "DELETE FROM external_project_grant_members
-                  WHERE generation=2 AND project_id='ops'",
-                ERROR,
+                  WHERE grant_id=(SELECT grant_id FROM external_project_grants WHERE generation=2) AND project_id='ops'",
+                "invalid qualified actor activity lineage",
             ),
             (
                 "wrong issue project",
@@ -895,35 +1122,49 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 "UPDATE restore_control SET restore_id=?1",
                 "invalid integration key state",
             ),
-            ("latest grant revoked", "", ERROR),
+            ("audience after grant revocation", "", "invalid qualified actor activity lineage"),
             (
                 "activity under a superseded grant",
-                "UPDATE activity SET route_grant_id=
+                "UPDATE actor_route_activity SET grant_id=
                   (SELECT grant_id FROM external_project_grants WHERE generation=1)
-                 WHERE kind='route_entered' AND route_project_id='ops'",
+                 WHERE sequence=(SELECT sequence FROM activity WHERE kind='route_entered')",
                 "invalid qualified actor activity lineage",
             ),
             (
                 "activity attributed to the wrong granted project",
-                "UPDATE activity SET route_project_id='peer'
-                 WHERE kind='route_entered' AND route_project_id='ops'",
+                "UPDATE actor_route_activity SET project_id='peer'
+                 WHERE sequence=(SELECT sequence FROM activity WHERE kind='route_entered')",
+                "invalid qualified actor activity lineage",
+            ),
+            (
+                "activity attributed to the wrong named actor",
+                "UPDATE activity SET route_actor='other'
+                 WHERE kind='route_entered'",
                 "invalid qualified actor activity lineage",
             ),
             (
                 "missing activity lineage",
-                "UPDATE activity SET route_project_id=NULL,route_grant_id=NULL
-                 WHERE kind='route_entered' AND route_project_id='ops'",
+                "DELETE FROM actor_route_activity
+                 WHERE sequence=(SELECT sequence FROM activity WHERE kind='route_entered')",
                 "invalid qualified actor activity lineage",
             ),
         ] {
             std::fs::write(&image, &original)?;
             let mut db = Connection::open(&image)?;
             db.pragma_update(None, "foreign_keys", true)?;
-            if case == "latest grant revoked" {
+            if case == "audience after grant revocation" {
                 let tx = db.transaction()?;
-                tx.execute_batch("CREATE TEMP TABLE saved_routes AS SELECT * FROM agent_routes")?;
-                retire(&tx, "server")?;
-                tx.execute_batch("INSERT INTO agent_routes SELECT * FROM saved_routes")?;
+                retire(&tx, integration_keys::integration_id(&tx, ACTOR_NAME)?, "server")?;
+                tx.execute(
+                    "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+                     SELECT 'route_entered','server',issue_id,state_id,issue_version,target FROM agent_routes",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO actor_route_activity(sequence,issue_id,grant_id,project_id)
+                     SELECT ?1,issue_id,?2,project_id FROM agent_routes",
+                    params![tx.last_insert_rowid(), grant.grant_id.to_string()],
+                )?;
                 tx.commit()?;
             } else if case == "restore hold" {
                 db.execute(defect, [Uuid::new_v4().to_string()])?;
@@ -979,6 +1220,212 @@ destination := {"kind":"external_actor","actor":"tracer"}
     }
 
     #[test]
+    fn event_audiences_reject_a_granted_actor_outside_the_historical_route() -> anyhow::Result<()> {
+        use crate::{
+            integration_key::{Change, Operation},
+            issue_comments::{AppendComment, CommentTarget},
+        };
+
+        let root = tempfile::tempdir()?;
+        let mut store = open(&root.path().join("db"), Some(KEY))?;
+        project(&mut store, "ops", "Operations");
+        let create = |store: &mut Store, title: &str| {
+            store.create_in_project(
+                "ops",
+                CreateIssue {
+                    title: title.into(),
+                    description: None,
+                    request_id: Uuid::new_v4(),
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )
+        };
+        let routed = create(&mut store, "Routed prerequisite")?.issue_id;
+        store.change_integration_key(
+            USER,
+            "other",
+            Change {
+                expected: None,
+                operation: Operation::Register,
+            },
+        )?;
+        let observed = store.external_project_grant(USER, "other")?.version;
+        let foreign_grant = store
+            .set_external_project_grant(USER, "other", observed, DesiredGrant::All {})?
+            .version
+            .grant_id
+            .unwrap()
+            .to_string();
+        set(&mut store, 0, &["ops"])?;
+        store.install_destination(
+            USER,
+            ReplacePolicy {
+                base_revision: 1,
+                source: r#"package shunt.routing
+destination := {"kind":"external_actor","actor":"tracer"}
+"#
+                .into(),
+            },
+        )?;
+        let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
+        store.publish_destination("ops", route)?;
+        let reference = routed.to_string();
+        let comment = store.append_comment(
+            USER,
+            CommentTarget::Scoped {
+                project: "ops",
+                reference: &reference,
+            },
+            Ok(AppendComment {
+                body: "A real visible comment".into(),
+                base_version: None,
+                blind: true,
+                request_id: Uuid::new_v4(),
+            }),
+        )?;
+        let dependent = create(&mut store, "Related dependent")?.issue_id;
+        store.set_blocker(USER, dependent, routed, true)?;
+        verify(&store.db)?;
+
+        let rejects = |db: &Connection| {
+            assert!(
+                verify(db)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid qualified actor activity lineage")
+            );
+        };
+        {
+            let tx = store.db.transaction()?;
+            assert_eq!(
+                tx.execute(
+                    "UPDATE actor_route_activity SET grant_id=? WHERE sequence=? AND related=0",
+                    params![foreign_grant, comment.sequence],
+                )?,
+                1,
+            );
+            rejects(&tx);
+        }
+        {
+            let tx = store.db.transaction()?;
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO actor_route_activity(sequence,issue_id,grant_id,project_id,related)
+                     SELECT r.sequence,r.issue_id,?1,i.project_id,1
+                     FROM activity_related r JOIN issues i ON i.id=r.issue_id
+                     JOIN activity a ON a.sequence=r.sequence
+                     WHERE r.issue_id=?2 AND a.issue_id=?3",
+                    params![foreign_grant, reference, dependent.to_string()],
+                )?,
+                1,
+            );
+            rejects(&tx);
+        }
+        verify(&store.db)?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_and_revoked_grant_versions_cannot_cross_enrollment_or_restore() -> anyhow::Result<()> {
+        use crate::{
+            backup,
+            integration_key::{Change, Mutation, Operation},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("source");
+        let bundle = directory.path().join("bundle");
+        let target = directory.path().join("target");
+        let reference = schema_reference()?;
+        let mut store = open(&source, None)?;
+        let key_change = |store: &mut Store, actor, operation| {
+            let expected = store
+                .integration_key(USER, actor)
+                .ok()
+                .map(|key| key.version);
+            store.change_integration_key(
+                USER,
+                actor,
+                Change {
+                    expected,
+                    operation,
+                },
+            )
+        };
+        for actor in ["empty", "revoked"] {
+            assert!(matches!(
+                key_change(&mut store, actor, Operation::Register)?,
+                Mutation::Provisioned(_)
+            ));
+        }
+        let empty = store.external_project_grant(USER, "empty")?.version;
+        assert_eq!(empty.generation, 0);
+        assert_eq!(empty.grant_id, None);
+        let revoked_start = store.external_project_grant(USER, "revoked")?.version;
+        let granted = store.set_external_project_grant(
+            USER,
+            "revoked",
+            revoked_start,
+            DesiredGrant::All {},
+        )?;
+        let revoked = store.set_external_project_grant(
+            USER,
+            "revoked",
+            granted.version,
+            DesiredGrant::Revoked {},
+        )?;
+        let assert_stale = |store: &mut Store, actor, stale: GrantVersion| {
+            let before = store.external_project_grant(USER, actor)?.version;
+            assert_eq!(
+                (stale.generation, stale.grant_id),
+                (before.generation, before.grant_id)
+            );
+            assert_ne!(stale.binding, before.binding);
+            let sequence = activity::high_water(&store.db)?;
+            assert!(matches!(
+                store.set_external_project_grant(USER, actor, stale, DesiredGrant::All {}),
+                Err(Error::Conflict("stale external project grant version"))
+            ));
+            assert_eq!(store.external_project_grant(USER, actor)?.version, before);
+            assert_eq!(activity::high_water(&store.db)?, sequence);
+            Ok::<_, Error>(())
+        };
+
+        key_change(&mut store, "empty", Operation::Revoke)?;
+        let inactive = store.external_project_grant(USER, "empty")?.version;
+        key_change(&mut store, "empty", Operation::Register)?;
+        assert_stale(&mut store, "empty", empty)?;
+        assert_stale(&mut store, "empty", inactive)?;
+        let empty = store.external_project_grant(USER, "empty")?.version;
+        drop(store);
+
+        backup::backup(&source, &bundle, &reference)?;
+        let mut store = open(&source, None)?;
+        key_change(&mut store, "post-snapshot", Operation::Register)?;
+        let original = store.external_project_grant(USER, "post-snapshot")?.version;
+        drop(store);
+        let restored = backup::restore(&bundle, &target, &reference)?;
+        let mut store = open(&target.join("shunt.sqlite"), None)?;
+        store.activate_restored(USER, restored.restore.unwrap().restore_id, true)?;
+        for (actor, stale) in [
+            ("empty", empty),
+            ("revoked", revoked.version),
+            ("post-snapshot", original),
+        ] {
+            key_change(&mut store, actor, Operation::Register)?;
+            assert_stale(&mut store, actor, stale)?;
+            let observed = store.external_project_grant(USER, actor)?.version;
+            let grant =
+                store.set_external_project_grant(USER, actor, observed, DesiredGrant::All {})?;
+            assert_eq!(grant.scope, Scope::All);
+            assert_eq!(grant.version.binding, observed.binding);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restore_of_an_older_grant_requires_explicit_regrant_and_rejects_bad_history()
     -> anyhow::Result<()> {
         use crate::backup;
@@ -1000,13 +1447,19 @@ destination := {"kind":"external_actor","actor":"tracer"}
         backup::backup(&source, &bundle, &reference)?;
         let mut store = open(&source, Some(KEY))?;
         let source_revoked = set(&mut store, 2, &[])?.unwrap();
+        let source_revoked_version = store.external_project_grant(USER, ACTOR_NAME)?.version;
         let source_regrant = set(&mut store, 3, &["ops"])?.unwrap();
+        let source_regrant_version = store.external_project_grant(USER, ACTOR_NAME)?.version;
         drop(store);
 
         let report = backup::restore(&bundle, &target, &reference)?;
         let restore_id = report.restore.unwrap().restore_id;
         let mut store = open(&target.join("shunt.sqlite"), Some(KEY))?;
-        let revoked = latest(&store.db)?.unwrap();
+        let revoked = latest_grant(
+            &store.db,
+            integration_keys::integration_id(&store.db, ACTOR_NAME)?,
+        )?
+        .unwrap();
         assert_eq!(revoked.scope, GrantScope::Revoked);
         assert_eq!(revoked.key_audit_id, original.key_audit_id);
         assert_eq!(revoked.generation, 3);
@@ -1015,15 +1468,14 @@ destination := {"kind":"external_actor","actor":"tracer"}
             read(&store, KEY, "later"),
             Err(Error::Unauthorized)
         ));
-        assert_eq!(
-            store.external_project_grant(USER)?.version,
-            revoked.version()
-        );
+        let held_version = store.external_project_grant(USER, ACTOR_NAME)?.version;
+        assert_eq!(held_version.generation, revoked.generation);
+        assert_eq!(held_version.grant_id, Some(revoked.grant_id));
         let selected = || DesiredGrant::Selected {
             project_ids: vec!["ops".into()],
         };
         assert!(matches!(
-            store.set_external_project_grant(USER, revoked.version(), selected()),
+            store.set_external_project_grant(USER, ACTOR_NAME, held_version, selected()),
             Err(Error::Conflict("dispatch held after restore"))
         ));
         drop(store);
@@ -1035,22 +1487,27 @@ destination := {"kind":"external_actor","actor":"tracer"}
             read(&store, KEY, "later"),
             Err(Error::Unauthorized)
         ));
-        let restored_version = store.external_project_grant(USER)?.version;
+        let restored_version = store.external_project_grant(USER, ACTOR_NAME)?.version;
         assert_eq!(source_revoked.generation, restored_version.generation);
         assert_ne!(Some(source_revoked.grant_id), restored_version.grant_id);
         let activity = activity::high_water(&store.db)?;
         assert!(matches!(
-            store.set_external_project_grant(USER, source_revoked.version(), selected()),
+            store.set_external_project_grant(USER, ACTOR_NAME, source_revoked_version, selected()),
             Err(Error::Conflict("stale external project grant version"))
         ));
         assert_eq!(activity::high_water(&store.db)?, activity);
         assert_eq!(
-            store.external_project_grant(USER)?.version,
+            store.external_project_grant(USER, ACTOR_NAME)?.version,
             restored_version
         );
         let fresh = store.fixture_register_integration(USER)?;
-        store.set_external_project_grant(USER, restored_version, selected())?;
-        let restored_regrant = latest(&store.db)?.unwrap();
+        let enrolled_version = store.external_project_grant(USER, ACTOR_NAME)?.version;
+        store.set_external_project_grant(USER, ACTOR_NAME, enrolled_version, selected())?;
+        let restored_regrant = latest_grant(
+            &store.db,
+            integration_keys::integration_id(&store.db, ACTOR_NAME)?,
+        )?
+        .unwrap();
         assert_eq!(restored_regrant.generation, 4);
         assert_eq!(restored_regrant.generation, source_regrant.generation);
         assert_ne!(restored_regrant.sequence, source_regrant.sequence);
@@ -1058,12 +1515,13 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_ne!(restored_regrant.grant_id, source_regrant.grant_id);
         let activity = activity::high_water(&store.db)?;
         assert!(matches!(
-            store.set_external_project_grant(USER, source_regrant.version(), selected()),
+            store.set_external_project_grant(USER, ACTOR_NAME, source_regrant_version, selected()),
             Err(Error::Conflict("stale external project grant version"))
         ));
+        let regrant_version = store.external_project_grant(USER, ACTOR_NAME)?.version;
         let repeated =
-            store.set_external_project_grant(USER, restored_regrant.version(), selected())?;
-        assert_eq!(repeated.version, restored_regrant.version());
+            store.set_external_project_grant(USER, ACTOR_NAME, regrant_version, selected())?;
+        assert_eq!(repeated.version, regrant_version);
         assert_eq!(activity::high_water(&store.db)?, activity);
         drop(store);
         let store = open(&target.join("shunt.sqlite"), Some(KEY))?;
@@ -1076,18 +1534,28 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let image = bundle.join("shunt.sqlite");
         let manifest_path = bundle.join("manifest.json");
         let invalid = root.join("invalid");
+        let clean = std::fs::read(&image)?;
         for (corruption, error) in [
             (
-                "UPDATE external_project_grant_members SET project_id='later' WHERE generation=1;",
+                "UPDATE external_project_grant_members SET project_id='later' WHERE grant_id=(SELECT grant_id FROM external_project_grants WHERE generation=1);",
                 "invalid external project grant history",
             ),
             (
-                "UPDATE external_project_grant_members SET project_id='ops' WHERE generation=1;
+                "UPDATE external_project_grant_members SET grant_id=(SELECT key_audit_id FROM external_project_grants WHERE generation=1)
+                 WHERE grant_id=(SELECT grant_id FROM external_project_grants WHERE generation=1);
                  UPDATE external_project_grants SET grant_id=key_audit_id WHERE generation=1;",
                 "invalid external project grant ID",
             ),
         ] {
-            Connection::open(&image)?.execute_batch(corruption)?;
+            std::fs::write(&image, &clean)?;
+            let mut db = Connection::open(&image)?;
+            db.pragma_update(None, "foreign_keys", true)?;
+            let tx = db.transaction()?;
+            tx.pragma_update(None, "defer_foreign_keys", true)?;
+            tx.execute_batch(corruption)?;
+            tx.commit()?;
+            assert!(db.prepare("PRAGMA foreign_key_check")?.query([])?.next()?.is_none());
+            drop(db);
             let bytes = std::fs::read(&image)?;
             let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
             manifest["bytes"] = json!(bytes.len());

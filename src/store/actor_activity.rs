@@ -1,4 +1,4 @@
-//! Activity discovery for the configured external:tracer actor.
+//! Activity discovery for authorized external actors.
 use super::*;
 use serde::Serialize;
 use shunt::activity::{ACTOR_SNAPSHOT_LIMIT_CONFLICT, Membership};
@@ -63,6 +63,8 @@ pub(crate) struct QualifiedActorIssue {
 
 pub(crate) struct ActorActivity {
     pub(crate) principal: integration_keys::Principal,
+    grant_id: Uuid,
+    pub(crate) replay_floor: i64,
     pub high_water: i64,
     pub issues: Vec<ActorIssue>,
     pub state: Option<WorkflowStateId>,
@@ -115,24 +117,39 @@ pub(crate) struct ActorPage {
 const ACTIVITY_SQL: &str = "
     WITH primary_rows AS (
         SELECT sequence,0 AS related,issue_id,timestamp,kind,workflow_state,from_state,issue_version,
-               definition_revision,route_actor
+               definition_revision
         FROM activity WHERE sequence>?1 AND sequence<=?4 AND issue_id IS NOT NULL
         ORDER BY sequence LIMIT ?5
     ), related_rows AS (
         SELECT r.sequence,1 AS related,r.issue_id,a.timestamp,r.kind,r.workflow_state,
-               NULL AS from_state,r.issue_version,r.definition_revision,target.route_actor
+               NULL AS from_state,r.issue_version,r.definition_revision
         FROM activity_related r INDEXED BY actor_activity_sequence
         JOIN activity a ON a.sequence=r.sequence AND a.issue_id IS NOT NULL
-        LEFT JOIN route_activity_related target ON (target.issue_id,target.sequence)=(r.issue_id,r.sequence)
         WHERE (r.sequence,r.issue_id)>(?2,?3) AND r.sequence<=?4
         ORDER BY r.sequence,r.issue_id LIMIT ?5
     ), page AS (
         SELECT * FROM primary_rows UNION ALL SELECT * FROM related_rows
         ORDER BY sequence,related,issue_id LIMIT ?5
     )
-    SELECT page.*,i.project_id FROM page
-    LEFT JOIN issues i ON i.id=page.issue_id
+    SELECT page.*,EXISTS(SELECT 1 FROM actor_route_activity audience
+               WHERE audience.grant_id=?6 AND audience.project_id=?7
+                 AND (audience.sequence,audience.issue_id)= (page.sequence,page.issue_id) AND audience.related=page.related)
+    FROM page
     ORDER BY page.sequence,page.related,page.issue_id";
+
+// Seek the two exact destination ranges independently before checking
+// effective readiness or sorting. Unrelated projects and actors cannot
+// inflate the number of physical route rows examined under the store lock.
+const QUALIFIED_CANDIDATES: &str = "
+    WITH named AS MATERIALIZED (
+        SELECT issue_id FROM agent_routes INDEXED BY agent_routes_project
+        WHERE project_id=?1 AND outcome='external_actor' AND target=?2 LIMIT ?3
+    ), wildcard AS MATERIALIZED (
+        SELECT issue_id FROM agent_routes INDEXED BY agent_routes_project
+        WHERE project_id=?1 AND outcome='any_actor' AND target IS NULL LIMIT ?3
+    ), candidates AS MATERIALIZED (
+        SELECT issue_id FROM named UNION ALL SELECT issue_id FROM wildcard LIMIT ?3
+    )";
 
 // Read at most one lookahead per branch, then merge before decoding payloads.
 // Cap identifier bytes even on a malformed image. The related payload join
@@ -141,17 +158,16 @@ const ACTIVITY_SQL: &str = "
 // Only the exit describes queue membership.
 const QUALIFIED_PAGE_SQL: &str = "
     WITH primary_keys AS (
-        SELECT a.sequence,0 AS related,CASE WHEN octet_length(a.issue_id)=36 THEN a.issue_id END AS issue_id
-        FROM activity a INDEXED BY qualified_primary_actor_activity
-        WHERE a.route_project_id=?1 AND a.route_grant_id=?2 AND a.sequence>?3
-          AND a.kind<>'issue_transitioned'
-        ORDER BY a.sequence LIMIT ?7
+        SELECT x.sequence,0 AS related,CASE WHEN octet_length(x.issue_id)=36 THEN x.issue_id END AS issue_id
+        FROM actor_route_activity x JOIN activity a ON (a.sequence,a.issue_id)=(x.sequence,x.issue_id)
+        WHERE x.project_id=?1 AND x.grant_id=?2 AND x.related=0 AND x.sequence>?3 AND a.kind<>'issue_transitioned'
+        ORDER BY x.sequence LIMIT ?7
     ), related_keys AS (
-        SELECT r.sequence,1 AS related,CASE WHEN octet_length(r.issue_id)=36 THEN r.issue_id END AS issue_id
-        FROM route_activity_related r INDEXED BY qualified_related_actor_activity
-        WHERE r.route_project_id=?1 AND r.route_grant_id=?2
-          AND (r.sequence,r.issue_id)>=(?4,?5) AND NOT (?6 AND (r.sequence,r.issue_id)=(?4,?5))
-        ORDER BY r.sequence,r.issue_id LIMIT ?7
+        SELECT x.sequence,1 AS related,CASE WHEN octet_length(x.issue_id)=36 THEN x.issue_id END AS issue_id
+        FROM actor_route_activity x JOIN activity_related r ON (r.sequence,r.issue_id)=(x.sequence,x.issue_id)
+        WHERE x.project_id=?1 AND x.grant_id=?2 AND x.related=1
+          AND (x.sequence,x.issue_id)>=(?4,?5) AND NOT (?6 AND (x.sequence,x.issue_id)=(?4,?5))
+        ORDER BY x.sequence,x.issue_id LIMIT ?7
     ), page AS MATERIALIZED (
         SELECT * FROM primary_keys UNION ALL SELECT * FROM related_keys
         ORDER BY sequence,related,issue_id LIMIT ?7
@@ -220,6 +236,15 @@ pub(crate) fn verify_provenance(db: &Connection) -> anyhow::Result<()> {
 }
 
 impl Store {
+    pub(crate) fn integration_actor_name(&self, bearer: &str) -> Result<String> {
+        let principal = integration_keys::authorize(
+            &self.db,
+            &self.keys,
+            integration_keys::Proof::Bearer(bearer),
+        )?;
+        integration_keys::actor_name(&self.db, principal.integration)
+    }
+
     pub(crate) fn qualified_actor_snapshot(
         &mut self,
         key: &str,
@@ -228,7 +253,6 @@ impl Store {
     ) -> Result<QualifiedActorSnapshot> {
         let tx = self.db.transaction()?;
         let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
-            .filter(|_| project != agent_work::PROJECT)
             .ok_or(Error::Unauthorized)?;
         let grant_id = scope.grant.grant_id;
         let grant_key = grant_id.to_string();
@@ -236,11 +260,13 @@ impl Store {
         // Bound the exact route range in this transaction before checking
         // eligibility. Truncating the range could omit a matching route.
         let too_many: bool = tx.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM agent_routes INDEXED BY qualified_actor_route_scope
-                 WHERE project_id=?1 AND grant_id=?2 LIMIT 1 OFFSET ?3
-             )",
-            params![project, grant_key, QUALIFIED_ROUTE_LIMIT],
+            &format!("{QUALIFIED_CANDIDATES} SELECT count(*)>?4 FROM candidates"),
+            params![
+                project,
+                actor,
+                QUALIFIED_ROUTE_LIMIT + 1,
+                QUALIFIED_ROUTE_LIMIT
+            ],
             |row| row.get(0),
         )?;
         if too_many {
@@ -250,24 +276,25 @@ impl Store {
         {
             // Transfer only fixed-width identifiers and integers from SQLite.
             // A malformed identifier fails the whole snapshot.
-            let mut query = tx.prepare(
-                "SELECT CASE WHEN octet_length(i.id)=36 THEN i.id END,
-                        r.workflow_revision,
-                        CASE WHEN octet_length(r.state_id)=36 THEN r.state_id END,
-                        r.state_entry_version,r.issue_version
-                 FROM agent_routes r INDEXED BY qualified_actor_route_scope
-                 CROSS JOIN issues i ON (i.id,i.project_id)=(r.issue_id,r.project_id)
-                 WHERE r.project_id=?1 AND r.grant_id=?2 AND i.strikes<?3
-                   AND EXISTS(SELECT 1 FROM actor_route_projection a
-                              WHERE a.issue_id=i.id AND a.project_id=?1 AND a.route_actor=?4)
-                 ORDER BY i.number LIMIT ?5",
-            )?;
+            let mut query=tx.prepare(&format!(
+                "{QUALIFIED_CANDIDATES}
+                 SELECT CASE WHEN octet_length(i.id)=36 THEN i.id END,r.workflow_revision,
+                     CASE WHEN octet_length(r.state_id)=36 THEN r.state_id END,r.state_entry_version,r.issue_version
+                 FROM candidates candidate
+                 CROSS JOIN agent_routes r ON r.issue_id=candidate.issue_id
+                 CROSS JOIN issues i ON i.id=candidate.issue_id
+                 WHERE i.strikes<?4 AND EXISTS(
+                       SELECT 1 FROM actor_route_projection projected
+                       WHERE projected.issue_id=candidate.issue_id AND projected.grant_id=?5)
+                 ORDER BY i.number LIMIT ?6"
+            ))?;
             let mut rows = query.query(params![
                 project,
-                grant_key,
-                STALL_LIMIT.get(),
                 actor,
-                QUALIFIED_SNAPSHOT_LIMIT + 1,
+                QUALIFIED_ROUTE_LIMIT + 1,
+                STALL_LIMIT.get(),
+                grant_key,
+                QUALIFIED_SNAPSHOT_LIMIT + 1
             ])?;
             while let Some(row) = rows.next()? {
                 if issues.len() == QUALIFIED_SNAPSHOT_LIMIT {
@@ -306,8 +333,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
             .filter(|scope| {
-                project != agent_work::PROJECT
-                    && project == position.project
+                project == position.project
                     && scope.grant.grant_id == position.grant_id
                     && scope.principal == position.principal
             })
@@ -391,20 +417,23 @@ impl Store {
         let tx = self.db.transaction()?;
         let principal =
             integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
+        let scope =
+            external_project_grants::project_grant_for(&tx, principal, agent_work::PROJECT)?
+                .ok_or(Error::Unauthorized)?;
         let high_water = activity::high_water(&tx)?;
         let mut issues = Vec::new();
         if snapshot {
             let mut query = tx.prepare(
                 "SELECT r.issue_id,r.revision,r.workflow_state,r.state_entry_version,r.version
                  FROM current_actor_routes r JOIN issues i ON i.id=r.issue_id
-                 WHERE r.route_actor=?3 AND (?1 IS NULL OR r.workflow_state=?1)
+                 WHERE r.grant_id=?3 AND (?1 IS NULL OR r.workflow_state=?1)
                    AND i.strikes<?4
                  ORDER BY r.number LIMIT ?2",
             )?;
             let mut rows = query.query(params![
                 state.as_ref().map(WorkflowStateId::as_str),
                 SNAPSHOT_LIMIT + 1,
-                agent_work::ACTOR_NAME,
+                scope.grant.grant_id.to_string(),
                 STALL_LIMIT.get(),
             ])?;
             while let Some(row) = rows.next()? {
@@ -423,11 +452,20 @@ impl Store {
         tx.commit()?;
         Ok(ActorActivity {
             principal,
+            grant_id: scope.grant.grant_id,
+            replay_floor: scope.replay_floor,
             high_water,
             issues,
             state,
             kind,
         })
+    }
+
+    pub(crate) fn check_actor_activity(&self, query: &ActorActivity) -> Result<()> {
+        external_project_grants::project_grant_for(&self.db, query.principal, agent_work::PROJECT)?
+            .filter(|scope| scope.grant.grant_id == query.grant_id)
+            .map(|_| ())
+            .ok_or(Error::Unauthorized)
     }
 
     pub(crate) fn actor_activity_page(
@@ -439,7 +477,7 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<ActorPage> {
-        self.check_integration_subscription(query.principal)?;
+        self.check_actor_activity(query)?;
         let mut stmt = self.db.prepare(ACTIVITY_SQL)?;
         if through == after {
             return Ok(ActorPage {
@@ -457,7 +495,9 @@ impl Store {
             related_sequence,
             related_issue,
             through,
-            PAGE_LIMIT + 1
+            PAGE_LIMIT + 1,
+            query.grant_id.to_string(),
+            agent_work::PROJECT
         ])?;
         let mut last = None;
         let mut events = Vec::new();
@@ -483,8 +523,7 @@ impl Store {
             });
             // Advance the raw position even when the projection is out of scope.
             let Some(issue_id) = issue_id else { continue };
-            let project: Option<String> = row.get(10)?;
-            if project.as_deref() != Some(agent_work::PROJECT) {
+            if !row.get::<_, bool>(9)? {
                 continue;
             }
             let timestamp: i64 = row.get(3)?;
@@ -501,12 +540,10 @@ impl Store {
                 continue;
             }
             let state: Option<String> = row.get(5)?;
-            let actor: Option<String> = row.get(9)?;
-            if actor.as_deref() != Some(agent_work::ACTOR_NAME)
-                || query
-                    .state
-                    .as_ref()
-                    .is_some_and(|filter| Some(filter.as_str()) != state.as_deref())
+            if query
+                .state
+                .as_ref()
+                .is_some_and(|filter| Some(filter.as_str()) != state.as_deref())
             {
                 continue;
             }
@@ -600,14 +637,13 @@ mod tests {
             store.db.execute(
                 "INSERT INTO agent_routes(
                      issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                     workflow_revision,policy_revision,decision_id,outcome,target,grant_id
+                     workflow_revision,policy_revision,decision_id,outcome,target
                  )
                  SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                        h.revision,p.revision,i.id,'external_actor','tracer',
-                        CASE WHEN i.project_id<>'default' THEN ?1 END
+                        h.revision,p.revision,i.id,'external_actor','tracer'
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
-                 WHERE i.number<=?2 ON CONFLICT(issue_id) DO NOTHING",
-                params![grant.grant_id.to_string(), through],
+                 WHERE i.number<=?1 ON CONFLICT(issue_id) DO NOTHING",
+                [through],
             )?;
             Ok(())
         };
@@ -643,8 +679,14 @@ mod tests {
                 .len(),
             1
         );
+        assert_eq!(
+            store
+                .qualified_actor_snapshot("sk-she-test", "tracer", "default")?
+                .issues
+                .len(),
+            1
+        );
         for (key, actor, project) in [
-            ("sk-she-test", "tracer", "default"),
             ("sk-she-test", "tracer", "outside"),
             ("sk-she-test", "other", "ops"),
             ("test-user", "tracer", "ops"),
@@ -739,12 +781,12 @@ mod tests {
         store.db.execute(
             "INSERT INTO agent_routes(
                  issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
-                 workflow_revision,policy_revision,decision_id,outcome,target,grant_id
+                 workflow_revision,policy_revision,decision_id,outcome,target
              )
              SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                    h.revision,p.revision,i.id,'external_actor','tracer',?1
+                    h.revision,p.revision,i.id,'external_actor','tracer'
              FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
-            [grant.grant_id.to_string()],
+            [],
         )?;
         let issue =
             |number| Uuid::parse_str(&format!("aaaaaaaa-0000-4000-8000-{number:012}")).unwrap();
@@ -1031,6 +1073,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
 
         let fixture = Fixture::new();
         let mut store = fixture.open();
+        store.fixture_grant_default_actor("test-user").unwrap();
         let local = issue(&mut store).to_string();
         let sibling = Uuid::new_v4().to_string();
         store.db.execute(
@@ -1056,8 +1099,11 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 params![sequence, projected, WorkflowStateId::IMPLEMENT.as_str()],
             )?;
             store.db.execute(
-                "INSERT INTO route_activity_related(issue_id,sequence,route_actor) VALUES(?,?,?)",
-                params![projected, sequence, agent_work::ACTOR_NAME],
+                "INSERT INTO actor_route_activity(issue_id,sequence,grant_id,project_id,related)
+                 SELECT i.id,?,g.grant_id,i.project_id,1 FROM issues i
+                 JOIN effective_actor_grant_projects g ON g.project_id=i.project_id
+                 WHERE i.id=? AND g.actor='tracer'",
+                params![sequence, projected],
             )?;
             Ok(())
         };
@@ -1134,6 +1180,43 @@ destination := {"kind":"external_actor","actor":"tracer"}
     }
 
     #[test]
+    fn qualified_candidate_seek_skips_unrelated_actor_routes() -> anyhow::Result<()> {
+        let db = schema_reference()?;
+        db.execute_batch(
+            "INSERT INTO issues(id,number,task) VALUES('desired',1,'desired');
+             INSERT INTO agent_routes
+             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                    2,1,i.id,'external_actor','ci' FROM issues i WHERE i.id='desired';"
+        )?;
+        let steps = || -> anyhow::Result<i32> {
+            let mut query = db.prepare(&format!(
+                "{QUALIFIED_CANDIDATES} SELECT count(*) FROM candidates"
+            ))?;
+            assert_eq!(
+                query.query_row(params!["default", "ci", QUALIFIED_ROUTE_LIMIT + 1], |r| {
+                    r.get::<_, usize>(0)
+                })?,
+                1
+            );
+            Ok(query.get_status(StatementStatus::VmStep))
+        };
+        let before = steps()?;
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO issues(id,number,task) SELECT printf('other-%d',i),i,'other' FROM n;
+             INSERT INTO agent_routes
+             SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                    2,1,i.id,'external_actor','review' FROM issues i WHERE i.id<>'desired';"
+        )?;
+        let after = steps()?;
+        assert!(
+            after <= before + 32,
+            "unrelated routes expanded seek work: {before} to {after}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn related_projection_seek_stays_bounded_inside_a_large_sequence() -> anyhow::Result<()> {
         let db = schema_reference()?;
         db.execute_batch(
@@ -1146,7 +1229,15 @@ destination := {"kind":"external_actor","actor":"tracer"}
         )?;
         let steps = |sql: &str, after: &str| -> anyhow::Result<i32> {
             let mut query = db.prepare(sql)?;
-            let mut rows = query.query(params![10, 10, after, 10, PAGE_LIMIT + 1])?;
+            let mut rows = query.query(params![
+                10,
+                10,
+                after,
+                10,
+                PAGE_LIMIT + 1,
+                "fixture-grant",
+                "default"
+            ])?;
             let mut count = 0;
             while rows.next()?.is_some() {
                 count += 1;

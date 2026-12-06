@@ -76,23 +76,37 @@ If registration was interrupted, repeat it with the same name and file. Do not g
 
 ## Manage the integration credential
 
-With the direct owner key, inspect the configured integration and register its credential at the observed state. The server generates the bearer and returns it once. Use a new output path in a private directory. The CLI creates the file with mode 0600 and prints only public status, never the bearer.
+Register a named integration with the direct owner key. Use a new output
+path in a private directory. The CLI stores the bearer in a mode 0600 file and
+prints only public status. Here the actor name is `tracer`; use this same name
+in the routing examples below.
 
 ```bash
 owner_key_command() {
     SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" integration key "$@"
 }
-observed=$(owner_key_command show)
-owner_key_command register \
-    --base-generation "$(jq -er .version.generation <<<"$observed")" \
-    --base-state-id "$(jq -er .version.state_id <<<"$observed")" \
-    --base-credential-id none --key-out "$work/integration-key"
+owner_key_command register tracer --key-out "$work/integration-key"
 read -r external_key < "$work/integration-key"
+owner_grant_command() {
+    SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" integration grant "$@"
+}
+observed=$(owner_grant_command show tracer)
+owner_grant_command set tracer default \
+    --base-binding "$(jq -er .version.binding <<<"$observed")" \
+    --base-generation "$(jq -er .version.generation <<<"$observed")" \
+    --base-grant-id "$(jq -r '.version.grant_id // "none"' <<<"$observed")"
 ```
 
-To rotate or revoke an active credential, read `show` again and pass the observed generation, state ID, and credential ID. Rotate uses a new private `--key-out` file and preserves the integration's identity and existing explicit grants. The old bearer and its qualified stream cursor stop working; reconnect with a fresh snapshot. Revoke ends access and retires any scoped grant. Registering again does not regrant sibling access.
+To rotate or revoke an active credential, use `integration key show tracer`
+and pass the observed generation, state ID, and credential ID. Rotation uses
+a new private output file and preserves the actor's project grant. The old
+key and its cursors stop working. Revoke ends access and retires that actor's
+grant. Registering a replacement after revoke does not grant project access.
 
-An interrupted command may leave an empty private output file even though the server committed the change. Inspect `show` before retrying. If the server already changed the credential, explicitly rotate again using the fresh observation and a new output path. The lost bearer cannot be recovered. Changing the server seed also invalidates the existing integration bearer; issue a new credential through the owner CLI.
+An interrupted key command may leave an empty private file after the server
+commits. Inspect the actor's key status before retrying. If the server
+already changed the credential, rotate again using the current version and a
+new file. The original bearer cannot be recovered.
 
 ## Run one issue
 
@@ -307,7 +321,7 @@ SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue transition "$id" 
     --workflow-revision "$(jq -er .workflow_revision <<< "$observation")"
 ```
 
-The HTTP form uses the same observations with `POST /v1/integration/issues/{id}/transition/{action}`. The server checks that the current route targets the configured integration when it applies the action. On HTTP 409, inspect again before deciding whether to retry.
+The HTTP form uses the same observations with `POST /v1/integration/issues/{id}/transition/{action}`. The server checks that the current route and workflow authorize the named integration before applying the action. On HTTP 409, inspect again before deciding whether to retry.
 
 Backlog and terminal issues stay outside normal route queues. Use the direct user key and a configured owner action to activate a backlog entry. Use a project-qualified issue reference for a sibling project.
 
@@ -681,20 +695,29 @@ The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base
 
 ## Manage integration project access
 
-Use the owner key to manage the explicit grant for the configured integration:
+Use the owner key to manage one named actor's explicit project grant:
 
 ```sh
-shunt integration grant show
-shunt integration grant set ops --base-generation 0 --base-grant-id none
-shunt integration grant set --all --base-generation GENERATION --base-grant-id GRANT_UUID
-shunt integration grant revoke --base-generation GENERATION --base-grant-id GRANT_UUID
+shunt integration grant show tracer
+shunt integration grant set tracer ops --base-binding BINDING --base-generation GENERATION --base-grant-id GRANT_ID
+shunt integration grant set tracer --all --base-binding BINDING --base-generation GENERATION --base-grant-id GRANT_ID
+shunt integration grant revoke tracer --base-binding BINDING --base-generation GENERATION --base-grant-id GRANT_ID
 ```
 
-Pass the observed `version.generation` and `version.grant_id` from `show` to each edit. A grant that has never been written reports generation 0 and a null ID; use `none` on the CLI. A stale version is refused, even when the requested grant matches the current grant. Repeating the same grant with its current version does not create a new version.
+Read all three version fields from `show`. Before the first grant, the
+generation is 0 and the grant ID is null; pass `none` for that ID. The binding
+prevents an observation from another actor or from before restore authorizing
+a change. A replacement grant fences existing streams. Reconnect with a fresh
+snapshot.
 
-An explicit list accepts up to 32 project IDs; only those projects are granted. `--all` includes projects created later. Revoke ends explicit scoped access, not the integration credential's existing configured-project access. It does not rotate or reveal the credential. Restore withdraws explicit access and requires activation before an owner can grant it again.
+An explicit list grants only the selected project IDs, including `default`
+only when listed. `--all` includes projects created later. Revocation ends
+all project access for that actor without changing the credential. Restore
+withdraws every grant.
 
-`GET /v1/integration/grant` returns the scope, sorted project IDs (empty for non-selected grants), and version. `PUT` takes `{"expected":{"generation":0,"grant_id":null},"grant":{"scope":"selected","project_ids":["ops"]}}` and returns the current grant. The other request scopes are `all` and `revoked`, without project IDs. The response scopes are `none`, `selected`, `all`, and `revoked`.
+`GET /v1/integrations/{actor}/grant` returns the current scope, sorted project
+IDs, and version. Use that version as `expected` in the matching `PUT`. Supply
+scope `selected` with project IDs, or scope `all` or `revoked` without project IDs.
 
 ## Pause project pickup
 

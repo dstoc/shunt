@@ -137,3 +137,37 @@ use the replacement key or another active key to retry with the same file
 and generation. Shunt will not revoke the account's last active key.
 Revoked keys no longer appear in the list, but their names remain reserved.
 Use a new name when you add another key.
+
+## Configure an external actor
+
+Use the same actor name in the routing policy and these commands. Names
+contain 1 to 64 lowercase ASCII letters, digits, underscores, or hyphens.
+Use an owner credential for key and grant management. Try the commands
+against a local staging instance with a fresh database before changing a
+deployed integration.
+
+```sh
+shunt integration key register ci --key-out ci.key
+shunt integration key show ci
+shunt integration grant show ci
+shunt integration grant set ci ops --base-binding BINDING --base-generation 0 --base-grant-id none
+```
+
+Registration creates the actor's key, not its project grant. The CLI writes
+the bearer to a new private file and omits it from JSON output. Configure the
+external service with that actor's credential. Use the binding, generation, and
+grant ID returned by `grant show` when replacing or revoking access. The command
+above assumes a new grant. Pass `--all` instead of project IDs to also grant
+access to projects created later.
+
+To rotate or revoke a credential, read `key show ACTOR` and supply its
+`--base-generation`, `--base-state-id`, and `--base-credential-id` (use
+`none` for a null credential ID). Rotation uses a new `--key-out` file
+and keeps the actor's grant. Revocation withdraws that actor's grant.
+To register a replacement for a revoked actor, supply all three base
+fields to `key register` and set a new project grant afterward. Only the
+first registration of a name omits the base fields.
+
+If a key-writing command fails after contacting the server, inspect that
+actor's credential version before retrying. Do not assume the previous key
+is still active.

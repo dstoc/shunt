@@ -719,6 +719,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         &address,
         &fixture.root.path().join("restored-integration"),
     );
+    super::integration_key::grant_projects(&address, &["default"]);
     check_actor(&address, &restored_key);
 
     drop(stream);

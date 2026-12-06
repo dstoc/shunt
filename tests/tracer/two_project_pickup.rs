@@ -795,20 +795,18 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     );
     let actor_activity: i64 = db
         .query_row(
-            "SELECT count(*) FROM activity WHERE issue_id=? AND route_actor IS NOT NULL",
+            "SELECT count(*) FROM actor_route_activity WHERE issue_id=?",
             [&actor],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(actor_activity, 0);
-    let held: (String, Option<String>) = db
-        .query_row(
-            "SELECT outcome,target FROM agent_routes WHERE issue_id=? AND project_id='ops'",
-            [&actor],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(held, ("actor_pickup_unsupported".into(), None));
+    // An external projection may be cleared by restore. It must not
+    // become an agent destination or gain an audience without a grant.
+    assert!(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_routes WHERE issue_id=? AND (outcome<>'any_actor' OR target IS NOT NULL))",
+        [&actor], |row| row.get::<_,bool>(0),
+    ).unwrap());
     let default_stopped_before_sibling: bool = db.query_row(
         "SELECT stopped.sequence < registered.sequence FROM activity stopped, activity registered
          WHERE stopped.kind='local_stop_verified' AND stopped.run_id=?1

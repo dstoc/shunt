@@ -32,6 +32,14 @@ fn observation(row: &Row<'_>) -> Result<Observation> {
     })
 }
 
+fn routing_epoch(tx: &Transaction<'_>) -> Result<String> {
+    tx.query_row(
+        "SELECT routing_epoch FROM restore_control WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// The caller resolves the project and effective issue status in this transaction.
 fn current(tx: &Transaction<'_>, issue: Uuid, project: &str) -> Result<Option<Observation>> {
     tx.query_row(
@@ -54,7 +62,6 @@ pub(crate) enum Hold {
     Conflicting,
     Invalid,
     EvaluationFailed,
-    ActorPickupUnsupported,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,7 +83,7 @@ enum Outcome {
 pub(crate) struct Evaluation {
     issue: Uuid,
     observed: Observation,
-    grant_id: Option<Uuid>,
+    restore_epoch: String,
     source: String,
     input: Vec<u8>,
 }
@@ -84,42 +91,13 @@ pub(crate) struct Evaluation {
 pub(crate) struct Evaluated {
     issue: Uuid,
     observed: Observation,
-    grant_id: Option<Uuid>,
+    restore_epoch: String,
     outcome: Outcome,
 }
 
 impl Evaluated {
     pub(crate) fn issue(&self) -> Uuid {
         self.issue
-    }
-
-    pub(crate) fn qualify_actor(
-        mut self,
-        configured_project: &str,
-        actor_name: &str,
-        grant_id: Option<Uuid>,
-    ) -> Option<Self> {
-        if self.observed.project_id != configured_project {
-            match &self.outcome {
-                Outcome::Destination(Destination::ExternalActor { actor })
-                    if actor == actor_name =>
-                {
-                    if self.grant_id != grant_id {
-                        return None;
-                    }
-                    if grant_id.is_some() {
-                        return Some(self);
-                    }
-                    self.outcome = Outcome::Held(Hold::ActorPickupUnsupported);
-                }
-                Outcome::Destination(Destination::ExternalActor { .. } | Destination::AnyActor) => {
-                    self.outcome = Outcome::Held(Hold::ActorPickupUnsupported);
-                }
-                _ => (),
-            }
-        }
-        self.grant_id = None;
-        Some(self)
     }
 }
 
@@ -154,18 +132,13 @@ pub(crate) fn observe(
     Ok(Some(Evaluation {
         issue,
         observed,
-        grant_id: None,
+        restore_epoch: routing_epoch(tx)?,
         source,
         input: input.to_string().into_bytes(),
     }))
 }
 
 impl Evaluation {
-    pub(crate) fn with_grant(mut self, grant_id: Option<Uuid>) -> Self {
-        self.grant_id = grant_id;
-        self
-    }
-
     /// Busy leaves the existing projection alone. The caller can reschedule.
     pub(crate) fn evaluate(self) -> Option<Evaluated> {
         let outcome = match evaluate_destination(&self.source, &self.input) {
@@ -179,7 +152,7 @@ impl Evaluation {
         Some(Evaluated {
             issue: self.issue,
             observed: self.observed,
-            grant_id: self.grant_id,
+            restore_epoch: self.restore_epoch,
             outcome,
         })
     }
@@ -188,14 +161,13 @@ impl Evaluation {
 struct Stored {
     observed: Observation,
     decision: Uuid,
-    grant_id: Option<Uuid>,
     outcome: Outcome,
 }
 
 fn stored(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Stored>> {
     tx.query_row(
         "SELECT issue_version,state_entry_version,project_id,workflow_id,state_id,workflow_revision,
-                policy_revision,decision_id,outcome,target,grant_id
+                policy_revision,decision_id,outcome,target
          FROM agent_routes WHERE issue_id=?",
         [issue.to_string()],
         |row| {
@@ -211,11 +183,9 @@ fn stored(tx: &Transaction<'_>, issue: Uuid) -> Result<Option<Stored>> {
                 "conflicting" => Outcome::Held(Hold::Conflicting),
                 "invalid" => Outcome::Held(Hold::Invalid),
                 "evaluation_failed" => Outcome::Held(Hold::EvaluationFailed),
-                "actor_pickup_unsupported" => Outcome::Held(Hold::ActorPickupUnsupported),
                 _ => return Err(rusqlite::Error::InvalidQuery),
             };
-            Ok(Stored { observed: observation(row)?, decision, outcome, grant_id: row.get::<_, Option<String>>(10)?
-                .map(|id| id.parse().map_err(|_| rusqlite::Error::InvalidQuery)).transpose()? })
+            Ok(Stored { observed: observation(row)?, decision, outcome })
         },
     )
     .optional()
@@ -226,7 +196,6 @@ pub(crate) struct Membership {
     pub(crate) project: String,
     pub(crate) state: String,
     pub(crate) destination: Destination,
-    pub(crate) grant_id: Option<Uuid>,
 }
 
 impl Stored {
@@ -236,7 +205,6 @@ impl Stored {
                 project: self.observed.project_id,
                 state: self.observed.state_id,
                 destination,
-                grant_id: self.grant_id,
             }),
             Outcome::Held(_) => None,
         }
@@ -270,19 +238,21 @@ pub(crate) fn publish(
     let Evaluated {
         issue,
         observed,
-        grant_id,
+        restore_epoch,
         outcome,
     } = evaluated;
     if status != IssueStatus::Ready
+        || restore_epoch != routing_epoch(tx)?
         || !current(tx, issue, project)?.is_some_and(|now| now == observed)
     {
         return Ok(Published::Stale);
     }
 
     let previous = stored(tx, issue)?;
-    if previous.as_ref().is_some_and(|row| {
-        row.observed == observed && row.outcome == outcome && row.grant_id == grant_id
-    }) {
+    if previous
+        .as_ref()
+        .is_some_and(|row| row.observed == observed && row.outcome == outcome)
+    {
         return Ok(Published::Current(None));
     }
 
@@ -298,30 +268,27 @@ pub(crate) fn publish(
         Outcome::Held(Hold::Conflicting) => ("conflicting", None),
         Outcome::Held(Hold::Invalid) => ("invalid", None),
         Outcome::Held(Hold::EvaluationFailed) => ("evaluation_failed", None),
-        Outcome::Held(Hold::ActorPickupUnsupported) => ("actor_pickup_unsupported", None),
         Outcome::Held(Hold::MissingPolicy | Hold::Pending) => {
             return Err(rusqlite::Error::InvalidQuery);
         }
     };
     let decision = Uuid::new_v4();
     tx.execute(
-        "INSERT INTO agent_routes VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        "INSERT INTO agent_routes VALUES (?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(issue_id) DO UPDATE SET
              issue_version=excluded.issue_version,state_entry_version=excluded.state_entry_version,
              project_id=excluded.project_id,workflow_id=excluded.workflow_id,state_id=excluded.state_id,
              workflow_revision=excluded.workflow_revision,policy_revision=excluded.policy_revision,
-             decision_id=excluded.decision_id,outcome=excluded.outcome,target=excluded.target,
-             grant_id=excluded.grant_id",
+             decision_id=excluded.decision_id,outcome=excluded.outcome,target=excluded.target",
         params![
             issue.to_string(), observed.issue_version, observed.state_entry_version, observed.project_id,
             observed.workflow_id, observed.state_id, observed.workflow_revision, observed.policy_revision,
-            decision.to_string(), kind, target, grant_id.map(|id| id.to_string()),
+            decision.to_string(), kind, target,
         ],
     )?;
     let next = Stored {
         observed,
         decision,
-        grant_id,
         outcome,
     };
     Ok(Published::Current(
@@ -355,15 +322,6 @@ pub(crate) fn inspect(
     let Some(route) = stored(tx, issue)?.filter(|row| row.observed == current) else {
         return Ok(RouteView::Held(Hold::Pending));
     };
-    if route.grant_id.is_some()
-        && !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM current_qualified_route_grants WHERE issue_id=?)",
-            [issue.to_string()],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
-        return Ok(RouteView::Held(Hold::Pending));
-    }
     match route.outcome {
         Outcome::Destination(destination) => Ok(RouteView::Routed {
             decision: route.decision,

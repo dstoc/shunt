@@ -1,9 +1,8 @@
 //! Read-only project-qualified actor stream.
 
 use super::*;
-use crate::store::{
-    actor_activity::{QUALIFIED_RESUME_TOKEN_LEN, QualifiedActorEvent, QualifiedActorIssue},
-    agent_work::ACTOR_NAME,
+use crate::store::actor_activity::{
+    QUALIFIED_RESUME_TOKEN_LEN, QualifiedActorEvent, QualifiedActorIssue,
 };
 use axum::{Extension, extract::RawQuery};
 
@@ -21,6 +20,7 @@ pub(super) fn routes() -> Router<App> {
 
 struct Scope {
     key: String,
+    actor: String,
     project: String,
 }
 
@@ -67,7 +67,7 @@ async fn frame_still_authorized(app: &App, scope: Arc<Scope>, token: String) -> 
     // Authorization is checked again after serialization. Revocation can
     // still race delivery once bytes have entered the HTTP stack.
     app.db(move |db| {
-        db.open_qualified_actor_resume(&scope.key, ACTOR_NAME, &scope.project, &token)?;
+        db.open_qualified_actor_resume(&scope.key, &scope.actor, &scope.project, &token)?;
         Ok(())
     })
     .await
@@ -81,8 +81,14 @@ async fn subscribe(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let key = bearer(&headers)?;
+    let actor = {
+        let key = key.clone();
+        app.db(move |db| db.integration_actor_name(&key)).await?
+    };
     let scope = Arc::new(Scope {
-        key: bearer(&headers)?,
+        key,
+        actor,
         project,
     });
     if query.is_some_and(|query| !query.is_empty()) {
@@ -104,7 +110,7 @@ async fn subscribe(
             .db(move |db| {
                 db.open_qualified_actor_resume(
                     &initial_scope.key,
-                    ACTOR_NAME,
+                    &initial_scope.actor,
                     &initial_scope.project,
                     &token,
                 )
@@ -116,12 +122,12 @@ async fn subscribe(
             .db(move |db| {
                 let snapshot = db.qualified_actor_snapshot(
                     &initial_scope.key,
-                    ACTOR_NAME,
+                    &initial_scope.actor,
                     &initial_scope.project,
                 )?;
                 let token = db.seal_qualified_actor_resume(
                     &initial_scope.key,
-                    ACTOR_NAME,
+                    &initial_scope.actor,
                     &initial_scope.project,
                     &snapshot.position,
                 )?;
@@ -152,12 +158,12 @@ async fn subscribe(
             let poll_scope = Arc::clone(&scope);
             let prior = position.clone();
             let next = app.db(move |db| {
-                let page = db.qualified_actor_replay(&poll_scope.key, ACTOR_NAME, &poll_scope.project, &prior)?;
+                let page = db.qualified_actor_replay(&poll_scope.key, &poll_scope.actor, &poll_scope.project, &prior)?;
                 if page.events.is_empty() {
                     return Ok(None);
                 }
                 let token = db.seal_qualified_actor_resume(
-                    &poll_scope.key, ACTOR_NAME, &poll_scope.project, &page.position,
+                    &poll_scope.key, &poll_scope.actor, &poll_scope.project, &page.position,
                 )?;
                 Ok(Some((page, token)))
             }).await;

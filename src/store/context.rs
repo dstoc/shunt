@@ -1381,6 +1381,7 @@ mod tests {
     #[test]
     fn old_versus_new_launch_cutoffs_and_deletions_are_respected_without_leaking_to_issue_feeds() {
         let mut store = test_store();
+        store.fixture_grant_default_actor("user").unwrap();
         let issue_id = store
             .create(
                 "user",

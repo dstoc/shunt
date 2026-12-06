@@ -645,6 +645,16 @@ fn historical_workflow_ids_stay_owned_through_writes_and_restore() {
     ] {
         fs::write(&image, &original_image).unwrap();
         let db = Connection::open(&image).unwrap();
+        if sql.starts_with("UPDATE workflow_edges SET id") {
+            // Move actor allowlist rows with their edge so this fixture
+            // still tests the conflicting historical ID, not an orphan.
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            db.execute(
+                 "UPDATE workflow_edge_external_actors SET edge_id=?1 WHERE revision=13
+                   AND edge_id=(SELECT id FROM workflow_edges WHERE revision=13 AND action='activate')",
+                 [parameter.unwrap()],
+            ).unwrap();
+        }
         assert_eq!(
             db.execute(sql, rusqlite::params_from_iter(parameter))
                 .unwrap(),

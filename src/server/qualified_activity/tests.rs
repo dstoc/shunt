@@ -55,9 +55,7 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
             }
         }
     }
-    let grant = store
-        .fixture_set_external_project_grant(OWNER, 0, GrantRequest::All)?
-        .unwrap();
+    store.fixture_set_external_project_grant(OWNER, 0, GrantRequest::All)?;
     store.install_destination(OWNER, ReplacePolicy {
         base_revision: 1,
         source: "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"}".into(),
@@ -70,10 +68,9 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
     db.execute(
         "INSERT INTO agent_routes
          SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
-                h.revision,p.revision,i.id,'external_actor','tracer',
-                CASE WHEN i.project_id='default' THEN NULL ELSE ? END
+                h.revision,p.revision,i.id,'external_actor','tracer'
          FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p",
-        [grant.grant_id.to_string()],
+        [],
     )?;
     Ok((first_issues[0], first_issues[1]))
 }
@@ -249,7 +246,11 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
             &"x".repeat(QUALIFIED_RESUME_TOKEN_LEN + 1),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
-        ("default", initial.as_str(), StatusCode::FORBIDDEN),
+        (
+            "default",
+            initial.as_str(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         assert_eq!(
             get(project)
@@ -328,12 +329,9 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
     let mut feeds = Vec::new();
     for _ in 0..STREAM_LIMIT {
         let mut feed = Feed::new(get("ops").send().await?);
-        assert!(
-            feed.frame().await?.1["issues"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        let rows = feed.frame().await?.1["issues"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 129);
+        assert!(rows.iter().all(|row| row["issue_id"] != ops.to_string()));
         feeds.push(feed);
     }
     assert_eq!(
@@ -527,14 +525,10 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
         }
         assert_eq!(current(app.clone(), first, "ops").await?, before);
     }
-    for id in [Uuid::new_v4(), outside, unrouted] {
+    for (id, status) in [(Uuid::new_v4(), 404), (outside, 404), (unrouted, 409)] {
         for body in [ready(1), json!({"base_version":99,"workflow_revision":99})] {
             let reply = post(&url, "ops", id, INTEGRATION, body).send().await?;
-            assert_eq!(reply.status(), 409);
-            assert_eq!(
-                reply.text().await?,
-                "issue is not currently routed to this integration"
-            );
+            assert_eq!(reply.status(), status);
         }
     }
     assert_eq!(current(app.clone(), first, "ops").await?, before);

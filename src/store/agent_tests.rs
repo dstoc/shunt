@@ -1580,6 +1580,7 @@ fn launch_cutoff_uses_shared_sequence_and_issue_projection_skips_other_subjects(
 
     let f = Fixture::new();
     let mut store = f.open();
+    store.fixture_grant_default_actor("test-user").unwrap();
     let before = activity::high_water(&store.db).unwrap();
     let item = Uuid::new_v4();
     assert!(
@@ -2716,6 +2717,7 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
     use crate::project_pause::SetPickup;
     let fixture = Fixture::new();
     let mut store = fixture.open();
+    store.fixture_grant_default_actor("test-user").unwrap();
     let owner = "test-user";
     let first = issue(&mut store);
     let mut tx = store.db.transaction()?;
@@ -3110,7 +3112,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
                     db.execute(
                         "INSERT INTO agent_routes
                      SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,
-                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL,NULL
+                            i.workflow_state,h.revision,p.revision,?2,'agent',NULL
                      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
                      JOIN routing_policy p ON p.singleton=1 WHERE i.id=?1",
                         params![archived_issue.to_string(), Uuid::new_v4().to_string()],

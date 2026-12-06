@@ -4,13 +4,16 @@ use super::*;
 use shunt::workflow::{Actor, StateEntry, TransitionError};
 use shunt::workflow_graph::MAX_REQUIREMENTS;
 
-const EXTERNAL_ACTOR: &str = "external:tracer";
-
 // Authorization and activity attribution travel together to the writer.
 pub(super) enum ActionAuthor<'a> {
     Agent(&'a str),
-    External(Uuid),
+    #[cfg(test)]
+    External {
+        actor: &'a str,
+        credential: Uuid,
+    },
     QualifiedExternal {
+        actor: &'a str,
         project: &'a str,
         grant_id: Uuid,
         credential: Uuid,
@@ -78,11 +81,15 @@ impl Store {
             Err(error) => return Err(error),
         }
         let tx = self.db.transaction()?;
-        integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
+        external_project_grants::project_grant_for(&tx, principal, agent_work::PROJECT)?
+            .ok_or(Error::Unauthorized)?;
+        let actor = integration_keys::actor_name(&tx, principal.integration)?;
         let issue = id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
-        let mut view = workflow(&tx, &issue, Actor::External)?;
-        let route_decision = agent_work::actor_route(&tx, id)?;
+        let mut view = workflow_for_external(&tx, &issue, &actor)?;
+        let route_decision = agent_work::actor_route(&tx, id, agent_work::PROJECT, &actor)?;
         if route_decision.is_none() {
             view.available_actions.clear();
         } else {
@@ -129,36 +136,7 @@ impl Store {
         action: &str,
         body: TakeClaimAction,
     ) -> Result<WorkflowView> {
-        integration_keys::authorize(&self.db, &self.keys, integration_keys::Proof::Bearer(key))?;
-        self.sweep_at((self.clock)())?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let principal =
-            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
-        let issue = id.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
-        restore::allow_work(&tx)?;
-        let current = workflow(&tx, &issue, Actor::External)?;
-        check_versions(&current, body.workflow_revision, body.base_version)?;
-        if agent_work::actor_route(&tx, id)?.is_none() {
-            return Err(Error::Conflict(
-                "stale or unauthorized route. GET the workflow again",
-            ));
-        }
-        let result = change_state(
-            &tx,
-            &issue,
-            ActionAuthor::External(principal.credential),
-            None,
-            action,
-            TakeAction {
-                base_version: body.base_version,
-                evidence_versions: body.evidence_versions,
-            },
-        )?;
-        tx.commit()?;
-        Ok(result)
+        self.qualified_actor_action(agent_work::PROJECT, id, key, action, body)
     }
 
     pub(crate) fn qualified_actor_action(
@@ -172,12 +150,17 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let actor = agent_work::ACTOR_NAME;
-        let scope = external_project_grants::explicit_grant(&tx, &self.keys, key, actor, project)?
-            .filter(|_| project != agent_work::PROJECT)
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
+        let actor = integration_keys::actor_name(&tx, principal.integration)?;
+        let scope = external_project_grants::project_grant_for(&tx, principal, project)?
             .ok_or(Error::Unauthorized)?;
+        restore::allow_work(&tx)?;
         let grant_id = scope.grant.grant_id;
         let issue = id.to_string();
+        issues::require_project_issue(&tx, project, &issue)?;
+        let current = workflow_for_external(&tx, &issue, &actor)?;
+        check_versions(&current, body.workflow_revision, body.base_version)?;
         let eligible: bool = tx.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM actor_route_projection route
@@ -196,16 +179,15 @@ impl Store {
         )?;
         if !eligible {
             return Err(Error::Conflict(
-                "issue is not currently routed to this integration",
+                "stale or unauthorized route. GET the workflow again",
             ));
         }
-        issues::require_project_issue(&tx, project, &issue)?;
-        let current = workflow(&tx, &issue, Actor::External)?;
-        check_versions(&current, body.workflow_revision, body.base_version)?;
+
         let result = change_state(
             &tx,
             &issue,
             ActionAuthor::QualifiedExternal {
+                actor: &actor,
                 project,
                 grant_id,
                 credential: scope.principal.credential,
@@ -406,7 +388,10 @@ impl Store {
         let result = change_state(
             &tx,
             &id.to_string(),
-            ActionAuthor::External(principal.credential),
+            ActionAuthor::External {
+                actor: &integration_keys::actor_name(&tx, principal.integration)?,
+                credential: principal.credential,
+            },
             None,
             action,
             body,
@@ -455,6 +440,23 @@ fn check_versions(view: &WorkflowView, revision: u32, version: i64) -> Result<()
 }
 
 pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<WorkflowView> {
+    workflow_as(db, issue, actor, None)
+}
+
+pub(super) fn workflow_for_external(
+    db: &Connection,
+    issue: &str,
+    name: &str,
+) -> Result<WorkflowView> {
+    workflow_as(db, issue, Actor::External, Some(name))
+}
+
+fn workflow_as(
+    db: &Connection,
+    issue: &str,
+    actor: Actor,
+    external_name: Option<&str>,
+) -> Result<WorkflowView> {
     let (state, entry_version, version, revision, status) = db
         .query_row(
             "SELECT i.workflow_state,i.state_entry_version,i.version,h.revision,
@@ -472,12 +474,14 @@ pub(super) fn workflow(db: &Connection, issue: &str, actor: Actor) -> Result<Wor
             "SELECT e.action FROM workflow_edges e
              JOIN workflow_states source ON (source.revision,source.id)=(e.revision,e.source)
              JOIN workflow_states destination ON (destination.revision,destination.id)=(e.revision,e.destination)
-             WHERE e.revision=? AND e.source=? AND
-                ((? AND e.run) OR (? AND e.external) OR
-                 (? AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active'))
+             WHERE e.revision=?1 AND e.source=?2 AND
+                ((?3 AND e.run) OR (?4 AND (e.actors_unrestricted OR EXISTS(
+                       SELECT 1 FROM workflow_edge_external_actors allowed
+                       WHERE (allowed.revision,allowed.edge_id,allowed.name)=(e.revision,e.id,?6)))) OR
+                 (?5 AND e.user_action AND source.kind IN ('backlog','terminal') AND destination.kind='active'))
              ORDER BY e.action",
         )?
-        .query_map(params![revision,state,actor == Actor::Run,actor == Actor::External,actor == Actor::User], |r| r.get(0))?
+        .query_map(params![revision,state,actor == Actor::Run,actor == Actor::External,actor == Actor::User,external_name], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let state = state.map(WorkflowStateId::from);
     Ok(WorkflowView {
@@ -508,14 +512,26 @@ pub(super) fn change_state(
     action: &str,
     body: TakeAction,
 ) -> Result<WorkflowView> {
+    let external;
     let (role, actor, author_run) = match author {
         ActionAuthor::Agent(run) => (Actor::Run, run, Some(run)),
-        ActionAuthor::External(_) | ActionAuthor::QualifiedExternal { .. } => {
-            (Actor::External, EXTERNAL_ACTOR, None)
+        ActionAuthor::QualifiedExternal { actor, .. } => {
+            external = format!("external:{actor}");
+            (Actor::External, external.as_str(), None)
+        }
+        #[cfg(test)]
+        ActionAuthor::External { actor, .. } => {
+            external = format!("external:{actor}");
+            (Actor::External, external.as_str(), None)
         }
         ActionAuthor::User(user) => (Actor::User, user, None),
     };
-    let current = workflow(tx, issue, role)?;
+    let current = match author {
+        ActionAuthor::QualifiedExternal { actor, .. } => workflow_for_external(tx, issue, actor)?,
+        #[cfg(test)]
+        ActionAuthor::External { actor, .. } => workflow_for_external(tx, issue, actor)?,
+        _ => workflow(tx, issue, role)?,
+    };
     let entry = current
         .entry
         .as_ref()
@@ -582,16 +598,20 @@ pub(super) fn change_state(
     )?;
     let (route_actor, route_project, route_grant, credential) = match author {
         ActionAuthor::QualifiedExternal {
+            actor,
             project,
             grant_id,
             credential,
         } => (
-            Some(agent_work::ACTOR_NAME),
+            Some(actor),
             Some(project),
             Some(grant_id.to_string()),
             Some(credential.to_string()),
         ),
-        ActionAuthor::External(credential) => (None, None, None, Some(credential.to_string())),
+        #[cfg(test)]
+        ActionAuthor::External { credential, .. } => {
+            (None, None, None, Some(credential.to_string()))
+        }
         _ => (None, None, None, None),
     };
     tx.execute(
@@ -638,7 +658,13 @@ pub(super) fn change_state(
     {
         pending_cancel::record_cancellation(tx, actor, issue, &run)?;
     }
-    workflow(tx, issue, role)
+    let mut result = workflow(tx, issue, role)?;
+    // The old route was withdrawn by the state write. An integration
+    // must inspect the new route before it can take another action.
+    if role == Actor::External {
+        result.available_actions.clear();
+    }
+    Ok(result)
 }
 
 fn write_entry(
@@ -752,7 +778,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
                 }
             ),
             Err(Error::Conflict(
-                "issue is not currently routed to this integration"
+                "stale or unauthorized route. GET the workflow again"
             ))
         ));
         assert_eq!(activity::high_water(&store.db)?, before);
@@ -772,6 +798,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
 
         let fixture = Fixture::new();
         let mut store = fixture.open();
+        store.fixture_grant_default_actor("test-user").unwrap();
         let id = issue(&mut store);
         let route_to = |store: &mut Store, base_revision, actor: &str| -> anyhow::Result<()> {
             store.install_destination(
@@ -892,6 +919,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
 
         let fixture = Fixture::new();
         let mut store = fixture.open();
+        store.fixture_grant_default_actor("test-user").unwrap();
         let local = issue(&mut store);
         let sibling = Uuid::new_v4();
         store.db.execute(
