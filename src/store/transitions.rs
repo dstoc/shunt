@@ -29,6 +29,11 @@ enum OwnerLifecycle<'a> {
     Backlog(Option<&'a str>),
 }
 
+enum IntegrationIssue<'a> {
+    Legacy(Uuid),
+    Qualified(&'a str),
+}
+
 impl<'a> OwnerLifecycle<'a> {
     fn project(self, store: &Store, key: &str) -> Result<(&'a str, execution_access::Principal)> {
         let selector = match self {
@@ -236,7 +241,13 @@ impl Store {
         action: &str,
         body: TakeClaimAction,
     ) -> Result<WorkflowView> {
-        self.qualified_actor_action(agent_work::PROJECT, id, key, action, body)
+        self.integration_action(
+            agent_work::PROJECT,
+            IntegrationIssue::Legacy(id),
+            key,
+            action,
+            body,
+        )
     }
 
     pub(crate) fn qualified_actor_workflow(
@@ -255,20 +266,10 @@ impl Store {
         let scope = external_project_grants::project_grant_for(&tx, principal, project)?
             .ok_or(Error::Unauthorized)?;
         let actor = integration_keys::actor_name(&tx, principal.integration)?;
-        let id = issues::resolve_project_path_issue(&tx, project, reference).map_err(|err| {
-            if matches!(err, Error::Missing) {
-                Error::Unauthorized
-            } else {
-                err
-            }
-        })?;
+        let id = resolve_integration_issue(&tx, project, reference)?;
         let issue = id.to_string();
-        if !qualified_actor_route(&tx, &issue, project, &actor, scope.grant.grant_id)? {
-            return Err(Error::Unauthorized);
-        }
-        // Use the same checked projection and visit that authorize transitions.
         let route_decision =
-            agent_work::actor_route(&tx, id, project, &actor)?.ok_or(Error::Unauthorized)?;
+            current_integration_route(&tx, id, project, &actor, scope.grant.grant_id)?;
         let mut view = workflow_for_external(&tx, &issue, &actor)?;
         gates::preflight(&tx, &issue, &mut view)?;
         let pull_requests = gates::preflight_pull_requests(&tx, &issue, &view)?;
@@ -285,7 +286,24 @@ impl Store {
     pub(crate) fn qualified_actor_action(
         &mut self,
         project: &str,
-        id: Uuid,
+        reference: &str,
+        key: &str,
+        action: &str,
+        body: TakeClaimAction,
+    ) -> Result<WorkflowView> {
+        self.integration_action(
+            project,
+            IntegrationIssue::Qualified(reference),
+            key,
+            action,
+            body,
+        )
+    }
+
+    fn integration_action(
+        &mut self,
+        project: &str,
+        target: IntegrationIssue<'_>,
         key: &str,
         action: &str,
         body: TakeClaimAction,
@@ -300,11 +318,23 @@ impl Store {
             .ok_or(Error::Unauthorized)?;
         restore::allow_work(&tx)?;
         let grant_id = scope.grant.grant_id;
-        let issue = id.to_string();
-        issues::require_project_issue(&tx, project, &issue)?;
+        let (issue, legacy) = match target {
+            IntegrationIssue::Qualified(reference) => {
+                let id = resolve_integration_issue(&tx, project, reference)?;
+                // A project grant alone does not let an integration inspect an issue.
+                // Require its current route before returning any version or gate details.
+                current_integration_route(&tx, id, project, &actor, grant_id)?;
+                (id.to_string(), false)
+            }
+            IntegrationIssue::Legacy(id) => {
+                let issue = id.to_string();
+                issues::require_project_issue(&tx, project, &issue)?;
+                (issue, true)
+            }
+        };
         let current = workflow_for_external(&tx, &issue, &actor)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
-        if !qualified_actor_route(&tx, &issue, project, &actor, grant_id)? {
+        if legacy && !qualified_actor_route(&tx, &issue, project, &actor, grant_id)? {
             return Err(Error::Conflict(
                 "stale or unauthorized route. GET the workflow again",
             ));
@@ -641,6 +671,29 @@ impl Store {
             )
         })
     }
+}
+
+fn resolve_integration_issue(tx: &Transaction<'_>, project: &str, reference: &str) -> Result<Uuid> {
+    issues::resolve_project_path_issue(tx, project, reference).map_err(|err| {
+        if matches!(err, Error::Missing) {
+            Error::Unauthorized
+        } else {
+            err
+        }
+    })
+}
+
+fn current_integration_route(
+    tx: &Transaction<'_>,
+    issue: Uuid,
+    project: &str,
+    actor: &str,
+    grant_id: Uuid,
+) -> Result<Uuid> {
+    if !qualified_actor_route(tx, &issue.to_string(), project, actor, grant_id)? {
+        return Err(Error::Unauthorized);
+    }
+    agent_work::actor_route(tx, issue, project, actor)?.ok_or(Error::Unauthorized)
 }
 
 fn qualified_actor_route(
@@ -1023,7 +1076,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
         assert!(matches!(
             store.qualified_actor_action(
                 "ops",
-                issue,
+                &issue.to_string(),
                 EXTERNAL,
                 "complete",
                 TakeClaimAction {
@@ -1032,9 +1085,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
                     evidence_versions: Vec::new(),
                 }
             ),
-            Err(Error::Conflict(
-                "stale or unauthorized route. GET the workflow again"
-            ))
+            Err(Error::Unauthorized)
         ));
         assert_eq!(activity::high_water(&store.db)?, before);
         let pending: bool = store.db.query_row(

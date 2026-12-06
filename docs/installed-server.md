@@ -214,7 +214,17 @@ The issue must be currently routed to that integration in a granted project.
 Previous artifact versions, ungated links, and other artifact contents are
 not part of this response. Shunt returns the stored URL without fetching it.
 
-To take an action in a qualified project, use
-`POST /v1/integration/projects/{project}/issues/{issue_uuid}/transition/{action}`.
-This read command does not change permissions. Integration `issue transition`
-on the CLI still targets the default project.
+To submit an action in the same project, use the issue version, workflow
+revision, and ordered evidence from `issue actions`:
+
+```sh
+shunt issue transition ops/42 accept --base-version 7 --workflow-revision 3 \
+  --evidence-version EVIDENCE_UUID
+```
+
+You can also use `shunt --project ops issue transition 42 ...` or pass an issue
+UUID with the same project flag. A UUID without a project still uses the
+default project. The server checks the same grant, route, versions, and evidence
+for all forms. The project-qualified endpoint returns the same denial for a
+missing issue and one not currently routed to the integration, before checking
+versions or evidence.

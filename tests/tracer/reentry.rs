@@ -2160,6 +2160,9 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     };
     wait_until(|| {
         let response = transition(&observed, first);
+        if response.status() == 403 {
+            return false; // The actor's current route has not been published yet.
+        }
         assert_eq!(response.status(), 409);
         response.json::<Value>().is_ok_and(|value| {
             value["artifact_gates"]
@@ -2249,7 +2252,7 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
             result = Some(response.json::<Value>().unwrap());
             true
         } else {
-            assert_eq!(response.status(), 409);
+            assert!(matches!(response.status().as_u16(), 403 | 409));
             false
         }
     });
