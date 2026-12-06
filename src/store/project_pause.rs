@@ -359,7 +359,7 @@ mod tests {
         )?;
         db.execute(
             "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline)
-             VALUES('fixture-run',?,'runner','synthetic-seed','{}',10)",
+             SELECT 'fixture-run',?,id,seed_id,'{}',10 FROM runners",
             [issue.to_string()],
         )?;
 

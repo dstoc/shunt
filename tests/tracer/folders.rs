@@ -8,7 +8,7 @@ use std::net::{Shutdown, TcpStream};
 use uuid::Uuid;
 
 const USER: &str = "sk-shu-synthetic-test-user";
-const RUNNER: &str = "sk-shn-synthetic-test-runner";
+const RUNNER: &str = "sk-shn-6767676767676767676767676767676767676767676767676767676767676767";
 
 fn issue(url: &str, task: &str) -> Result<String> {
     let response = cli()

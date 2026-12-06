@@ -213,7 +213,7 @@ mod tests {
                  INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,agent_project,runner,seed_id,launch,
                      assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
                  SELECT printf('00000000-0000-4000-8000-%012d',n+?2),printf('request-%d',n+?2),
-                     h.id,d.initial,p.id,'runner','fixture','{}',0,'launch_timeout',100,n+?2
+                     h.id,d.initial,p.id,(SELECT id FROM runners),(SELECT seed_id FROM runners),'{}',0,'launch_timeout',100,n+?2
                  FROM numbers CROSS JOIN projects p
                  JOIN workflow_heads h ON h.id=p.default_workflow_id
                  JOIN workflow_definitions d ON d.revision=h.revision WHERE p.id=?1",
@@ -293,6 +293,8 @@ mod tests {
     #[test]
     fn indexed_usage_pages_skip_old_activity_and_seek_through_timestamp_ties() {
         let db = schema_reference().unwrap();
+        let keys = Keys::server(&"ab".repeat(32), "test-user").unwrap();
+        runner_registry::fixture(&db, &keys, "test-runner").unwrap();
         db.execute_batch(
             "INSERT INTO issues(number,id,task) VALUES(1,'issue','fixture');
              WITH RECURSIVE numbers(n) AS (
@@ -301,7 +303,7 @@ mod tests {
              INSERT INTO runs(id,agent_launch_request,agent_workflow,agent_state,agent_project,runner,seed_id,launch,
                  assignment_deadline,recovery,settlement_timestamp,settlement_sequence)
              SELECT printf('run-%05d',n),printf('request-%05d',n),p.default_workflow_id,d.initial,p.id,
-                 'runner','fixture','{}',0,'launch_timeout',
+                 (SELECT id FROM runners),(SELECT seed_id FROM runners),'{}',0,'launch_timeout',
                  CASE WHEN n<=50000 THEN 100 ELSE 1000 END,
                  CASE WHEN n<=25000 THEN 3 WHEN n=50001 THEN 100003 ELSE n+2 END
              FROM numbers CROSS JOIN projects p
@@ -317,9 +319,9 @@ mod tests {
              FROM numbers;
              INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
                  settlement_timestamp,settlement_sequence)
-             VALUES ('run-00041-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,3),
-                    ('run-25002-legacy','issue','runner','fixture','{}',0,'launch_timeout',100,25004),
-                    ('run-50001-legacy','issue','runner','fixture','{}',0,'launch_timeout',1000,100003)",
+             VALUES ('run-00041-legacy','issue',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{}',0,'launch_timeout',100,3),
+                    ('run-25002-legacy','issue',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{}',0,'launch_timeout',100,25004),
+                    ('run-50001-legacy','issue',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{}',0,'launch_timeout',1000,100003)",
         )
         .unwrap();
         db.execute_batch(

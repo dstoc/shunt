@@ -458,7 +458,6 @@ fn restore_invalidates_even_an_inactive_source_observation_and_refuses_env_fallb
     let mut denied = Process(
         command()
             .env("SHUNT_USER_KEY", USER)
-            .env("SHUNT_RUNNER_KEY", RUNNER)
             .env("SHUNT_SERVER_SEED", SEED)
             .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])

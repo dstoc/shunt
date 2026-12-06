@@ -18,7 +18,7 @@ impl Kind {
         match self {
             Self::Owner => "sk-shu-",
             Self::Integration => EXTERNAL_PREFIX,
-            Self::Runner => "sk-shn-",
+            Self::Runner => crate::runner_registration::PREFIX,
             Self::Run => RUN_PREFIX,
         }
     }

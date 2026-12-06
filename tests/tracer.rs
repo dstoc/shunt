@@ -62,6 +62,8 @@ mod reentry;
 mod restore;
 #[path = "tracer/runner_pickup.rs"]
 mod runner_pickup;
+#[path = "tracer/runner_registry.rs"]
+mod runner_registry;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
 #[path = "tracer/transitions.rs"]
@@ -92,7 +94,7 @@ use uuid::Uuid;
 
 const BIN: &str = env!("CARGO_BIN_EXE_shunt");
 const USER: &str = "sk-shu-synthetic-direct-user-key";
-const RUNNER: &str = "sk-shn-synthetic-tracer-runner-key";
+const RUNNER: &str = "sk-shn-6767676767676767676767676767676767676767676767676767676767676767";
 const EXTERNAL: &str = "sk-she-8c02db949e84cfac2bae0e4932beaeb6e65c2ff387127d9372efc03be9fd03b3";
 const SEED: &str = "457d1b7507e44021b5f033beb0e628903f4dae2e9135231ea09784a5b94a0d71";
 const WAIT: Duration = Duration::from_secs(15);
@@ -257,7 +259,7 @@ impl Fixture {
         definition: Option<&Path>,
     ) -> (Process, String) {
         if !self.db.exists() {
-            self.provision_synthetic_integration();
+            self.provision_synthetic_credentials();
         }
         self.server_unprovisioned_with_command(cmd, guidance, listen, definition)
     }
@@ -275,7 +277,6 @@ impl Fixture {
         }
         let mut child = Process(
             cmd.env("SHUNT_USER_KEY", USER)
-                .env("SHUNT_RUNNER_KEY", RUNNER)
                 .env("SHUNT_SERVER_SEED", SEED)
                 .args(["--listen", listen, "--database"])
                 .arg(&self.db)
@@ -294,12 +295,12 @@ impl Fixture {
         (child, rx.recv_timeout(WAIT).expect("server readiness"))
     }
 
-    // Most unrelated tracers use one known test bearer. Register normally to
-    // establish real lifecycle metadata, then replace only its verifier in the
-    // isolated, stopped fixture. Restored or existing DBs are never reprovisioned.
-    fn provision_synthetic_integration(&self) {
+    // Most tracers share one synthetic runner bearer. Provision it through the
+    // owner API. The integration fixture replaces only its verifier offline.
+    fn provision_synthetic_credentials(&self) {
         let (mut server, url) =
             self.server_unprovisioned_with_command(command(), "", "127.0.0.1:0", None);
+        register_fixture_runner(&url, RUNNER).unwrap();
         let observed: Value = http()
             .get(format!("{url}/v1/integration/key"))
             .bearer_auth(USER)
@@ -345,6 +346,16 @@ impl Fixture {
             1
         );
     }
+}
+
+fn register_fixture_runner(url: &str, key: &str) -> reqwest::Result<Value> {
+    http()
+        .post(format!("{url}/v1/runners"))
+        .bearer_auth(USER)
+        .json(&json!({"name":"fixture runner","bearer":key}))
+        .send()?
+        .error_for_status()?
+        .json()
 }
 
 fn cli(url: &str, args: &[&str]) -> Value {
@@ -1593,40 +1604,36 @@ fn server_checks_typed_bearers_against_the_requested_role() {
 #[test]
 fn server_rejects_untyped_or_wrong_kind_provisioning_without_echoing_keys() {
     let fixture = Fixture::new();
-    for (name, prefix, wrong_kind) in [
-        ("SHUNT_USER_KEY", "sk-shu-", "sk-shn-synthetic-wrong-kind"),
-        ("SHUNT_RUNNER_KEY", "sk-shn-", "sk-shr-synthetic-wrong-kind"),
+    const NAME: &str = "SHUNT_USER_KEY";
+    const PREFIX: &str = "sk-shu-";
+    for value in [
+        "synthetic-no-prefix",
+        "sk-shn-synthetic-wrong-kind",
+        PREFIX,
+        &format!("{PREFIX}synthetic-unsafe\nvalue"),
     ] {
-        for value in [
-            "synthetic-no-prefix",
-            wrong_kind,
-            prefix,
-            &format!("{prefix}synthetic-unsafe\nvalue"),
-        ] {
-            let mut server = Process(
-                command()
-                    .env("SHUNT_SERVER_SEED", SEED)
-                    .env("SHUNT_USER_KEY", USER)
-                    .env("SHUNT_RUNNER_KEY", RUNNER)
-                    .env(name, value)
-                    .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-                    .arg(&fixture.db)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
-            assert!(!server.wait_for_exit().success());
-            let output = BufReader::new(server.0.stdout.take().unwrap())
-                .lines()
-                .next();
-            assert!(output.is_none());
-            let diagnostic = std::io::read_to_string(server.0.stderr.take().unwrap()).unwrap();
-            assert!(diagnostic.contains(&format!(
-                "{name} must be a typed bearer with prefix {prefix}"
-            )));
-            assert!(!diagnostic.contains("synthetic-"));
-            assert!(!fixture.db.exists());
-        }
+        let mut server = Process(
+            command()
+                .env("SHUNT_SERVER_SEED", SEED)
+                .env("SHUNT_USER_KEY", USER)
+                .env(NAME, value)
+                .args(["serve", "--listen", "127.0.0.1:0", "--database"])
+                .arg(&fixture.db)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        assert!(!server.wait_for_exit().success());
+        let output = BufReader::new(server.0.stdout.take().unwrap())
+            .lines()
+            .next();
+        assert!(output.is_none());
+        let diagnostic = std::io::read_to_string(server.0.stderr.take().unwrap()).unwrap();
+        assert!(diagnostic.contains(&format!(
+            "{NAME} must be a typed bearer with prefix {PREFIX}"
+        )));
+        assert!(!diagnostic.contains("synthetic-"));
+        assert!(!fixture.db.exists());
     }
 }

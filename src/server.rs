@@ -79,18 +79,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         "SHUNT_EXTERNAL_KEY is no longer supported; register an integration key through the owner CLI"
     );
     let user = crate::secret("SHUNT_USER_KEY")?;
-    let runner = crate::secret("SHUNT_RUNNER_KEY")?;
-    for (name, key, kind) in [
-        ("SHUNT_USER_KEY", user.as_str(), Kind::Owner),
-        ("SHUNT_RUNNER_KEY", runner.as_str(), Kind::Runner),
-    ] {
-        ensure!(
-            Kind::of(key) == Some(kind),
-            "{name} must be a typed bearer with prefix {}",
-            kind.prefix()
-        );
-    }
-    let keys = Keys::server(&crate::secret("SHUNT_SERVER_SEED")?, &user, &runner)?;
+    ensure!(
+        Kind::of(&user) == Some(Kind::Owner),
+        "SHUNT_USER_KEY must be a typed bearer with prefix {}",
+        Kind::Owner.prefix()
+    );
+    let keys = Keys::server(&crate::secret("SHUNT_SERVER_SEED")?, &user)?;
     // Install handlers before opening SQLite or publishing the listening address.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -307,6 +301,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route(
             "/v1/runner/declarations/{generation}",
             axum::routing::put(replace_declaration).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            crate::runner_registration::PATH,
+            post(register_runner).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/v1/runner/holds", get(holds))
         .route(
@@ -1005,11 +1003,11 @@ async fn replace_policy(
 }
 
 // Only the active generation can take the runner offline when its stream closes.
-struct RunnerStream(App, Uuid);
+struct RunnerStream(App, Uuid, Uuid);
 impl Drop for RunnerStream {
     fn drop(&mut self) {
         if let Ok(mut db) = self.0.store.lock()
-            && db.stream_closed(self.1)
+            && db.close_runner_stream(self.2, self.1)
         {
             self.0.wake.send_replace(());
         }
@@ -1025,12 +1023,22 @@ async fn replace_declaration(
     let key = bearer(&h)?;
     let delivery = app.delivery.clone();
     app.change(move |db| {
-        db.declare(&key, Some(generation), d)?;
+        db.declare_runner(&key, Some(generation), d)?;
         delivery.send_replace(Delivery::Ready);
         Ok(())
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn register_runner(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<crate::runner_registration::Register>,
+) -> Result<Json<crate::runner_registration::Registered>, ApiError> {
+    let key = bearer(&headers)?;
+    let result = app.db(move |db| db.register_runner(&key, body)).await?;
+    Ok(Json(result))
 }
 
 async fn runner_pickup(
@@ -1070,19 +1078,20 @@ async fn work_availability(
     let mut delivery = app.delivery.subscribe();
     let session = app
         .change(move |db| {
-            let generation = db.declare(&key, None, d)?;
+            let (runner, generation) = db.declare_runner(&key, None, d)?;
             owner.delivery.send_replace(Delivery::Ready);
-            Ok(RunnerStream(owner, generation))
+            Ok(RunnerStream(owner, generation, runner))
         })
         .await?;
     let generation = session.1;
+    let runner = session.2;
     let stopped = app.stopped.clone();
     let stream = async_stream::stream! {
         let _session = session;
         yield Ok(Event::default().comment("connected"));
         loop {
             match app.db(move |db| {
-                if !db.active_generation(generation) { return Ok((false,None)); }
+                if !db.active_runner_generation(runner, generation) { return Ok((false,None)); }
                 Ok((true, db.availability(generation)?))
             }).await {
                 Ok((false, _)) => {

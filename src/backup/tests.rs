@@ -9,6 +9,12 @@ struct Fixture {
     restored: PathBuf,
 }
 
+fn provision_runner(db: &Connection) -> Result<()> {
+    let keys = crate::auth::Keys::server(&"ab".repeat(32), "test-user")?;
+    crate::store::runner_registry::fixture(db, &keys, "test-runner")?;
+    Ok(())
+}
+
 impl Fixture {
     fn new() -> Result<Self> {
         let root = tempfile::tempdir()?;
@@ -24,15 +30,21 @@ impl Fixture {
             ),
             "fixture copy incomplete"
         );
-        db.execute_batch("INSERT INTO issues(number,id,request_id,task,create_task) VALUES(1,'i','q','fixture','fixture');
-        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline) SELECT 'r',i.id,'runner','fingerprint',
-               json_object('workflow_state',i.workflow_state,'workflow_revision',h.revision),15
-        FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id='i';
-        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
-        VALUES('old','i','other','fingerprint','{}',10,'owner',20,'interrupted',1);
-        INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
-        SELECT 25,'run_finished','server',id,'old',workflow_state FROM issues WHERE id='i';
-        UPDATE runs SET settlement_timestamp=25,settlement_sequence=last_insert_rowid() WHERE id='old';")?;
+        provision_runner(&db)?;
+        db.execute_batch(
+            "INSERT INTO issues(number,id,request_id,task,create_task)
+                VALUES(1,'i','q','fixture','fixture');
+             INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,
+                              execution_id,owner_deadline,stop_pending)
+             SELECT 'r',i.id,runner.id,runner.seed_id,
+                 json_object('workflow_state',i.workflow_state,'workflow_revision',h.revision),
+                 15,'owner',20,1
+             FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN runners runner
+             WHERE i.id='i';
+             INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
+             SELECT 10,'run_assigned',runner.id,i.id,'r',i.workflow_state
+             FROM issues i CROSS JOIN runners runner WHERE i.id='i';",
+        )?;
         Ok(Self {
             root,
             reference,
@@ -208,6 +220,7 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
 fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Result<()> {
     let db = crate::store::schema_reference()?;
     // Exercise the claim-ownership check directly with both projects present.
+    provision_runner(&db)?;
     db.execute_batch(
         "INSERT INTO projects(id,name,default_workflow_id)
          SELECT 'sibling','sibling',default_workflow_id FROM projects WHERE id='default';
@@ -218,13 +231,13 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
          INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,
                           runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,
                           agent_activity_cutoff)
-         SELECT 'agent','request',p.id,d.workflow_id,d.initial,'runner','fixture',
+         SELECT 'agent','request',p.id,d.workflow_id,d.initial,runner.id,runner.seed_id,
                 json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
                             'workflow_revision',d.revision,'admitted_at',10),
                 15,'execution',20,1
          FROM projects p JOIN workflow_heads h ON h.id=p.default_workflow_id
-         JOIN workflow_definitions d ON d.revision=h.revision WHERE p.id='default';
+         JOIN workflow_definitions d ON d.revision=h.revision CROSS JOIN runners runner WHERE p.id='default';
          UPDATE runs SET agent_activity_cutoff=(SELECT coalesce(max(sequence),0) FROM activity)
          WHERE id='agent';
          INSERT INTO activity(timestamp,kind,actor,run_id)
@@ -958,7 +971,7 @@ fn credential_and_grant_restore_validation_rejects_matching_checksum_forgery() -
         if active_key {
             let mut store = crate::store::Store::open(
                 &f.source,
-                crate::auth::Keys::server(&"ab".repeat(32), "test-user", "test-runner")?,
+                crate::auth::Keys::server(&"ab".repeat(32), "test-user")?,
                 String::new(),
                 None,
             )?;

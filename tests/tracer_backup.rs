@@ -58,14 +58,16 @@ fn maintenance(action: &str, paths: &[&Path]) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+const RUNNER: &str = "sk-shn-6767676767676767676767676767676767676767676767676767676767676767";
+
 fn start_server(database: &Path, _repository: &Path) -> Result<(Process, String)> {
+    let fresh = !database.exists();
     let mut server = Process(
         cli()
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])
             .arg(database)
             .env("SHUNT_SERVER_SEED", "ab".repeat(32))
             .env("SHUNT_USER_KEY", "sk-shu-synthetic-test-user")
-            .env("SHUNT_RUNNER_KEY", "sk-shn-synthetic-test-runner")
             .stdout(Stdio::piped())
             .spawn()?,
     );
@@ -81,7 +83,16 @@ fn start_server(database: &Path, _repository: &Path) -> Result<(Process, String)
         ready.starts_with("http://127.0.0.1:"),
         "fixture server did not announce its address"
     );
-    Ok((server, ready.trim().to_owned()))
+    let url = ready.trim().to_owned();
+    if fresh {
+        reqwest::blocking::Client::new()
+            .post(format!("{url}/v1/runners"))
+            .bearer_auth("sk-shu-synthetic-test-user")
+            .json(&serde_json::json!({"name":"fixture runner","bearer":RUNNER}))
+            .send()?
+            .error_for_status()?;
+    }
+    Ok((server, url))
 }
 
 #[test]
@@ -186,17 +197,17 @@ fn cli_restores_a_private_copy_without_service_credentials() -> Result<()> {
         "INSERT INTO issues(number,id,request_id,task,create_task) VALUES(1,'i','q','preserved','preserved')",
         [],
     )?;
-    source.execute_batch("INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline)
-        SELECT 'r',i.id,'runner','fingerprint',
-               json_object('workflow_state',i.workflow_state,'workflow_revision',h.revision),42
-        FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id='i';
-        INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery,stop_pending)
-        VALUES('previous','i','old-runner','fingerprint','{}',1,'old-owner',2,'interrupted',1);
-        INSERT INTO activity(kind,actor,issue_id,run_id,workflow_state)
-        VALUES('run_assigned','runner','i','r','implement');
-        INSERT INTO activity(timestamp,kind,actor,issue_id,run_id,workflow_state)
-        VALUES(25,'run_finished','server','i','previous','implement');
-        UPDATE runs SET settlement_timestamp=25,settlement_sequence=last_insert_rowid() WHERE id='previous';")?;
+    source.execute_batch(
+        "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,
+                          execution_id,owner_deadline,stop_pending)
+         SELECT 'r',i.id,runner.id,runner.seed_id,
+             json_object('workflow_state',i.workflow_state,'workflow_revision',h.revision),
+             42,'owner',50,1
+         FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN runners runner
+         WHERE i.id='i';
+         INSERT INTO activity(kind,actor,issue_id,run_id,workflow_state)
+         SELECT 'run_assigned',id,'i','r','implement' FROM runners;",
+    )?;
     let schema: u32 = source.pragma_query_value(None, "user_version", |r| r.get(0))?;
     drop(source);
     let before = std::fs::read(&database)?;
@@ -633,7 +644,7 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
     Connection::open(&database)?.execute_batch(
         "INSERT INTO issues(number,id,task,version) VALUES(1,'i','fixture',2),(2,'other','another issue',1);
          INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,recovery)
-         VALUES('run','i','runner','fingerprint','{}',10,'owner',20,'interrupted');
+         VALUES('run','i',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{}',10,'owner',20,'interrupted');
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version)
          VALUES(12,15,'run_started','run','i','run',1),
                (13,20,'run_finished','server','i','run',1),
@@ -694,7 +705,7 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
          INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,runner,seed_id,launch,
                           assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
                           recovery,settlement_sequence,settlement_timestamp)
-         SELECT fixture.id,fixture.id,p.id,d.workflow_id,d.initial,'runner','fingerprint',
+         SELECT fixture.id,fixture.id,p.id,d.workflow_id,d.initial,(SELECT id FROM runners),(SELECT seed_id FROM runners),
                 json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
                             'workflow_revision',d.revision,'admitted_at',fixture.started),
@@ -777,8 +788,8 @@ fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Res
         r#"INSERT INTO issues(number,id,task,version) VALUES(1,'resumed','resumed fixture',5),(2,'parked','parked fixture',3);
          INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
                           settlement_sequence,settlement_timestamp)
-         VALUES('resumed-run','resumed','runner','fingerprint','{"workflow_state":"implement"}',10,'cancelled_before_start',10,20),
-               ('parked-run','parked','runner','fingerprint','{"workflow_state":"implement"}',10,'cancelled_before_start',12,25);
+         VALUES('resumed-run','resumed',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{"workflow_state":"implement"}',10,'cancelled_before_start',10,20),
+               ('parked-run','parked',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{"workflow_state":"implement"}',10,'cancelled_before_start',12,25);
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
          VALUES(10,20,'run_cancelled_before_start','user','resumed','resumed-run',3,'implement'),
                (11,19,'issue_resumed','user','resumed','resumed-run',5,'implement'),
@@ -822,7 +833,7 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
          INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,runner,seed_id,launch,
                           assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
                           recovery,settlement_sequence,settlement_timestamp)
-         SELECT fixture.id,fixture.request,p.id,d.workflow_id,d.initial,'runner','fingerprint',
+         SELECT fixture.id,fixture.request,p.id,d.workflow_id,d.initial,(SELECT id FROM runners),(SELECT seed_id FROM runners),
                 json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
                             'workflow_revision',d.revision,'admitted_at',fixture.admitted_at),
@@ -982,7 +993,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         .send()?.error_for_status()?;
     let mut stream = http
         .post(format!("{url}/v1/work-availability"))
-        .bearer_auth("sk-shn-synthetic-test-runner")
+        .bearer_auth(RUNNER)
         .json(&shunt::runner_declaration::Declaration::local_command())
         .send()?
         .error_for_status()?;
@@ -998,7 +1009,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         .expect("agent availability");
     let registered: shunt::protocol::Assignment = http
         .post(format!("{url}/v1/agent-launches"))
-        .bearer_auth("sk-shn-synthetic-test-runner")
+        .bearer_auth(RUNNER)
         .json(&json!({"request":uuid::Uuid::new_v4(),"available":available}))
         .send()?
         .error_for_status()?

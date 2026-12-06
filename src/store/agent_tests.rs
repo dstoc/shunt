@@ -2997,7 +2997,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         ),
         (
             "wrong-stop-actor",
-            "inconsistent run lifecycle for project with archive history",
+            "inconsistent persisted runner ownership",
         ),
         (
             "missing-registration",

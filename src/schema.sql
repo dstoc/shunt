@@ -135,6 +135,19 @@ CREATE VIEW direct_blockers AS
     FROM issue_blockers b JOIN issue_roots p ON p.id=b.prerequisite JOIN issues root ON root.id=p.canonical
     LEFT JOIN current_workflow_states s ON (s.workflow_id,s.id)=(root.workflow_id,root.workflow_state);
 
+-- One registered runner owned by the fixed direct owner.
+CREATE TABLE runners (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    id TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 64),
+    owner TEXT NOT NULL CHECK(owner='user'),
+    verifier BLOB NOT NULL CHECK(length(verifier)=32),
+    seed_id TEXT NOT NULL CHECK(length(seed_id)=64),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+    CHECK (paused=(revision%2=0))
+) STRICT;
+
 -- Run ownership, recovery, and dispatch.
 
 CREATE TABLE runs (
@@ -145,7 +158,7 @@ CREATE TABLE runs (
     agent_state TEXT,
     agent_project TEXT REFERENCES projects(id),
     agent_activity_cutoff INTEGER CHECK(agent_activity_cutoff >= 0),
-    runner TEXT NOT NULL,
+    runner TEXT NOT NULL REFERENCES runners(id),
     seed_id TEXT NOT NULL,
     launch TEXT NOT NULL,
     execution_id TEXT,
@@ -224,13 +237,6 @@ CREATE TABLE routing_policy (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     revision INTEGER NOT NULL CHECK (revision>0),
     source TEXT
-) STRICT;
-
-CREATE TABLE runner_pickup (
-    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-    paused INTEGER NOT NULL CHECK (paused IN (0,1)),
-    revision INTEGER NOT NULL CHECK (revision>0),
-    CHECK (paused = (revision%2=0))
 ) STRICT;
 
 CREATE TABLE restore_control (

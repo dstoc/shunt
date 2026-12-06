@@ -361,14 +361,14 @@ fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
     let db = rusqlite::Connection::open(&fixture.db).unwrap();
     db.execute(
         "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery)
-         VALUES(?1,?2,'runner','fixture',?3,0,'launch_timeout')",
+         VALUES(?1,?2,(SELECT id FROM runners),(SELECT seed_id FROM runners),?3,0,'launch_timeout')",
         rusqlite::params![old.to_string(), issue, launch.to_string()],
     )
     .unwrap();
     db.execute(
         "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,
                           execution_id,owner_deadline,finish,receipt)
-         VALUES(?1,?2,'runner','fixture',?3,0,?4,0,?5,?6)",
+         VALUES(?1,?2,(SELECT id FROM runners),(SELECT seed_id FROM runners),?3,0,?4,0,?5,?6)",
         rusqlite::params![
             latest.to_string(),
             issue,
@@ -379,6 +379,9 @@ fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
         ],
     )
     .unwrap();
+    let runner: String = db
+        .query_row("SELECT id FROM runners", [], |row| row.get(0))
+        .unwrap();
     drop(db);
 
     let (_server, url) = fixture.server("");
@@ -392,7 +395,7 @@ fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
     assert_eq!(
         detail["run"],
         json!({
-            "id":latest, "runner":"runner", "phase":"settled", "launch":launch, "logs":[],
+            "id":latest, "runner":runner, "phase":"settled", "launch":launch, "logs":[],
             "result":receipt, "recovery":null, "stop_pending":false
         })
     );

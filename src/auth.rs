@@ -1,4 +1,4 @@
-//! Authenticate the fixed tracer identities and derive run-scoped bearer keys.
+//! Authenticate Shunt identities and derive run-scoped bearer keys.
 
 use anyhow::{Result, ensure};
 use ring::hmac;
@@ -9,7 +9,8 @@ use crate::api_key::{EXTERNAL_PREFIX, RUN_PREFIX};
 pub struct Keys {
     seed: hmac::Key,
     user_tag: hmac::Tag,
-    runner_tag: hmac::Tag,
+    #[cfg(test)]
+    fixture_runner: Option<String>,
     #[cfg(test)]
     fixture_integration: Option<String>,
     fingerprint: String,
@@ -18,7 +19,12 @@ pub struct Keys {
 impl Keys {
     #[cfg(test)]
     pub fn new(seed: &str, user: &str, runner: &str, external: Option<&str>) -> Result<Self> {
-        let mut keys = Self::server(seed, user, runner)?;
+        let mut keys = Self::server(seed, user)?;
+        ensure!(
+            !runner.is_empty() && runner != user && runner != seed,
+            "invalid synthetic runner fixture"
+        );
+        keys.fixture_runner = Some(runner.into());
         if let Some(external) = external {
             ensure!(
                 external
@@ -38,29 +44,25 @@ impl Keys {
         self.fixture_integration.as_deref()
     }
 
-    pub fn server(seed: &str, user: &str, runner: &str) -> Result<Self> {
+    pub fn server(seed: &str, user: &str) -> Result<Self> {
         let bytes = hex::decode(seed).map_err(|_| anyhow::anyhow!("server seed must be hex"))?;
         ensure!(
             bytes.len() == 32,
             "server seed must contain 32 random bytes"
         );
         ensure!(
-            !user.is_empty()
-                && !runner.is_empty()
-                && user != runner
-                && user != seed
-                && runner != seed,
-            "configure independent user, runner, and server credentials"
+            !user.is_empty() && user != seed,
+            "configure independent user and server credentials"
         );
         let seed = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
         let user_tag = hmac::sign(&seed, user.as_bytes());
-        let runner_tag = hmac::sign(&seed, runner.as_bytes());
         let check = hmac::sign(&seed, b"shunt/seed-check/v1");
         let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, check.as_ref()));
         Ok(Self {
             seed,
             user_tag,
-            runner_tag,
+            #[cfg(test)]
+            fixture_runner: None,
             #[cfg(test)]
             fixture_integration: None,
             fingerprint,
@@ -71,8 +73,34 @@ impl Keys {
         hmac::verify(&self.seed, key.as_bytes(), self.user_tag.as_ref()).is_ok()
     }
 
-    pub fn runner(&self, key: &str) -> bool {
-        hmac::verify(&self.seed, key.as_bytes(), self.runner_tag.as_ref()).is_ok()
+    #[cfg(test)]
+    pub(crate) fn fixture_runner(&self) -> Option<&str> {
+        self.fixture_runner.as_deref()
+    }
+
+    fn runner_input(id: Uuid, bearer: &str) -> Vec<u8> {
+        [
+            b"shunt/runner-verifier/v1\0".as_slice(),
+            id.as_bytes(),
+            bearer.as_bytes(),
+        ]
+        .concat()
+    }
+
+    pub(crate) fn runner_verifier(&self, id: Uuid, bearer: &str) -> hmac::Tag {
+        hmac::sign(&self.seed, &Self::runner_input(id, bearer))
+    }
+
+    pub(crate) fn valid_runner(&self, id: Uuid, bearer: &str, verifier: &[u8]) -> bool {
+        if !crate::runner_registration::valid_bearer(bearer) {
+            #[cfg(not(test))]
+            return false;
+            #[cfg(test)]
+            if self.fixture_runner.as_deref() != Some(bearer) {
+                return false;
+            }
+        }
+        hmac::verify(&self.seed, &Self::runner_input(id, bearer), verifier).is_ok()
     }
 
     fn integration_input(integration: Uuid, credential: Uuid, bearer: &str) -> Vec<u8> {

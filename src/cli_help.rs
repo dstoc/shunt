@@ -525,6 +525,12 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 sub
             };
             sub.mut_subcommands(|verb| match (kind, verb.get_name()) {
+                (Owner, "register") => typed_help::<crate::runner_registration::Registered>(
+                    verb,
+                    "JSON Output\nThe credential is only written to --key-file. Reuse that private file with the same name to retry.",
+                    None,
+                ),
+                (_, "register") => verb.hide(true),
                 (Owner, "show" | "pause" | "resume") => typed_help::<Pickup>(
                     verb,
                     "JSON Output\nRevision changes only when pickup changes.",
