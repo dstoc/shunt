@@ -185,6 +185,8 @@ SHUNT_SERVER="$url" "$bin" issue comment "$id" --base-version "$version" --reque
 SHUNT_SERVER="$url" "$bin" issue comments "$id"
 ```
 
+Use `PROJECT/NUMBER` for either command, or set `SHUNT_PROJECT` and pass the issue number. The owner-only HTTP route for a selected project is `/v1/projects/{project}/issues/{id}/comments`, with the stable project ID and issue UUID. Bare UUIDs on the CLI use the configured-project route.
+
 Use `--body -` to read a comment from a file redirection, pipe, or heredoc. For example, replace the text argument above with `--body - < note.txt`. Standard input must be noninteractive UTF-8 and at most 4096 bytes. It must contain nonblank text and no NUL bytes. The command preserves whitespace, including a final newline. Use `--body=-text` for an argument beginning with a dash. An argument such as `--body '@note.txt'` posts the literal text.
 
 Use `--blind` for an observation that does not depend on the issue version you saw. Every successful new append advances the issue version and records `comment_added`. The comment body is available through the owner’s comment read. Activity carries the change and its metadata.

@@ -154,10 +154,6 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                         Json(json!({"items":[{"id":"ambiguous","name":"ops-7","default_workflow_id":ISSUE},
                             {"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
                     ),
-                    "/v1/project/pickup" => (
-                        StatusCode::OK,
-                        Json(json!({"project_id":"default","name":"default"})),
-                    ),
                     METADATA if uri.query() == Some("selector=default") => (
                         StatusCode::OK,
                         Json(json!({"items":[{"id":"default","name":"default","default_workflow_id":ISSUE}],"next_after":null})),
@@ -302,19 +298,25 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         expect(&[(Method::GET, &catalog(NAME)), (Method::GET, path)]);
     }
 
-    let mut legacy = owner();
-    legacy
-        .env("SHUNT_PROJECT", NAME)
-        .args(["issue", "comments", "42"]);
-    let output = bounded_output(legacy).await;
-    assert!(!output.status.success() && output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("only supports the configured project")
-    );
-    expect(&[
-        (Method::GET, &catalog(NAME)),
-        (Method::GET, "/v1/project/pickup"),
-    ]);
+    for (args, method) in [
+        (&["issue", "comments", "42"][..], Method::GET),
+        (
+            &["issue", "comment", "42", "--blind", "--body", "note"],
+            Method::POST,
+        ),
+    ] {
+        let mut comment = owner();
+        comment.env("SHUNT_PROJECT", NAME).args(args);
+        parse_report(bounded_output(comment).await);
+        expect(&[
+            (Method::GET, &catalog(NAME)),
+            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+            (
+                method,
+                &format!("/v1/projects/ops-7/issues/{ISSUE}/comments"),
+            ),
+        ]);
+    }
     let mut legacy = owner();
     legacy
         .env("SHUNT_API_KEY", "sk-shu-many")

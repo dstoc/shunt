@@ -1,6 +1,9 @@
 use super::*;
-use crate::issue_comments::{AppendComment, CommentPage, ListComments};
+use crate::issue_comments::{AppendComment, CommentPage, CommentReceipt, ListComments};
+use axum::extract::RawQuery;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
+
+pub(super) const BODY_LIMIT: usize = 32 * 1024;
 
 pub(super) async fn append(
     State(app): State<App>,
@@ -14,25 +17,52 @@ pub(super) async fn append(
     let request = body
         .map(|Json(value)| value)
         .map_err(|_| Error::Invalid("invalid comment request"));
-    match app
+    let result = app
         .change(move |db| match actor {
             Some(scope) => db.append_agent_comment(&key, scope, id, request),
             None => db.append_comment(&key, id, request),
         })
-        .await
-    {
+        .await;
+    let scope_hint = if actor.is_some() {
+        " with the same run_id and execution_id query parameters"
+    } else {
+        ""
+    };
+    append_response(result, &format!("/v1/issues/{id}{scope_hint}"))
+}
+
+pub(super) async fn append_selected(
+    State(app): State<App>,
+    Path((project, id)): Path<(String, Uuid)>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Result<Json<AppendComment>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let key = bearer(&headers)?;
+    if query.is_some_and(|query| !query.is_empty()) {
+        return Err(ApiError::Domain(Error::Invalid("invalid comment query")));
+    }
+    let request = body
+        .map(|Json(value)| value)
+        .map_err(|_| Error::Invalid("invalid comment request"));
+    let path = format!("/v1/projects/{project}/issues/{id}");
+    let result = app
+        .change(move |db| db.append_comment_in_scope(&key, Some(&project), id, request))
+        .await;
+    append_response(result, &path)
+}
+
+fn append_response(
+    result: Result<CommentReceipt, ApiError>,
+    inspection: &str,
+) -> Result<Response, ApiError> {
+    match result {
         Ok(receipt) => Ok(Json(receipt).into_response()),
-        Err(ApiError::Domain(Error::Conflict("stale issue version"))) => {
-            let scope_hint = if actor.is_some() {
-                " with the same run_id and execution_id query parameters"
-            } else {
-                ""
-            };
-            Ok((
-                StatusCode::CONFLICT,
-                format!("stale issue version. Fetch the current issue with GET /v1/issues/{id}{scope_hint}"),
-            ).into_response())
-        }
+        Err(ApiError::Domain(Error::Conflict("stale issue version"))) => Ok((
+            StatusCode::CONFLICT,
+            format!("stale issue version. Fetch the current issue with GET {inspection}"),
+        )
+            .into_response()),
         Err(error) => Err(error),
     }
 }
@@ -105,4 +135,20 @@ pub(super) async fn list(
         })
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], page).into_response())
+}
+
+pub(super) async fn list_selected(
+    State(app): State<App>,
+    Path((project, id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+    query: Result<Query<ListComments>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let key = bearer(&headers)?;
+    let query = query
+        .map(|Query(query)| query)
+        .map_err(|_| Error::Invalid("invalid comment list query"));
+    let page = app
+        .db(move |db| db.list_comments_in_scope(&key, Some(&project), id, query))
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
