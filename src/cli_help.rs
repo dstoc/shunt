@@ -457,6 +457,9 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run};
 
     match (command.get_name(), kind) {
+        ("label", Owner) => command.mut_subcommands(|verb| {
+            typed_help::<crate::issue_labels::Labels>(verb, "JSON Output", None)
+        }),
         ("create", Owner | Run | Integration) => typed_help::<Created>(command, "JSON Output", None),
         ("comment", Owner | Run) => typed_help::<CommentReceipt>(command, "JSON Output", None),
         ("comments", Owner) => typed_help::<CommentPage>(

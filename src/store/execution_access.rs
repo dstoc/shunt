@@ -545,6 +545,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             LEFT JOIN issues i ON i.id=a.issue_id
             WHERE (a.kind='issue_created' AND i.create_integration IS NULL
                    OR a.kind IN ('issue_runner_opted_in','issue_runner_opted_out','issue_edited',
+                             'issue_labels_added','issue_labels_removed',
                              'issue_manually_parked','issue_manual_park_cleared','issue_retry_resumed'))
               AND (u.id IS NULL OR a.issue_id IS NULL OR a.run_id IS NOT NULL
                    OR (u.id<>'user' AND (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence))

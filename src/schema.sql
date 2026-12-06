@@ -153,6 +153,13 @@ CREATE TABLE issues (
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
 
+CREATE TABLE issue_labels (
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    label TEXT COLLATE BINARY NOT NULL CHECK(octet_length(label) BETWEEN 1 AND 64),
+    added_sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    PRIMARY KEY(issue_id,label)
+) STRICT;
+
 CREATE TABLE issue_runner_opt_ins (
     issue_id TEXT NOT NULL REFERENCES issues(id),
     user_id TEXT NOT NULL REFERENCES instance_users(id),

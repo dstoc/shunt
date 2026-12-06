@@ -274,6 +274,12 @@ fn routes(app: App) -> Router {
             "/v1/projects/{project}/issues/{id}/runner-consent",
             get(issues::consent).put(issues::set_consent),
         )
+        .route(
+            "/v1/projects/{project}/issues/{id}/labels",
+            get(issues::labels)
+                .patch(issues::change_label)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/v1/issues/{id}/park", post(issues::park))
         .route(
             "/v1/projects/{project}/issues/{id}/park",
