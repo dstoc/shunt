@@ -100,6 +100,22 @@ pub(super) fn active_user(db: &Connection, runner: Uuid) -> Result<String> {
     ).optional()?.ok_or(Error::Unauthorized)
 }
 
+pub(super) fn configured_name(db: &Connection, runner: Uuid) -> Result<String> {
+    let query = if crate::deployment::attached(db)? {
+        "SELECT name FROM registry.deployment_runners WHERE id=?"
+    } else {
+        "SELECT name FROM runners WHERE id=?"
+    };
+    let name: String = db
+        .query_row(query, [runner.to_string()], |row| row.get(0))
+        .optional()?
+        .ok_or(Error::InvalidActivity)?;
+    if !valid_name(&name) {
+        return Err(Error::InvalidActivity);
+    }
+    Ok(name)
+}
+
 fn insert(
     db: &Connection,
     keys: &Keys,

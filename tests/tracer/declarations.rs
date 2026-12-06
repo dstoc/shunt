@@ -4,7 +4,7 @@ use reqwest::blocking::Response;
 pub(super) fn declaration(sequence: u64, group: &str, pairs: &[(&str, &str)]) -> Value {
     let pairs: Vec<_> = pairs
         .iter()
-        .map(|(model, effort)| json!({"model":model,"effort":effort}))
+        .map(|(model, effort)| json!({"model":model,"effort":effort,"harness":"local-command"}))
         .collect();
     json!({"version":1,"sequence":sequence,"total_slots":1,"groups":[{"id":group,"slots":1,"pairs":pairs}]})
 }

@@ -31,13 +31,19 @@ fn pair_allowed(
     state: &str,
     connection: Option<&RunnerConnection>,
 ) -> Result<bool> {
-    let (model, effort) = Store::registered_pair(db, run)?;
+    let (model, effort, harness) = Store::registered_capability(db, run)?;
     let pair = ModelEffort {
         model: &model,
         effort: &effort,
     };
     Ok(agent_settings::allows_pair(db, project, state, pair)?
-        && connection.is_none_or(|connection| connection.claim_group(pair, &[]).is_some()))
+        && connection.is_none_or(|connection| {
+            connection.claim_group(pair, &[]).is_some()
+                && connection
+                    .declaration()
+                    .and_then(|declaration| declaration.harness_for(pair))
+                    == Some(harness.as_str())
+        }))
 }
 
 fn available_pairs<'a>(
@@ -952,7 +958,11 @@ impl Store {
                         let group = connection
                             .claim_group(*pair, &charges)
                             .ok_or(Error::CapabilityUnavailable)?;
-                        selection = Some((*pair, group));
+                        let harness = connection
+                            .declaration()
+                            .and_then(|declaration| declaration.harness_for(*pair))
+                            .ok_or(Error::CapabilityUnavailable)?;
+                        selection = Some((*pair, group, harness));
                         break;
                     }
                 }

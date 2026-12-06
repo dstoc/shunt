@@ -9,6 +9,8 @@ use shunt::context::{
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct AgentLaunch {
     pub repositories: Vec<FrozenRepository>,
+    pub harness: String,
+    pub runner_name: String,
     pub model: String,
     pub effort: String,
     pub guidance: String,
@@ -38,6 +40,8 @@ pub(crate) struct AgentHistory {
     admitted_at: Option<i64>,
     repositories: Vec<FrozenRepository>,
     runner: String,
+    runner_name: String,
+    harness: String,
     model: String,
     effort: String,
     usage_scope: &'static str,
@@ -398,7 +402,11 @@ impl Store {
             if !dispatch::Reservation::read(tx, runner)?.is_empty() {
                 return Err(Error::Conflict("runner slot is occupied"));
             }
-            Ok((FIXED_CHOICE, group))
+            Ok((
+                FIXED_CHOICE,
+                group,
+                shunt::runner_declaration::LOCAL_COMMAND_HARNESS,
+            ))
         })
         .map(|assignment| assignment.run_id)
     }
@@ -413,7 +421,7 @@ impl Store {
         pickup: impl FnOnce(
             &Transaction<'_>,
             Uuid,
-        ) -> Result<(shunt::routing::ModelEffort<'a>, &'a str)>,
+        ) -> Result<(shunt::routing::ModelEffort<'a>, &'a str, &'a str)>,
     ) -> Result<Assignment> {
         let credential = runner_registry::authenticate(&self.db, &self.keys, key)?;
         if credential.retired {
@@ -480,10 +488,13 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Conflict("agent requires an active workflow state"))?;
-        let (pair, group) = pickup(&tx, runner_id)?;
+        let (pair, group, harness) = pickup(&tx, runner_id)?;
+        let runner_name = runner_registry::configured_name(&tx, runner_id)?;
         let id = Uuid::new_v4();
         let launch = serde_json::to_string(&AgentLaunch {
             repositories: Vec::new(),
+            harness: harness.into(),
+            runner_name,
             model: pair.model.into(),
             effort: pair.effort.into(),
             guidance: self.guidance.clone(),
@@ -507,11 +518,15 @@ impl Store {
         })
     }
 
-    pub(super) fn registered_pair(db: &Connection, run: &str) -> Result<(String, String)> {
+    pub(super) fn registered_capability(
+        db: &Connection,
+        run: &str,
+    ) -> Result<(String, String, String)> {
         Ok(db.query_row(
-            "SELECT json_extract(launch,'$.model'), json_extract(launch,'$.effort') FROM runs WHERE id=?",
+            "SELECT json_extract(launch,'$.model'), json_extract(launch,'$.effort'),
+                    json_extract(launch,'$.harness') FROM runs WHERE id=?",
             [run],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?)
     }
 
@@ -1466,6 +1481,8 @@ impl Store {
             admitted_at: launch.admitted_at,
             repositories: launch.repositories,
             runner,
+            runner_name: launch.runner_name,
+            harness: launch.harness,
             model,
             effort,
             usage_scope: "agent_run",

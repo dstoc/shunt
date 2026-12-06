@@ -32,6 +32,8 @@ fn history_after_stop(url: &str, marker: &Path, index: &str) -> Value {
 #[serde(deny_unknown_fields)]
 struct AdmittedLaunch {
     repositories: Vec<Value>,
+    harness: String,
+    runner_name: String,
     model: String,
     effort: String,
     guidance: String,

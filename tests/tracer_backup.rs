@@ -708,6 +708,7 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
          SELECT fixture.id,fixture.id,p.id,d.workflow_id,d.initial,(SELECT id FROM runners),(SELECT seed_id FROM runners),
                 json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
+                            'harness','local-command','runner_name','fixture runner',
                             'workflow_revision',d.revision,'admitted_at',fixture.started),
                 10,fixture.id,50,fixture.started+10,
                 CASE WHEN fixture.settled IS NOT NULL THEN 'cancelled' END,fixture.settled+11,fixture.settled
@@ -847,6 +848,7 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
          SELECT fixture.id,fixture.request,p.id,d.workflow_id,d.initial,(SELECT id FROM runners),(SELECT seed_id FROM runners),
                 json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
+                            'harness','local-command','runner_name','fixture runner',
                             'workflow_revision',d.revision,'admitted_at',fixture.admitted_at),
                 10,fixture.execution,fixture.owner_deadline,fixture.cutoff,
                 fixture.recovery,fixture.sequence,fixture.settled_at

@@ -3368,8 +3368,8 @@ fn restored_parallel_reservations_release_only_the_matching_execution() -> anyho
         serde_json::from_value::<Declaration>(json!({
             "version":1, "sequence":1, "total_slots":2,
             "groups":[
-                {"id":"a","slots":1,"pairs":[{"model":"a","effort":"high"}]},
-                {"id":"b","slots":1,"pairs":[{"model":"b","effort":"low"}]}
+                {"id":"a","slots":1,"pairs":[{"model":"a","effort":"high","harness":"local-command"}]},
+                {"id":"b","slots":1,"pairs":[{"model":"b","effort":"low","harness":"local-command"}]}
             ]
         }))
         .unwrap()
