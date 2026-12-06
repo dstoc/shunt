@@ -1,7 +1,7 @@
 use super::declarations::{
     agent_history, availability_stream, install_routing_policy, launch_fixture, register,
 };
-use super::transitions::{Agent, actor_write, inspect, observed, post};
+use super::transitions::{Agent, actor_write, inspect, observed, observed_as, post};
 use super::usage_export::export;
 use super::*;
 use reqwest::blocking::Response;
@@ -103,6 +103,10 @@ fn policy(url: &str, base: i32, source: &str) {
 }
 
 fn issue_action(url: &str, issue: &str, action: &str, body: Value) -> Response {
+    issue_action_as(url, issue, action, EXTERNAL, body)
+}
+
+fn issue_action_as(url: &str, issue: &str, action: &str, key: &str, body: Value) -> Response {
     if action == "reopen" {
         assert!(
             inspect(url, issue)["route_decision"].is_null(),
@@ -111,7 +115,7 @@ fn issue_action(url: &str, issue: &str, action: &str, body: Value) -> Response {
         let current = show(url, issue);
         return terminal_write(url, issue, action, USER, &current, body);
     }
-    actor_write(url, issue, action, EXTERNAL, &observed(url, issue), body)
+    actor_write(url, issue, action, key, &observed_as(url, issue, key), body)
 }
 
 fn terminal_write(
@@ -746,6 +750,8 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         "{}",
         String::from_utf8_lossy(&release.stderr)
     );
+    let (_, restored_key) =
+        super::integration_key::register(&url, &f.root.path().join("restored-rework-key"));
     wait_for_build_route(&url, &issue, &work);
     let next = register_next(&url, &mut stream);
     assert_ne!(next.id, run.id);
@@ -764,7 +770,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
         entry
     );
     let queue_url = format!("{url}/v1/activity?state={CHECK}");
-    let mut queue = activity::stream(&format!("{queue_url}&snapshot=true"));
+    let mut queue = activity::stream_as(&format!("{queue_url}&snapshot=true"), &restored_key);
     assert_eq!(frame(&mut queue)["issues"], json!([]));
     let submit_next = |base_version, proof: &str| {
         post(
@@ -798,16 +804,17 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     assert_eq!(event["event"]["membership"], "entered");
     assert_eq!(event["event"]["issue_version"], new_entry);
     drop(queue);
-    let mut snapshot = activity::stream(&format!("{queue_url}&snapshot=true"));
+    let mut snapshot = activity::stream_as(&format!("{queue_url}&snapshot=true"), &restored_key);
     assert_eq!(
         frame(&mut snapshot)["issues"][0]["state_entry_version"],
         new_entry
     );
     assert_eq!(
-        issue_action(
+        issue_action_as(
             &url,
             &issue,
             "rework",
+            &restored_key,
             json!({"base_version":version(&url,&issue)})
         )
         .status(),
@@ -822,12 +829,12 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             &url,
             &issue,
             "merge",
-            EXTERNAL,
+            &restored_key,
             view,
             json!({"base_version":view["version"],"evidence_versions":[proof]}),
         )
     };
-    let review = observed(&url, &issue);
+    let review = observed_as(&url, &issue, &restored_key);
     assert_eq!(review["version"], new_entry);
     let refused = merge(&review, &fresh);
     assert_eq!(refused.status(), 409);
@@ -844,7 +851,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
 
     let proof = publish(&url, &issue);
     assert_ne!(proof, fresh);
-    let review = observed(&url, &issue);
+    let review = observed_as(&url, &issue, &restored_key);
     assert_eq!(review["version"], new_entry + 1);
     merge(&review, &proof).error_for_status().unwrap();
     let merged = show(&url, &issue);
@@ -2468,19 +2475,20 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         409,
         owner(&url, &["issue", "block", "Ops / Night/1", "default/2"]),
     );
-    let complete = |url: &str| {
+    let complete = |url: &str, key: &str| {
         for action in ["send", "accept"] {
-            issue_action(
+            issue_action_as(
                 url,
                 &prerequisite,
                 action,
+                key,
                 json!({"base_version":version(url,&prerequisite)}),
             )
             .error_for_status()
             .unwrap();
         }
     };
-    complete(&url);
+    complete(&url, EXTERNAL);
     let cleared = sibling(&url);
     assert_eq!(cleared["blockers"][0]["complete"], true);
     assert_ne!(cleared["status"], "blocked");
@@ -2552,7 +2560,9 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     assert_eq!(paused["paused"], true);
     project(&url, &["resume", "--base-revision", "2"]);
     assert_eq!(sibling(&url)["status"], "blocked");
-    complete(&url);
+    let (_, restored_key) =
+        super::integration_key::register(&url, &f.root.path().join("restored-project-links-key"));
+    complete(&url, &restored_key);
 
     let declaration =
         shunt::runner_declaration::Declaration::local_command().with_enabled_agents(Some(vec![

@@ -31,7 +31,7 @@ fn update(
         .unwrap()
 }
 
-fn register(url: &str, path: &Path) -> (Value, String) {
+pub(super) fn register(url: &str, path: &Path) -> (Value, String) {
     let observed = version(url);
     let current = &observed["version"];
     let out = command()
