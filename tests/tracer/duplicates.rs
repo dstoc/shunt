@@ -696,7 +696,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
         assert_eq!(request.send().unwrap().status(), expected);
     }
     assert_eq!(view(&url, &alias), before);
-    run_cli(&["add", &alias, &old], None);
+    run_cli(&["add", "4", "default/1"], None);
     assert_eq!(view(&url, &alias)["duplicate_of"], old);
     let duplicate_event = |issue| {
         issue_activity(&url, issue, 0)
@@ -713,8 +713,9 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     let before = view(&url, &alias);
     let sequence = last_sequence(&url, &alias);
     run_cli(&["add", &alias, &old], None);
-    run_cli(&["move", &alias, &old, &new], Some(403));
+    run_cli(&["move", "default/4", &old, "2"], Some(403));
     run_cli(&["move", &alias, &old, sibling], Some(404));
+    run_cli(&["move", &alias, &old, "Ops/1"], Some(404));
     assert_eq!(view(&url, &alias), before);
     assert_eq!(last_sequence(&url, &alias), sequence);
 
@@ -724,9 +725,9 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     run_cli(&["move", &other_alias, &unclaimed, &new], Some(403));
     assert_eq!(view(&url, &other_alias), other_before);
     assert_eq!(last_sequence(&url, &other_alias), other_sequence);
-    run_cli(&["move", &alias, &old, &new], None);
+    run_cli(&["move", &alias, "1", "default/2"], None);
     assert_eq!(view(&url, &alias)["duplicate_of"], new);
-    run_cli(&["remove", &alias, &new], None);
+    run_cli(&["remove", "default/4", "2"], None);
     assert!(view(&url, &alias)["duplicate_of"].is_null());
 
     run_cli(&["add", &claimed_alias, &unclaimed], None);

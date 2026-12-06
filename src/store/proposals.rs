@@ -2,7 +2,6 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::issue_reference::IssueReference;
 
 pub(super) fn effective_blockers(db: &Connection, issue: &str) -> Result<Vec<HandoffBlocker>> {
     Ok(blockers::direct(db, issue)?
@@ -85,34 +84,7 @@ fn resolve_create_links(
     refs: &BTreeSet<String>,
 ) -> Result<BTreeSet<Uuid>> {
     refs.iter()
-        .map(|reference| {
-            match reference
-                .parse::<IssueReference>()
-                .map_err(Error::Invalid)?
-            {
-                IssueReference::Id(id) => {
-                    issues::require_project_issue(tx, project, &id.to_string())?;
-                    Ok(id)
-                }
-                IssueReference::Number {
-                    project: selected,
-                    number,
-                } => {
-                    let id: String = tx
-                        .query_row(
-                            "SELECT id FROM issues WHERE project_id=?1 AND number=?2
-                     AND (?3 IS NULL OR ?1=coalesce(
-                         (SELECT id FROM projects WHERE id=?3),
-                         (SELECT id FROM projects WHERE name=?3)))",
-                            params![project, number, selected],
-                            |row| row.get(0),
-                        )
-                        .optional()?
-                        .ok_or(Error::Missing)?;
-                    parse_id(&id)
-                }
-            }
-        })
+        .map(|reference| issues::resolve_scoped_issue(tx, project, reference))
         .collect()
 }
 

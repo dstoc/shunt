@@ -233,7 +233,7 @@ pub enum Command {
     },
     /// Publish a new file, text, link, or pull request reference (up to 64 KiB).
     ///
-    /// Agents pass the issue UUID and use their admitted execution's credentials.
+    /// Agents use their admitted execution's credentials and project scope.
     /// Keep the request ID for an exact retry while the same claim remains live.
     #[command(group(clap::ArgGroup::new("artifact_input").required(true)
         .args(["file", "text", "link", "pull_request"])))]
@@ -365,9 +365,12 @@ impl Command {
             } => {
                 let (path, key) = if crate::agent_issue_selected() {
                     let (run, execution, key) = crate::require_agent_work_credentials()?;
-                    let IssueReference::Id(issue) = issue else {
-                        anyhow::bail!("agent artifact uploads require an issue UUID");
-                    };
+                    let issue = crate::issue_reference::resolve_agent_issue(
+                        &api,
+                        &key,
+                        (run, execution),
+                        &issue,
+                    )?;
                     (
                         format!("/v1/agents/{run}/executions/{execution}/issues/{issue}"),
                         key,

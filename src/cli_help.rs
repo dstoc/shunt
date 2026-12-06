@@ -462,7 +462,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             None,
         ),
         ("actions", Run) => typed_help::<ClaimWorkflow>(
-            command.mut_arg("issue", |arg| arg.help("Issue UUID.")),
+            command,
             "JSON Output\nRun-key responses omit route_decision.",
             None,
         ),
@@ -475,10 +475,12 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\n\n{}",
             json_types::<ActionReceipt>(None),
         )),
-        ("transition", Integration) => command.after_long_help(format!(
-            "JSON Output\nThe transition response omits route_decision. Read it with issue actions.\n\n{}",
-            json_types::<WorkflowView>(None),
-        )),
+        ("transition", Integration) => command
+            .mut_arg("issue", |arg| arg.help("Issue UUID."))
+            .after_long_help(format!(
+                "JSON Output\nThe transition response omits route_decision. Read it with issue actions.\n\n{}",
+                json_types::<WorkflowView>(None),
+            )),
         ("handoff", Run) => typed_help::<AgentHandoff>(
             command,
             "JSON Output\nhas_hidden_blocker appears when a blocker or its canonical issue\nis outside the run's project.",

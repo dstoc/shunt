@@ -48,26 +48,39 @@ impl IssueReference {
         format!("{project}/{number}")
     }
 
-    pub(crate) fn into_wire_reference(self) -> String {
+    pub(crate) fn wire_reference(&self) -> String {
         match self {
             Self::Id(id) => id.to_string(),
             Self::Number {
                 project: Some(project),
                 number,
-            } => Self::format_number(&project, number),
+            } => Self::format_number(project, *number),
             Self::Number {
                 project: None,
                 number,
             } => number.to_string(),
         }
     }
+}
 
-    pub(crate) fn run_scoped_id(&self) -> Result<Uuid> {
-        match self {
-            Self::Id(id) => Ok(*id),
-            Self::Number { .. } => bail!("run-scoped blocker edits require issue UUIDs"),
-        }
+pub(crate) fn resolve_agent_issue(
+    api: &client::Api,
+    key: &str,
+    (run, execution): (Uuid, Uuid),
+    reference: &IssueReference,
+) -> Result<Uuid> {
+    if let IssueReference::Id(id) = reference {
+        return Ok(*id);
     }
+    let bytes = client::request_bounded(
+        api.get(&format!("/v1/agents/{run}/issues/resolve"), key)
+            .query(&[
+                ("execution_id", execution.to_string()),
+                ("reference", reference.wire_reference()),
+            ]),
+        128,
+    )?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Resolve owner references through the selected server's issue collections.
