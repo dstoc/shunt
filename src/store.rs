@@ -8,7 +8,7 @@ pub(crate) mod agent_work;
 #[allow(dead_code)]
 pub(crate) mod agents;
 pub(crate) mod artifact_reaffirmations;
-mod artifacts;
+pub(crate) mod artifacts;
 mod blockers;
 mod comments;
 pub(crate) mod context;
@@ -92,7 +92,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 55;
+pub(crate) const SCHEMA_VERSION: u32 = 56;
 
 #[cfg(test)]
 enum RunAccess {
@@ -193,7 +193,8 @@ struct TransitionEvidence {
 struct PinnedArtifact {
     version_id: String,
     name: String,
-    kind: String,
+    kind: shunt::workflow_graph::ArtifactKind,
+    content_type: Option<String>,
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -900,7 +901,7 @@ impl Store {
         let evidence = if let Some((sequence, mut transition)) = evidence {
             let mut pins = self.db.prepare(
                 "SELECT coalesce(f.id,d.id),coalesce(f.name,d.name),
-                        CASE WHEN e.file_id IS NULL THEN 'folder' ELSE 'file' END
+                        coalesce(f.kind,'folder'),f.content_type
                  FROM transition_evidence e
                  LEFT JOIN artifact_versions f ON f.id=e.file_id
                  LEFT JOIN artifact_folders d ON d.id=e.folder_id
@@ -911,7 +912,8 @@ impl Store {
                     Ok(PinnedArtifact {
                         version_id: r.get(0)?,
                         name: r.get(1)?,
-                        kind: r.get(2)?,
+                        kind: artifacts::stored_kind(r, 2)?,
+                        content_type: r.get(3)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

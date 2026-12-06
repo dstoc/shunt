@@ -1,7 +1,7 @@
 //! Persist the shared workflow graph in the instance workflow tables.
 use super::*;
 use shunt::workflow_graph::{
-    ActionActor, ArtifactKind, State, StateCategory, Transition, validate_instance_definitions,
+    ActionActor, State, StateCategory, Transition, validate_instance_definitions,
 };
 
 pub(super) const STARTER_WORKFLOW: Uuid = uuid::uuid!("66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
@@ -216,19 +216,11 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
             ],
         )?;
         for (position, gate) in edge.requirements.iter().enumerate() {
-            anyhow::ensure!(
-                gate.content_type_prefix.is_none(),
-                "unsupported artifact content-type gate"
-            );
-            let kind = match gate.kind {
-                None => None,
-                Some(ArtifactKind::File) => Some("file"),
-                Some(ArtifactKind::Folder) => Some("folder"),
-                _ => anyhow::bail!("unsupported artifact gate kind"),
-            };
             tx.execute(
-                "INSERT INTO workflow_edge_gates(revision,edge_id,position,name,kind) VALUES(?,?,?,?,?)",
-                params![definition.revision, edge.id.to_string(), position, gate.name, kind],
+                "INSERT INTO workflow_edge_gates(revision,edge_id,position,name,kind,content_type_prefix)
+                 VALUES(?,?,?,?,?,?)",
+                params![definition.revision, edge.id.to_string(), position, gate.name,
+                    gate.kind.map(|kind| kind.as_str()), gate.content_type_prefix],
             )?;
         }
     }

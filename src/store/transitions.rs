@@ -2,7 +2,7 @@
 
 use super::*;
 use shunt::workflow::{Actor, StateEntry, TransitionError};
-use shunt::workflow_graph::{ArtifactKind, MAX_REQUIREMENTS};
+use shunt::workflow_graph::MAX_REQUIREMENTS;
 
 const EXTERNAL_ACTOR: &str = "external:tracer";
 
@@ -570,7 +570,7 @@ pub(super) fn change_state(
     }
     for (position, (id, kind)) in evidence.into_iter().enumerate() {
         let id = id.to_string();
-        let file = kind == ArtifactKind::File;
+        let file = kind.is_blob();
         tx.execute(
             "INSERT INTO transition_evidence(sequence,position,issue,file_id,folder_id) VALUES(?,?,?,?,?)",
             params![sequence, position, issue, file.then_some(&id), (!file).then_some(&id)],

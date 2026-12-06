@@ -1,6 +1,7 @@
 //! Owner reaffirmation receipts and their offline validation.
 use super::*;
 use crate::artifacts::{Reaffirm, Receipt, check_name};
+use anyhow::Context as _;
 use shunt::workflow_graph::ArtifactKind;
 
 impl Store {
@@ -85,14 +86,13 @@ impl Store {
 
         let version_id = Uuid::new_v4().to_string();
         let issue_version = next_version(base)?;
-        let kind = current.kind;
-        let file = kind == ArtifactKind::File;
-        let copy = match kind {
-            ArtifactKind::File => "INSERT INTO artifact_versions(id,issue,name,base_version,state_entry_version,sha256)
-                 SELECT ?1,issue,name,?2,?3,sha256 FROM artifact_versions WHERE id=?4",
-            ArtifactKind::Folder => "INSERT INTO artifact_folders(id,issue,name,base_version,state_entry_version,manifest_sha256)
-                 SELECT ?1,issue,name,?2,?3,manifest_sha256 FROM artifact_folders WHERE id=?4",
-            _ => return Err(Error::InvalidActivity),
+        let file = current.kind.is_blob();
+        let copy = if file {
+            "INSERT INTO artifact_versions(id,issue,name,base_version,state_entry_version,sha256,kind,content_type)
+                 SELECT ?1,issue,name,?2,?3,sha256,kind,content_type FROM artifact_versions WHERE id=?4"
+        } else {
+            "INSERT INTO artifact_folders(id,issue,name,base_version,state_entry_version,manifest_sha256)
+                 SELECT ?1,issue,name,?2,?3,manifest_sha256 FROM artifact_folders WHERE id=?4"
         };
         if tx.execute(copy, params![version_id, base, entry, source])? != 1 {
             return Err(Error::InvalidActivity);
@@ -148,7 +148,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     // identify the stored bytes, including all folder member paths and lengths.
     let mut receipts = db.prepare(
         "SELECT r.issue,r.request_id,coalesce(r.file_id,r.folder_id),
-                coalesce(r.source_file,r.source_folder),r.file_id IS NOT NULL,
+                coalesce(r.source_file,r.source_folder),coalesce(f.kind,'folder'),
                 coalesce(f.name,d.name),coalesce(f.base_version,d.base_version),
                 coalesce(f.state_entry_version,d.state_entry_version), a.sequence,a.workflow_state,
                 a.kind='artifact_reaffirmed' AND a.actor='user' AND a.issue_id IS r.issue
@@ -160,7 +160,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                  AND coalesce(sf.name,sd.name) IS coalesce(f.name,d.name)
                  AND coalesce(sf.sha256,sd.manifest_sha256) IS coalesce(f.sha256,d.manifest_sha256)
                  AND a.issue_version IS coalesce(f.base_version,d.base_version)+1
-                 AND a.issue_version<=i.version
+                 AND a.issue_version<=i.version AND sf.kind IS f.kind AND sf.content_type IS f.content_type,
+                 f.content_type
          FROM artifact_reaffirmations r JOIN activity a USING(sequence) JOIN issues i ON i.id=r.issue
          LEFT JOIN artifact_versions f ON f.id=r.file_id
          LEFT JOIN artifact_folders d ON d.id=r.folder_id
@@ -188,11 +189,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         let request: String = row.get(1)?;
         let result = parse_id(&row.get::<_, String>(2)?)?;
         let source = parse_id(&row.get::<_, String>(3)?)?;
-        let kind = if row.get(4)? {
-            ArtifactKind::File
-        } else {
-            ArtifactKind::Folder
-        };
+        let kind = ArtifactKind::from_name(&row.get::<_, String>(4)?).context(ERROR)?;
+        let content_type: Option<String> = row.get(11)?;
         let name: String = row.get(5)?;
         let base = row.get(6)?;
         let entry: Option<i64> = row.get(7)?;
@@ -237,7 +235,8 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                         id: result,
                         entry,
                         kind,
-                        base
+                        base,
+                        content_type,
                     }),
             ERROR
         );

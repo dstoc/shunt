@@ -1055,7 +1055,7 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
             "{}",
             String::from_utf8_lossy(&activated.stderr)
         );
-        let expected = json!({"action":"activate","actor":"external:tracer","artifacts":[{"kind":kind,"name":"assessment","version_id":selected}],"workflow_revision":13,"issue_version":7,"from_entry_version":1});
+        let expected = json!({"action":"activate","actor":"external:tracer","artifacts":[{"kind":kind,"content_type":null,"name":"assessment","version_id":selected}],"workflow_revision":13,"issue_version":7,"from_entry_version":1});
         assert_eq!(
             cli(&url, &["show", &issue])["transition_evidence"],
             expected
@@ -1755,8 +1755,8 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
     assert_eq!(
         pins["artifacts"],
         json!([
-            {"name":"trace","kind":"file","version_id":third[0]},
-            {"name":"results","kind":"folder","version_id":third[1]}
+            {"name":"trace","kind":"file","content_type":null,"version_id":third[0]},
+            {"name":"results","kind":"folder","content_type":null,"version_id":third[1]}
         ])
     );
     let later = publish_both(&url, "replacement file", "replacement folder");

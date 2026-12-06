@@ -1009,6 +1009,7 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "mime",
  "reqwest",
  "ring",
  "rusqlite",
