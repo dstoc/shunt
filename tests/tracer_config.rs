@@ -427,6 +427,26 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     ]);
 
     let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("one.txt"), "fixture").unwrap();
+    let mut folder_upload = owner();
+    folder_upload
+        .env("SHUNT_PROJECT", NAME)
+        .args(["artifact", "folder", "upload", "42", "proof"])
+        .arg(&source)
+        .args(["--base-version", "1", "--request-id", FOREIGN]);
+    let output = bounded_output(folder_upload).await;
+    assert!(output.status.success(), "{output:?}");
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (
+            Method::POST,
+            &format!("{folders}?name=proof&request_id={FOREIGN}&base_version=1"),
+        ),
+    ]);
+
     let out = root.path().join("proof");
     let mut folder_download = owner();
     folder_download

@@ -72,14 +72,14 @@ impl Command {
                     base_version,
                 };
                 publish.validate()?;
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let body = source::encode(&directory)
                     .with_context(|| format!("read source directory {directory:?}"))?;
                 let request = project
                     .api
                     .request(
                         reqwest::Method::POST,
-                        &format!("/v1/issues/{issue}/folders"),
+                        &format!("{path}/folders"),
                         project.owner_key,
                     )
                     .query(&publish)

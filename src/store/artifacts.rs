@@ -363,6 +363,7 @@ mod tests {
             let file = store.publish_artifact(USER, issue, file_upload(bytes, 1, file_request)?)?;
             let folder = store.publish_folder(
                 USER,
+                None,
                 issue,
                 folder_upload(file.issue_version, folder_request),
                 folder_body(bytes)?,
@@ -422,6 +423,7 @@ mod tests {
             store.publish_artifact(USER, local, file_upload(b"local", 1, local_file_request)?)?,
             store.publish_folder(
                 USER,
+                None,
                 local,
                 folder_upload(2, local_folder_request),
                 folder_body(b"local")?,
@@ -448,6 +450,22 @@ mod tests {
             )
         };
         let sibling_before = sibling_snapshot(&store)?;
+        for (base, request, bytes) in [
+            (2, foreign_folder_request, b"sibling".as_slice()),
+            (4, fresh, b"new bytes".as_slice()),
+        ] {
+            assert!(matches!(
+                store.publish_folder(
+                    USER,
+                    Some("sibling"),
+                    foreign,
+                    folder_upload(base, request),
+                    folder_body(bytes)?,
+                ),
+                Err(Error::Missing)
+            ));
+        }
+
         // This seeded sibling has a current folder and a historical folder receipt.
         for request in [
             reaffirm(foreign_confirmed, 4, fresh),
@@ -467,6 +485,7 @@ mod tests {
                 ),
                 store.publish_folder(
                     USER,
+                    None,
                     issue,
                     folder_upload(2, foreign_folder_request),
                     folder_body(b"sibling")?,
@@ -479,6 +498,7 @@ mod tests {
                 store.publish_artifact(USER, issue, file_upload(b"new bytes", 4, fresh)?),
                 store.publish_folder(
                     USER,
+                    None,
                     issue,
                     folder_upload(4, fresh),
                     folder_body(b"new bytes")?,

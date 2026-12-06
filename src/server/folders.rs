@@ -4,7 +4,7 @@ use crate::artifacts::folder::{CheckedFolder, Entry, Publish};
 
 pub(super) async fn upload(
     State(app): State<App>,
-    Path(issue): Path<Uuid>,
+    Path(path): Path<FolderIssue>,
     Query(publish): Query<Publish>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
@@ -14,8 +14,10 @@ pub(super) async fn upload(
     let folder = CheckedFolder::validate(&bytes)
         .map_err(|_| ApiError::Domain(Error::Invalid("invalid folder manifest or content")))?;
     Ok(Json(
-        app.change(move |db| db.publish_folder(&key, issue, publish, folder))
-            .await?,
+        app.change(move |db| {
+            db.publish_folder(&key, path.project.as_deref(), path.id, publish, folder)
+        })
+        .await?,
     ))
 }
 

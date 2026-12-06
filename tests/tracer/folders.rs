@@ -413,8 +413,10 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     let html = b"<html>fixture</html>\x00\xff";
     let a = json!({"files":[file("out/page.html", html),file("data/copy", html)]});
     let b = json!({"files":[file("out/page.html", b"revised version")]});
-    let post = |url: &str, base: u32, request: Uuid, body: &Value, key: &str| {
-        web.post(format!("{url}{route}"))
+    let qualified = format!("/v1/projects/default/issues/{id}/folders");
+    let wrong_project = format!("/v1/projects/sibling/issues/{id}/folders");
+    let post_to = |url: &str, path: &str, base: u32, request: Uuid, body: &Value, key: &str| {
+        web.post(format!("{url}{path}"))
             .query(&[
                 ("name", "proof"),
                 ("base_version", &base.to_string()),
@@ -423,6 +425,9 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
             .bearer_auth(key)
             .json(body)
             .send()
+    };
+    let post = |url: &str, base: u32, request: Uuid, body: &Value, key: &str| {
+        post_to(url, &route, base, request, body, key)
     };
     let current = |url: &str| {
         web.get(format!("{url}{route}"))
@@ -433,9 +438,23 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
             .json::<Value>()
     };
     assert_eq!(post(&url, 1, first, &a, RUNNER)?.status(), 403);
-    let a_receipt = post(&url, 1, first, &a, USER)?
+    assert_eq!(
+        post_to(&url, &qualified, 1, first, &a, RUNNER)?.status(),
+        403
+    );
+    let a_receipt = post_to(&url, &qualified, 1, first, &a, USER)?
         .error_for_status()?
         .json::<Value>()?;
+    assert_eq!(
+        post_to(&url, &wrong_project, 1, first, &a, USER)?.status(),
+        404
+    );
+    assert_eq!(
+        post(&url, 1, first, &a, USER)?
+            .error_for_status()?
+            .json::<Value>()?,
+        a_receipt
+    );
     let a_id = a_receipt["version_id"].as_str().unwrap();
     assert_eq!(a_receipt["issue_version"], 2);
     let a_manifest = web
@@ -484,7 +503,7 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     assert_eq!(post(&url, 2, second, &bad, USER)?.status(), 422);
     assert_eq!(
         web.post(format!(
-            "{url}{route}?name=proof&base_version=2&request_id={second}"
+            "{url}{qualified}?name=proof&base_version=2&request_id={second}"
         ))
         .bearer_auth(USER)
         .body(vec![b' '; 512 * 1024 + 1])
