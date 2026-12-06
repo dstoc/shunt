@@ -2271,7 +2271,34 @@ async fn runner_controls_use_the_given_id_in_one_request() {
         axum::serve(listener, app).await.unwrap();
     });
     let path = format!("/v1/runners/{ID}/pickup");
+    let key_endpoint = format!("/v1/runners/{ID}/key");
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = dir.path().join("replacement.key");
+    let replacement = format!("sk-shn-{}", "19".repeat(32));
+    std::fs::write(&key_file, &replacement).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let key_file = key_file.to_str().unwrap();
     for (args, expected_method, expected_path, expected_body) in [
+        (
+            vec![
+                "rotate-key",
+                ID,
+                "--generation",
+                "1",
+                "--key-file",
+                key_file,
+            ],
+            Method::PUT,
+            key_endpoint.as_str(),
+            Some(json!({"generation":1,"bearer":replacement})),
+        ),
+        (
+            vec!["revoke-key", ID, "--generation", "2"],
+            Method::DELETE,
+            key_endpoint.as_str(),
+            Some(json!({"generation":2})),
+        ),
         (vec!["list"], Method::GET, "/v1/runners", None),
         (vec!["show", ID], Method::GET, path.as_str(), None),
         (
@@ -2288,6 +2315,7 @@ async fn runner_controls_use_the_given_id_in_one_request() {
         ),
     ] {
         let origin = origin.clone();
+        let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
         tokio::task::spawn_blocking(move || {
             report(
                 cli()

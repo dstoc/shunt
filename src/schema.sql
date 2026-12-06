@@ -181,14 +181,24 @@ CREATE TABLE runners (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 64),
     owner TEXT NOT NULL REFERENCES instance_users(id),
-    locator BLOB NOT NULL UNIQUE CHECK(length(locator)=32),
-    verifier BLOB NOT NULL CHECK(length(verifier)=32),
     seed_id TEXT NOT NULL CHECK(length(seed_id)=64),
     paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
     UNIQUE(owner,name),
     CHECK (paused=(revision%2=0))
 ) STRICT;
+
+-- Runner identity survives replacement of the bearer. Retired credentials
+-- may reconcile only the stop holds created under their own generation.
+CREATE TABLE runner_credentials (
+    runner TEXT NOT NULL REFERENCES runners(id),
+    generation INTEGER NOT NULL CHECK(generation>0),
+    locator BLOB NOT NULL UNIQUE CHECK(length(locator)=32),
+    verifier BLOB NOT NULL CHECK(length(verifier)=32),
+    retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
+    PRIMARY KEY(runner,generation)
+) STRICT;
+CREATE UNIQUE INDEX current_runner_credential ON runner_credentials(runner) WHERE retired=0;
 
 -- Run ownership, recovery, and dispatch.
 
@@ -201,6 +211,7 @@ CREATE TABLE runs (
     agent_project TEXT REFERENCES projects(id),
     agent_activity_cutoff INTEGER CHECK(agent_activity_cutoff >= 0),
     runner TEXT NOT NULL REFERENCES runners(id),
+    runner_credential INTEGER NOT NULL DEFAULT 1,
     runner_user TEXT NOT NULL DEFAULT 'user' REFERENCES instance_users(id),
     seed_id TEXT NOT NULL,
     launch TEXT NOT NULL,
@@ -220,6 +231,7 @@ CREATE TABLE runs (
     CHECK ((issue_id IS NULL) = (agent_workflow IS NOT NULL)),
     CHECK ((issue_id IS NULL) = (agent_state IS NOT NULL)),
     CHECK ((issue_id IS NULL) = (agent_project IS NOT NULL)),
+    FOREIGN KEY(runner,runner_credential) REFERENCES runner_credentials(runner,generation),
     UNIQUE(runner,agent_launch_request),
     CHECK ((agent_activity_cutoff IS NOT NULL) = (agent_launch_request IS NOT NULL AND execution_id IS NOT NULL)),
     CHECK ((settlement_timestamp IS NULL) = (settlement_sequence IS NULL)),

@@ -546,7 +546,10 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     "JSON Output",
                     None,
                 ),
-                (_, "register" | "list") => verb.hide(true),
+                (Owner, "rotate-key" | "revoke-key") => typed_help::<crate::runner_registration::KeyStatus>(
+                    verb, "JSON Output", None,
+                ),
+                (_, "register" | "list" | "rotate-key" | "revoke-key") => verb.hide(true),
                 (Owner, "show" | "pause" | "resume") => typed_help::<Pickup>(
                     verb,
                     "JSON Output\nRevision changes only when pickup changes.",

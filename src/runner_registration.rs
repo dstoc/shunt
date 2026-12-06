@@ -18,6 +18,12 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub(crate) const PATH: &str = "/v1/runners";
+pub(crate) const KEY_PATH: &str = "/v1/runners/{id}/key";
+
+pub(crate) fn key_path(id: Uuid) -> String {
+    format!("/v1/runners/{id}/key")
+}
+
 pub(crate) const PREFIX: &str = "sk-shn-";
 
 #[derive(Deserialize, Serialize)]
@@ -31,6 +37,25 @@ pub(crate) struct Register {
 pub(crate) struct Registered {
     pub(crate) id: Uuid,
     pub(crate) name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RotateKey {
+    pub(crate) generation: i64,
+    pub(crate) bearer: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RevokeKey {
+    pub(crate) generation: i64,
+}
+
+#[derive(Deserialize, Serialize, ts_rs::TS)]
+pub(crate) struct KeyStatus {
+    pub(crate) generation: i64,
+    pub(crate) revoked: bool,
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -119,7 +144,7 @@ fn publish_key(parent: &File, name: &OsStr, prefix: &str, kind: &str) -> Result<
     publish
 }
 
-fn key_file(path: &Path, sync: impl Fn(&File) -> io::Result<()>) -> Result<String> {
+pub(crate) fn key_file(path: &Path, sync: impl Fn(&File) -> io::Result<()>) -> Result<String> {
     durable_key_file(path, PREFIX, "runner", sync)
 }
 

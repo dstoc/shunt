@@ -219,7 +219,7 @@ fn registered_runner_survives_lost_ack_and_held_restore_with_exact_stop() {
         .unwrap();
     let stored: (String, String, String, String, Vec<u8>) = db
         .query_row(
-            "SELECT id,name,owner,seed_id,verifier FROM runners",
+            "SELECT id,name,owner,seed_id,verifier FROM runners JOIN runner_credentials ON runner=id",
             [],
             |row| {
                 Ok((
@@ -238,8 +238,9 @@ fn registered_runner_survives_lost_ack_and_held_restore_with_exact_stop() {
     );
     let hmac = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &hex::decode(SEED).unwrap());
     let mut verifier = ring::hmac::Context::with_key(&hmac);
-    verifier.update(b"shunt/runner-verifier/v1\0");
+    verifier.update(b"shunt/runner-verifier/v2\0");
     verifier.update(Uuid::parse_str(runner).unwrap().as_bytes());
+    verifier.update(&1i64.to_be_bytes());
     verifier.update(key.as_bytes());
     assert!(stored.4 == verifier.sign().as_ref());
     let seed_tag = ring::hmac::sign(&hmac, b"shunt/seed-check/v1");
@@ -263,4 +264,153 @@ fn registered_runner_survives_lost_ack_and_held_restore_with_exact_stop() {
         "SELECT actor FROM activity WHERE run_id=? AND kind IN ('agent_registered','local_stop_verified') ORDER BY sequence",
     ).unwrap().query_map([run], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
     assert_eq!(actors, [runner, runner]);
+}
+
+#[test]
+fn rotation_retires_runner_authority_without_losing_stop_proof_on_restore() {
+    let mut fixture = Fixture::new();
+    let (server, url) =
+        fixture.server_unprovisioned_with_command(command(), "", "127.0.0.1:0", None);
+    let old_path = fixture.root.path().join("original-runner.key");
+    let new_path = fixture.root.path().join("replacement-runner.key");
+    let receipt = registration(register(&url, USER, "Rotating runner", &old_path));
+    let runner = receipt["id"].as_str().unwrap();
+    let old_secret = fs::read_to_string(&old_path).unwrap();
+    let old = old_secret.trim();
+    let declaration =
+        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+    install_agent_policy(&url);
+    let issue = super::blockers::new_issue(&url, "Settle without a strike");
+    let active = connect_work(&url, old, &declaration, WAIT)
+        .error_for_status()
+        .unwrap();
+    let stream_generation = generation(&active);
+    let mut active = BufReader::new(active);
+    let available = frame(&mut active);
+    let reserve = |url: &str, key: &str, available: &Value| {
+        post(
+            &format!("{url}/v1/agent-launches"),
+            key,
+            json!({"request":Uuid::new_v4(),"available":available}),
+        )
+    };
+    let first: Value = reserve(&url, old, &available)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let run = first["run_id"].as_str().unwrap();
+    let run_key = first["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        run_key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    super::declarations::claim_fixture(&url, run, run_key, execution);
+    let rotate = || {
+        command()
+            .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
+            .args([
+                "runner",
+                "rotate-key",
+                runner,
+                "--generation",
+                "1",
+                "--key-file",
+            ])
+            .arg(&new_path)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        registration(rotate()),
+        json!({"generation":2,"revoked":false})
+    );
+    assert_eq!(
+        registration(rotate()),
+        json!({"generation":2,"revoked":false})
+    );
+    assert_eq!(fs::read_to_string(old_path).unwrap(), old_secret);
+    let new_secret = fs::read_to_string(&new_path).unwrap();
+    let new = new_secret.trim();
+    assert_ne!(old, new);
+    assert_eq!(fs::metadata(new_path).unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(replace(&url, old, stream_generation, &declaration), 403);
+    assert_eq!(reserve(&url, old, &available).status(), 403);
+    assert_eq!(connect_work(&url, old, &declaration, WAIT).status(), 403);
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
+    assert!(cli(&url, &["show", &issue])["claim"].is_null());
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/runner/holds"))
+            .bearer_auth(old)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        http()
+            .get(format!("{url}/v1/runner/holds"))
+            .bearer_auth(new)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        json!([])
+    );
+    drop(active);
+
+    let restored = restore_copy(&fixture, server);
+    fixture.db = restored.join("shunt.sqlite");
+    let (server, url) = fixture.server("");
+    let observe = |key: &str, execution: Uuid, observation: &str| {
+        post(
+            &format!("{url}/v1/runs/{run}/ownership"),
+            key,
+            json!({"execution_id":execution,"observation":observation}),
+        )
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .unwrap()
+    };
+    observe(new, execution, "stopped");
+    observe(old, Uuid::new_v4(), "stopped");
+    observe(old, execution, "live");
+    observe(old, execution, "exited");
+    assert_eq!(agent_history(&url, run)["stop_pending"], true);
+
+    let revoke = |generation| {
+        http()
+            .delete(format!("{url}/v1/runners/{runner}/key"))
+            .bearer_auth(USER)
+            .json(&json!({"generation":generation}))
+            .send()
+            .unwrap()
+    };
+    assert_eq!(revoke(1).status(), 409);
+    for _ in 0..2 {
+        assert_eq!(
+            revoke(2)
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .unwrap(),
+            json!({"generation":2,"revoked":true})
+        );
+    }
+    assert_eq!(connect_work(&url, new, &declaration, WAIT).status(), 403);
+    observe(old, execution, "stopped");
+    observe(old, execution, "stopped");
+    let history = agent_history(&url, run);
+    assert_eq!(history["stop_pending"], false);
+    assert_eq!(history["runner"], runner);
+    stop_server(server);
 }
