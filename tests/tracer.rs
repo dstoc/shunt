@@ -30,6 +30,8 @@ mod integration_grant;
 mod integration_key;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
+#[path = "tracer/issue_parking.rs"]
+mod issue_parking;
 #[path = "tracer/lifecycle_actions.rs"]
 mod lifecycle_actions;
 #[path = "tracer/outstanding_claims.rs"]

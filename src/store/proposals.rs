@@ -276,7 +276,7 @@ impl Store {
                 .query_row(
                     "SELECT c.id,i.version FROM claims c JOIN issues i ON i.id=c.issue_id
                      WHERE c.issue_id=?1 AND c.run_id=?2 AND c.outcome IS NULL
-                       AND i.project_id=?3 AND c.state_entry=i.state_entry_version",
+                       AND i.project_id=?3 AND c.state_entry=i.state_entry_version AND i.manually_parked=0",
                     params![issue, run, project],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )

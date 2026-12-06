@@ -321,6 +321,12 @@ enum Issue {
         #[arg(long)]
         workflow_revision: u32,
     },
+    /// Park an issue to stop dispatch.
+    Park {
+        id: IssueReference,
+        #[arg(long)]
+        base_version: i64,
+    },
     /// Resume a parked issue.
     Resume {
         id: IssueReference,
@@ -817,6 +823,18 @@ fn main() -> Result<()> {
                             }
                             None => format!("move failed. Fetch the current issue with GET {path}"),
                         }
+                    })?;
+                    return Ok(());
+                }
+                Issue::Park { id, base_version } => {
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.post(
+                        &format!("{path}/park"),
+                        &key,
+                        &serde_json::json!({"base_version":base_version}),
+                    ))
+                    .with_context(|| {
+                        format!("park failed. Fetch the current issue with GET {path}")
                     })?;
                     return Ok(());
                 }

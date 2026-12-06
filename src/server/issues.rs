@@ -102,9 +102,29 @@ pub(super) async fn revoke_claim(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(super) async fn park(
+    State(app): State<App>,
+    Path(OwnerIssuePath { project, id }): Path<OwnerIssuePath>,
+    headers: HeaderMap,
+    body: Result<Json<IssueVersion>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let key = bearer(&headers)?;
+    app.change(move |db| {
+        db.park_issue(
+            &key,
+            project.as_deref(),
+            id,
+            body.map(|Json(body)| body.base_version)
+                .map_err(|_| Error::Invalid("invalid issue park")),
+        )
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ResumeIssue {
+pub(super) struct IssueVersion {
     base_version: i64,
 }
 
@@ -112,7 +132,7 @@ pub(super) async fn resume(
     State(app): State<App>,
     Path(OwnerIssuePath { project, id }): Path<OwnerIssuePath>,
     headers: HeaderMap,
-    body: Result<Json<ResumeIssue>, JsonRejection>,
+    body: Result<Json<IssueVersion>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     let body = body.map_err(|_| Error::Invalid("invalid issue resume"));

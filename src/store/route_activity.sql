@@ -103,7 +103,7 @@ WHERE p.source IS NOT NULL AND r.project_id=i.project_id
   AND (r.issue_version,r.state_entry_version,r.workflow_id,r.state_id,r.workflow_revision,r.policy_revision)
     =(i.version,i.state_entry_version,i.workflow_id,i.workflow_state,h.revision,p.revision)
   AND r.outcome IN ('external_actor','any_actor')
-  AND s.kind='active' AND i.duplicate_of IS NULL
+  AND s.kind='active' AND i.duplicate_of IS NULL AND i.manually_parked=0
   AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
   AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn);
 
@@ -117,6 +117,7 @@ JOIN issues i ON (i.id,i.project_id)=(r.issue_id,r.project_id)
 JOIN projects p ON p.id=i.project_id
 JOIN external_project_grants g ON g.grant_id=r.grant_id
 WHERE r.project_id<>'default' AND r.outcome='external_actor' AND r.target='tracer'
+  AND i.manually_parked=0
   AND g.generation=(SELECT max(generation) FROM external_project_grants)
   AND NOT EXISTS(SELECT 1 FROM restore_control WHERE restore_id IS NOT NULL)
   AND (g.scope='all' OR (g.scope='selected' AND EXISTS(

@@ -165,6 +165,11 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/projects/{project}/issues/{id}/move",
             post(issues::move_issue),
         )
+        .route("/v1/issues/{id}/park", post(issues::park))
+        .route(
+            "/v1/projects/{project}/issues/{id}/park",
+            post(issues::park),
+        )
         .route("/v1/issues/{id}/resume", post(issues::resume))
         .route(
             "/v1/projects/{project}/issues/{id}/resume",

@@ -49,7 +49,10 @@ pub(super) const ACTIVE_UNHELD: &str = "s.kind='active' AND i.duplicate_of IS NU
     AND NOT EXISTS(SELECT 1 FROM direct_blockers b WHERE b.dependent=i.id AND NOT b.complete AND NOT b.withdrawn)";
 
 pub(super) fn ready_predicate() -> String {
-    format!("{ACTIVE_UNHELD} AND i.strikes<{}", STALL_LIMIT.get())
+    format!(
+        "{ACTIVE_UNHELD} AND i.manually_parked=0 AND i.strikes<{}",
+        STALL_LIMIT.get()
+    )
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, ts_rs::TS)]
@@ -138,12 +141,17 @@ fn candidates(
     workflow: Option<&str>,
     state: Option<&str>,
 ) -> Result<Vec<Candidate>> {
-    let sql = candidate_sql(
-        "i.id,i.number,i.version",
-        "issues i",
-        "AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)",
-        32,
-    );
+    let (source, scope) = match (workflow, state) {
+        (Some(_), Some(_)) => (
+            "issues i INDEXED BY issues_availability_tail",
+            "AND i.workflow_id=?2 AND i.workflow_state=?3",
+        ),
+        _ => (
+            "issues i INDEXED BY project_agent_candidates",
+            "AND (?2 IS NULL OR i.workflow_id=?2) AND (?3 IS NULL OR i.workflow_state=?3)",
+        ),
+    };
+    let sql = candidate_sql("i.id,i.number,i.version", source, scope, 32);
     let mut query = tx.prepare(&sql)?;
     let rows = query.query_map(params![project, workflow, state], |row| {
         Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
@@ -173,7 +181,7 @@ fn availability_prefix_sql() -> String {
     format!(
         "WITH prefix AS MATERIALIZED (
              SELECT id,number,version,state_entry_version,project_id,workflow_id,workflow_state,
-                    strikes,duplicate_of
+                    strikes,duplicate_of,manually_parked
              FROM issues WHERE project_id=?1 ORDER BY number LIMIT 32
          ), first AS ({first})
          SELECT first.workflow_id,first.workflow_state,CASE WHEN first.workflow_id IS NULL THEN (
@@ -933,6 +941,68 @@ mod tests {
                 },
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn opted_out_prefix_does_not_expand_pickup_seek_work() -> anyhow::Result<()> {
+        use rusqlite::StatementStatus::{Sort, VmStep};
+
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let state = WorkflowStateId::IMPLEMENT.as_str();
+        let workflow = definitions::STARTER_WORKFLOW.to_string();
+        // The configured starter fixture already allows its Implement pair.
+        let generation = store.declare("test-runner", None, Declaration::local_command())?;
+        let enabled = serde_json::to_string(&[EnabledAgent {
+            project_id: PROJECT.into(),
+            workflow: workflow.clone(),
+            state: state.into(),
+        }])?;
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,workflow_state) VALUES
+             (99999,'00000000-0000-0000-0000-999999999999','eligible',?1)",
+            [state],
+        )?;
+
+        let mut measurements = Vec::new();
+        for (from, through) in [(1, 32), (33, 8192)] {
+            store.db.execute(
+                "WITH RECURSIVE numbers(n) AS (VALUES(?1) UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
+                 INSERT INTO issues(number,id,task,workflow_state,manually_parked)
+                 SELECT n,printf('00000000-0000-0000-0000-%012d',n),'opted out',?3,1 FROM numbers",
+                params![from, through, state],
+            )?;
+            store.db.execute(
+                "INSERT OR IGNORE INTO agent_routes(
+                     issue_id,issue_version,state_entry_version,project_id,workflow_id,state_id,
+                     workflow_revision,policy_revision,decision_id,outcome
+                 )
+                 SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,
+                        h.revision,p.revision,i.id,'agent'
+                 FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id CROSS JOIN routing_policy p
+                 WHERE i.number>=?1",
+                [from],
+            )?;
+            assert_eq!(store.availability(generation)?.unwrap().state, state);
+            let implicit = availability_with_settings_sql();
+            let implicit_steps = store.db.prepare_cached(&implicit)?.reset_status(VmStep);
+            let explicit = availability_seek_sql();
+            let mut stmt = store.db.prepare(&explicit)?;
+            let found: String = stmt.query_row(params![PROJECT, enabled, 33], |r| r.get(1))?;
+            assert_eq!(found, state);
+            assert_eq!(stmt.get_status(Sort), 0);
+            let tx = store.db.unchecked_transaction()?;
+            let queue = candidates(&tx, PROJECT, Some(&workflow), Some(state))?;
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].number, 99999);
+            measurements.push((implicit_steps, stmt.get_status(VmStep)));
+        }
+        assert_eq!(measurements[0], measurements[1]);
+        assert!(
+            measurements[1].0 < 5000 && measurements[1].1 < 5000,
+            "{measurements:?}"
+        );
         Ok(())
     }
 

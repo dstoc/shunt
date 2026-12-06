@@ -362,7 +362,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 58 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 59 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Pause runner pickup
 
@@ -377,6 +377,21 @@ shunt runner resume --base-revision 2
 The pause holds new offers, launch reservations, admissions, and claims across projects. If pause wins the race with admission, the executor can exit without starting work. The reservation still occupies the slot until a valid start, cancellation, or the existing assignment timeout. Use `shunt agent cancel RUN` to release an abandoned reservation immediately. An already admitted agent can finish work it has claimed and report completion and stop. Exact retries of committed operations keep their original results. Issue detail reports `runner_pickup_paused` for work routed to a paused runner.
 
 `GET /v1/runner/pickup` returns `paused` and `revision`. `PUT /v1/runner/pickup` accepts `paused` and `base_revision` and returns the saved setting. A stale change returns HTTP 409. Resuming does not unpause projects or release a restore hold. The runner's saved setting survives restart and backup/restore.
+
+## Park and resume an issue
+
+Use the direct user key and the version from `issue show ISSUE`.
+
+```sh
+shunt issue park ISSUE --base-version N
+shunt issue resume ISSUE --base-version N
+```
+
+Repeated stalls park an issue automatically. Both kinds of parking keep the issue out of the agent and external actor queues. Manual parking adds no strike. A manual park revokes only the issue's current claim; the run and its other claims continue. Resume clears the park and lets the router choose again. An agent needs a fresh claim, and an external actor needs a current route. If the issue parked for both reasons, resume clears both. A manual park remains recorded if the issue closes and later reopens.
+
+An otherwise-ready issue reports `status: parked`, with `hold_reason: manual_park` for a manual park or `retry_parked` for repeated stalls. The separate `manually_parked` field records the owner's choice even when another hold applies. The owner-only `POST /v1/issues/{id}/park` (or its project-qualified path) takes `{"base_version":N}`, like `resume`. Repeating a manual park at the current version returns HTTP 204 without a write; stale versions return HTTP 409. Archived, terminal, and stateless issues cannot be manually parked.
+
+Restore keeps the backup's recorded parks, not later changes on the source. The owner can reapply a newer manual park to an unarchived issue while the restored copy is held. Park does not release that hold, and resume remains blocked until activation.
 
 ## Cancel an agent or revoke a claim
 
