@@ -28,6 +28,7 @@ pub(crate) mod runner;
 
 const LOCK: &str = ".shunt.lock";
 pub(crate) const DB: &str = "registry.sqlite3";
+pub(crate) const INSTANCES_PATH: &str = "/v1/instances";
 const INSTANCES: &str = "instances";
 const SCHEMA_VERSION: u32 = 1;
 
@@ -342,6 +343,29 @@ impl Registry {
         rows.map(|row| Instance::from_row(row?)).collect()
     }
 
+    pub(crate) fn accessible_instances(
+        &mut self,
+        keys: &crate::auth::Keys,
+        bearer: &str,
+    ) -> std::result::Result<Vec<String>, crate::store::Error> {
+        // Read the active key and authorization in one registry snapshot.
+        // Boundary::attach checks the membership projection against each
+        // Store; membership changes update both copies in one transaction.
+        let tx = self.db.transaction()?;
+        let (user, _) = member_keys::direct(&tx, keys, bearer)?;
+        let instances = tx
+            .prepare(
+                "SELECT i.id FROM deployment_instances i WHERE i.owner=?1 OR EXISTS(
+                     SELECT 1 FROM deployment_memberships m
+                     WHERE m.instance=i.id AND m.user_id=?1 AND m.active=1
+                 ) ORDER BY i.id",
+            )?
+            .query_map([user], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.commit()?;
+        Ok(instances)
+    }
+
     pub(crate) fn instance(&self, id: &Id) -> Result<Option<Instance>> {
         let row = self
             .db
@@ -502,6 +526,8 @@ pub(crate) struct Provisioned {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
+    /// List the named instances you can access.
+    List,
     /// Initialize a local deployment registry.
     Init {
         /// Existing directory managed by the local operator.
@@ -548,15 +574,23 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    pub(crate) fn run(self) -> Result<()> {
-        let seed = crate::secret("SHUNT_SERVER_SEED")?;
-        let keys = crate::auth::Keys::deployment(&seed)?;
+    pub(crate) fn run<'a>(self, server: impl FnOnce() -> Result<&'a str>) -> Result<()> {
+        let local_keys = || -> Result<_> {
+            let seed = crate::secret("SHUNT_SERVER_SEED")?;
+            let keys = crate::auth::Keys::deployment(&seed)?;
+            Ok((seed, keys))
+        };
         let info = match self {
+            Self::List => {
+                let api = crate::client::Api::new(server()?)?;
+                return crate::print_json(&api.list_instances(&crate::api_key::read()?)?);
+            }
             Self::Init {
                 deployment,
                 user,
                 fingerprint,
             } => {
+                let (_, keys) = local_keys()?;
                 let fingerprint: [u8; 32] = hex::decode(&fingerprint)
                     .ok()
                     .and_then(|raw| raw.try_into().ok())
@@ -569,27 +603,35 @@ impl Command {
                     user: user.to_string(),
                 })?
             }
-            Self::Backup { deployment, bundle } => serde_json::to_value(maintenance::backup(
-                &deployment,
-                &bundle,
-                keys.fingerprint(),
-            )?)?,
+            Self::Backup { deployment, bundle } => {
+                let (_, keys) = local_keys()?;
+                serde_json::to_value(maintenance::backup(
+                    &deployment,
+                    &bundle,
+                    keys.fingerprint(),
+                )?)?
+            }
             Self::Verify { bundle } => {
+                let (_, keys) = local_keys()?;
                 serde_json::to_value(maintenance::verify(&bundle, keys.fingerprint())?)?
             }
             Self::Restore {
                 bundle,
                 destination,
-            } => serde_json::to_value(maintenance::restore(
-                &bundle,
-                &destination,
-                keys.fingerprint(),
-            )?)?,
+            } => {
+                let (_, keys) = local_keys()?;
+                serde_json::to_value(maintenance::restore(
+                    &bundle,
+                    &destination,
+                    keys.fingerprint(),
+                )?)?
+            }
             Self::Create {
                 deployment,
                 id,
                 owner,
             } => {
+                let (seed, keys) = local_keys()?;
                 let mut registry = Registry::open(&deployment, keys.fingerprint())?;
                 let instance = registry.provision(id, owner, |path, _| {
                     let keys = crate::auth::Keys::deployment(&seed)?;

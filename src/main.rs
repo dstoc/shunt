@@ -86,7 +86,7 @@ enum Command {
         #[command(subcommand)]
         command: artifacts::Command,
     },
-    /// Provision a local deployment or instance.
+    /// Discover named instances or manage a local deployment.
     Instance {
         #[command(subcommand)]
         command: deployment::Command,
@@ -569,7 +569,7 @@ fn main() -> Result<()> {
         Command::Journal { command } => command.run(server()?, cli.project.as_deref()),
         Command::Artifact { command } => command.run(server()?),
         Command::Backup { command } => command.run(),
-        Command::Instance { command } => command.run(),
+        Command::Instance { command } => command.run(server),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()

@@ -47,6 +47,56 @@ fn config_reports_default_and_canonical_environment_origins() {
     }
 }
 
+#[tokio::test]
+async fn instance_list_makes_one_request_to_the_deployment_origin() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let sent = sent.clone();
+            async move {
+                sent.send((method, uri, headers["authorization"].clone()))
+                    .unwrap();
+                Json(json!(["lab", "work"]))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (selected, args) in [
+        (None, vec!["instance", "list"]),
+        (Some("not-a-member"), vec!["instance", "list"]),
+        (
+            Some("not-a-member"),
+            vec!["--instance", "not-registered", "instance", "list"],
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shu-fixture");
+        if let Some(id) = selected {
+            command.env("SHUNT_INSTANCE", id);
+        }
+        command.args(args);
+        assert_eq!(
+            parse_report(bounded_output(command).await),
+            json!(["lab", "work"])
+        );
+        let (method, uri, bearer) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.to_string(), "/v1/instances");
+        assert_eq!(bearer, "Bearer sk-shu-fixture");
+        assert!(
+            received.try_recv().is_err(),
+            "instance list made an extra request"
+        );
+    }
+    server.abort();
+}
+
 #[test]
 fn removed_server_flag_is_rejected_before_or_after_the_command() {
     for args in [
