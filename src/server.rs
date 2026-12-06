@@ -556,6 +556,7 @@ impl IntoResponse for ApiError {
                     Error::Database(_)
                     | Error::Json(_)
                     | Error::InvalidActivity
+                    | Error::ClaimCursorUnavailable
                     | Error::InvalidFolderManifest => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 (code, e.to_string())

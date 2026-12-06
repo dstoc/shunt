@@ -432,6 +432,8 @@ Use `shunt runner --enable-agent PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND`
 3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
 4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim --candidate`. A candidate contains the issue UUID, issue number, and version. The server checks the observed version and current route and eligibility when committing the claim. It records the state entry itself. A route change alone leaves the candidate usable if the issue becomes eligible for that agent again at the same version. Re-entry advances the issue version, so an earlier candidate is stale. Use the same request ID and candidate to retry a claim after a lost response. An agent can hold multiple claims on the one runner slot.
 
+Use `issue list --claimed` with a run key to list your outstanding claims in acquisition order. The usual filters and JSON output still apply. Continue with `--claimed --cursor` and the same filters. Later pages stay within the first page's claim horizon: new claims do not appear, released claims disappear, and visible issue details reflect their current values. The server rejects a cursor for another execution, another filter, or an ordinary issue list.
+
 The trusted command receives the launch JSON on stdin and a run-scoped credential in its environment. Keep that credential out of logs and any untrusted subprocess.
 
 ## Instance routing policy

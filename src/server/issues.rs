@@ -141,6 +141,8 @@ pub(super) struct AgentListQuery {
     _run_id: Option<Uuid>,
     #[serde(rename = "execution_id")]
     _execution_id: Option<Uuid>,
+    #[serde(default)]
+    claimed: bool,
     number: Option<i64>,
     search: Option<String>,
     state: Option<String>,
@@ -152,6 +154,7 @@ pub(super) struct AgentListQuery {
 impl From<AgentListQuery> for IssueList {
     fn from(query: AgentListQuery) -> Self {
         Self {
+            claimed: query.claimed,
             number: query.number,
             search: query.search,
             state: query.state,

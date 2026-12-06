@@ -30,6 +30,8 @@ mod integration_grant;
 mod issue_edit;
 #[path = "tracer/lifecycle_actions.rs"]
 mod lifecycle_actions;
+#[path = "tracer/outstanding_claims.rs"]
+mod outstanding_claims;
 #[path = "tracer/owner_context.rs"]
 mod owner_context;
 #[path = "tracer/owner_journal.rs"]

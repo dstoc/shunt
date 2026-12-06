@@ -903,6 +903,11 @@ fn issue_json_sections_are_long_help_only_for_owner_and_run_keys() {
         assert!(long.contains("The default output is a table."), "{long}");
         assert!(long.contains("next_cursor: string | null"), "{long}");
         assert!(long.contains("workflow_state: string | null"), "{long}");
+        assert_eq!(
+            long.contains("--claimed"),
+            key.starts_with("sk-shr-"),
+            "{long}"
+        );
         assert!(!render(key, "list", "-h").contains("JSON Output"));
     }
     let key = "sk-shr-synthetic-run";

@@ -595,6 +595,9 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                     arg.hide(hidden)
                 })
             })
+            .mut_subcommand("list", |sub| {
+                sub.mut_arg("claimed", |arg| arg.hide(kind != Run))
+            })
             .mut_subcommand("show", |sub| {
                 sub.mut_arg("run", |arg| arg.hide(kind == Run))
             })
