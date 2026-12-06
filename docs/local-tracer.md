@@ -96,7 +96,7 @@ owner_grant_command set tracer default \
 ```
 
 To rotate or revoke an active credential, use `integration key show tracer`
-and pass the observed generation, state ID, and credential ID. Rotation uses
+and pass its `version` as `--base-version`. Rotation uses
 a new private output file and preserves the actor's project grant. The old
 key and its cursors stop working. Revoke ends access and retires that actor's
 grant. Registering a replacement after revoke does not grant project access.

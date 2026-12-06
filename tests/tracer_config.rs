@@ -2749,7 +2749,8 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
                     let reply = if path.ends_with("/key") {
                         let mut view = json!({
                             "integration_id":ID,
-                            "version":{"generation":2,"state_id":STATE,"credential_id":CREDENTIAL},
+                            "credential_id":CREDENTIAL,
+                            "version":format!("key-v1.{STATE}.2.{CREDENTIAL}"),
                         });
                         if body.as_ref().is_some_and(|b| matches!(b["operation"].as_str(), Some("register" | "rotate"))) {
                             view["bearer"] = json!(bearer);
@@ -2796,8 +2797,8 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
         "key",
         "register",
         ACTOR,
-        "--base-generation",
-        "1",
+        "--base-version",
+        "not-a-key-version",
         "--key-out",
         &rejected,
     ]))
@@ -2806,7 +2807,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
     assert!(!std::path::Path::new(&rejected).exists());
     assert!(
         seen.try_recv().is_err(),
-        "incomplete base version reached server"
+        "invalid base version reached server"
     );
 
     for group in ["key", "grant"] {
@@ -2829,20 +2830,16 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
             args.extend(["--key-out", file]);
         }
         let expected = base.map(|(generation, credential)| {
-            args.extend([
-                "--base-generation",
-                generation,
-                "--base-state-id",
-                STATE,
-                "--base-credential-id",
-                credential,
-            ]);
-            json!({
-                "generation":generation.parse::<i64>().unwrap(),
-                "state_id":STATE,
-                "credential_id":(credential != "none").then_some(credential),
-            })
+            let credential = if credential == "none" {
+                "-"
+            } else {
+                credential
+            };
+            format!("key-v1.{STATE}.{generation}.{credential}")
         });
+        if let Some(version) = &expected {
+            args.extend(["--base-version", version]);
+        }
         let view = parse_report(bounded_output(run(&args)).await);
         assert!(view.get("bearer").is_none());
         assert_eq!(

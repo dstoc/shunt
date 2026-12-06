@@ -342,13 +342,13 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     for (issue, key, kind, grant) in [
         (
             &approved,
-            &credential["version"]["credential_id"],
+            &credential["credential_id"],
             "proposal_approved",
             &allowed,
         ),
         (
             &rejected,
-            &rotated["version"]["credential_id"],
+            &rotated["credential_id"],
             "proposal_rejected",
             &wildcard,
         ),
@@ -408,6 +408,6 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     invalid_history(
         "approval-with-later-credential",
         "UPDATE external_proposal_review_audit SET credential_id=?1 WHERE child=?2",
-        rotated["version"]["credential_id"].as_str().unwrap(),
+        rotated["credential_id"].as_str().unwrap(),
     );
 }

@@ -3,7 +3,7 @@
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt, path::PathBuf, str::FromStr,
+    fmt, fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt, path::PathBuf, str::FromStr,
 };
 use uuid::Uuid;
 
@@ -34,19 +34,88 @@ impl FromStr for ActorName {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ts_rs::TS)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub(crate) struct KeyVersion {
     pub generation: i64,
     pub state_id: Uuid,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub credential_id: Option<Uuid>,
+}
+
+impl fmt::Display for KeyVersion {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "key-v1.{}.{}.", self.state_id, self.generation)?;
+        match self.credential_id {
+            Some(id) => write!(out, "{id}"),
+            None => out.write_str("-"),
+        }
+    }
+}
+
+impl FromStr for KeyVersion {
+    type Err = &'static str;
+
+    fn from_str(encoded: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str = "invalid key version; copy the version from integration key show";
+        if encoded.len() > 100 {
+            return Err(INVALID);
+        }
+        let mut parts = encoded.split('.');
+        let (Some("key-v1"), Some(state_id), Some(generation), Some(credential_id), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(INVALID);
+        };
+        let version = Self {
+            state_id: state_id.parse().map_err(|_| INVALID)?,
+            generation: generation.parse().map_err(|_| INVALID)?,
+            credential_id: if credential_id == "-" {
+                None
+            } else {
+                Some(credential_id.parse().map_err(|_| INVALID)?)
+            },
+        };
+        if version.generation <= 0 || version.to_string() != encoded {
+            return Err(INVALID);
+        }
+        Ok(version)
+    }
+}
+
+impl TryFrom<String> for KeyVersion {
+    type Error = &'static str;
+
+    fn try_from(encoded: String) -> Result<Self, Self::Error> {
+        encoded.parse()
+    }
+}
+
+impl From<KeyVersion> for String {
+    fn from(version: KeyVersion) -> Self {
+        version.to_string()
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, ts_rs::TS)]
 pub(crate) struct KeyView {
     pub integration_id: Uuid,
+    pub credential_id: Option<Uuid>,
+    #[ts(type = "string")]
     pub version: KeyVersion,
+}
+
+impl KeyView {
+    pub(crate) fn new(integration_id: Uuid, version: KeyVersion) -> Self {
+        Self {
+            integration_id,
+            credential_id: version.credential_id,
+            version,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -89,22 +158,25 @@ pub(crate) enum Command {
     Register {
         #[command(flatten)]
         target: KeyOutput,
-        #[command(flatten)]
-        base: OptionalObserved,
+        /// Version token from integration key show, if the integration already exists.
+        #[arg(long)]
+        base_version: Option<KeyVersion>,
     },
     /// Replace the active credential without changing project grants.
     Rotate {
         #[command(flatten)]
         target: KeyOutput,
-        #[command(flatten)]
-        base: Observed,
+        /// Version token from integration key show.
+        #[arg(long)]
+        base_version: KeyVersion,
     },
     /// Disable integration access and withdraw its explicit project grant.
     Revoke {
         /// External actor name.
         actor: ActorName,
-        #[command(flatten)]
-        base: Observed,
+        /// Version token from integration key show.
+        #[arg(long)]
+        base_version: KeyVersion,
     },
 }
 
@@ -117,63 +189,6 @@ pub(crate) struct KeyOutput {
     key_out: PathBuf,
 }
 
-#[derive(Args)]
-pub(crate) struct OptionalObserved {
-    /// Current generation for an existing integration.
-    #[arg(long, requires_all = ["base_state_id", "base_credential_id"])]
-    base_generation: Option<i64>,
-    /// Current state UUID for an existing integration.
-    #[arg(long, requires_all = ["base_generation", "base_credential_id"])]
-    base_state_id: Option<Uuid>,
-    /// Current credential UUID, or 'none' for a null credential.
-    #[arg(long, value_name = "UUID|none", value_parser = credential, requires_all = ["base_generation", "base_state_id"])]
-    base_credential_id: Option<String>,
-}
-
-#[derive(Args)]
-pub(crate) struct Observed {
-    /// Generation returned by integration key show.
-    #[arg(long)]
-    base_generation: i64,
-    /// Opaque state UUID from integration key show.
-    #[arg(long)]
-    base_state_id: Uuid,
-    /// Credential UUID, or 'none' for a null credential.
-    #[arg(long, value_name = "UUID|none", value_parser = credential)]
-    base_credential_id: String,
-}
-
-fn credential(value: &str) -> Result<String, String> {
-    if value == "none" || Uuid::parse_str(value).is_ok() {
-        Ok(value.into())
-    } else {
-        Err("expected a credential UUID or none".into())
-    }
-}
-
-impl From<Observed> for KeyVersion {
-    fn from(value: Observed) -> Self {
-        Self {
-            generation: value.base_generation,
-            state_id: value.base_state_id,
-            credential_id: Uuid::parse_str(&value.base_credential_id).ok(),
-        }
-    }
-}
-
-impl OptionalObserved {
-    fn version(self) -> Option<KeyVersion> {
-        Some(
-            Observed {
-                base_generation: self.base_generation?,
-                base_state_id: self.base_state_id?,
-                base_credential_id: self.base_credential_id?,
-            }
-            .into(),
-        )
-    }
-}
-
 impl Command {
     pub(crate) fn run(self, endpoint: &str) -> anyhow::Result<()> {
         let api = crate::client::Api::new(endpoint)?;
@@ -184,19 +199,28 @@ impl Command {
                 let body = crate::client::request_bounded(api.get(&path, &bearer), 4096)?;
                 return print_view(&body);
             }
-            Self::Register { target, base } => (
+            Self::Register {
+                target,
+                base_version,
+            } => (
                 target.actor,
                 Operation::Register,
-                base.version(),
+                base_version,
                 Some(target.key_out),
             ),
-            Self::Rotate { target, base } => (
+            Self::Rotate {
+                target,
+                base_version,
+            } => (
                 target.actor,
                 Operation::Rotate,
-                Some(base.into()),
+                Some(base_version),
                 Some(target.key_out),
             ),
-            Self::Revoke { actor, base } => (actor, Operation::Revoke, Some(base.into()), None),
+            Self::Revoke {
+                actor,
+                base_version,
+            } => (actor, Operation::Revoke, Some(base_version), None),
         };
         // Refuse an existing path before changing the credential. The opened fd
         // keeps the secret private even if somebody replaces the pathname.
@@ -242,4 +266,40 @@ fn print_view(bytes: &[u8]) -> anyhow::Result<()> {
     let view: KeyView = serde_json::from_slice(bytes)
         .map_err(|_| anyhow::anyhow!("invalid integration key status response"))?;
     crate::print_json(&serde_json::to_vec(&view)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_version_round_trips_active_and_inactive_observations() {
+        let state_id = Uuid::new_v4();
+        for credential_id in [None, Some(Uuid::new_v4())] {
+            let version = KeyVersion {
+                generation: i64::MAX,
+                state_id,
+                credential_id,
+            };
+            let token = version.to_string();
+            assert_eq!(token.parse(), Ok(version));
+            let wire = serde_json::to_value(version).unwrap();
+            assert_eq!(wire, token);
+            assert_eq!(serde_json::from_value::<KeyVersion>(wire).unwrap(), version);
+        }
+        for token in [
+            format!("key-v1.{state_id}.0.-"),
+            format!("key-v1.{state_id}.01.-"),
+            format!("key-v1.{state_id}.1.-.extra"),
+            format!("v1.{state_id}.0.-"),
+        ] {
+            assert!(token.parse::<KeyVersion>().is_err());
+        }
+        assert!(
+            serde_json::from_value::<KeyVersion>(serde_json::json!({
+                "generation": 1, "state_id": state_id, "credential_id": null
+            }))
+            .is_err()
+        );
+    }
 }

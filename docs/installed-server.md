@@ -163,13 +163,13 @@ external service with that actor's credential. Pass the current `version` from
 `grant show` as `--base-version` when setting or revoking access. Pass `--all`
 instead of project IDs to also grant access to projects created later.
 
-To rotate or revoke a credential, read `key show ACTOR` and supply its
-`--base-generation`, `--base-state-id`, and `--base-credential-id` (use
-`none` for a null credential ID). Rotation uses a new `--key-out` file
-and keeps the actor's grant. Revocation withdraws that actor's grant.
-To register a replacement for a revoked actor, supply all three base
-fields to `key register` and set a new project grant afterward. Only the
-first registration of a name omits the base fields.
+Pass the current `version` from `key show ACTOR` as `--base-version` to
+`key rotate` or `key revoke`. Rotation writes a new `--key-out` file and
+keeps the actor's grant. Revocation withdraws the grant. To register a
+replacement after revocation, pass the inactive actor's current version
+to `key register` and set a new project grant afterward. Only a first
+registration omits `--base-version`. The key status reports a
+`credential_id` for audit correlation, or null when inactive.
 
 If a key-writing command fails after contacting the server, inspect that
 actor's credential version before retrying. Do not assume the previous key
