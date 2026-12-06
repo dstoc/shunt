@@ -325,6 +325,12 @@ The server accepts up to four qualified streams at once, including snapshot prep
 
 The server checks the grant on each read and again before yielding a prepared frame. Withdrawal or a restore hold closes the stream at the next check. A frame already handed to HTTP delivery can still arrive. Resume IDs have no clock expiry. They depend on the current credential, grant, server seed, and retained position. A fresh grant after withdrawal or restore requires a new snapshot.
 
+## Watch one issue during a run
+
+Use `shunt issue watch ISSUE` to follow changes to an issue the current execution can read, even without a claim. Use `--snapshot` to print the current issue first, `--after 0` to replay visible history, or `--after TOKEN` to resume. The HTTP equivalent is one request to `GET /v1/projects/{project}/issues/{issue}/activity` with the run key and query parameters `run_id`, `execution_id`, and optional `snapshot` and `after`. Use `auto` for the run's project. An explicit project ID must match, and the issue path accepts UUID or project-local number.
+
+The CLI prints one JSON object per line. The stream starts with `opened` or `snapshot`, then emits `replay` and `tail` changes. Save each `checkpoint.through` token after processing the preceding change. For a live-only subscription, the opening `high_water` token is also a starting point. Tokens are opaque and only work for the same issue and execution. Do not use the opening token to skip replay. The stream excludes private runner, peer claim, and consent details. Other issues do not generate checkpoints. Loss of access closes the stream; an interrupted read fails the command, so reconnect from the last saved checkpoint.
+
 ## Take a workflow action
 
 Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry. Run action commands also accept a bare issue number in the run’s project or that project’s `PROJECT/NUMBER`. Send a number in the issue path and, if supplied, the matching project ID in the `project` query parameter.
@@ -357,7 +363,7 @@ Use the observed versions and exact action name. Pass one `--evidence-version UU
 
 The direct-user HTTP endpoints are `GET /v1/projects/{project}/issues/{id}/workflow` and `POST /v1/projects/{project}/issues/{id}/transition/{action}`. Both accept an issue UUID or number. The direct-user response has a null `route_decision`. Each CLI command sends one request.
 
-Backlog and terminal issues stay outside normal route queues. The qualified transition endpoint also applies explicit backlog activation without a route. Existing lifecycle-only requests are unchanged: `POST /v1/issues/{id}/activation/{action}` activates backlog, and `POST /v1/issues/{id}/workflow/{action}` can also reopen in the configured project. Reopening remains HTTP-only and can block dependent issues again. No actions are offered for archived projects or while dispatch is held after restore.
+Backlog and terminal issues stay outside normal route queues. Use `shunt issue actions ops/1` to inspect a configured backlog activation or terminal reopening action, then `shunt issue transition ops/1 ACTION` with the observed versions and any required evidence. Neither action needs a route. Reopening can block dependent issues again. The unqualified lifecycle-only HTTP endpoints retain their configured-project behavior. No actions are offered for archived projects or while dispatch is held after restore.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 

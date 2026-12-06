@@ -145,13 +145,11 @@ impl Store {
         if project_archive::archived(&tx, project)? || restore::identity(&tx)?.is_some() {
             view.available_actions.clear();
         } else {
-            if selected.is_some() && entry_is(&tx, &view, "active")? {
-                if direct_route_allows(&tx, view.issue_id, project, &principal)? {
-                    view = workflow_for_routed_user(&tx, &issue)?;
-                }
-            // The existing terminal reopening behavior is configured-project-only.
-            } else if project != agent_work::PROJECT && !is_backlog(&tx, &view)? {
-                view.available_actions.clear();
+            if selected.is_some()
+                && entry_is(&tx, &view, "active")?
+                && direct_route_allows(&tx, view.issue_id, project, &principal)?
+            {
+                view = workflow_for_routed_user(&tx, &issue)?;
             }
             gates::preflight(&tx, &issue, &mut view)?;
         }
@@ -209,9 +207,10 @@ impl Store {
             }
             ActionAuthor::RoutedUser(principal.id())
         } else {
-            // Terminal reopening keeps its existing configured-project endpoint.
-            if !is_backlog(&tx, &current)? {
-                return Err(Error::Conflict("activation requires a backlog entry"));
+            // Explicit backlog and terminal actions use only the configured
+            // user edges. Neither state is eligible for a route.
+            if current.entry.as_ref().is_none() {
+                return Err(Error::Conflict("issue has no approved workflow entry"));
             }
             ActionAuthor::User(principal.id())
         };

@@ -1762,11 +1762,15 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(!entry("activate"));
         assert!(entry("transition"));
     }
-    for (key, diagnostic) in [
-        (integration, "this key requires an issue UUID"),
-        (run, "configure SHUNT_AGENT_RUN"),
+    for (key, issue, diagnostic) in [
+        (
+            integration,
+            "1",
+            "provide an issue UUID or an explicit project",
+        ),
+        (run, "default/1", "configure SHUNT_AGENT_RUN"),
     ] {
-        let result = bounded_output(render(key, &["issue", "actions", "default/1"])).await;
+        let result = bounded_output(render(key, &["issue", "actions", issue])).await;
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains(diagnostic));
@@ -3294,6 +3298,137 @@ async fn integration_context_and_journal_use_one_instance_project_request() {
         );
     }
     assert!(seen.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn issue_watch_uses_one_open_request_and_fails_on_interrupted_replay() {
+    use tokio::io::AsyncBufReadExt;
+
+    const RUN: &str = "86c3e54b-8d0d-41ae-a340-64f4919d4ebb";
+    const EXECUTION: &str = "ba963a49-dfc8-4c6c-a591-538a93e10b61";
+    const ISSUE: &str = "e531de26-439a-45ad-9413-778ec1850e62";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let fail = std::sync::Arc::new(tokio::sync::Notify::new());
+    let trigger = fail.clone();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let requests = requests.clone();
+            let trigger = trigger.clone();
+            async move {
+                assert_eq!(headers["authorization"], "Bearer sk-shr-fixture-only");
+                assert_eq!(headers["accept"], "text/event-stream");
+                let interrupted = uri.query().unwrap().contains("after=0");
+                requests.send((method, uri)).unwrap();
+                let body = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>("data: {\"type\":\"opened\",\"high_water\":\"cursor\"}\n\n");
+                    if interrupted {
+                        yield Ok("data: {\"type\":\"replay\",\"event\":{}}\n\n");
+                        trigger.notified().await;
+                        yield Err(std::io::Error::other("fixture read error"));
+                    }
+                };
+                ([("content-type", "text/event-stream")], axum::body::Body::from_stream(body))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let command = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shr-fixture-only")
+            .env("SHUNT_PROJECT", "ignored-by-run")
+            .env("SHUNT_AGENT_RUN", RUN)
+            .env("SHUNT_AGENT_EXECUTION", EXECUTION)
+            .args(["issue", "watch"]);
+        command
+    };
+    let mut expect = |path: &str, snapshot: bool, after: Option<&str>| {
+        let (method, uri) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.path(), path);
+        let mut query = uri
+            .query()
+            .unwrap()
+            .split('&')
+            .map(|field| field.split_once('=').unwrap())
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(query.remove("run_id"), Some(RUN));
+        assert_eq!(query.remove("execution_id"), Some(EXECUTION));
+        assert_eq!(
+            query.remove("snapshot"),
+            Some(if snapshot { "true" } else { "false" })
+        );
+        assert_eq!(query.remove("after"), after);
+        assert!(query.is_empty());
+        assert!(
+            received.try_recv().is_err(),
+            "unexpected preflight or second request"
+        );
+    };
+    for (args, path, snapshot, after) in [
+        (
+            vec![ISSUE],
+            format!("/v1/projects/auto/issues/{ISSUE}/activity"),
+            false,
+            None,
+        ),
+        (
+            vec!["42", "--snapshot"],
+            "/v1/projects/auto/issues/42/activity".to_owned(),
+            true,
+            None,
+        ),
+        (
+            vec!["ops/42", "--after", "opaque-token"],
+            "/v1/projects/ops/issues/42/activity".to_owned(),
+            false,
+            Some("opaque-token"),
+        ),
+    ] {
+        let mut cmd = command();
+        cmd.args(args);
+        assert_eq!(
+            parse_report(bounded_output(cmd).await),
+            json!({"type":"opened","high_water":"cursor"})
+        );
+        expect(&path, snapshot, after);
+    }
+
+    let mut interrupted = tokio::process::Command::from(command());
+    interrupted
+        .args(["42", "--after", "0"])
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = interrupted.spawn().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    for expected in ["opened", "replay"] {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["type"],
+            expected
+        );
+    }
+    expect("/v1/projects/auto/issues/42/activity", false, Some("0"));
+    fail.notify_one();
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("activity stream interrupted"), "{stderr}");
+    assert!(!stderr.contains("fixture read error"), "{stderr}");
     server.abort();
 }
 

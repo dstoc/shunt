@@ -76,6 +76,8 @@ mod reentry;
 mod restore;
 #[path = "tracer/routed_pr_evidence.rs"]
 mod routed_pr_evidence;
+#[path = "tracer/run_issue_watch.rs"]
+mod run_issue_watch;
 #[path = "tracer/runner_activity.rs"]
 mod runner_activity;
 #[path = "tracer/runner_multiple.rs"]

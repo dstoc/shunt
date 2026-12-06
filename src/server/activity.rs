@@ -85,7 +85,7 @@ pub(crate) enum Phase {
     Tail,
 }
 
-fn sse_frame(frame: Frame<'_>) -> std::io::Result<Event> {
+pub(super) fn sse_frame(frame: impl Serialize) -> std::io::Result<Event> {
     // Keep the existing JSON object ordering, including nested projections.
     let data = serde_json::to_value(frame).map_err(std::io::Error::other)?;
     Event::default()

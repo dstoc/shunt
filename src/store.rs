@@ -22,9 +22,11 @@ mod guidance;
 pub(crate) mod integration_keys;
 pub(crate) mod issue_labels;
 pub(crate) mod issue_parking;
+pub(crate) mod issue_watch;
 pub(crate) mod issues;
 pub(crate) mod journals;
 pub(crate) mod member_keys;
+mod opaque_cursor;
 #[cfg(test)]
 #[path = "store/owner_project_tests.rs"]
 mod owner_project_tests;

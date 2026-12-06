@@ -9,11 +9,13 @@ use serde_json::Value;
 use shunt::activity::ACTOR_SNAPSHOT_LIMIT_CONFLICT;
 use uuid::Uuid;
 
-use crate::client::Api;
+use crate::{client::Api, issue_reference::IssueReference};
 
 // The server sends one JSON object per SSE frame. Bound the read even if a
 // misconfigured loopback service never terminates a line.
 const MAX_LINE: u64 = 64 * 1024;
+// Two 8 KiB text fields can expand sixfold when JSON escapes control bytes.
+const MAX_RUN_LINE: u64 = 128 * 1024;
 
 #[derive(Args, Serialize)]
 pub(crate) struct Watch {
@@ -58,36 +60,79 @@ impl Watch {
             || "/v1/activity".to_owned(),
             |issue| format!("/v1/issues/{issue}/activity"),
         );
-        let response = api
-            .get(&path, key)
-            .query(self)
-            .header(ACCEPT, "text/event-stream")
-            .send()
-            .map_err(|_| anyhow::anyhow!("could not open activity stream"))?;
-        let status = response.status();
-        if !status.is_success() {
-            let rejection = anyhow!("Shunt activity request rejected (HTTP {})", status.as_u16());
-            if self.queue
-                && self.snapshot
-                && status == StatusCode::CONFLICT
-                && is_actor_snapshot_limit(response)
-            {
-                return Err(rejection.context(
-                    "The actor queue exceeds the snapshot limit. Drop `--snapshot`. If the full history is retained, run `shunt workflow watch --queue --after 0` against the same server with the same actor key.",
-                ));
-            }
-            return Err(rejection);
-        }
-        ensure!(
-            response
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.split(';').next() == Some("text/event-stream")),
-            "expected a Shunt activity stream"
-        );
-        copy_frames(BufReader::new(response), io::stdout().lock())
+        open_watch(
+            api.get(&path, key).query(self),
+            self.queue && self.snapshot,
+            MAX_LINE,
+        )
     }
+}
+
+#[derive(Args, Serialize)]
+pub(crate) struct RunWatch {
+    /// Issue UUID, project/number, or bare number in scope.
+    #[serde(skip)]
+    issue: IssueReference,
+    /// Print the current issue before following changes.
+    #[arg(long)]
+    snapshot: bool,
+    /// Resume after a checkpoint token. Use 0 for all visible history.
+    #[arg(long)]
+    after: Option<String>,
+}
+
+impl RunWatch {
+    pub(crate) fn run(
+        &self,
+        api: &Api,
+        actor: (Uuid, Uuid),
+        key: &str,
+        selected: Option<&str>,
+    ) -> Result<()> {
+        let (issue, embedded) = self.issue.relation_path_operand();
+        let selected = embedded
+            .or(selected)
+            .unwrap_or(crate::store::AUTO_PROJECT_ID);
+        shunt::context::validate_id(selected, "invalid project ID").map_err(anyhow::Error::msg)?;
+        let path = format!("/v1/projects/{selected}/issues/{issue}/activity");
+        open_watch(
+            api.get(&path, key)
+                .query(&[("run_id", actor.0), ("execution_id", actor.1)])
+                .query(self),
+            false,
+            MAX_RUN_LINE,
+        )
+    }
+}
+
+fn open_watch(
+    request: reqwest::blocking::RequestBuilder,
+    queue_snapshot: bool,
+    line_limit: u64,
+) -> Result<()> {
+    let response = request
+        .header(ACCEPT, "text/event-stream")
+        .send()
+        .map_err(|_| anyhow::anyhow!("could not open activity stream"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let rejection = anyhow!("Shunt activity request rejected (HTTP {})", status.as_u16());
+        if queue_snapshot && status == StatusCode::CONFLICT && is_actor_snapshot_limit(response) {
+            return Err(rejection.context(
+                "The actor queue exceeds the snapshot limit. Drop `--snapshot`. If the full history is retained, run `shunt workflow watch --queue --after 0` against the same server with the same actor key.",
+            ));
+        }
+        return Err(rejection);
+    }
+    ensure!(
+        response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(';').next() == Some("text/event-stream")),
+        "expected a Shunt activity stream"
+    );
+    copy_frames(BufReader::new(response), io::stdout().lock(), line_limit)
 }
 
 fn is_actor_snapshot_limit(body: impl Read) -> bool {
@@ -100,14 +145,14 @@ fn is_actor_snapshot_limit(body: impl Read) -> bool {
         && bytes == expected
 }
 
-fn copy_frames(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+fn copy_frames(mut input: impl BufRead, mut output: impl Write, line_limit: u64) -> Result<()> {
     let mut line = String::new();
     let mut pending = None;
     loop {
         line.clear();
         let count = input
             .by_ref()
-            .take(MAX_LINE + 1)
+            .take(line_limit + 1)
             .read_line(&mut line)
             .context("activity stream interrupted")?;
         if count == 0 {
@@ -115,8 +160,9 @@ fn copy_frames(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
             return Ok(());
         }
         ensure!(
-            count as u64 <= MAX_LINE && line.ends_with('\n'),
-            "activity line incomplete or exceeds 64 KiB"
+            count as u64 <= line_limit && line.ends_with('\n'),
+            "activity line incomplete or exceeds {} KiB",
+            line_limit / 1024
         );
         let line = line.trim_end_matches(['\r', '\n']);
         if let Some(data) = line.strip_prefix("data:") {
@@ -150,13 +196,25 @@ mod tests {
     }
 
     #[test]
+    fn run_snapshot_accepts_maximum_escaped_title_and_description() {
+        let text = "\u{1}".repeat(8192);
+        let snapshot =
+            serde_json::json!({"type":"snapshot","issue":{"title":text,"description":text}});
+        let frame = format!("data: {snapshot}\n\n");
+        assert!(frame.len() as u64 > MAX_LINE);
+        let mut output = Vec::new();
+        copy_frames(frame.as_bytes(), &mut output, MAX_RUN_LINE).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), snapshot);
+    }
+
+    #[test]
     fn incomplete_or_oversized_frame_does_not_emit_a_checkpoint() {
         for input in [
             b"data: {\"type\":\"checkpoint\",\"through\":42}\n".to_vec(),
             vec![b'a'; MAX_LINE as usize + 1],
         ] {
             let mut output = Vec::new();
-            assert!(copy_frames(input.as_slice(), &mut output).is_err());
+            assert!(copy_frames(input.as_slice(), &mut output, MAX_LINE).is_err());
             assert!(output.is_empty());
         }
     }

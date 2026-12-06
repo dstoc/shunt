@@ -3548,3 +3548,193 @@ fn revoked_member_can_verify_a_finished_stop_but_cannot_continue_or_replay() -> 
     assert!(!pending);
     Ok(())
 }
+
+#[test]
+fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    let issue = issue(&mut store);
+    add_sibling_project(&store);
+    let sibling = store
+        .create_in_project(
+            "sibling",
+            CreateIssue {
+                workflow_id: None,
+                request_id: Uuid::new_v4(),
+                title: "sibling issue".into(),
+                description: None,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?
+        .issue_id;
+    let (previous_run, previous_key, previous_execution) = launch(&mut store);
+    store.claim_issue(
+        previous_run,
+        &previous_key,
+        previous_execution,
+        request(issue),
+        |_, _| Ok(None),
+    )?;
+    let reference = issue.to_string();
+    let old = store.open_run_issue_watch(
+        previous_key.clone(),
+        (previous_run, previous_execution),
+        "auto",
+        &reference,
+        Some("0"),
+        false,
+    )?;
+    let old_page = store.run_issue_watch_page(&old, old.after, Some(old.opening))?;
+    let kind =
+        |event: &issue_watch::RunIssueChange| serde_json::to_value(event).unwrap()["kind"].clone();
+    assert!(
+        old_page
+            .events
+            .iter()
+            .any(|(e, _)| kind(e) == "issue_claimed")
+    );
+    store.finish(
+        previous_run,
+        &previous_key,
+        previous_execution,
+        finish_report(),
+    )?;
+    assert!(matches!(
+        store.check_run_issue_watch(&old),
+        Err(Error::Unauthorized)
+    ));
+    store.ownership(
+        previous_run,
+        RUNNER,
+        OwnershipReport {
+            execution_id: previous_execution,
+            observation: Ownership::Stopped,
+        },
+    )?;
+
+    let (run, key, execution) = launch(&mut store);
+    for project in ["auto", "sibling"] {
+        assert!(matches!(
+            store.open_run_issue_watch(
+                key.clone(),
+                (run, execution),
+                project,
+                &sibling.to_string(),
+                None,
+                true
+            ),
+            Err(Error::Missing)
+        ));
+    }
+    assert!(matches!(
+        store.open_run_issue_watch(
+            key.clone(),
+            (run, execution),
+            "auto",
+            &reference,
+            Some(&old.opening_token),
+            false
+        ),
+        Err(Error::Invalid(_))
+    ));
+    store.db.execute(
+        "INSERT INTO activity(kind,actor,issue_id,issue_version)
+         SELECT 'issue_runner_opted_out','user',id,version FROM issues WHERE id=?",
+        [&reference],
+    )?;
+    // Exercise both real label changes, not just their projected names.
+    let mut version = store
+        .issue_labels("test-user", agent_work::PROJECT, &reference)?
+        .version;
+    for operation in [
+        crate::issue_labels::Operation::Add,
+        crate::issue_labels::Operation::Remove,
+    ] {
+        let (labels, changed) = store.change_issue_label(
+            "test-user",
+            agent_work::PROJECT,
+            &reference,
+            Ok(crate::issue_labels::Change {
+                operation,
+                label: "watch fixture".into(),
+                base_version: version,
+            }),
+        )?;
+        assert!(changed);
+        version = labels.version;
+    }
+    let original = store.append_comment(
+        "test-user",
+        issue,
+        Ok(crate::issue_comments::AppendComment {
+            body: "original private body".into(),
+            base_version: Some(version),
+            blind: false,
+            request_id: Uuid::new_v4(),
+        }),
+    )?;
+    store.edit_comment(
+        "test-user",
+        issue,
+        original.issue_version,
+        Ok(crate::issue_comments::EditComment {
+            body: "current private body".into(),
+            base_revision: 1,
+            request_id: Uuid::new_v4(),
+        }),
+    )?;
+    let watch = store.open_run_issue_watch(
+        key.clone(),
+        (run, execution),
+        "auto",
+        &reference,
+        Some("0"),
+        false,
+    )?;
+    let page = store.run_issue_watch_page(&watch, watch.after, Some(watch.opening))?;
+    for (event, _) in &page.events {
+        let wire = serde_json::to_value(event)?;
+        assert!(wire.get("body").is_none());
+        assert!(wire.get("label").is_none());
+    }
+    let kinds: Vec<_> = page
+        .events
+        .into_iter()
+        .map(|(event, _)| kind(&event))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            json!("issue_created"),
+            json!("issue_labels_added"),
+            json!("issue_labels_removed"),
+            json!("comment_added"),
+            json!("comment_edited"),
+        ]
+    );
+    // Isolate the watch epoch check from the runner revocation that a real
+    // restore also performs.
+    store.db.execute(
+        "UPDATE restore_control SET routing_epoch=? WHERE singleton=1",
+        [Uuid::new_v4().to_string()],
+    )?;
+    assert!(matches!(
+        store.check_run_issue_watch(&watch),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store.open_run_issue_watch(
+            key,
+            (run, execution),
+            "auto",
+            &reference,
+            Some(&watch.opening_token),
+            false
+        ),
+        Err(Error::Invalid(_))
+    ));
+    Ok(())
+}
