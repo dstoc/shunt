@@ -754,6 +754,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     );
     let (_, restored_key) =
         super::integration_key::register(&url, &f.root.path().join("restored-rework-key"));
+    super::integration_key::grant_projects(&url, &["default"]);
     wait_for_build_route(&url, &issue, &work);
     let next = register_next(&url, &mut stream);
     assert_ne!(next.id, run.id);
@@ -1869,8 +1870,18 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     )
     .error_for_status()
     .unwrap();
-    http().put(format!("{url}/v1/integration/grant")).bearer_auth(USER)
-        .json(&json!({"expected":{"generation":0,"grant_id":null},"grant":{"scope":"selected","project_ids":["ops"]}}))
+    let grant_url = format!("{url}/v1/integrations/tracer/grant");
+    let grant: Value = http()
+        .get(&grant_url)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    http().put(&grant_url).bearer_auth(USER)
+        .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["ops"]}}))
         .send().unwrap().error_for_status().unwrap();
     install_routing_policy(&url, ACTOR);
     let observed = show(&url, REF);
@@ -2600,6 +2611,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     assert_eq!(sibling(&url)["status"], "blocked");
     let (_, restored_key) =
         super::integration_key::register(&url, &f.root.path().join("restored-project-links-key"));
+    super::integration_key::grant_projects(&url, &["default"]);
     complete(&url, &restored_key);
 
     let declaration =

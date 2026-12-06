@@ -1728,7 +1728,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(app.store.lock().unwrap().dispatch_projects(), ["default"]);
         drop(app);
         let route: (String, String, String) = rusqlite::Connection::open(db)?.query_row(
-            "SELECT project_id,target,grant_id FROM agent_routes",
+            "SELECT project_id,route_actor,grant_id FROM actor_route_projection",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;

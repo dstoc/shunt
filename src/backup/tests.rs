@@ -968,21 +968,32 @@ fn credential_and_grant_restore_validation_rejects_matching_checksum_forgery() -
     use crate::integration_key::{Change, Operation};
     for active_key in [false, true] {
         let f = Fixture::new()?;
-        if active_key {
+        {
             let mut store = crate::store::Store::open(
                 &f.source,
                 crate::auth::Keys::server(&"ab".repeat(32), "test-user")?,
                 String::new(),
                 None,
             )?;
-            let expected = store.integration_key("test-user")?.version;
             store.change_integration_key(
                 "test-user",
+                "ci",
                 Change {
-                    expected,
+                    expected: None,
                     operation: Operation::Register,
                 },
             )?;
+            if !active_key {
+                let expected = store.integration_key("test-user", "ci")?.version;
+                store.change_integration_key(
+                    "test-user",
+                    "ci",
+                    Change {
+                        expected: Some(expected),
+                        operation: Operation::Revoke,
+                    },
+                )?;
+            }
         }
         f.backup()?;
         let image = f.bundle.join(DATABASE);
@@ -999,8 +1010,8 @@ fn credential_and_grant_restore_validation_rejects_matching_checksum_forgery() -
                     [],
                 )?;
                 db.execute(
-                    "INSERT INTO external_project_grants(generation,grant_id,sequence,key_audit_id,scope)
-                     SELECT 1,?,?,id,'all' FROM integration_key",
+                    "INSERT INTO external_project_grants(integration_id,generation,grant_id,sequence,key_audit_id,scope)
+                     SELECT id,1,?,?,id,'all' FROM integration_key WHERE actor='ci'",
                     rusqlite::params![uuid::Uuid::new_v4().to_string(), db.last_insert_rowid()],
                 )?;
             }
@@ -1017,7 +1028,11 @@ fn credential_and_grant_restore_validation_rejects_matching_checksum_forgery() -
             "no active integration credential"
         };
         for result in [verify(&f.bundle, &f.reference), f.restore()] {
-            assert!(format!("{:#}", result.unwrap_err()).contains(expected));
+            let actual = format!("{:#}", result.unwrap_err());
+            assert!(
+                actual.contains(expected),
+                "expected {expected}; got {actual}"
+            );
         }
         assert!(!f.restored.exists());
     }

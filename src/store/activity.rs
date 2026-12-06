@@ -8,13 +8,20 @@ pub struct Subscription {
     principal: FeedPrincipal,
     query: IssueQuery,
     pub high_water: i64,
+    pub(crate) replay_floor: i64,
     pub issue: Option<WorkflowView>,
 }
 
 enum FeedPrincipal {
     Owner,
-    Member { id: String, locator: Vec<u8> },
-    Integration(integration_keys::Principal),
+    Member {
+        id: String,
+        locator: Vec<u8>,
+    },
+    Integration {
+        principal: integration_keys::Principal,
+        grant_id: Uuid,
+    },
 }
 
 pub struct Page {
@@ -41,28 +48,50 @@ pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &st
 impl Store {
     pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
         let tx = self.db.transaction()?;
+        let mut replay_floor = 0;
         let principal = if self.keys.user(key) {
             FeedPrincipal::Owner
         } else {
             match member_keys::actor(&tx, &self.keys, key) {
                 Ok((id, locator)) => FeedPrincipal::Member { id, locator },
                 Err(Error::Unauthorized) => {
-                    FeedPrincipal::Integration(integration_keys::authorize(
+                    let principal = integration_keys::authorize(
                         &tx,
                         &self.keys,
                         integration_keys::Proof::Bearer(key),
-                    )?)
+                    )?;
+                    let grant = external_project_grants::project_grant_for(
+                        &tx,
+                        principal,
+                        agent_work::PROJECT,
+                    )?
+                    .ok_or(Error::Unauthorized)?;
+                    replay_floor = grant.replay_floor;
+                    FeedPrincipal::Integration {
+                        principal,
+                        grant_id: grant.grant.grant_id,
+                    }
                 }
                 Err(error) => return Err(error),
             }
         };
         let issue_id = query.issue_id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
-        let role = match principal {
-            FeedPrincipal::Owner | FeedPrincipal::Member { .. } => shunt::workflow::Actor::User,
-            FeedPrincipal::Integration(_) => shunt::workflow::Actor::External,
+        let mut view = match &principal {
+            FeedPrincipal::Owner | FeedPrincipal::Member { .. } => {
+                transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::User)?
+            }
+            FeedPrincipal::Integration { principal, .. } => {
+                let actor = integration_keys::actor_name(&tx, principal.integration)?;
+                let mut view = transitions::workflow_for_external(&tx, &issue_id, &actor)?;
+                if agent_work::actor_route(&tx, query.issue_id, agent_work::PROJECT, &actor)?
+                    .is_none()
+                {
+                    view.available_actions.clear();
+                }
+                view
+            }
         };
-        let mut view = transitions::workflow(&tx, &issue_id, role)?;
         if project_archive::archived(&tx, agent_work::PROJECT)? {
             view.available_actions.clear();
         }
@@ -75,15 +104,24 @@ impl Store {
             principal,
             query,
             high_water,
+            replay_floor,
             issue,
         })
     }
 
     pub(crate) fn check_issue_subscription(&self, subscription: &Subscription) -> Result<()> {
         match &subscription.principal {
-            FeedPrincipal::Integration(principal) => {
-                self.check_integration_subscription(*principal)
-            }
+            FeedPrincipal::Integration {
+                principal,
+                grant_id,
+            } => external_project_grants::project_grant_for(
+                &self.db,
+                *principal,
+                agent_work::PROJECT,
+            )?
+            .filter(|scope| scope.grant.grant_id == *grant_id)
+            .map(|_| ())
+            .ok_or(Error::Unauthorized),
             FeedPrincipal::Owner => Ok(()),
             FeedPrincipal::Member { id, locator } => {
                 if member_keys::active_account(&self.db, locator)? == *id {
@@ -125,7 +163,7 @@ impl Store {
         let viewer = match &subscription.principal {
             FeedPrincipal::Owner => Some("user"),
             FeedPrincipal::Member { id, .. } => Some(id.as_str()),
-            FeedPrincipal::Integration(_) => None,
+            FeedPrincipal::Integration { .. } => None,
         };
         let through = self.activity_page_end(after, ceiling)?;
         if through == after {
@@ -228,6 +266,7 @@ mod tests {
 
         let fixture = Fixture::new();
         let mut store = fixture.open();
+        store.fixture_grant_default_actor("test-user").unwrap();
         let local = issue(&mut store);
         let sibling = Uuid::new_v4();
         store.db.execute(
@@ -267,6 +306,7 @@ mod tests {
             String::new(),
             None,
         )?;
+        store.fixture_grant_default_actor("user")?;
         let issue_id = store
             .create(
                 "user",

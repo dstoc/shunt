@@ -1654,6 +1654,12 @@ pub(super) fn advance_starter_head(store: &mut Store, initial: Option<&str>) {
             params![initial, WorkflowStateId::IMPLEMENT.as_str()],
         )
         .unwrap();
+        tx.execute(
+            "INSERT INTO workflow_edge_external_actors(revision,edge_id,name)
+             VALUES(13,'00000000-0000-0000-0000-000000000014','tracer')",
+            [],
+        )
+        .unwrap();
     }
     tx.execute(
         "UPDATE workflow_heads SET revision=13 WHERE id=?",

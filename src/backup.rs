@@ -116,6 +116,21 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::project_pause::verify_pickup_history(db)?;
     crate::store::project_archive::verify(db)?;
     crate::store::integration_keys::verify(db)?;
+    let epoch: String = db.query_row(
+        "SELECT routing_epoch FROM restore_control WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        epoch.is_empty()
+            || shunt::context::parse_canonical_uuid(&epoch)
+                .is_some_and(|id| id.get_version_num() == 4),
+        "invalid routing restore epoch"
+    );
+    ensure!(
+        crate::store::restore::identity(db)?.is_none_or(|hold| hold == epoch),
+        "routing restore epoch does not match the dispatch hold"
+    );
     crate::store::external_project_grants::verify(db)?;
     Ok(Report {
         restore: None,
@@ -175,7 +190,10 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
                     WHEN EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor
                       AND (u.id='user' OR (u.grant_sequence<a.sequence
                            AND (u.revoke_sequence IS NULL OR u.revoke_sequence>a.sequence)))) THEN edge.user_action AND a.run_id IS NULL
-                    WHEN a.run_id IS NULL THEN edge.external AND a.actor='external:tracer'
+                    WHEN a.run_id IS NULL THEN substr(a.actor,1,9)='external:' AND a.external_credential_id IS NOT NULL
+                        AND (edge.actors_unrestricted OR EXISTS(
+                            SELECT 1 FROM workflow_edge_external_actors allowed
+                            WHERE (allowed.revision,allowed.edge_id,allowed.name)=(edge.revision,edge.id,substr(a.actor,10))))
                     ELSE edge.run AND a.actor=a.run_id END,
                 i.version
          FROM activity a
@@ -237,7 +255,7 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
 
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS (
-           SELECT 1 FROM activity a WHERE a.kind='issue_transitioned' AND a.actor<>'external:tracer'
+           SELECT 1 FROM activity a WHERE a.kind='issue_transitioned' AND substr(a.actor,1,9)<>'external:'
            AND (a.run_id IS NULL OR a.actor IN (SELECT id FROM instance_users))
            AND (a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=a.actor
                       AND (u.id='user' OR (u.grant_sequence<a.sequence
@@ -499,9 +517,13 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction()?;
         crate::store::integration_keys::retire_for_restore(&tx)?;
+        tx.execute(
+            "DELETE FROM agent_routes WHERE outcome IN ('external_actor','any_actor')",
+            [],
+        )?;
         ensure!(
             tx.execute(
-                "UPDATE restore_control SET restore_id=? WHERE singleton=1",
+                "UPDATE restore_control SET restore_id=?1,routing_epoch=?1 WHERE singleton=1",
                 [restore_id.to_string()]
             )? == 1,
             "missing restore control"

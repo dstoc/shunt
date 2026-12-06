@@ -152,6 +152,13 @@ impl Keys {
         .is_ok()
     }
 
+    pub(crate) fn integration_locator(&self, bearer: &str) -> hmac::Tag {
+        let mut hmac = hmac::Context::with_key(&self.seed);
+        hmac.update(b"shunt/integration-locator/v1\0");
+        hmac.update(bearer.as_bytes());
+        hmac.sign()
+    }
+
     fn integration_input(integration: Uuid, credential: Uuid, bearer: &str) -> Vec<u8> {
         [
             b"shunt/integration-verifier/v1\0".as_slice(),

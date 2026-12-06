@@ -1,11 +1,38 @@
-//! Owner-only lifecycle for the configured integration credential.
+//! Owner-only credential lifecycle for named integrations.
 
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::{fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{
+    fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt, path::PathBuf, str::FromStr,
+};
 use uuid::Uuid;
 
-pub(crate) const PATH: &str = "/v1/integration/key";
+pub(crate) const PATH: &str = "/v1/integrations/{actor}/key";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActorName(String);
+
+impl ActorName {
+    pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
+        if shunt_policy::valid_actor_name(value) {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err("expected 1 to 64 lowercase ASCII letters, digits, underscores, or hyphens")
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for ActorName {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +60,7 @@ pub(crate) enum Operation {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Change {
-    pub expected: KeyVersion,
+    pub expected: Option<KeyVersion>,
     pub operation: Operation,
 }
 
@@ -54,22 +81,53 @@ pub(crate) enum Mutation {
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Show integration identity and its current credential version.
-    Show,
+    Show {
+        /// External actor name.
+        actor: ActorName,
+    },
     /// Register a credential for an inactive integration.
-    Register(Issue),
+    Register {
+        #[command(flatten)]
+        target: KeyOutput,
+        #[command(flatten)]
+        base: OptionalObserved,
+    },
     /// Replace the active credential without changing project grants.
-    Rotate(Issue),
+    Rotate {
+        #[command(flatten)]
+        target: KeyOutput,
+        #[command(flatten)]
+        base: Observed,
+    },
     /// Disable integration access and withdraw its explicit project grant.
-    Revoke(Observed),
+    Revoke {
+        /// External actor name.
+        actor: ActorName,
+        #[command(flatten)]
+        base: Observed,
+    },
 }
 
 #[derive(Args)]
-pub(crate) struct Issue {
-    #[command(flatten)]
-    base: Observed,
+pub(crate) struct KeyOutput {
+    /// External actor name.
+    actor: ActorName,
     /// Write the new bearer to a new private file. Never overwrite a file.
     #[arg(long)]
     key_out: PathBuf,
+}
+
+#[derive(Args)]
+pub(crate) struct OptionalObserved {
+    /// Current generation for an existing integration.
+    #[arg(long, requires_all = ["base_state_id", "base_credential_id"])]
+    base_generation: Option<i64>,
+    /// Current state UUID for an existing integration.
+    #[arg(long, requires_all = ["base_generation", "base_credential_id"])]
+    base_state_id: Option<Uuid>,
+    /// Current credential UUID, or 'none' for a null credential.
+    #[arg(long, value_name = "UUID|none", value_parser = credential, requires_all = ["base_generation", "base_state_id"])]
+    base_credential_id: Option<String>,
 }
 
 #[derive(Args)]
@@ -103,18 +161,42 @@ impl From<Observed> for KeyVersion {
     }
 }
 
+impl OptionalObserved {
+    fn version(self) -> Option<KeyVersion> {
+        Some(
+            Observed {
+                base_generation: self.base_generation?,
+                base_state_id: self.base_state_id?,
+                base_credential_id: self.base_credential_id?,
+            }
+            .into(),
+        )
+    }
+}
+
 impl Command {
     pub(crate) fn run(self, endpoint: &str) -> anyhow::Result<()> {
         let api = crate::client::Api::new(endpoint)?;
         let bearer = crate::api_key::read()?;
-        let (operation, base, output) = match self {
-            Self::Show => {
-                let body = crate::client::request_bounded(api.get(PATH, &bearer), 4096)?;
+        let (actor, operation, expected, output) = match self {
+            Self::Show { actor } => {
+                let path = PATH.replace("{actor}", actor.as_str());
+                let body = crate::client::request_bounded(api.get(&path, &bearer), 4096)?;
                 return print_view(&body);
             }
-            Self::Register(args) => (Operation::Register, args.base, Some(args.key_out)),
-            Self::Rotate(args) => (Operation::Rotate, args.base, Some(args.key_out)),
-            Self::Revoke(base) => (Operation::Revoke, base, None),
+            Self::Register { target, base } => (
+                target.actor,
+                Operation::Register,
+                base.version(),
+                Some(target.key_out),
+            ),
+            Self::Rotate { target, base } => (
+                target.actor,
+                Operation::Rotate,
+                Some(base.into()),
+                Some(target.key_out),
+            ),
+            Self::Revoke { actor, base } => (actor, Operation::Revoke, Some(base.into()), None),
         };
         // Refuse an existing path before changing the credential. The opened fd
         // keeps the secret private even if somebody replaces the pathname.
@@ -128,11 +210,12 @@ impl Command {
                     .open(path)
             })
             .transpose()?;
+        let path = PATH.replace("{actor}", actor.as_str());
         let update = api
-            .request(reqwest::Method::PUT, PATH, &bearer)
+            .request(reqwest::Method::PUT, &path, &bearer)
             .json(&Change {
                 operation,
-                expected: base.into(),
+                expected,
             });
         let bytes = crate::client::request_bounded(update, 4096)?;
         if let Some(file) = &mut file {

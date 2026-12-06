@@ -1,9 +1,10 @@
-//! Credential lifecycle for the configured integration. Never persist bearer values.
+//! Credential lifecycle for independently named integrations. Never persist bearers.
 
 use super::*;
-use crate::integration_key::{Change, KeyVersion, KeyView, Mutation, Provisioned};
+use crate::integration_key::{Change, KeyVersion, KeyView, Mutation, Operation, Provisioned};
 use ring::rand::{SecureRandom, SystemRandom};
 
+#[cfg(test)]
 pub(crate) const ACTOR: &str = "tracer";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,12 +15,8 @@ pub(crate) struct Principal {
 
 pub(crate) enum Proof<'a> {
     Bearer(&'a str),
+    #[cfg(test)]
     Established(Principal),
-}
-
-struct Current {
-    view: KeyView,
-    verifier: Option<Vec<u8>>,
 }
 
 fn canonical_uuid(id: &str) -> Result<Uuid> {
@@ -33,99 +30,190 @@ fn canonical_uuid(id: &str) -> Result<Uuid> {
     Ok(parsed)
 }
 
-fn current(db: &Connection) -> Result<Current> {
-    let (id, generation, state_id, credential, verifier) = db.query_row(
-        "SELECT id,generation,state_id,credential_id,verifier FROM integration_key WHERE singleton=1",
-        [],
-        |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get(4)?,
-            ))
+fn view_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, i64, String, Option<String>)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+fn view_from_parts(
+    (id, generation, state_id, credential): (String, i64, String, Option<String>),
+) -> Result<KeyView> {
+    Ok(KeyView {
+        integration_id: canonical_uuid(&id)?,
+        version: KeyVersion {
+            generation,
+            state_id: canonical_uuid(&state_id)?,
+            credential_id: credential.as_deref().map(canonical_uuid).transpose()?,
         },
-    )?;
-    Ok(Current {
-        view: KeyView {
-            integration_id: canonical_uuid(&id)?,
-            version: KeyVersion {
-                generation,
-                state_id: canonical_uuid(&state_id)?,
-                credential_id: credential.as_deref().map(canonical_uuid).transpose()?,
-            },
-        },
-        verifier,
     })
 }
 
-pub(crate) fn seed(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute(
-        "INSERT INTO integration_key(singleton,id,generation,state_id) VALUES(1,?,0,?)",
-        params![Uuid::new_v4().to_string(), Uuid::new_v4().to_string()],
-    )?;
-    Ok(())
+pub(super) fn valid_actor(actor: &str) -> bool {
+    shunt_policy::valid_actor_name(actor)
 }
 
-// Scheduler and authentication agree on the one active integration identity.
-pub(super) fn active(db: &Connection) -> Result<Option<Principal>> {
+fn current(db: &Connection, actor: &str) -> Result<Option<KeyView>> {
+    db.query_row(
+        "SELECT id,generation,state_id,credential_id FROM integration_key WHERE actor=?",
+        [actor],
+        view_from_row,
+    )
+    .optional()?
+    .map(view_from_parts)
+    .transpose()
+}
+
+pub(crate) fn actor_name(db: &Connection, integration: Uuid) -> Result<String> {
+    db.query_row(
+        "SELECT actor FROM integration_key WHERE id=?",
+        [integration.to_string()],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or(Error::Missing)
+}
+
+pub(crate) fn integration_id(db: &Connection, actor: &str) -> Result<Uuid> {
+    if !valid_actor(actor) {
+        return Err(Error::Invalid("invalid external actor name"));
+    }
+    db.query_row(
+        "SELECT id FROM integration_key WHERE actor=?",
+        [actor],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .ok_or(Error::Missing)
+    .and_then(|id| canonical_uuid(&id))
+}
+
+// Key rotations preserve the actor's grant version. Enrollment, revocation
+// and restore each start a new authorization lifetime, including for an
+// actor with no grant history.
+pub(super) fn grant_binding(db: &Connection, integration: Uuid) -> Result<Uuid> {
+    let state_id: String = db.query_row(
+        "SELECT h.state_id FROM integration_key_history h JOIN activity a ON a.sequence=h.sequence
+         WHERE h.integration_id=? AND a.kind IN (
+            'integration_key_registered','integration_key_revoked','integration_key_restored_inactive'
+         )
+         ORDER BY h.generation DESC LIMIT 1",
+        [integration.to_string()],
+        |row| row.get(0),
+    )?;
+    canonical_uuid(&state_id)
+}
+
+fn create(tx: &Transaction<'_>, actor: &str) -> Result<KeyView> {
+    let integration_id = Uuid::new_v4();
+    let state_id = Uuid::new_v4();
+    tx.execute(
+        "INSERT INTO integration_key(id,actor,generation,state_id) VALUES(?,?,0,?)",
+        params![integration_id.to_string(), actor, state_id.to_string()],
+    )?;
+    Ok(KeyView {
+        integration_id,
+        version: KeyVersion {
+            generation: 0,
+            state_id,
+            credential_id: None,
+        },
+    })
+}
+
+pub(super) fn active(db: &Connection, actor: &str) -> Result<Option<Principal>> {
     if restore::identity(db)?.is_some() {
         return Ok(None);
     }
-    let status = current(db)?.view;
-    Ok(status.version.credential_id.map(|credential| Principal {
-        integration: status.integration_id,
-        credential,
+    Ok(current(db, actor)?.and_then(|view| {
+        view.version.credential_id.map(|credential| Principal {
+            integration: view.integration_id,
+            credential,
+        })
     }))
 }
 
 pub(crate) fn authorize(db: &Connection, keys: &Keys, proof: Proof<'_>) -> Result<Principal> {
-    let status = current(db)?;
-    let principal = Principal {
-        integration: status.view.integration_id,
-        credential: status
-            .view
-            .version
-            .credential_id
-            .ok_or(Error::Unauthorized)?,
-    };
     if restore::identity(db)?.is_some() {
         return Err(Error::Unauthorized);
     }
-    let valid = match proof {
-        Proof::Bearer(value) => status.verifier.as_deref().is_some_and(|verifier| {
-            keys.valid_integration(principal.integration, principal.credential, value, verifier)
-        }),
-        Proof::Established(established) => established == principal,
-    };
-    if valid {
-        Ok(principal)
+    match proof {
+        Proof::Bearer(value) => {
+            let locator = keys.integration_locator(value);
+            let (id, credential, verifier): (String, String, Vec<u8>) = db
+                .query_row(
+                    "SELECT id,credential_id,verifier FROM integration_key WHERE locator=?",
+                    [locator.as_ref()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?
+                .ok_or(Error::Unauthorized)?;
+            let principal = Principal {
+                integration: canonical_uuid(&id)?,
+                credential: canonical_uuid(&credential)?,
+            };
+            if !keys.valid_integration(
+                principal.integration,
+                principal.credential,
+                value,
+                &verifier,
+            ) {
+                return Err(Error::Unauthorized);
+            }
+            Ok(principal)
+        }
+        #[cfg(test)]
+        Proof::Established(principal) => {
+            assert_current(db, principal)?;
+            Ok(principal)
+        }
+    }
+}
+
+pub(super) fn assert_current(db: &Connection, principal: Principal) -> Result<()> {
+    if restore::identity(db)?.is_some() {
+        return Err(Error::Unauthorized);
+    }
+    let matching = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_key WHERE id=? AND credential_id=?)",
+        params![
+            principal.integration.to_string(),
+            principal.credential.to_string()
+        ],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if matching {
+        Ok(())
     } else {
         Err(Error::Unauthorized)
     }
 }
 
 impl Store {
+    #[cfg(test)]
     pub(crate) fn check_integration_subscription(&self, principal: Principal) -> Result<()> {
         authorize(&self.db, &self.keys, Proof::Established(principal)).map(|_| ())
     }
 
-    pub(crate) fn integration_key(&self, key: &str) -> Result<KeyView> {
+    pub(crate) fn integration_key(&self, key: &str, actor: &str) -> Result<KeyView> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        Ok(current(&self.db)?.view)
+        if !valid_actor(actor) {
+            return Err(Error::Invalid("invalid external actor name"));
+        }
+        current(&self.db, actor)?.ok_or(Error::Missing)
     }
 
     #[cfg(test)]
     pub(crate) fn fixture_register_integration(&mut self, owner: &str) -> Result<String> {
-        let expected = self.integration_key(owner)?.version;
+        let expected = current(&self.db, ACTOR)?.map(|view| view.version);
         let Mutation::Provisioned(result) = self.change_integration_key(
             owner,
+            ACTOR,
             Change {
                 expected,
-                operation: crate::integration_key::Operation::Register,
+                operation: Operation::Register,
             },
         )?
         else {
@@ -134,35 +222,39 @@ impl Store {
         Ok(result.bearer)
     }
 
-    pub(crate) fn change_integration_key(&mut self, key: &str, update: Change) -> Result<Mutation> {
+    pub(crate) fn change_integration_key(
+        &mut self,
+        key: &str,
+        actor: &str,
+        update: Change,
+    ) -> Result<Mutation> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
+        }
+        if !valid_actor(actor) {
+            return Err(Error::Invalid("invalid external actor name"));
         }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         restore::allow_work(&tx)?;
-        let status = current(&tx)?.view;
-        if status.version != update.expected {
-            return Err(Error::Conflict("stale integration key revision"));
-        }
+        let status = match current(&tx, actor)? {
+            Some(status) if Some(status.version) == update.expected => status,
+            None if update.expected.is_none() && update.operation == Operation::Register => {
+                create(&tx, actor)?
+            }
+            _ => return Err(Error::Conflict("stale integration key revision")),
+        };
         let active = status.version.credential_id.is_some();
         let result = match update.operation {
-            crate::integration_key::Operation::Revoke if !active => Mutation::Status(status),
-            crate::integration_key::Operation::Revoke => {
-                let status = persist(
-                    &tx,
-                    &self.keys,
-                    status,
-                    None,
-                    "integration_key_revoked",
-                    "user",
-                )?;
-                external_project_grants::retire(&tx, "user")?;
+            Operation::Revoke if !active => Mutation::Status(status),
+            Operation::Revoke => {
+                let status = persist_version(&tx, status, None, "integration_key_revoked", "user")?;
+                external_project_grants::retire(&tx, status.integration_id, "user")?;
                 Mutation::Status(status)
             }
             operation => {
-                let registering = operation == crate::integration_key::Operation::Register;
+                let registering = operation == Operation::Register;
                 if registering == active {
                     return Err(Error::Conflict(
                         "incorrect integration key operation for current state",
@@ -178,7 +270,7 @@ impl Store {
                 } else {
                     "integration_key_rotated"
                 };
-                let view = persist(&tx, &self.keys, status, Some(&bearer), kind, "user")?;
+                let view = persist(&tx, &self.keys, status, &bearer, kind)?;
                 Mutation::Provisioned(Provisioned { view, bearer })
             }
         };
@@ -187,33 +279,32 @@ impl Store {
     }
 }
 
+struct CredentialData {
+    id: Uuid,
+    locator: ring::hmac::Tag,
+    verifier: ring::hmac::Tag,
+}
+
 fn persist(
     tx: &Transaction<'_>,
     keys: &Keys,
     view: KeyView,
-    bearer: Option<&str>,
+    bearer: &str,
     kind: &'static str,
-    actor: &'static str,
 ) -> Result<KeyView> {
-    let new_credential = bearer.map(|_| Uuid::new_v4());
-    let verifier = bearer
-        .zip(new_credential)
-        .map(|(value, id)| keys.integration_verifier(view.integration_id, id, value));
-    persist_version(
-        tx,
-        view,
-        new_credential,
-        verifier.as_ref().map(|tag| tag.as_ref()),
-        kind,
-        actor,
-    )
+    let id = Uuid::new_v4();
+    let credential = CredentialData {
+        id,
+        locator: keys.integration_locator(bearer),
+        verifier: keys.integration_verifier(view.integration_id, id, bearer),
+    };
+    persist_version(tx, view, Some(credential), kind, "user")
 }
 
 fn persist_version(
     tx: &Transaction<'_>,
     mut view: KeyView,
-    new_credential: Option<Uuid>,
-    verifier: Option<&[u8]>,
+    credential: Option<CredentialData>,
     kind: &'static str,
     actor: &'static str,
 ) -> Result<KeyView> {
@@ -223,65 +314,87 @@ fn persist_version(
         .checked_add(1)
         .ok_or(Error::InvalidActivity)?;
     let sequence = activity::record_instance_event(tx, kind, actor)?;
-    let credential = new_credential.map(|id| id.to_string());
+    let credential_id = credential.as_ref().map(|c| c.id.to_string());
     let state_id = Uuid::new_v4();
     tx.execute(
-        "INSERT INTO integration_key_history(generation,sequence,state_id,credential_id) VALUES(?,?,?,?)",
-        params![generation, sequence, state_id.to_string(), credential],
+        "INSERT INTO integration_key_history(integration_id,generation,sequence,state_id,credential_id) VALUES(?,?,?,?,?)",
+        params![view.integration_id.to_string(), generation, sequence, state_id.to_string(), credential_id],
     )?;
     tx.execute(
-        "UPDATE integration_key SET generation=?,state_id=?,credential_id=?,verifier=? WHERE singleton=1",
-        params![generation, state_id.to_string(), credential, verifier],
+        "UPDATE integration_key SET generation=?,state_id=?,credential_id=?,locator=?,verifier=? WHERE id=?",
+        params![generation, state_id.to_string(), credential_id,
+            credential.as_ref().map(|c| c.locator.as_ref()), credential.as_ref().map(|c| c.verifier.as_ref()),
+            view.integration_id.to_string()],
     )?;
     view.version = KeyVersion {
         generation,
         state_id,
-        credential_id: new_credential,
+        credential_id: credential.map(|c| c.id),
     };
     Ok(view)
 }
 
 pub(crate) fn retire_for_restore(tx: &Transaction<'_>) -> Result<()> {
-    let view = current(tx)?.view;
-    // Even an inactive snapshot is a new branch of lifecycle history. Its
-    // observation cannot be reused from the source or any sibling restore.
-    persist_version(
-        tx,
-        view,
-        None,
-        None,
-        "integration_key_restored_inactive",
-        "server",
-    )?;
-    external_project_grants::retire(tx, "server")
+    // Even an inactive actor gets a new history version so a prior snapshot's
+    // observed state cannot be reused on either side of a restore.
+    let mut after = String::new();
+    loop {
+        let next = tx.query_row(
+            "SELECT actor,id,generation,state_id,credential_id FROM integration_key WHERE actor>? ORDER BY actor LIMIT 1",
+            [&after],
+            |row| Ok((row.get::<_, String>(0)?, (row.get::<_, String>(1)?, row.get(2)?, row.get(3)?, row.get(4)?))),
+        ).optional()?;
+        let Some((actor, view)) = next else { break };
+        let view = view_from_parts(view)?;
+        persist_version(
+            tx,
+            view,
+            None,
+            "integration_key_restored_inactive",
+            "server",
+        )?;
+        external_project_grants::retire(tx, view.integration_id, "server")?;
+        after = actor;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn provision_fixture(tx: &Transaction<'_>, keys: &Keys, bearer: &str) -> Result<()> {
-    let view = current(tx)?.view;
-    if view.version.generation == 0 && restore::identity(tx)?.is_none() {
-        persist(
-            tx,
-            keys,
-            view,
-            Some(bearer),
-            "integration_key_registered",
-            "user",
-        )?;
+    if current(tx, ACTOR)?.is_none() && restore::identity(tx)?.is_none() {
+        let view = create(tx, ACTOR)?;
+        persist(tx, keys, view, bearer, "integration_key_registered")?;
     }
     Ok(())
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
-    let status = current(db)?;
-    anyhow::ensure!(
-        status.view.integration_id.get_version_num() == 4
-            && status.view.version.state_id.get_version_num() == 4
-            && (status.view.version.credential_id.is_some() == status.verifier.is_some())
-            && status.verifier.as_ref().is_none_or(|v| v.len() == 32)
-            && (restore::identity(db)?.is_none() || status.verifier.is_none()),
-        "invalid integration key state"
-    );
+    let mut rows =
+        db.prepare("SELECT id,actor,state_id,credential_id,locator,verifier FROM integration_key")?;
+    let held = restore::identity(db)?.is_some();
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let actor: String = row.get(1)?;
+        let state: String = row.get(2)?;
+        let credential: Option<String> = row.get(3)?;
+        let locator: Option<Vec<u8>> = row.get(4)?;
+        let verifier: Option<Vec<u8>> = row.get(5)?;
+        anyhow::ensure!(
+            canonical_uuid(&id).is_ok()
+                && canonical_uuid(&state).is_ok()
+                && valid_actor(&actor)
+                && credential
+                    .as_deref()
+                    .is_none_or(|id| canonical_uuid(id).is_ok())
+                && (credential.is_some() == verifier.is_some())
+                && (credential.is_some() == locator.is_some())
+                && verifier.as_ref().is_none_or(|v| v.len() == 32)
+                && locator.as_ref().is_none_or(|v| v.len() == 32)
+                && (!held || verifier.is_none()),
+            "invalid integration key state"
+        );
+    }
     let invalid: bool = db.query_row(
         "WITH history AS (
            SELECT h.*,a.kind,a.valid_subject,
@@ -289,7 +402,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                   lag(h.sequence) OVER generations AS prev_sequence,
                   lag(h.credential_id) OVER generations AS prev_credential
            FROM integration_key_history h LEFT JOIN activity a USING(sequence)
-           WINDOW generations AS (ORDER BY h.generation)
+           WINDOW generations AS (PARTITION BY h.integration_id ORDER BY h.generation)
          )
          SELECT EXISTS(SELECT 1 FROM history WHERE generation<>ordinal
                       OR sequence<=prev_sequence OR valid_subject IS NOT 1
@@ -304,26 +417,31 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                       WHERE a.kind IN ('integration_key_registered','integration_key_rotated','integration_key_revoked','integration_key_restored_inactive')
                         AND h.generation IS NULL)
             OR EXISTS(SELECT 1 FROM integration_key i
-                      WHERE i.generation<>coalesce((SELECT max(generation) FROM history),0)
-                         OR i.credential_id IS NOT (SELECT credential_id FROM history WHERE generation=i.generation)
-                         OR (i.generation>0 AND i.state_id IS NOT (SELECT state_id FROM history WHERE generation=i.generation)))
+                      WHERE i.generation=0
+                         OR i.generation IS NOT (SELECT max(generation) FROM history WHERE integration_id=i.id)
+                         OR i.credential_id IS NOT (SELECT credential_id FROM history WHERE integration_id=i.id AND generation=i.generation)
+                         OR i.state_id IS NOT (SELECT state_id FROM history WHERE integration_id=i.id AND generation=i.generation))
             OR EXISTS(SELECT 1 FROM activity a
                       LEFT JOIN history h ON h.credential_id=a.external_credential_id
-                      LEFT JOIN history following ON following.generation=h.generation+1
-                      WHERE (a.kind='issue_transitioned' AND a.actor='external:tracer')<>(a.external_credential_id IS NOT NULL)
+                      LEFT JOIN integration_key i ON i.id=h.integration_id
+                      LEFT JOIN history following ON following.integration_id=h.integration_id AND following.generation=h.generation+1
+                      WHERE (a.kind='issue_transitioned' AND substr(a.actor,1,9)='external:')<>(a.external_credential_id IS NOT NULL)
                          OR (a.external_credential_id IS NOT NULL AND (
-                              h.sequence IS NULL OR h.sequence>=a.sequence OR following.sequence<=a.sequence)))",
+                              a.actor IS NOT ('external:'||i.actor)
+                              OR h.sequence IS NULL OR h.sequence>=a.sequence OR following.sequence<=a.sequence)))",
         [], |r| r.get(0),
     )?;
     anyhow::ensure!(!invalid, "invalid integration credential history");
-    let mut query = db.prepare(
-        "SELECT credential_id FROM integration_key_history WHERE credential_id IS NOT NULL",
-    )?;
+    let mut query = db.prepare("SELECT state_id,credential_id FROM integration_key_history")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
+        let state_id: String = row.get(0)?;
+        let credential: Option<String> = row.get(1)?;
         anyhow::ensure!(
-            canonical_uuid(&id).is_ok(),
+            canonical_uuid(&state_id).is_ok()
+                && credential
+                    .as_deref()
+                    .is_none_or(|id| canonical_uuid(id).is_ok()),
             "invalid credential incarnation"
         );
     }

@@ -47,6 +47,15 @@ CREATE TABLE workflow_edges (
 
 CREATE INDEX workflow_edge_history ON workflow_edges(id,revision);
 
+-- Exact external workflow roles, separate from the issue's live route.
+CREATE TABLE workflow_edge_external_actors (
+    revision INTEGER NOT NULL,
+    edge_id TEXT NOT NULL,
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 64 AND name NOT GLOB '*[^a-z0-9_-]*'),
+    PRIMARY KEY(revision,edge_id,name),
+    FOREIGN KEY(revision,edge_id) REFERENCES workflow_edges(revision,id)
+) STRICT;
+
 CREATE TABLE workflow_edge_gates (
     revision INTEGER NOT NULL,
     edge_id TEXT NOT NULL,
@@ -318,7 +327,8 @@ CREATE TABLE routing_policy (
 
 CREATE TABLE restore_control (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    restore_id TEXT
+    restore_id TEXT,
+    routing_epoch TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE pending_cancellations (
@@ -350,20 +360,28 @@ CREATE VIEW resumable_issues AS
 
 -- Instance activity and issue receipts.
 
+-- Actor identity is stable across credential and grant generations.
 CREATE TABLE integration_key (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL UNIQUE,
+    id TEXT PRIMARY KEY,
+    actor TEXT NOT NULL UNIQUE CHECK(length(actor) BETWEEN 1 AND 64),
     generation INTEGER NOT NULL CHECK(generation>=0),
     state_id TEXT NOT NULL UNIQUE,
-    credential_id TEXT REFERENCES integration_key_history(credential_id), verifier BLOB,
+    credential_id TEXT REFERENCES integration_key_history(credential_id),
+    locator BLOB UNIQUE,
+    verifier BLOB,
     CHECK((credential_id IS NULL)=(verifier IS NULL)),
-    CHECK(verifier IS NULL OR length(verifier)=32)
+    CHECK((credential_id IS NULL)=(locator IS NULL)),
+    CHECK(verifier IS NULL OR length(verifier)=32),
+    CHECK(locator IS NULL OR length(locator)=32)
 ) STRICT;
 
 CREATE TABLE integration_key_history (
-    generation INTEGER PRIMARY KEY CHECK(generation>0),
+    integration_id TEXT NOT NULL REFERENCES integration_key(id),
+    generation INTEGER NOT NULL CHECK(generation>0),
     sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
     state_id TEXT NOT NULL UNIQUE,
-    credential_id TEXT UNIQUE
+    credential_id TEXT UNIQUE,
+    PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
 CREATE TABLE activity (
@@ -469,8 +487,8 @@ CREATE TABLE activity (
     ),
     CHECK ((member_id IS NOT NULL OR kind IN ('member_granted','member_revoked')) = 0 OR valid_subject),
     CHECK ((route_project_id IS NULL AND route_grant_id IS NULL)
-        OR (route_project_id IS NOT NULL AND route_project_id<>'default'
-            AND route_grant_id IS NOT NULL AND route_actor IS 'tracer' AND issue_id IS NOT NULL)),
+        OR (route_project_id IS NOT NULL
+            AND route_grant_id IS NOT NULL AND route_actor IS NOT NULL AND issue_id IS NOT NULL)),
     CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
 ) STRICT;
 
@@ -482,17 +500,19 @@ BEGIN
 END;
 
 CREATE TABLE external_project_grants (
-    generation INTEGER PRIMARY KEY CHECK(generation>0),
+    integration_id TEXT NOT NULL REFERENCES integration_key(id),
+    generation INTEGER NOT NULL CHECK(generation>0),
     grant_id TEXT NOT NULL UNIQUE,
     sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
-    key_audit_id TEXT NOT NULL,
-    scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked'))
+    key_audit_id TEXT NOT NULL REFERENCES integration_key(id),
+    scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked')),
+    PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
 CREATE TABLE external_project_grant_members (
-    generation INTEGER NOT NULL REFERENCES external_project_grants(generation),
+    grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id),
     project_id TEXT NOT NULL REFERENCES projects(id),
-    PRIMARY KEY(generation,project_id)
+    PRIMARY KEY(grant_id,project_id)
 ) STRICT;
 
 CREATE UNIQUE INDEX project_archive_activity ON activity(project_id,project_archive_revision)
@@ -739,7 +759,7 @@ CREATE TABLE journal_versions (
 
 -- Starter workflow and instance control rows.
 INSERT INTO recovery_clock VALUES (1,0);
-INSERT INTO restore_control VALUES (1,NULL);
+INSERT INTO restore_control(singleton,restore_id) VALUES (1,NULL);
 
 CREATE INDEX consent_history ON activity(issue_id,actor,sequence DESC)
     WHERE kind IN ('issue_runner_opted_in','issue_runner_opted_out');

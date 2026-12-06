@@ -83,7 +83,6 @@ fn authorized_scope(
     project: &str,
 ) -> Result<ProjectGrant> {
     external_project_grants::explicit_grant(db, keys, key, actor, project)?
-        .filter(|_| project != agent_work::PROJECT)
         .ok_or(Error::Unauthorized)
 }
 
@@ -186,15 +185,17 @@ fn validate_position(
     let grant_id = position.grant_id.to_string();
     let exists: bool = if let Some(issue) = last.related_issue {
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM route_activity_related
-                 WHERE (issue_id,sequence,route_project_id,route_grant_id)=(?1,?2,?3,?4))",
+            "SELECT EXISTS(SELECT 1 FROM actor_route_activity a JOIN activity_related r
+                 ON (r.issue_id,r.sequence)=(a.issue_id,a.sequence)
+                 WHERE (a.issue_id,a.sequence,a.project_id,a.grant_id)=(?1,?2,?3,?4) AND a.related=1)",
             params![issue.to_string(), last.sequence, position.project, grant_id],
             |row| row.get(0),
         )?
     } else {
         db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM activity
-                 WHERE (sequence,route_project_id,route_grant_id)=(?1,?2,?3))",
+            "SELECT EXISTS(SELECT 1 FROM actor_route_activity a JOIN activity e
+                 ON (e.issue_id,e.sequence)=(a.issue_id,a.sequence)
+                 WHERE (a.sequence,a.project_id,a.grant_id)=(?1,?2,?3) AND a.related=0)",
             params![last.sequence, position.project, grant_id],
             |row| row.get(0),
         )?
@@ -267,10 +268,13 @@ mod tests {
             store.open_qualified_actor_resume("sk-she-test", "tracer", "peer", &token),
             Err(Error::Invalid(_))
         ));
+        assert!(matches!(
+            store.open_qualified_actor_resume("sk-she-test", "tracer", "default", &token),
+            Err(Error::Invalid(_))
+        ));
         for (key, actor, project) in [
             ("test-user", "tracer", "ops"),
             ("sk-she-test", "other", "ops"),
-            ("sk-she-test", "tracer", "default"),
         ] {
             assert!(matches!(
                 store.open_qualified_actor_resume(key, actor, project, &token),

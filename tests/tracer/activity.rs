@@ -985,7 +985,7 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
          destination := {\"kind\":\"any_actor\"}';
          INSERT INTO agent_routes
          SELECT i.id,i.version,i.state_entry_version,i.project_id,i.workflow_id,i.workflow_state,h.revision,
-                p.revision,i.id,'any_actor',NULL,NULL FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
+                p.revision,i.id,'any_actor',NULL FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
          CROSS JOIN routing_policy p;",
     )
     .unwrap();
@@ -993,6 +993,13 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     db.execute(
         "UPDATE agent_routes SET outcome='external_actor',target='other' WHERE issue_id=?",
         [hidden],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
+         SELECT 'route_entered','server',issue_id,state_id,issue_version,
+                CASE outcome WHEN 'any_actor' THEN '*' ELSE target END FROM agent_routes",
+        [],
     )
     .unwrap();
     db.execute(

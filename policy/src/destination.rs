@@ -77,6 +77,15 @@ fn evaluation_error(error: anyhow::Error) -> DestinationError {
     }
 }
 
+/// The actor slug is the same exact identifier used by credential registration.
+pub fn valid_actor_name(actor: &str) -> bool {
+    !actor.is_empty()
+        && actor.len() <= 64
+        && actor
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
 fn parse_destination(value: &Value) -> Option<Destination> {
     let fields = value.as_object().ok()?;
     let Value::String(kind) = &value["kind"] else {
@@ -91,7 +100,7 @@ fn parse_destination(value: &Value) -> Option<Destination> {
     let destination = match (kind.as_ref(), fields.len()) {
         ("agent", 1) => Destination::Agent,
         ("external_actor", 2) => Destination::ExternalActor {
-            actor: identifier("actor")?,
+            actor: identifier("actor").filter(|name| valid_actor_name(name))?,
         },
         ("user", 2) => Destination::User {
             user_id: identifier("user_id")?,
@@ -101,4 +110,29 @@ fn parse_destination(value: &Value) -> Option<Destination> {
         _ => return None,
     };
     (value.to_json_str().ok()?.len() <= OUTPUT_MAX).then_some(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_actor_cannot_use_the_wildcard_queue_marker() {
+        for actor in ["*", "CI", "two words", "a/b"] {
+            let source = format!(
+                r#"package shunt.routing
+destination := {{"kind":"external_actor","actor":"{actor}"}}"#
+            );
+            assert_eq!(
+                evaluate_destination(&source, b"{}"),
+                Err(DestinationError::Invalid)
+            );
+        }
+        let source = r#"package shunt.routing
+destination := {"kind":"any_actor"}"#;
+        assert_eq!(
+            evaluate_destination(source, b"{}"),
+            Ok(Destination::AnyActor)
+        );
+    }
 }

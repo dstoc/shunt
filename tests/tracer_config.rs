@@ -2479,3 +2479,207 @@ async fn member_key_changes_send_the_fingerprint_in_one_request() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn named_integration_controls_use_one_actor_qualified_request() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const ACTOR: &str = "ci_release-2";
+    const OWNER: &str = "sk-shu-fixture";
+    const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    const STATE: &str = "a0a796bf-19d7-4275-bda4-603ba52abec6";
+    const CREDENTIAL: &str = "da12ed81-75a4-4c54-a620-b7bb8c9dbaef";
+    const BINDING: &str = "06a301be-af70-46dd-827f-c310c6cf5044";
+    const GRANT: &str = "c5edb15d-4d40-4252-a945-fe64a4ebf971";
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let fixture_bearer = format!("sk-she-{}", "ac".repeat(32));
+    let reply_bearer = fixture_bearer.clone();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, bytes: axum::body::Bytes| {
+                let sent = sent.clone();
+                let bearer = reply_bearer.clone();
+                async move {
+                    let path = uri.path().to_owned();
+                    let body = (!bytes.is_empty()).then(|| serde_json::from_slice::<Value>(&bytes).unwrap());
+                    assert_eq!(headers["authorization"], format!("Bearer {OWNER}"));
+                    let reply = if path.ends_with("/key") {
+                        let mut view = json!({
+                            "integration_id":ID,
+                            "version":{"generation":2,"state_id":STATE,"credential_id":CREDENTIAL},
+                        });
+                        if body.as_ref().is_some_and(|b| matches!(b["operation"].as_str(), Some("register" | "rotate"))) {
+                            view["bearer"] = json!(bearer);
+                        }
+                        view
+                    } else {
+                        json!({"scope":"none","project_ids":[],"version":{"generation":0,"grant_id":null,"binding":BINDING}})
+                    };
+                    sent.send((method, path, body)).unwrap();
+                    Json(reply)
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name| dir.path().join(name).to_str().unwrap().to_owned();
+    let first = file("first.key");
+    let reissued = file("reissued.key");
+    let rotated = file("rotated.key");
+    let rejected = file("invalid.key");
+    let invalid = "a".repeat(65);
+    let run = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", OWNER)
+            .env("SHUNT_SERVER", &origin)
+            .arg("integration")
+            .args(args);
+        command
+    };
+
+    for actor in [
+        "", "CI", "ci/ops", "ci%2fops", "ci?ops", "ci#ops", "ci ops", &invalid,
+    ] {
+        let output = bounded_output(run(&["key", "register", actor, "--key-out", &rejected])).await;
+        assert_eq!(output.status.code(), Some(2), "{actor:?}: {output:?}");
+        assert!(!std::path::Path::new(&rejected).exists());
+        let output = bounded_output(run(&["grant", "show", actor])).await;
+        assert_eq!(output.status.code(), Some(2), "{actor:?}: {output:?}");
+        assert!(seen.try_recv().is_err(), "invalid actor reached the server");
+    }
+    let output = bounded_output(run(&[
+        "key",
+        "register",
+        ACTOR,
+        "--base-generation",
+        "1",
+        "--key-out",
+        &rejected,
+    ]))
+    .await;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!std::path::Path::new(&rejected).exists());
+    assert!(
+        seen.try_recv().is_err(),
+        "incomplete base version reached server"
+    );
+
+    for group in ["key", "grant"] {
+        let view = parse_report(bounded_output(run(&[group, "show", ACTOR])).await);
+        assert!(view.get("bearer").is_none());
+        let path = format!("/v1/integrations/{ACTOR}/{group}");
+        assert_eq!(seen.try_recv().unwrap(), (Method::GET, path, None));
+        assert!(seen.try_recv().is_err(), "show made an extra request");
+    }
+
+    let key_path = format!("/v1/integrations/{ACTOR}/key");
+    for (operation, destination, base) in [
+        ("register", Some(&first), None),
+        ("register", Some(&reissued), Some(("1", "none"))),
+        ("rotate", Some(&rotated), Some(("2", CREDENTIAL))),
+        ("revoke", None, Some(("2", CREDENTIAL))),
+    ] {
+        let mut args = vec!["key", operation, ACTOR];
+        if let Some(file) = destination {
+            args.extend(["--key-out", file]);
+        }
+        let expected = base.map(|(generation, credential)| {
+            args.extend([
+                "--base-generation",
+                generation,
+                "--base-state-id",
+                STATE,
+                "--base-credential-id",
+                credential,
+            ]);
+            json!({
+                "generation":generation.parse::<i64>().unwrap(),
+                "state_id":STATE,
+                "credential_id":(credential != "none").then_some(credential),
+            })
+        });
+        let view = parse_report(bounded_output(run(&args)).await);
+        assert!(view.get("bearer").is_none());
+        assert_eq!(
+            seen.try_recv().unwrap(),
+            (
+                Method::PUT,
+                key_path.clone(),
+                Some(json!({"operation":operation,"expected":expected}))
+            )
+        );
+        assert!(
+            seen.try_recv().is_err(),
+            "{operation} made an extra request"
+        );
+        if let Some(file) = destination {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                format!("{fixture_bearer}\n")
+            );
+        }
+    }
+
+    let grant_path = format!("/v1/integrations/{ACTOR}/grant");
+    for (verb, flags, grant, generation, grant_id) in [
+        (
+            "set",
+            &["ops", "ship"][..],
+            json!({"scope":"selected","project_ids":["ops","ship"]}),
+            "0",
+            "none",
+        ),
+        ("set", &["--all"][..], json!({"scope":"all"}), "1", GRANT),
+        ("revoke", &[][..], json!({"scope":"revoked"}), "1", GRANT),
+    ] {
+        let mut args = vec!["grant", verb, ACTOR];
+        args.extend(flags);
+        args.extend([
+            "--base-binding",
+            BINDING,
+            "--base-generation",
+            generation,
+            "--base-grant-id",
+            grant_id,
+        ]);
+        parse_report(bounded_output(run(&args)).await);
+        assert_eq!(
+            seen.try_recv().unwrap(),
+            (
+                Method::PUT,
+                grant_path.clone(),
+                Some(json!({
+                    "expected":{"binding":BINDING,"generation":generation.parse::<i64>().unwrap(),"grant_id":(grant_id != "none").then_some(grant_id)},
+                    "grant":grant
+                }))
+            )
+        );
+        assert!(seen.try_recv().is_err(), "{verb} made an extra request");
+    }
+
+    let output = bounded_output(run(&["key", "register", ACTOR, "--key-out", &first])).await;
+    assert!(
+        !output.status.success(),
+        "registration overwrote an existing key"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&first).unwrap(),
+        format!("{fixture_bearer}\n")
+    );
+    assert!(
+        seen.try_recv().is_err(),
+        "existing key file did not prevent the request"
+    );
+    server.abort();
+}

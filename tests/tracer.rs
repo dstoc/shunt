@@ -300,30 +300,35 @@ impl Fixture {
     }
 
     // Most tracers share one synthetic runner bearer. Provision it through the
-    // owner API. The integration fixture replaces only its verifier offline.
+    // owner API. The integration fixture installs the locator and verifier for
+    // its synthetic bearer only after the server has stopped.
     fn provision_synthetic_credentials(&self) {
         let (mut server, url) =
             self.server_unprovisioned_with_command(command(), "", "127.0.0.1:0", None);
         register_fixture_runner(&url, RUNNER).unwrap();
-        let observed: Value = http()
-            .get(format!("{url}/v1/integration/key"))
-            .bearer_auth(USER)
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .unwrap();
         let provisioned: Value = http()
-            .put(format!("{url}/v1/integration/key"))
+            .put(format!("{url}/v1/integrations/tracer/key"))
             .bearer_auth(USER)
-            .json(&json!({"operation":"register","expected":observed["version"]}))
+            .json(&json!({"operation":"register","expected":null}))
             .send()
             .unwrap()
             .error_for_status()
             .unwrap()
             .json()
             .unwrap();
+        let grant_path = format!("{url}/v1/integrations/tracer/grant");
+        let grant: Value = http()
+            .get(&grant_path)
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        http().put(&grant_path).bearer_auth(USER)
+           .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default"]}}))
+           .send().unwrap().error_for_status().unwrap();
         rustix::process::kill_process(
             rustix::process::Pid::from_child(&server.0),
             rustix::process::Signal::TERM,
@@ -343,8 +348,9 @@ impl Fixture {
             Connection::open(&self.db)
                 .unwrap()
                 .execute(
-                    "UPDATE integration_key SET verifier=?1 WHERE singleton=1 AND credential_id=?2",
-                    rusqlite::params![digest.sign().as_ref(), credential.to_string()],
+                    "UPDATE integration_key SET verifier=?1,locator=?3 WHERE actor='tracer' AND credential_id=?2",
+                    rusqlite::params![digest.sign().as_ref(), credential.to_string(),
+                        ring::hmac::sign(&key,&[b"shunt/integration-locator/v1\0".as_slice(),EXTERNAL.as_bytes()].concat()).as_ref()],
                 )
                 .unwrap(),
             1

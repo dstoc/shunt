@@ -38,12 +38,7 @@ pub(super) fn starter() -> WorkflowDefinition {
             action: "complete".into(),
             source_state_id: implement,
             destination_state_id: done,
-            actors: Some(vec![
-                ActionActor::Agent,
-                ActionActor::External {
-                    name: "tracer".into(),
-                },
-            ]),
+            actors: None,
             requirements: vec![],
         }],
     }
@@ -63,15 +58,19 @@ fn same_graph(mut left: WorkflowDefinition, mut right: WorkflowDefinition) -> bo
         graph.transitions.sort_by_key(|edge| edge.id);
         for edge in &mut graph.transitions {
             if let Some(actors) = &mut edge.actors {
-                actors.sort_by_key(|actor| match actor {
-                    ActionActor::User => 0,
-                    ActionActor::Agent => 1,
-                    ActionActor::External { .. } => 2,
-                });
+                actors.sort_by(|left, right| actor_order(left).cmp(&actor_order(right)));
             }
         }
     }
     left == right
+}
+
+fn actor_order(actor: &ActionActor) -> (u8, &str) {
+    match actor {
+        ActionActor::User => (0, ""),
+        ActionActor::Agent => (1, ""),
+        ActionActor::External { name } => (2, name),
+    }
 }
 
 pub(super) fn install(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> anyhow::Result<()> {
@@ -182,8 +181,7 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
         params![definition.revision,definition.initial_state_id.to_string(),id,definition.name,definition.description],
     )?;
     for edge in &definition.transitions {
-        // The current transition transport supports a named slug, the state
-        // agent, direct user and configured tracer, and ordered file and folder gates.
+        // The transition transport addresses actions by slug.
         anyhow::ensure!(
             shunt::workflow::valid_id(&edge.action),
             "unsupported startup action name"
@@ -195,10 +193,10 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
             match actor {
                 ActionActor::User => user = true,
                 ActionActor::Agent => run = true,
-                ActionActor::External { name } if name == "tracer" => external = true,
-                _ => anyhow::bail!("unsupported startup action actor"),
+                ActionActor::External { .. } => external = true,
             }
         }
+        let edge_id = edge.id.to_string();
         tx.execute(
             "INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,
                                         run,external,user_action)
@@ -208,18 +206,26 @@ fn insert_revision(tx: &Transaction<'_>, definition: &WorkflowDefinition) -> any
                 edge.source_state_id.to_string(),
                 edge.action,
                 edge.destination_state_id.to_string(),
-                edge.id.to_string(),
+                edge_id,
                 edge.actors.is_none(),
                 run,
                 external,
                 user
             ],
         )?;
+        for actor in edge.actors.iter().flatten() {
+            if let ActionActor::External { name } = actor {
+                tx.execute(
+                    "INSERT INTO workflow_edge_external_actors(revision,edge_id,name) VALUES(?,?,?)",
+                    params![definition.revision, edge_id, name],
+                )?;
+            }
+        }
         for (position, gate) in edge.requirements.iter().enumerate() {
             tx.execute(
                 "INSERT INTO workflow_edge_gates(revision,edge_id,position,name,kind,content_type_prefix)
                  VALUES(?,?,?,?,?,?)",
-                params![definition.revision, edge.id.to_string(), position, gate.name,
+                params![definition.revision, edge_id, position, gate.name,
                     gate.kind.map(|kind| kind.as_str()), gate.content_type_prefix],
             )?;
         }
@@ -569,8 +575,12 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinit
         "SELECT id,source,action,destination,actors_unrestricted,run,external,user_action
          FROM workflow_edges WHERE revision=? ORDER BY id",
     )?;
+    let mut external_actors = db.prepare_cached(
+        "SELECT name FROM workflow_edge_external_actors WHERE revision=? AND edge_id=? ORDER BY name",
+    )?;
     let mut rows = select.query([revision])?;
     while let Some(row) = rows.next()? {
+        let edge_id: String = row.get(0)?;
         let unrestricted: bool = row.get(4)?;
         let run: bool = row.get(5)?;
         let external: bool = row.get(6)?;
@@ -582,16 +592,19 @@ fn read(db: &Connection, revision: u32) -> anyhow::Result<Option<WorkflowDefinit
         if run {
             actors.push(ActionActor::Agent);
         }
-        if external {
-            actors.push(ActionActor::External {
-                name: "tracer".into(),
-            });
-        }
+        let names = external_actors
+            .query_map(params![revision, edge_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_named_actors = !names.is_empty();
         anyhow::ensure!(
-            !unrestricted || (run && external && user),
-            "invalid unrestricted workflow action"
+            if unrestricted {
+                run && external && user && !has_named_actors
+            } else {
+                external == has_named_actors
+            },
+            "invalid external workflow actor summary"
         );
-        let edge_id: String = row.get(0)?;
+        actors.extend(names.into_iter().map(|name| ActionActor::External { name }));
         let requirements = super::gates::requirements(db, revision, &edge_id)?;
         transitions.push(Transition {
             id: canonical(&edge_id)?,
@@ -791,6 +804,20 @@ fn prepare_missing_live_state_reference(
 mod tests {
     use super::*;
     use rusqlite::StatementStatus::VmStep;
+
+    #[test]
+    fn workflow_comparison_ignores_actor_order_but_not_external_names() {
+        let external = |name: &str| ActionActor::External { name: name.into() };
+        let mut first = starter();
+        first.transitions[0].actors =
+            Some(vec![external("review"), ActionActor::Agent, external("ci")]);
+        let mut reordered = first.clone();
+        reordered.transitions[0].actors.as_mut().unwrap().reverse();
+        assert!(same_graph(first.clone(), reordered.clone()));
+
+        reordered.transitions[0].actors.as_mut().unwrap()[0] = external("test-ci");
+        assert!(!same_graph(first, reordered));
+    }
 
     #[test]
     fn retirement_fences_live_references_and_preserves_history_under_held_restore()

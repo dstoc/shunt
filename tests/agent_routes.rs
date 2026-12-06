@@ -113,12 +113,7 @@ fn work(db: &mut Connection, issue: Uuid, ci: bool) -> Evaluated {
         .unwrap()
         .unwrap();
     tx.commit().unwrap();
-    evaluation
-        .with_grant(None)
-        .evaluate()
-        .unwrap()
-        .qualify_actor(PROJECT, "ci", None)
-        .unwrap()
+    evaluation.evaluate().unwrap()
 }
 
 fn route(tx: &Transaction<'_>, issue: Uuid) -> (Uuid, Destination) {
