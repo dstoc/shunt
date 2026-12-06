@@ -501,10 +501,10 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
     }
 }
 
-fn for_kind(mut command: Command, kind: Kind) -> Command {
+fn for_kind(command: Command, kind: Kind) -> Command {
     use Kind::{Integration, Owner, Run, Runner};
 
-    command = command
+    command
         .mut_arg("project", |arg| arg.hide(kind != Owner))
         .mut_subcommands(|sub| {
             let visible = match sub.get_name() {
@@ -610,21 +610,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                 sub.mut_arg("run", |arg| arg.hide(kind == Run))
             })
             .mut_subcommands(|sub| issue_output_help(sub, kind))
-        });
-
-    if kind == Owner {
-        for verb in ["block", "unblock"] {
-            command = command.mut_subcommand("issue", |sub| {
-                sub.mut_subcommand(verb, |action| {
-                    action
-                        .mut_arg("run_id", |arg| arg.hide(true))
-                        .mut_arg("execution_id", |arg| arg.hide(true))
-                        .mut_arg("claim_id", |arg| arg.hide(true))
-                })
-            });
-        }
-    }
-    command
+        })
 }
 
 #[cfg(test)]

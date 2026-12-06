@@ -1222,10 +1222,14 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     }
     let show = help(bounded_output(render(owner, &["help", "issue", "show"])).await);
     assert!(show.contains("--run"));
-    let block = help(bounded_output(render(run, &["issue", "block", "--help"])).await);
-    assert!(block.contains("--run-id") && block.contains("--claim-id"));
-    let block = help(bounded_output(render(owner, &["issue", "block", "--help"])).await);
-    assert!(!block.contains("--run-id") && !block.contains("--claim-id"));
+    for key in [run, owner] {
+        for verb in ["block", "unblock"] {
+            let page = help(bounded_output(render(key, &["issue", verb, "--help"])).await);
+            for flag in ["--run-id", "--execution-id", "--claim-id"] {
+                assert!(!page.contains(flag), "{page}");
+            }
+        }
+    }
 
     let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     let output = bounded_output(render(run, &["issue", "show", id, "--run", id])).await;

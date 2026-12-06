@@ -602,8 +602,8 @@ async fn create(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BlockerActor {
-    claim_id: Option<Uuid>,
     run_id: Option<Uuid>,
     execution_id: Option<Uuid>,
 }
@@ -619,18 +619,11 @@ async fn set_blocker(
     let Query(actor) =
         actor.map_err(|_| ApiError::Domain(Error::Invalid("invalid blocker actor")))?;
     let add = method == axum::http::Method::PUT;
-    app.change(
-        move |db| match (actor.run_id, actor.execution_id, actor.claim_id) {
-            (None, None, None) => db.set_blocker(&key, dependent, prerequisite, add),
-            (Some(run), Some(execution), Some(claim)) => db.set_claim_blocker(
-                (run, execution, claim),
-                &key,
-                (dependent, prerequisite),
-                add,
-            ),
-            _ => Err(Error::Invalid("provide run_id, execution_id, and claim_id")),
-        },
-    )
+    let scope = issue_scope(actor.run_id, actor.execution_id)?;
+    app.change(move |db| match scope {
+        None => db.set_blocker(&key, dependent, prerequisite, add),
+        Some(scope) => db.set_agent_blocker(scope, &key, (dependent, prerequisite), add),
+    })
     .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -720,7 +713,14 @@ fn issue_actor(
 ) -> Result<Option<(Uuid, Uuid)>, ApiError> {
     let Query(actor) =
         actor.map_err(|_| ApiError::Domain(Error::Invalid("invalid issue actor")))?;
-    match (actor.run_id, actor.execution_id) {
+    issue_scope(actor.run_id, actor.execution_id)
+}
+
+fn issue_scope(
+    run_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
+) -> Result<Option<(Uuid, Uuid)>, ApiError> {
+    match (run_id, execution_id) {
         (None, None) => Ok(None),
         (Some(run), Some(execution)) => Ok(Some((run, execution))),
         _ => Err(ApiError::Domain(Error::Invalid(

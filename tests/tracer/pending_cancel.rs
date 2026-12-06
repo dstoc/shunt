@@ -232,11 +232,7 @@ fn exact_revocation_keeps_the_agent_and_other_claim_live() {
         http()
             .put(format!("{url}/v1/issues/{peer}/blockers/{first}"))
             .bearer_auth(key)
-            .query(&[
-                ("run_id", run),
-                ("execution_id", &execution.to_string()),
-                ("claim_id", &renewed)
-            ])
+            .query(&[("run_id", run), ("execution_id", &execution.to_string())])
             .send()
             .unwrap()
             .status(),
