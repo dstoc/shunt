@@ -124,6 +124,7 @@ async fn workflow(
     headers: HeaderMap,
 ) -> Result<Json<ExternalWorkflow>, ApiError> {
     let key = bearer(&headers)?;
+    app.refresh_direct_issue_route(&project, &id, &key).await?;
     Ok(Json(
         app.db(move |db| db.owner_actions(&id, &key, Some(&project)))
             .await?,

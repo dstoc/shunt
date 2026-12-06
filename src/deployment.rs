@@ -820,6 +820,62 @@ mod tests {
     }
 
     #[test]
+    fn named_human_route_uses_the_deployed_owners_enrolled_id() -> Result<()> {
+        use shunt::protocol::{CreateIssue, LifecycleAction, ReplacePolicy};
+
+        let root = private_tempdir()?;
+        let (alice, owner, locator, keys) = user();
+        let mut registry = Registry::initialize(root.path(), keys.fingerprint(), &alice, &locator)?;
+        let instance = provision(&mut registry, "work", "alice")?;
+        let mut store = bound(&registry, &instance)?;
+        let issue = store
+            .create(
+                &owner,
+                None,
+                CreateIssue {
+                    request_id: Uuid::new_v4(),
+                    title: "Deployment human work".into(),
+                    description: None,
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )?
+            .issue_id
+            .to_string();
+        for (base_revision, target, expected) in [(1, "user", false), (2, "alice", true)] {
+            store.install_destination(
+                &owner,
+                ReplacePolicy {
+                    base_revision,
+                    source: format!(
+                        "package shunt.routing\ndestination := {{\"kind\":\"user\",\"user_id\":\"{target}\"}}"
+                    ),
+                },
+            )?;
+            let (project, work) = store
+                .observe_direct_issue_route(&issue, &owner, "default")?
+                .context("missing direct route observation")?;
+            store.publish_destination(&project, work.evaluate().unwrap())?;
+            let view = store.owner_actions(&issue, &owner, Some("default"))?.view;
+            assert_eq!(view.available_actions == ["complete"], expected);
+            let result = store.direct_workflow_action(
+                &issue,
+                &owner,
+                "default",
+                "complete",
+                LifecycleAction {
+                    base_version: view.version,
+                    workflow_revision: view.workflow_revision,
+                    evidence_versions: vec![],
+                },
+            );
+            assert_eq!(result.is_ok(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn two_instance_membership_is_scoped_and_restore_holds_are_independent() -> Result<()> {
         let source = private_tempdir()?;
         let destination = private_tempdir()?;

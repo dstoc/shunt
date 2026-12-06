@@ -860,3 +860,317 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     assert_eq!(child_claim["state_entry"], activated["state_entry_version"]);
     assert_eq!(child_claim["outcome"], "transitioned");
 }
+
+#[test]
+fn human_routed_sibling_actions_require_current_route_and_pin_evidence() {
+    fn read(url: &str, key: &str) -> Value {
+        http()
+            .get(url)
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    }
+
+    let mut fixture = Fixture::new();
+    let (mut graph, _, active, done) = lifecycle_definition("open");
+    graph["initial_state_id"] = json!(active);
+    graph["transitions"][3]["actors"] = json!([{"kind":"user"}]);
+    graph["transitions"][3]["requirements"] = json!([
+        {"name":"proof","kind":"file","content_type_prefix":null}
+    ]);
+    let definition = fixture.root.path().join("human-routing.json");
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (mut server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({
+            "id":"ops","name":"Operations","workflow_id":graph["id"],"workflow_revision":80
+        }),
+    )
+    .error_for_status()
+    .unwrap();
+    let key_path = fixture.root.path().join("member.key");
+    let generated = command()
+        .args(["member", "key", "--key-file"])
+        .arg(&key_path)
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let proof: Value = serde_json::from_slice(&generated.stdout).unwrap();
+    let member = fs::read_to_string(key_path).unwrap();
+    let member = member.trim();
+    post(
+        &format!("{url}/v1/members"),
+        USER,
+        json!({"id":"reviewer","fingerprint":proof["fingerprint"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    for title in ["Await evidence", "Remaining issue"] {
+        post(
+            &format!("{url}/v1/projects/ops/issues"),
+            USER,
+            json!({"title":title,"request_id":Uuid::new_v4()}),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+
+    let path = "/v1/projects/ops/issues/1";
+    let preview = |origin: &str, key: &str, number| {
+        read(
+            &format!("{origin}/v1/projects/ops/issues/{number}/workflow"),
+            key,
+        )
+    };
+    let take = |origin: &str, key: &str, number, view: &Value, evidence: &[Value]| {
+        post(
+            &format!("{origin}/v1/projects/ops/issues/{number}/transition/complete"),
+            key,
+            json!({
+                "base_version":view["version"],"workflow_revision":view["workflow_revision"],
+                "evidence_versions":evidence
+            }),
+        )
+    };
+    let policy = |destination: Value| {
+        super::activity::install_policy(
+            &url,
+            &format!("package shunt.routing\ndestination := {destination}"),
+        );
+    };
+    let no_route = preview(&url, member, 1);
+    assert_eq!(no_route["available_actions"], json!([]));
+    policy(json!({"kind":"user","user_id":"reviewer"}));
+    let named = preview(&url, member, 1);
+    assert_eq!(named["available_actions"], json!(["complete"]));
+    assert_eq!(named["artifact_gates"]["complete"][0]["status"], "missing");
+    assert!(named["route_decision"].is_null());
+    assert_eq!(preview(&url, USER, 1)["available_actions"], json!([]));
+    for wrong in [EXTERNAL, RUNNER] {
+        assert_eq!(take(&url, wrong, 1, &named, &[]).status(), 403);
+    }
+    assert_eq!(take(&url, USER, 1, &named, &[]).status(), 409);
+    let missing = take(&url, member, 1, &named, &[]);
+    assert_eq!(missing.status(), 409);
+    assert_eq!(
+        missing.json::<Value>().unwrap()["artifact_gates"],
+        named["artifact_gates"]["complete"]
+    );
+
+    // Policy revision alone can revoke a previously eligible actor.
+    policy(json!({"kind":"user","user_id":"user"}));
+    let stale_route = take(&url, member, 1, &named, &[]);
+    assert_eq!(stale_route.status(), 409);
+    assert_eq!(
+        stale_route.text().unwrap(),
+        "issue is not currently routed to this user"
+    );
+    assert_eq!(preview(&url, USER, 1)["version"], named["version"]);
+    assert_eq!(
+        preview(&url, USER, 1)["available_actions"],
+        json!(["complete"])
+    );
+    for route in [
+        json!({"kind":"agent"}),
+        json!({"kind":"external_actor","actor":"tracer"}),
+    ] {
+        policy(route);
+        assert_eq!(preview(&url, USER, 1)["available_actions"], json!([]));
+        assert_eq!(take(&url, USER, 1, &named, &[]).status(), 409);
+    }
+
+    policy(json!({"kind":"any_user"}));
+    assert_eq!(
+        preview(&url, USER, 1)["available_actions"],
+        json!(["complete"])
+    );
+    assert_eq!(
+        preview(&url, member, 1)["available_actions"],
+        json!(["complete"])
+    );
+    policy(json!({"kind":"any_actor"}));
+    let owner_change = |resource: &str, body: Value| {
+        http()
+            .put(format!("{url}/v1/projects/ops/{resource}"))
+            .bearer_auth(USER)
+            .json(&body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    owner_change("pickup", json!({"base_revision":1,"paused":true}));
+    let upload = |bytes: &'static str, observed: &Value| -> Value {
+        let sha = hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            bytes.as_bytes(),
+        ));
+        http()
+            .post(format!("{url}{path}/artifacts"))
+            .bearer_auth(USER)
+            .query(&[
+                ("name", "proof".to_owned()),
+                ("base_version", observed["version"].to_string()),
+                ("request_id", Uuid::new_v4().to_string()),
+                ("sha256", sha),
+            ])
+            .body(bytes)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let first = upload("old proof", &named);
+    let second = upload("current proof", &preview(&url, member, 1));
+    let current = preview(&url, member, 1);
+    assert_eq!(current["available_actions"], json!(["complete"]));
+    let superseded = take(&url, member, 1, &current, &[first["version_id"].clone()]);
+    assert_eq!(superseded.status(), 409);
+    assert_eq!(
+        superseded.json::<Value>().unwrap()["artifact_gates"],
+        current["artifact_gates"]["complete"]
+    );
+
+    let done_by_user = command()
+        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_API_KEY", member)
+        .args([
+            "--project",
+            "ops",
+            "issue",
+            "transition",
+            "1",
+            "complete",
+            "--base-version",
+            &current["version"].to_string(),
+            "--workflow-revision",
+            "80",
+            "--evidence-version",
+            second["version_id"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(done_by_user.status.success(), "{done_by_user:?}");
+    let done_view: Value = serde_json::from_slice(&done_by_user.stdout).unwrap();
+    assert_eq!(done_view["workflow_state"], done.to_string());
+    assert_eq!(done_view["available_actions"], json!([]));
+    let pin = |origin: &str| {
+        read(&format!("{origin}{path}"), USER)["transition_evidence"]["artifacts"][0]["version_id"]
+            .clone()
+    };
+    assert_eq!(pin(&url), second["version_id"]);
+    // Sibling terminal reopening stays outside this slice.
+    let closed = preview(&url, member, 1);
+    assert_eq!(closed["available_actions"], json!([]));
+    assert_eq!(
+        post(
+            &format!("{url}{path}/transition/reopen"),
+            member,
+            json!({
+                "base_version":closed["version"],"workflow_revision":80
+            })
+        )
+        .status(),
+        409
+    );
+
+    let park = |verb: &str, view: &Value| {
+        let output = command()
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_API_KEY", USER)
+            .args([
+                "issue",
+                verb,
+                "ops/2",
+                "--base-version",
+                &view["version"].to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let ready = preview(&url, member, 2);
+    assert_eq!(ready["available_actions"], json!(["complete"]));
+    let dependent = ready["issue_id"].as_str().unwrap();
+    let prerequisite = new_issue(&url, "Unfinished prerequisite");
+    assert_eq!(
+        super::blockers::set(&url, reqwest::Method::PUT, dependent, &prerequisite, USER),
+        204
+    );
+    let blocked = preview(&url, member, 2);
+    assert_eq!(blocked["available_actions"], json!([]));
+    assert_eq!(take(&url, member, 2, &blocked, &[]).status(), 409);
+    assert_eq!(
+        super::blockers::set(
+            &url,
+            reqwest::Method::DELETE,
+            dependent,
+            &prerequisite,
+            USER
+        ),
+        204
+    );
+    park("park", &preview(&url, member, 2));
+    let parked = preview(&url, member, 2);
+    assert_eq!(parked["available_actions"], json!([]));
+    assert_eq!(take(&url, member, 2, &parked, &[]).status(), 409);
+    park("resume", &parked);
+    owner_change("archive", json!({"base_revision":1,"archived":true}));
+    let archived = preview(&url, member, 2);
+    assert_eq!(archived["available_actions"], json!([]));
+    assert_eq!(
+        take(&url, member, 2, &archived, &[]).text().unwrap(),
+        "project is archived"
+    );
+    owner_change("archive", json!({"base_revision":2,"archived":false}));
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&server.0),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    assert!(server.wait_for_exit().success());
+    let audit = Connection::open(&fixture.db)
+        .unwrap()
+        .query_row(
+            "SELECT actor,run_id,claim_id FROM activity
+             WHERE issue_id=? AND kind='issue_transitioned' AND action='complete'",
+            [closed["issue_id"].as_str().unwrap()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(audit, ("reviewer".into(), None, None));
+
+    let bundle = fixture.root.path().join("human-backup");
+    let restored = fixture.root.path().join("restored");
+    for (verb, paths) in [
+        ("create", [&fixture.db, &bundle]),
+        ("restore", [&bundle, &restored]),
+    ] {
+        let output = command()
+            .args(["backup", verb])
+            .args(paths)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    fixture.db = restored.join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    assert_eq!(pin(&url), second["version_id"]);
+    let held = preview(&url, USER, 2);
+    assert_eq!(held["available_actions"], json!([]));
+    assert_eq!(take(&url, USER, 2, &held, &[]).status(), 409);
+}

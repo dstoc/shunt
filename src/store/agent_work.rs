@@ -124,7 +124,7 @@ pub(crate) struct Act {
     pub body: TakeClaimAction,
 }
 
-fn route_status(tx: &Transaction<'_>, issue: Uuid) -> Result<IssueStatus> {
+pub(super) fn route_status(tx: &Transaction<'_>, issue: Uuid) -> Result<IssueStatus> {
     let ready: bool = tx.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM issues i JOIN current_workflow_states s
@@ -593,7 +593,7 @@ impl Store {
         Self::observe_destination(&tx, issue, project)
     }
 
-    fn observe_destination(
+    pub(super) fn observe_destination(
         tx: &Transaction<'_>,
         issue: Uuid,
         project: &str,

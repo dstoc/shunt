@@ -15,6 +15,18 @@ impl Principal {
             Self::Member(id) => id,
         }
     }
+
+    /// Routing policy names enrolled users, not the historical owner audit alias.
+    pub(super) fn route_id(&self, db: &Connection) -> Result<String> {
+        match self {
+            Self::Owner if crate::deployment::attached(db)? => Ok(db.query_row(
+                "SELECT owner_id FROM main.deployment_instance_binding WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?),
+            _ => Ok(self.id().to_owned()),
+        }
+    }
 }
 
 pub(crate) use crate::auth::member_fingerprint as fingerprint;

@@ -321,18 +321,18 @@ SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue transition "$id" 
 
 The HTTP form uses the same observations with `POST /v1/integration/issues/{id}/transition/{action}`. The server checks that the current route and workflow authorize the named integration before applying the action. On HTTP 409, inspect again before deciding whether to retry.
 
-Backlog and terminal issues stay outside normal route queues. Use the direct user key and a configured owner action to activate a backlog entry. Use a project-qualified issue reference for a sibling project.
+For an active issue routed to a person, set `SHUNT_API_KEY` to that user's key. Use `PROJECT/NUMBER`, a number with `SHUNT_PROJECT`, or `--project` with a number or UUID. Inspect and transition the issue as follows:
 
 ```sh
 shunt issue actions ops/1
-shunt issue transition ops/1 activate-open --base-version "$version" --workflow-revision "$revision"
+shunt issue transition ops/1 accept --base-version "$version" --workflow-revision "$revision"
 ```
 
-Use the observed version and revision. Copy the exact action slug from `available_actions`. Slugs use lowercase ASCII letters, digits, underscores, and hyphens. For a gated action, pass one `--evidence-version UUID` per gate in definition order. An activation that lacks required evidence remains blocked.
+Use the observed versions and exact action name. Pass one `--evidence-version UUID` per required artifact in definition order. Shunt checks the current destination in the same transaction as the action; a prior inspection does not authorize a user after rerouting. Pausing agent pickup does not stop routed users. Blocking, parking, archive, and a restore hold prevent an ordinary action.
 
-Inspect with `GET /v1/issues/{id}/workflow` or the owner-only `GET /v1/projects/{project}/issues/{id}/workflow`. The owner response has a null `route_decision`. To activate, use `POST /v1/issues/{id}/activation/{action}` or `POST /v1/projects/{project}/issues/{id}/activation/{action}` with `base_version`, `workflow_revision`, and optional `evidence_versions`. The qualified paths use a project ID and an issue UUID or number. Owner action commands send numbered references in one request.
+The direct-user HTTP endpoints are `GET /v1/projects/{project}/issues/{id}/workflow` and `POST /v1/projects/{project}/issues/{id}/transition/{action}`. Both accept an issue UUID or number. The direct-user response has a null `route_decision`. Each CLI command sends one request.
 
-The owner inspection also shows terminal reopening actions in the configured project. Reopening remains HTTP-only. Apply them with `POST /v1/issues/{id}/workflow/{action}`, using the same version and evidence fields. Reopening can block dependent issues again. Owner inspection does not offer terminal reopening in a sibling project, or any actions while archived or held after restore.
+Backlog and terminal issues stay outside normal route queues. The qualified transition endpoint also applies explicit backlog activation without a route. Existing lifecycle-only requests are unchanged: `POST /v1/issues/{id}/activation/{action}` activates backlog, and `POST /v1/issues/{id}/workflow/{action}` can also reopen in the configured project. Reopening remains HTTP-only and can block dependent issues again. No actions are offered for archived projects or while dispatch is held after restore.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
