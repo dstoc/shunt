@@ -33,6 +33,7 @@ pub(crate) use project_registry::AUTO_PROJECT_ID;
 mod proposals;
 pub(crate) mod restore;
 pub(crate) mod runner_pickup;
+pub(crate) mod runner_registry;
 mod transitions;
 pub(crate) mod usage_export;
 
@@ -97,8 +98,9 @@ pub enum Error {
 }
 type Result<T> = std::result::Result<T, Error>;
 
-const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 62;
+#[cfg(test)]
+const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
+pub(crate) const SCHEMA_VERSION: u32 = 63;
 
 #[cfg(test)]
 enum RunAccess {
@@ -154,7 +156,7 @@ struct PreviousAttempt {
 #[derive(serde::Serialize, ts_rs::TS)]
 struct IssueBoundAttempt {
     id: String,
-    runner: &'static str,
+    runner: String,
     phase: &'static str,
     launch: Launch,
     logs: Vec<LogChunk>,
@@ -225,6 +227,7 @@ pub struct Store {
     clock: Box<dyn Fn() -> i64 + Send>,
     dispatch_changed: bool,
     connection: RunnerConnection,
+    connected_runner: Option<Uuid>,
     keys: Keys,
     repository_lookup_failure: Option<(Uuid, Vec<shunt::context::ContextSource>)>,
     guidance: String,
@@ -261,7 +264,6 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     agent_settings::seed_starter(tx)?;
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
     tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
-    tx.execute("INSERT INTO runner_pickup VALUES (1,0,1)", [])?;
     integration_keys::seed(tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -336,7 +338,12 @@ impl Store {
         issue_parking::verify(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;
-        runner_pickup::verify(&tx)?;
+        runner_registry::verify(&tx)?;
+        runner_registry::verify_seed(&tx, &keys)?;
+        #[cfg(test)]
+        if let Some(bearer) = keys.fixture_runner() {
+            runner_registry::fixture(&tx, &keys, bearer)?;
+        }
         project_archive::verify(&tx)?;
         integration_keys::verify(&tx)?;
         external_project_grants::verify(&tx)?;
@@ -371,6 +378,7 @@ impl Store {
         Ok(Self {
             dispatch_changed: false,
             connection: RunnerConnection::default(),
+            connected_runner: None,
             clock,
             db,
             keys,
@@ -393,12 +401,12 @@ impl Store {
     }
 
     pub fn holds(&self, bearer: &str) -> Result<Vec<String>> {
-        self.runner(bearer)?;
+        let runner = self.runner(bearer)?;
         let mut stmt = self
             .db
             .prepare("SELECT id FROM runs WHERE runner=? AND stop_pending=1")?;
         Ok(stmt
-            .query_map([RUNNER_ID], |r| r.get(0))?
+            .query_map([runner.to_string()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -409,10 +417,10 @@ impl Store {
         bearer: &str,
         report: OwnershipReport,
     ) -> Result<(Directive, bool)> {
-        self.runner(bearer)?;
+        let runner = self.runner(bearer)?;
         let tx = self.db.transaction()?;
         let now = (self.clock)();
-        if let Some(result) = agents::observe(&tx, id, &report, now)? {
+        if let Some(result) = agents::observe(&tx, runner, id, &report, now)? {
             tx.commit()?;
             return Ok(result);
         }
@@ -428,7 +436,7 @@ impl Store {
                     "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs
                      WHERE id=? AND runner=? AND ((execution_id IS NULL AND recovery IS NULL)
                      OR (execution_id=? AND stop_pending=1))",
-                    params![id.to_string(), RUNNER_ID, report.execution_id.to_string()],
+                    params![id.to_string(), runner.to_string(), report.execution_id.to_string()],
                     Run::from_row,
                 ).optional()
             };
@@ -438,7 +446,8 @@ impl Store {
             let expired =
                 run.finish.is_none() && run.recovery.is_none() && recovery::expire(&tx, now)?;
             let current = if expired { load()? } else { Some(run) };
-            let (directive, changed) = Self::observe(&tx, current, report.observation, now)?;
+            let (directive, changed) =
+                Self::observe(&tx, runner, current, report.observation, now)?;
             tx.commit()?;
             Ok((directive, expired || changed))
         }
@@ -447,6 +456,7 @@ impl Store {
     #[cfg(test)]
     fn observe(
         tx: &Transaction<'_>,
+        runner: Uuid,
         run: Option<Run>,
         observation: Ownership,
         now: i64,
@@ -486,16 +496,19 @@ impl Store {
         let stopped = matches!(observation, Ownership::Stopped);
         if stopped {
             tx.execute("UPDATE runs SET stop_pending=0 WHERE id=?", [&run.id])?;
-            changed(tx, "local_stop_verified", RUNNER_ID, &run.issue, &run.id)?;
+            changed(
+                tx,
+                "local_stop_verified",
+                &runner.to_string(),
+                &run.issue,
+                &run.id,
+            )?;
         }
         Ok((Directive::Stop, active || stopped))
     }
 
-    pub fn runner(&self, bearer: &str) -> Result<()> {
-        self.keys
-            .runner(bearer)
-            .then_some(())
-            .ok_or(Error::Unauthorized)
+    pub fn runner(&self, bearer: &str) -> Result<Uuid> {
+        runner_registry::authorize(&self.db, &self.keys, bearer)
     }
 
     #[cfg(test)]
@@ -558,7 +571,7 @@ impl Store {
             if run.execution.is_some() {
                 return Ok(());
             }
-            if !dispatch::pending_can_start(tx, &connection, &run.id)? {
+            if !dispatch::pending_can_start(tx, &connection, parse_id(RUNNER_ID)?, &run.id)? {
                 return Err(Error::CapabilityUnavailable);
             }
             tx.execute(
@@ -743,8 +756,8 @@ impl Store {
             .transpose()?;
         Ok(IssueBoundAttempt {
             phase: run.phase(),
+            runner: runner_registry::run_runner(&self.db, &run.id)?.to_string(),
             id: run.id,
-            runner: RUNNER_ID,
             launch: serde_json::from_str(&run.launch)?,
             logs,
             result,
@@ -828,10 +841,10 @@ impl Store {
         )?;
         let held_run = self.db.query_row(
             "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
-            [RUNNER_ID], |r|r.get::<_,String>(0)).optional()?;
+             [runner_registry::id(&self.db)?.map(|id| id.to_string())], |r|r.get::<_,String>(0)).optional()?;
         let retry_after = self.db.query_row(
             "SELECT max(retry_after) FROM runs WHERE runner=?",
-            [RUNNER_ID],
+            [runner_registry::id(&self.db)?.map(|id| id.to_string())],
             |r| r.get::<_, Option<i64>>(0),
         )?;
         let mut hold = if run

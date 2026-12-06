@@ -154,7 +154,7 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     .unwrap();
     db.execute(
         "INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery)
-         VALUES('legacy-settlement',?,'runner','fixture','{}',0,'launch_timeout')",
+         VALUES('legacy-settlement',?,(SELECT id FROM runners),(SELECT seed_id FROM runners),'{}',0,'launch_timeout')",
         [&seed],
     )
     .unwrap();
@@ -333,6 +333,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
             .text()
             .unwrap()
     };
+    let registered = register_fixture_runner(&url, RUNNER).unwrap();
     let assigned = json!({
         "run_id": run,
         "project_id": "default",
@@ -344,7 +345,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         "launch_context": null,
         "admitted_at": null,
         "repositories": [],
-        "runner": "runner",
+        "runner": registered["id"],
         "model": offer["model"],
         "effort": offer["effort"],
         "usage_scope": "agent_run",

@@ -280,6 +280,7 @@ fn first_availability(
 
 fn next_project_offer(
     db: &Connection,
+    runner: Uuid,
     generation: Uuid,
     mut projects: Vec<String>,
     scopes: Option<&[EnabledAgent]>,
@@ -291,7 +292,7 @@ fn next_project_offer(
             .query_row(
                 "SELECT agent_project FROM runs WHERE runner=? AND issue_id IS NULL
                  ORDER BY rowid DESC LIMIT 1",
-                [RUNNER_ID],
+                [runner.to_string()],
                 |row| row.get(0),
             )
             .optional()?;
@@ -421,10 +422,12 @@ fn route_event(
 }
 
 impl Store {
-    pub(crate) fn active_generation(&self, generation: Uuid) -> bool {
-        self.connection
-            .revision()
-            .is_some_and(|(id, _)| id == generation)
+    pub(crate) fn active_runner_generation(&self, runner: Uuid, generation: Uuid) -> bool {
+        self.connected_runner == Some(runner)
+            && self
+                .connection
+                .revision()
+                .is_some_and(|(id, _)| id == generation)
     }
 
     pub(crate) fn dispatch_projects(&self) -> Vec<String> {
@@ -686,7 +689,10 @@ impl Store {
             if project_pause::paused(&tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
-            if agent && runner_pickup::paused(&tx)? {
+            if agent
+                && let Some(runner) = runner_registry::id(&tx)?
+                && runner_pickup::paused(&tx, runner)?
+            {
                 return Ok(Some("runner_pickup_paused"));
             }
             if agent && let Some(hold) = agent_settings::hold(&tx, project, state)? {
@@ -718,12 +724,15 @@ impl Store {
     }
 
     pub(crate) fn availability(&self, generation: Uuid) -> Result<Option<Availability>> {
-        if self.connection.revision().map(|(generation, _)| generation) != Some(generation) {
+        let Some(runner) = self
+            .connected_runner
+            .filter(|runner| self.active_runner_generation(*runner, generation))
+        else {
             return Ok(None);
-        }
+        };
         let tx = self.db.unchecked_transaction()?;
         if restore::identity(&tx)?.is_some()
-            || runner_pickup::paused(&tx)?
+            || runner_pickup::paused(&tx, runner)?
             || self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
         {
             return Ok(None);
@@ -731,7 +740,7 @@ impl Store {
         if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
             ((finish IS NULL AND recovery IS NULL) OR stop_pending=1))",
-            [RUNNER_ID],
+            [runner.to_string()],
             |r| r.get::<_, bool>(0),
         )? {
             return Ok(None);
@@ -740,18 +749,18 @@ impl Store {
             .connection
             .declaration()
             .and_then(|d| d.enabled_agents());
-        next_project_offer(&tx, generation, self.dispatch_projects(), scopes)
+        next_project_offer(&tx, runner, generation, self.dispatch_projects(), scopes)
     }
 
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
-        self.runner(key)?;
+        let runner = self.runner(key)?;
         let Availability {
             generation,
             project_id,
             workflow,
             state,
         } = body.available;
-        if !self.active_generation(generation) {
+        if !self.active_runner_generation(runner, generation) {
             return Err(Error::CapabilityUnavailable);
         }
         let group = self
@@ -787,6 +796,7 @@ impl Store {
                 if projects.len() > 1
                     && next_project_offer(
                         tx,
+                        runner,
                         generation,
                         projects,
                         connection.declaration().and_then(|d| d.enabled_agents()),
@@ -818,11 +828,14 @@ impl Store {
     ) -> Result<()> {
         let connection = self.connection.clone();
         let id = plan.run.to_string();
+        let connected = self.connected_runner;
         self.finish_agent_admission(plan, key, repositories, |tx| {
             let (project, workflow, state): (String, String, String) = registered_scope(tx, &id)?;
             project_pause::allow_pickup(tx, &project)?;
-            if !agent_settings::allows_fixed(tx, &project, &state)?
-                || !dispatch::pending_can_start(tx, &connection, &id)?
+            let runner = runner_registry::run_runner(tx, &id)?;
+            if connected != Some(runner)
+                || !agent_settings::allows_fixed(tx, &project, &state)?
+                || !dispatch::pending_can_start(tx, &connection, runner, &id)?
             {
                 return Err(Error::CapabilityUnavailable);
             }
@@ -860,7 +873,7 @@ impl Store {
             let (project, workflow, state): (String, String, String) =
                 registered_scope(tx, &run.to_string())?;
             if project_pause::paused(tx, &project)?
-                || runner_pickup::paused(tx)?
+                || runner_pickup::paused(tx, runner_registry::run_runner(tx, &run.to_string())?)?
                 || !agent_settings::allows_fixed(tx, &project, &state)?
             {
                 return Ok(Vec::new());
@@ -884,6 +897,7 @@ impl Store {
         body: Claim,
     ) -> Result<Uuid> {
         let supported = self.connection.claim_group(FIXED_CHOICE, &[]).is_some();
+        let connected = self.connected_runner;
         let connection = self.connection.clone();
         let c = body.candidate;
         self.claim_issue(
@@ -897,7 +911,7 @@ impl Store {
             },
             |tx, stamp| {
                 project_pause::allow_pickup(tx, stamp.project)?;
-                if !supported || !agent_settings::allows_fixed(tx, stamp.project, stamp.state)?
+                if !supported || connected != Some(runner_registry::run_runner(tx, &run.to_string())?) || !agent_settings::allows_fixed(tx, stamp.project, stamp.state)?
                     || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }

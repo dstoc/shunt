@@ -237,7 +237,6 @@ fn rejected_startup(_f: &Fixture, database: &Path, definition: Option<&Path>) ->
     let mut serve = command();
     serve
         .env("SHUNT_USER_KEY", USER)
-        .env("SHUNT_RUNNER_KEY", RUNNER)
         .env("SHUNT_SERVER_SEED", SEED)
         .args(["serve", "--listen", "127.0.0.1:0", "--database"])
         .arg(database)

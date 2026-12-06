@@ -85,12 +85,12 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn read(db: &Connection) -> Result<Option<Self>> {
+    fn read(db: &Connection, runner: Uuid) -> Result<Option<Self>> {
         Ok(db.query_row(
             "SELECT id, capacity_group, json_extract(launch,'$.model'), json_extract(launch,'$.effort'),
                     execution_id IS NOT NULL FROM runs
              WHERE runner=? AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)",
-            [RUNNER_ID],
+            [runner.to_string()],
             |row| {
                 let admitted: bool = row.get(4)?;
                 Ok(Self {
@@ -119,9 +119,10 @@ impl Reservation {
 pub(super) fn pending_can_start(
     db: &Connection,
     connection: &RunnerConnection,
+    runner: Uuid,
     id: &str,
 ) -> Result<bool> {
-    Ok(Reservation::read(db)?
+    Ok(Reservation::read(db, runner)?
         .is_some_and(|r| r.id == id && connection.can_start_pending(r.charge(), &[r.charge()])))
 }
 
@@ -292,8 +293,22 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn declare(&mut self, key: &str, generation: Option<Uuid>, d: Declaration) -> Result<Uuid> {
-        self.runner(key)?;
+        self.declare_runner(key, generation, d)
+            .map(|(_, generation)| generation)
+    }
+
+    pub fn declare_runner(
+        &mut self,
+        key: &str,
+        generation: Option<Uuid>,
+        d: Declaration,
+    ) -> Result<(Uuid, Uuid)> {
+        let runner = self.runner(key)?;
+        if self.connected_runner.is_some_and(|id| id != runner) {
+            return Err(Error::Unauthorized);
+        }
         if d.total_slots() > 1 {
             return Err(Error::Invalid("this runner supports one slot"));
         }
@@ -307,9 +322,9 @@ impl Store {
                 }
             }
         }
-        let reservation = Reservation::read(&self.db)?;
+        let reservation = Reservation::read(&self.db, runner)?;
         let charge = reservation.as_ref().map(Reservation::charge);
-        match generation {
+        let generation = match generation {
             Some(g) => self.connection.replace(g, d, charge.as_slice()).map(|()| g),
             None => self.connection.open(d, charge.as_slice()),
         }
@@ -321,11 +336,23 @@ impl Store {
                 Error::Conflict("capacity group still has a reservation")
             }
             _ => Error::Invalid("invalid runner declaration"),
-        })
+        })?;
+        self.connected_runner = Some(runner);
+        Ok((runner, generation))
     }
 
+    #[cfg(test)]
     pub fn stream_closed(&mut self, generation: Uuid) -> bool {
-        self.connection.close(generation)
+        self.connected_runner
+            .is_some_and(|runner| self.close_runner_stream(runner, generation))
+    }
+
+    pub fn close_runner_stream(&mut self, runner: Uuid, generation: Uuid) -> bool {
+        if self.connected_runner != Some(runner) || !self.connection.close(generation) {
+            return false;
+        }
+        self.connected_runner = None;
+        true
     }
     #[cfg(test)]
     pub fn next_work(&mut self) -> Result<Option<Work>> {
@@ -438,14 +465,17 @@ impl Store {
 
     #[cfg(test)]
     pub fn delivery(&mut self, generation: Uuid) -> Result<Delivery> {
-        let Some(_) = self.connection.revision().filter(|(g, _)| *g == generation) else {
+        let Some(runner) = self
+            .connected_runner
+            .filter(|runner| self.active_runner_generation(*runner, generation))
+        else {
             return Ok(Delivery::Superseded);
         };
         self.sweep_at((self.clock)())?;
         if restore::identity(&self.db)?.is_some() {
             return Ok(Delivery::Pending(None));
         }
-        let reservation = Reservation::read(&self.db)?;
+        let reservation = Reservation::read(&self.db, runner)?;
         let Some(r) =
             reservation.filter(|r| self.connection.can_start_pending(r.charge(), &[r.charge()]))
         else {

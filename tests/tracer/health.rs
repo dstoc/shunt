@@ -64,7 +64,6 @@ fn unusable_database_fails_before_publishing_the_listener() {
     let mut server = Process(
         command()
             .env("SHUNT_USER_KEY", USER)
-            .env("SHUNT_RUNNER_KEY", RUNNER)
             .env("SHUNT_SERVER_SEED", SEED)
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])
             .arg(f.root.path()) // Directory in place of a database file.

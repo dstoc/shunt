@@ -1840,11 +1840,22 @@ fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
         controls.contains("Resume new work on the runner"),
         "{controls}"
     );
+    assert!(
+        controls.contains("Register the runner and save its key locally"),
+        "{controls}"
+    );
+    let register = help(owner, &["runner", "register", "--help"]);
+    assert!(
+        register.contains("type Registered =") && register.contains("--key-file"),
+        "{register}"
+    );
+    assert!(!help(runner, &["runner", "register", "--help"]).contains("JSON Output"));
     assert!(!controls.contains("--enable-agent"), "{controls}");
     let daemon = help(runner, &["runner", "--help"]);
     assert!(daemon.contains("--enable-agent"), "{daemon}");
     assert!(daemon.contains("Trusted local command"), "{daemon}");
     assert!(!daemon.contains("Pause new work"), "{daemon}");
+    assert!(!daemon.contains("Register the runner"), "{daemon}");
     for verb in ["show", "pause", "resume"] {
         let command = help(owner, &["runner", verb, "--help"]);
         assert!(command.contains("type Pickup ="), "{command}");

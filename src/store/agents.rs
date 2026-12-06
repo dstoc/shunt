@@ -383,7 +383,7 @@ impl Store {
         group: &str,
         pickup: impl FnOnce((&Transaction<'_>, &str)) -> Result<()>,
     ) -> Result<Uuid> {
-        self.runner(key)?;
+        let runner = self.runner(key)?.to_string();
         let now = (self.clock)();
         self.sweep_at(now)?;
         let tx = self
@@ -398,7 +398,7 @@ impl Store {
                     request.to_string(),
                     workflow,
                     state,
-                    RUNNER_ID,
+                    runner,
                     self.keys.fingerprint(),
                     project
                 ],
@@ -421,7 +421,7 @@ impl Store {
             };
         }
         restore::allow_work(&tx)?;
-        runner_pickup::allow_pickup(&tx)?;
+        runner_pickup::allow_pickup(&tx, parse_id(&runner)?)?;
         let workflow_revision = tx
             .query_row(
                 "SELECT revision FROM current_workflow_states
@@ -435,7 +435,7 @@ impl Store {
         let available: bool = tx.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
                 ((recovery IS NULL AND finish IS NULL) OR stop_pending=1))",
-            [RUNNER_ID],
+            [&runner],
             |row| row.get(0),
         )?;
         if !available {
@@ -453,10 +453,10 @@ impl Store {
         tx.execute(
             "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group)
              VALUES(?,?,?,?,?,?,?,?,?,?)",
-            params![id.to_string(), RUNNER_ID, self.keys.fingerprint(), launch, now + recovery::GRACE,
+            params![id.to_string(), runner, self.keys.fingerprint(), launch, now + recovery::GRACE,
                 request.to_string(), workflow, state, project, group],
         )?;
-        run_event(&tx, "agent_registered", RUNNER_ID, &id.to_string())?;
+        run_event(&tx, "agent_registered", &runner, &id.to_string())?;
         tx.commit()?;
         Ok(id)
     }
@@ -491,7 +491,7 @@ impl Store {
             return Ok(Admission::Replay(cutoff));
         }
         restore::allow_work(&self.db)?;
-        runner_pickup::allow_pickup(&self.db)?;
+        runner_pickup::allow_pickup(&self.db, runner_registry::run_runner(&self.db, &id)?)?;
         check_fresh(&self.db, &id)?;
         let launch = serde_json::from_str(&stored)?;
         let context = resolve_inputs(&self.db, &id, &launch, activity::high_water(&self.db)?)?;
@@ -525,7 +525,7 @@ impl Store {
             return Ok(cutoff);
         }
         restore::allow_work(&tx)?;
-        runner_pickup::allow_pickup(&tx)?;
+        runner_pickup::allow_pickup(&tx, runner_registry::run_runner(&tx, &id)?)?;
         let mut launch: AgentLaunch = serde_json::from_str(&stored)?;
         let current_scope: bool = tx.query_row(
             "SELECT EXISTS(
@@ -616,7 +616,7 @@ impl Store {
                 return if exact { parse_id(&id) } else { Err(Error::Conflict("claim request changed")) };
             }
             restore::allow_work(tx)?;
-            runner_pickup::allow_pickup(tx)?;
+            runner_pickup::allow_pickup(tx, runner_registry::run_runner(tx, run)?)?;
             let observed = tx.query_row(
                 "SELECT r.agent_project,i.workflow_id,h.revision,i.workflow_state,p.revision,i.state_entry_version
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
@@ -1026,26 +1026,30 @@ pub(crate) fn expire(tx: &Transaction<'_>, now: i64) -> Result<bool> {
 
 pub(super) fn observe(
     tx: &Transaction<'_>,
+    runner: Uuid,
     run: Uuid,
     report: &OwnershipReport,
     now: i64,
 ) -> Result<Option<(Directive, bool)>> {
-    if !is_agent(tx, run)? {
-        return Ok(None);
-    }
     let run = run.to_string();
-    let expired = recovery::expire(tx, now)?;
     let Some((execution, active, stop, recovered)): Option<(Option<String>, bool, bool, bool)> = tx
         .query_row(
             "SELECT execution_id, finish IS NULL AND recovery IS NULL,stop_pending,recovery IS NOT NULL
          FROM runs WHERE id=? AND runner=? AND issue_id IS NULL",
-            params![run, RUNNER_ID],
+            params![run, runner.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?
     else {
         return Ok(None);
     };
+    let expired = recovery::expire(tx, now)?;
+    if expired {
+        // Expiry may have changed this run. Read the post-expiry state before
+        // deciding whether to renew or settle its execution.
+        return observe(tx, runner, parse_id(&run)?, report, now)
+            .map(|result| result.map(|(directive, _)| (directive, true)));
+    }
     let Some(execution) = execution else {
         let directive = if !active || restore::identity(tx)?.is_some() {
             Directive::Stop
@@ -1078,7 +1082,7 @@ pub(super) fn observe(
     let stopped = matches!(report.observation, Ownership::Stopped);
     if stopped {
         tx.execute("UPDATE runs SET stop_pending=0 WHERE id=?", [&run])?;
-        run_event(tx, "local_stop_verified", RUNNER_ID, &run)?;
+        run_event(tx, "local_stop_verified", &runner.to_string(), &run)?;
     }
     Ok(Some((Directive::Stop, expired || active || stopped)))
 }
@@ -1097,10 +1101,11 @@ pub(super) fn revoke_issue(tx: &Transaction<'_>, issue: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn is_agent(db: &Connection, run: Uuid) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND runner=? AND issue_id IS NULL)",
-        params![run.to_string(), RUNNER_ID],
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND issue_id IS NULL)",
+        [run.to_string()],
         |row| row.get(0),
     )?)
 }

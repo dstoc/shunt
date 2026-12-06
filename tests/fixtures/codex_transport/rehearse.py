@@ -18,7 +18,7 @@ BIN = Path(sys.argv[1]).resolve()
 DRIVER = Path(sys.argv[2]).resolve()
 ENV = {"PATH": "/usr/bin:/bin"}
 USER = "sk-shu-synthetic-protocol-test-user"
-RUNNER = "sk-shn-synthetic-protocol-test-runner"
+RUNNER = "sk-shn-" + "67" * 32
 
 
 def run(args, **kwargs):
@@ -154,7 +154,7 @@ def main(root, early_failure=False):
     sentinel.write_text("uncommitted source\n")
     args = ["serve", "--database", root / "db", "--listen", "127.0.0.1:0",
             "--guidance", "Synthetic guidance"]
-    with child(args, {"SHUNT_USER_KEY": USER, "SHUNT_RUNNER_KEY": RUNNER, "SHUNT_SERVER_SEED": "ab" * 32}, stdout=subprocess.PIPE) as server:
+    with child(args, {"SHUNT_USER_KEY": USER, "SHUNT_SERVER_SEED": "ab" * 32}, stdout=subprocess.PIPE) as server:
         with selectors.DefaultSelector() as ready:
             ready.register(server.stdout, selectors.EVENT_READ)
             deadline = time.monotonic() + 15
@@ -166,6 +166,13 @@ def main(root, early_failure=False):
                 address.extend(chunk)
         url = address.decode().strip()
         assert url.startswith("http://127.0.0.1:")
+        register = urllib.request.Request(
+            f"{url}/v1/runners",
+            data=json.dumps({"name": "rehearsal runner", "bearer": RUNNER}).encode(),
+            headers={"Authorization": "Bearer " + USER, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(register, timeout=5) as response:
+            assert 200 <= response.status < 300
         context = urllib.request.Request(
             f"{url}/v1/projects/default/context/items/{uuid.uuid4()}",
             data=json.dumps({"base_revision": 0, "item": {

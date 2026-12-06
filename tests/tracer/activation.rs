@@ -742,7 +742,6 @@ fn refused_start(f: &Fixture, listen: &str, definition: &Path) -> String {
         command()
             .env("SHUNT_SERVER_SEED", SEED)
             .env("SHUNT_USER_KEY", USER)
-            .env("SHUNT_RUNNER_KEY", RUNNER)
             .args(["serve", "--listen", listen])
             .arg("--database")
             .arg(&f.db)

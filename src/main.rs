@@ -20,6 +20,7 @@ mod project_pause;
 mod recovery;
 mod restore;
 mod runner_pickup;
+mod runner_registration;
 mod server;
 mod store;
 mod supervisor;

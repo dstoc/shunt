@@ -27,6 +27,9 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
+        let Some(runner) = runner_registry::id(&self.db)? else {
+            return Ok(Vec::new());
+        };
         // Match the partial slot index, which bounds this read to the owned runner's
         // occupied slot even when the runs table contains unbounded settled history.
         // An admitted execution already owes a stop report. Show the hold as its
@@ -40,7 +43,7 @@ impl Store {
              WHERE runner=? AND issue_id IS NULL
                AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)",
         )?;
-        let runs = query.query_map([RUNNER_ID], |row| {
+        let runs = query.query_map([runner.to_string()], |row| {
             let status = if row.get::<_, bool>(8)? {
                 ActiveAgentStatus::StopPending
             } else if row.get::<_, bool>(7)? {
@@ -74,7 +77,10 @@ impl Store {
             .query_row(
                 "SELECT recovery,finish IS NOT NULL FROM runs
                  WHERE id=? AND runner=? AND issue_id IS NULL",
-                params![id, RUNNER_ID],
+                params![
+                    id,
+                    runner_registry::id(&tx)?.map(|runner| runner.to_string())
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?

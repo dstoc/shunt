@@ -40,18 +40,17 @@ git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
     -c commit.gpgsign=false commit -qm fixture
 ```
 
-Generate disposable values for this session. The CLI uses the user key to create and read issues. The runner uses its own key to connect. The server uses the seed to derive each executor's run key. The configured external actor starts without a credential. Register one through the owner CLI to enable its existing workflow inspection, subscriptions, and configured actions. Keep the same values across the restart.
+Generate disposable values for this session. The user key authorizes the owner. The server seed derives executor run keys and verifies the registered runner. The runner and integration each start without a credential. Register them after startup and keep the same values across restarts.
 
-Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. The server uses the separate bootstrap variables shown below for the owner, runner, and seed. Each bootstrap key must have the prefix for its role.
+Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. The server uses the two bootstrap variables below. The owner key must have the owner prefix.
 
-Settle active runs and verify their stops with the old build before switching. The new build issues prefixed run keys. Configure the server and clients with matching owner and runner keys. Keep the server seed separate. `SHUNT_EXTERNAL_KEY` is no longer a server setting. Register the integration credential after starting the server.
+Settle active runs and verify their stops with the old build before switching to a fresh database. `SHUNT_RUNNER_KEY` and `SHUNT_EXTERNAL_KEY` are not server settings. Keep the seed separate from both credentials.
 
 ```bash
 user_key=sk-shu-$(openssl rand -hex 32)
-runner_key=sk-shn-$(openssl rand -hex 32)
 seed=$(openssl rand -hex 32)
 start_server() {
-    SHUNT_USER_KEY="$user_key" SHUNT_RUNNER_KEY="$runner_key" SHUNT_SERVER_SEED="$seed" \
+    SHUNT_USER_KEY="$user_key" SHUNT_SERVER_SEED="$seed" \
         "$bin" serve --listen "$1" --database "$work/shunt.db" > "$work/address" &
     server_pid=$!
     for ((i=0; i<100; i++)); do
@@ -63,6 +62,17 @@ start_server() {
 touch "$work/address"
 start_server 127.0.0.1:0
 ```
+
+## Register the runner
+
+Use the owner key to register one named runner. The CLI generates a runner key in a private 0600 file before sending the request. The server saves only a verifier and returns the runner's ID and name.
+
+```bash
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" runner register local --key-file "$work/runner-key"
+read -r runner_key < "$work/runner-key"
+```
+
+If registration was interrupted, repeat it with the same name and file. Do not generate a replacement key. Keep the original key file and server seed for restart or restore. Registration does not replace an existing runner, rotate its key, or add a slot. The daemon uses the saved key through `SHUNT_API_KEY`.
 
 ## Manage the integration credential
 
@@ -376,7 +386,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 62 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 63 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Pause runner pickup
 

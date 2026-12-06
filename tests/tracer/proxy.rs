@@ -17,6 +17,7 @@ pub struct Traffic {
     pub streams: usize,
     pub availability: Vec<Value>,
     pub registrations: Vec<Value>,
+    pub runner_registrations: Vec<Value>,
     pub writes: HashMap<String, Vec<Value>>,
     pub launches: usize,
 }
@@ -191,6 +192,13 @@ fn forward(
     if status.is_success() {
         let operation = path.split('?').next().unwrap().rsplit('/').next().unwrap();
         let mut t = traffic.lock().unwrap();
+        if operation == "runners" {
+            // Record only the public receipt, never the credential in the request.
+            t.runner_registrations.push(serde_json::from_slice(&reply)?);
+            if t.runner_registrations.len() == 1 {
+                return Ok(());
+            }
+        }
         if operation == "agent-launches" {
             t.registrations.push(serde_json::from_slice(&reply)?);
             replayed.notify_all();

@@ -20,6 +20,14 @@ pub(crate) struct SetPickup {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
+    /// Register the runner and save its key locally.
+    Register {
+        /// Name of this runner.
+        name: String,
+        /// Private file to create or reuse for an exact retry.
+        #[arg(long)]
+        key_file: std::path::PathBuf,
+    },
     /// Show whether runner pickup is paused.
     Show,
     /// Pause new work on the runner.
@@ -38,9 +46,13 @@ pub(crate) enum Command {
 
 impl Command {
     pub(crate) fn run(self, endpoint: &str) -> anyhow::Result<()> {
+        if let Self::Register { name, key_file } = self {
+            return crate::runner_registration::register(endpoint, name, &key_file);
+        }
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
         let request = match self {
+            Self::Register { .. } => unreachable!(),
             Self::Show => api.get(PATH, &key),
             Self::Pause { base_revision } | Self::Resume { base_revision } => api
                 .request(reqwest::Method::PUT, PATH, &key)
