@@ -620,11 +620,15 @@ fn main() -> Result<()> {
                 Issue::Actions { issue } => {
                     if agent_issue_selected() {
                         let (run, execution_id, key) = require_agent_work_credentials()?;
-                        let issue = resolve_agent_issue(&api, &key, (run, execution_id), &issue)?;
-                        return print_json(&client::request_action(
-                            api.get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
-                                .query(&[("execution_id", execution_id)]),
-                        )?);
+                        let (issue, project) = issue.relation_path_operand();
+                        let request = api
+                            .get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
+                            .query(&[("execution_id", execution_id)]);
+                        let request = match project {
+                            Some(project) => request.query(&[("project", project)]),
+                            None => request,
+                        };
+                        return print_json(&client::request_action(request)?);
                     }
                     let key = api_key::read()?;
                     let path = if api_key::Kind::of(&key) == Some(api_key::Kind::Owner) {
@@ -632,7 +636,7 @@ fn main() -> Result<()> {
                             api: &api,
                             owner_key: &key,
                         }
-                        .owner_issue_path(&issue)?
+                        .owner_show_path(&issue, None)?
                     } else {
                         let IssueReference::Id(issue) = issue else {
                             anyhow::bail!("this key requires an issue UUID");
@@ -660,7 +664,7 @@ fn main() -> Result<()> {
                             api: &api,
                             owner_key: &key,
                         };
-                        let path = project.owner_issue_path(&issue)?;
+                        let path = project.owner_show_path(&issue, None)?;
                         let body = LifecycleAction {
                             base_version,
                             workflow_revision,
@@ -700,8 +704,8 @@ fn main() -> Result<()> {
                         return print_json(&result);
                     }
                     let (run, execution_id, key) = require_agent_work_credentials()?;
-                    let issue = resolve_agent_issue(&api, &key, (run, execution_id), &issue)?;
-                    return print_json(&client::request_action(api.post(
+                    let (issue, project) = issue.relation_path_operand();
+                    let request = api.post(
                         &format!("/v1/agents/{run}/issues/{issue}/action"),
                         &key,
                         &store::agent_work::Act {
@@ -709,7 +713,12 @@ fn main() -> Result<()> {
                             action,
                             body,
                         },
-                    ))?);
+                    );
+                    let request = match project {
+                        Some(project) => request.query(&[("project", project)]),
+                        None => request,
+                    };
+                    return print_json(&client::request_action(request)?);
                 }
                 Issue::List(options) if agent_issue_selected() => {
                     anyhow::ensure!(

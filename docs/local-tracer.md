@@ -290,7 +290,7 @@ The server checks the grant on each read and again before yielding a prepared fr
 
 ## Take a workflow action
 
-Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry.
+Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry. Run action commands also accept a bare issue number in the run’s project or that project’s `PROJECT/NUMBER`. Send a number in the issue path and, if supplied, the matching project ID in the `project` query parameter.
 
 Post to `/v1/agents/{id}/issues/{issue}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version`, `workflow_revision`, and the ordered `evidence_versions` array for gated actions. `issue transition ISSUE ACTION` requires `--base-version` and `--workflow-revision`. Repeat `--evidence-version UUID` for each satisfied gate shown by `issue actions`, in definition order. An action that changes the state ends that claim. An exact replay with the original revision returns the committed result while the same execution remains authorized.
 
@@ -318,7 +318,7 @@ shunt issue transition ops/1 activate-open --base-version "$version" --workflow-
 
 Use the observed version and revision. Copy the exact action slug from `available_actions`. Slugs use lowercase ASCII letters, digits, underscores, and hyphens. For a gated action, pass one `--evidence-version UUID` per gate in definition order. An activation that lacks required evidence remains blocked.
 
-Inspect with `GET /v1/issues/{id}/workflow` or the owner-only `GET /v1/projects/{project}/issues/{id}/workflow`. The owner response has a null `route_decision`. To activate, use `POST /v1/issues/{id}/activation/{action}` or `POST /v1/projects/{project}/issues/{id}/activation/{action}` with `base_version`, `workflow_revision`, and optional `evidence_versions`. The qualified paths use a stable project ID.
+Inspect with `GET /v1/issues/{id}/workflow` or the owner-only `GET /v1/projects/{project}/issues/{id}/workflow`. The owner response has a null `route_decision`. To activate, use `POST /v1/issues/{id}/activation/{action}` or `POST /v1/projects/{project}/issues/{id}/activation/{action}` with `base_version`, `workflow_revision`, and optional `evidence_versions`. The qualified paths use a project ID and an issue UUID or number. Owner action commands send numbered references in one request.
 
 The owner inspection also shows terminal reopening actions in the configured project. Reopening remains HTTP-only. Apply them with `POST /v1/issues/{id}/workflow/{action}`, using the same version and evidence fields. Reopening can block dependent issues again. Owner inspection does not offer terminal reopening in a sibling project, or any actions while archived or held after restore.
 

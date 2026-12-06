@@ -120,12 +120,12 @@ async fn detail(
 
 async fn workflow(
     State(app): State<App>,
-    Path((project, id)): Path<(String, Uuid)>,
+    Path((project, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Json<ExternalWorkflow>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.owner_actions(id, &key, Some(&project)))
+        app.db(move |db| db.owner_actions(&id, &key, Some(&project)))
             .await?,
     ))
 }

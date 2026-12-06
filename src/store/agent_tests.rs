@@ -845,6 +845,32 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
     let peer_claim = store.claim_issue(run, &key, execution, request(peer), |_, _| Ok(None))?;
     let observed = store.issue_claim_workflow(run, &key, execution, target)?;
     assert_eq!(observed.view.issue_id, target);
+    let number: i64 = store.db.query_row(
+        "SELECT number FROM issues WHERE id=?",
+        [target.to_string()],
+        |r| r.get(0),
+    )?;
+    let number = number.to_string();
+    let numbered = store.issue_claim_workflow_reference(run, &key, execution, (&number, None))?;
+    assert_eq!(
+        serde_json::to_value(&numbered)?,
+        serde_json::to_value(&observed)?
+    );
+    assert!(matches!(
+        store.issue_claim_workflow_reference(run, &key, execution, (&number, Some("sibling"))),
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        store.issue_claim_action_reference(
+            run,
+            &key,
+            execution,
+            (&number, Some("sibling")),
+            "complete",
+            action()
+        ),
+        Err(Error::Missing)
+    ));
     let old_version = observed.view.version;
     let entry = observed.view.entry.into_option().unwrap();
 
@@ -922,7 +948,14 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
         Err(Error::Unauthorized)
     ));
     assert_eq!(
-        store.issue_claim_action(run, &key, execution, target, "complete", take())?,
+        store.issue_claim_action_reference(
+            run,
+            &key,
+            execution,
+            (&number, Some("auto")),
+            "complete",
+            take()
+        )?,
         receipt
     );
     assert_eq!(

@@ -1226,29 +1226,55 @@ async fn agent_action(
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct AgentIssueWorkflowQuery {
+    execution_id: Uuid,
+    project: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct AgentIssueActionQuery {
+    project: Option<String>,
+}
+
 async fn agent_issue_workflow(
     State(app): State<App>,
-    Path((run, issue)): Path<(Uuid, Uuid)>,
+    Path((run, issue)): Path<(Uuid, String)>,
     headers: HeaderMap,
-    Query(execution): Query<AgentExecution>,
+    Query(query): Query<AgentIssueWorkflowQuery>,
 ) -> Result<Json<ClaimWorkflow>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.issue_claim_workflow(run, &key, execution.execution_id, issue))
-            .await?,
+        app.db(move |db| {
+            db.issue_claim_workflow_reference(
+                run,
+                &key,
+                query.execution_id,
+                (&issue, query.project.as_deref()),
+            )
+        })
+        .await?,
     ))
 }
 
 async fn agent_issue_action(
     State(app): State<App>,
-    Path((run, issue)): Path<(Uuid, Uuid)>,
+    Path((run, issue)): Path<(Uuid, String)>,
     headers: HeaderMap,
+    Query(query): Query<AgentIssueActionQuery>,
     Json(body): Json<Act>,
 ) -> Result<Json<ActionReceipt>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
         app.change(move |db| {
-            db.issue_claim_action(run, &key, body.execution_id, issue, &body.action, body.body)
+            db.issue_claim_action_reference(
+                run,
+                &key,
+                body.execution_id,
+                (&issue, query.project.as_deref()),
+                &body.action,
+                body.body,
+            )
         })
         .await?,
     ))

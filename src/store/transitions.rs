@@ -55,10 +55,26 @@ fn is_backlog(db: &Connection, view: &WorkflowView) -> Result<bool> {
     )?)
 }
 
+fn owner_workflow_issue(
+    db: &Connection,
+    project: &str,
+    scoped: bool,
+    reference: &str,
+) -> Result<String> {
+    if scoped {
+        return Ok(issues::resolve_project_path_issue(db, project, reference)?.to_string());
+    }
+    let issue = Uuid::parse_str(reference)
+        .map_err(|_| Error::Invalid("numbered issue references require a project ID"))?
+        .to_string();
+    issues::require_project_issue(db, project, &issue)?;
+    Ok(issue)
+}
+
 impl Store {
     pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
         if self.keys.user(key) {
-            return self.owner_actions(id, key, None);
+            return self.owner_actions(&id.to_string(), key, None);
         }
         let tx = self.db.transaction()?;
         integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
@@ -80,14 +96,13 @@ impl Store {
 
     pub(crate) fn owner_actions(
         &mut self,
-        id: Uuid,
+        reference: &str,
         key: &str,
-        project: Option<&str>,
+        selected: Option<&str>,
     ) -> Result<ExternalWorkflow> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
         let tx = self.db.transaction()?;
-        let issue = id.to_string();
-        issues::require_project_issue(&tx, project, &issue)?;
+        let issue = owner_workflow_issue(&tx, project, selected.is_some(), reference)?;
         let mut view = workflow(&tx, &issue, Actor::User)?;
         // The existing non-backlog owner lifecycle endpoint is configured-project-only.
         let permitted = project == agent_work::PROJECT || is_backlog(&tx, &view)?;
@@ -299,9 +314,16 @@ impl Store {
         action: &str,
         body: LifecycleAction,
     ) -> Result<WorkflowView> {
-        self.owner_lifecycle_action(id, key, OwnerLifecycle::Configured, action, body)
+        self.owner_lifecycle_action(
+            &id.to_string(),
+            key,
+            OwnerLifecycle::Configured,
+            action,
+            body,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn activate_backlog(
         &mut self,
         id: Uuid,
@@ -310,12 +332,29 @@ impl Store {
         action: &str,
         body: LifecycleAction,
     ) -> Result<WorkflowView> {
-        self.owner_lifecycle_action(id, key, OwnerLifecycle::Backlog(project), action, body)
+        self.activate_backlog_reference(&id.to_string(), key, project, action, body)
+    }
+
+    pub(crate) fn activate_backlog_reference(
+        &mut self,
+        reference: &str,
+        key: &str,
+        project: Option<&str>,
+        action: &str,
+        body: LifecycleAction,
+    ) -> Result<WorkflowView> {
+        self.owner_lifecycle_action(
+            reference,
+            key,
+            OwnerLifecycle::Backlog(project),
+            action,
+            body,
+        )
     }
 
     fn owner_lifecycle_action(
         &mut self,
-        id: Uuid,
+        reference: &str,
         key: &str,
         scope: OwnerLifecycle<'_>,
         action: &str,
@@ -326,8 +365,8 @@ impl Store {
             self.sweep_at((self.clock)())?;
         }
         let tx = self.db.transaction()?;
-        let issue = id.to_string();
-        issues::require_project_issue(&tx, project, &issue)?;
+        let scoped = matches!(scope, OwnerLifecycle::Backlog(Some(_)));
+        let issue = owner_workflow_issue(&tx, project, scoped, reference)?;
         restore::allow_work(&tx)?;
         project_archive::allow_write(&tx, project)?;
         let current = workflow(&tx, &issue, Actor::User)?;

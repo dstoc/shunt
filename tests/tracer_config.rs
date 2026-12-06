@@ -390,13 +390,49 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             .env("SHUNT_PROJECT", ambient)
             .args(["issue", "actions", issue]);
         parse_report(bounded_output(actions).await);
-        expect(&[
-            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-            (
-                Method::GET,
-                &format!("/v1/projects/ops-7/issues/{ISSUE}/workflow"),
-            ),
-        ]);
+        expect(&[(Method::GET, "/v1/projects/ops-7/issues/42/workflow")]);
+    }
+    let action_args = [
+        "issue",
+        "transition",
+        "ops-7/42",
+        "complete",
+        "--base-version",
+        "2",
+        "--workflow-revision",
+        "3",
+    ];
+    let mut transition = owner();
+    transition.args(action_args);
+    parse_report(bounded_output(transition).await);
+    expect(&[(
+        Method::POST,
+        "/v1/projects/ops-7/issues/42/activation/complete",
+    )]);
+    for (args, method, suffix) in [
+        (
+            &["issue", "actions", "ops-7/42"][..],
+            Method::GET,
+            "workflow",
+        ),
+        (&action_args[..], Method::POST, "action"),
+    ] {
+        let mut cmd = owner();
+        cmd.env("SHUNT_API_KEY", "sk-shr-fixture-only")
+            .env("SHUNT_AGENT_RUN", ISSUE)
+            .env("SHUNT_AGENT_EXECUTION", FOREIGN)
+            .env("SHUNT_PROJECT", "not-ops")
+            .args(args);
+        parse_report(bounded_output(cmd).await);
+        let query = if method == Method::GET {
+            format!("execution_id={FOREIGN}&project=ops-7")
+        } else {
+            "project=ops-7".to_owned()
+        };
+        expect(&[(
+            method,
+            &format!("/v1/agents/{ISSUE}/issues/42/{suffix}?{query}"),
+        )]);
     }
     let mut actions = owner();
     actions
