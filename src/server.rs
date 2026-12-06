@@ -199,7 +199,6 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             "/v1/projects/{project}/issues/{id}/resume",
             post(issues::resume),
         )
-        .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
         .merge(usage_export::routes())
         .route(
             "/v1/issues/{id}/comments",
@@ -716,17 +715,6 @@ async fn show(
         }
         None => Json(app.db(move |db| db.show(&key, id)).await?).into_response(),
     })
-}
-
-async fn run_usage(
-    State(app): State<App>,
-    Path((issue, run)): Path<(Uuid, Uuid)>,
-    h: HeaderMap,
-) -> Result<Json<crate::store::IssueUsage>, ApiError> {
-    let key = bearer(&h)?;
-    Ok(Json(
-        app.db(move |db| db.run_usage(&key, issue, run)).await?,
-    ))
 }
 
 async fn show_run(
