@@ -14,6 +14,7 @@ mod issue_comments;
 mod issue_consent;
 mod issue_create;
 mod issue_edit;
+mod issue_labels;
 mod issue_list;
 mod issue_reference;
 mod member_enrollment;
@@ -308,6 +309,29 @@ enum Issue {
         #[command(flatten)]
         page: issue_comments::ListComments,
     },
+    /// Manage issue labels.
+    Label {
+        #[command(subcommand)]
+        command: issue_labels::Command,
+    },
+    /// Edit a comment you wrote.
+    CommentEdit {
+        /// Issue UUID, project/number, or number in scope.
+        id: IssueReference,
+        /// Original issue version shown on the comment.
+        comment: i64,
+        #[command(flatten)]
+        edit: issue_comments::EditComment,
+    },
+    /// Read one page of comment history.
+    CommentHistory {
+        /// Issue UUID, project/number, or number in scope.
+        id: IssueReference,
+        /// Original issue version shown on the comment.
+        comment: i64,
+        #[command(flatten)]
+        page: issue_comments::ListCommentHistory,
+    },
     /// Change an issue title.
     Edit {
         /// Issue UUID, project/number, or number in scope.
@@ -535,7 +559,10 @@ fn main() -> Result<()> {
                     | Command::Issue {
                         command: Issue::List(_)
                             | Issue::Watch(_)
+                            | Issue::Label { .. }
                             | Issue::Create { .. }
+                            | Issue::CommentEdit { .. }
+                            | Issue::CommentHistory { .. }
                             | Issue::Move { .. }
                             | Issue::Approve { .. }
                             | Issue::Reject { .. }
@@ -554,7 +581,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, journal, usage export, issue list/create/show/watch/actions/transition/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, journal, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     client::select_instance(cli.instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
@@ -872,6 +899,34 @@ fn main() -> Result<()> {
                 Issue::Comments { id, page } => {
                     let path = project.owner_show_path(&id, None)?;
                     client::request(api.get(&format!("{path}/comments"), &key).query(&page))?
+                }
+                Issue::Label { command } => return command.run(&project, cli.project.as_deref()),
+                Issue::CommentEdit { id, comment, edit } => {
+                    anyhow::ensure!(
+                        api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
+                        "only direct users can edit comments"
+                    );
+                    let path = project.owner_scoped_issue_path(&id, cli.project.as_deref())?;
+                    let edit = edit.resolve_cli_body()?;
+                    client::request(
+                        api.request(
+                            reqwest::Method::PATCH,
+                            &format!("{path}/comments/{comment}"),
+                            &key,
+                        )
+                        .json(&edit),
+                    )?
+                }
+                Issue::CommentHistory { id, comment, page } => {
+                    anyhow::ensure!(
+                        api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
+                        "only direct users can read comment history"
+                    );
+                    let path = project.owner_scoped_issue_path(&id, cli.project.as_deref())?;
+                    client::request(
+                        api.get(&format!("{path}/comments/{comment}/history"), &key)
+                            .query(&page),
+                    )?
                 }
                 Issue::Edit { id, edit } => {
                     let path = project.owner_show_path(&id, None)?;

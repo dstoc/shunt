@@ -240,7 +240,7 @@ SHUNT_SERVER="$url" "$bin" issue edit "$id" --task 'Review the updated checklist
 
 The HTTP equivalent is `PATCH /v1/issues/{id}`, or `PATCH /v1/projects/{project}/issues/{issue}` with a project ID and issue UUID or number. Both take JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
 
-## Add and read issue comments
+## Add, read, and edit issue comments
 
 For owner access, use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list --json`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
 
@@ -258,6 +258,31 @@ Use `--blind` for an observation that does not depend on the issue version you s
 The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`, and either `base_version` or `blind: true`. The body can contain up to 4096 UTF-8 bytes. After a lost response, retry with the same issue, request ID, body, and version or blind mode. An exact retry returns the original version and activity sequence. A stale new write or a changed request with the same ID returns HTTP 409.
 
 `GET /v1/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
+
+A direct member can edit a comment they wrote, including after rotating their
+key. Take the comment's `issue_version` and `revision` from `issue comments`.
+Use the original `issue_version` to identify the comment and the current
+`revision` as `--base-revision`. Both commands take a `PROJECT/NUMBER` reference.
+For a UUID or bare number, select the project with `--project` or
+`SHUNT_PROJECT`. An explicit project must match a qualified reference.
+
+```sh
+shunt issue comment-edit ops/42 6 --base-revision 1 --body 'Corrected note'
+shunt issue comment-history ops/42 6
+```
+
+The edit sends `PATCH /v1/projects/{project}/issues/{issue}/comments/{comment}`
+with `body`, `request_id` and `base_revision`. Each successful edit advances
+the issue version and records `comment_edited`, but does not move the comment
+in the list. Retry with the same request ID, revision and body to recover the
+original edit receipt. An archived project rejects new edits, not exact
+retries by the author.
+
+Direct members can request `GET /v1/projects/{project}/issues/{issue}/comments/{comment}/history`.
+Revision 1 is the original body. History returns up to 32 immutable revisions
+in order; pass `next_after` as `--after` or the HTTP query parameter `after`.
+Run keys can still read the displayed comment where they could read it before,
+but cannot edit comments or read the revision history.
 
 Inside an admitted executor, use `"$SHUNT_AGENT_CLI" issue show "$id"` and
 `"$SHUNT_AGENT_CLI" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the checklist.'`.

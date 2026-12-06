@@ -275,6 +275,12 @@ fn routes(app: App) -> Router {
             "/v1/projects/{project}/issues/{id}/runner-consent",
             get(issues::consent).put(issues::set_consent),
         )
+        .route(
+            "/v1/projects/{project}/issues/{id}/labels",
+            get(issues::labels)
+                .patch(issues::change_label)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/v1/issues/{id}/park", post(issues::park))
         .route(
             "/v1/projects/{project}/issues/{id}/park",
@@ -291,6 +297,14 @@ fn routes(app: App) -> Router {
             get(comments::list)
                 .post(comments::append)
                 .layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
+        )
+        .route(
+            "/v1/issues/{id}/comments/{comment}",
+            axum::routing::patch(comments::edit).layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
+        )
+        .route(
+            "/v1/issues/{id}/comments/{comment}/history",
+            get(comments::history),
         )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(

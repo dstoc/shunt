@@ -1048,3 +1048,112 @@ fn credential_and_grant_restore_validation_rejects_matching_checksum_forgery() -
     }
     Ok(())
 }
+
+#[test]
+fn issue_labels_restore_exact_names_and_reject_inconsistent_history() -> Result<()> {
+    use crate::auth::Keys;
+    use crate::issue_labels::{Change, Operation};
+    use crate::store::Store;
+    use shunt::protocol::CreateIssue;
+    use uuid::Uuid;
+
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source.sqlite");
+    let bundle = root.path().join("bundle");
+    let restored = root.path().join("restored");
+    let refused = root.path().join("refused");
+    let reference = crate::store::schema_reference()?;
+    let write = |store: &mut Store, issue: &str, base_version, operation, label: &str| {
+        store.change_issue_label(
+            "test-user",
+            "default",
+            issue,
+            Ok(Change {
+                base_version,
+                operation,
+                label: label.into(),
+            }),
+        )
+    };
+    let open = |path: &Path| {
+        Store::open(
+            path,
+            Keys::server(&"ab".repeat(32), "test-user")?,
+            String::new(),
+            None,
+        )
+    };
+    let issue = {
+        let mut store = open(&source)?;
+        let issue = store
+            .create(
+                "test-user",
+                None,
+                CreateIssue {
+                    workflow_id: None,
+                    request_id: Uuid::new_v4(),
+                    title: "label backup fixture".into(),
+                    description: None,
+                    blocked_by: Default::default(),
+                    blocks: Default::default(),
+                    duplicate_of: None,
+                },
+            )?
+            .issue_id
+            .to_string();
+        write(&mut store, &issue, 1, Operation::Add, "temporary")?;
+        write(&mut store, &issue, 2, Operation::Add, "É review")?;
+        write(&mut store, &issue, 3, Operation::Remove, "temporary")?;
+        issue
+    };
+    let report = backup(&source, &bundle, &reference)?;
+    assert_eq!(verify(&bundle, &reference)?, report);
+    assert!(restore(&bundle, &restored, &reference)?.restore.is_some());
+    {
+        let mut store = open(&restored.join(DATABASE))?;
+        let labels = store.issue_labels("test-user", "default", &issue)?;
+        assert_eq!(
+            (labels.version, labels.labels),
+            (4, vec!["É review".into()])
+        );
+        // The restore hold stops dispatch, not ordinary edits.
+        assert!(write(&mut store, &issue, 4, Operation::Add, "on restored copy")?.1);
+    }
+
+    let image = bundle.join(DATABASE);
+    let original = fs::read(&image)?;
+    let manifest = bundle.join(MANIFEST);
+    let mut metadata: Manifest = serde_json::from_slice(&fs::read(&manifest)?)?;
+    for (corrupt, expected) in [
+        (
+            "UPDATE issue_labels SET label=' invalid'",
+            "invalid issue label or add event",
+        ),
+        (
+            "UPDATE issue_labels SET added_sequence=(SELECT sequence FROM activity WHERE kind='issue_labels_removed')",
+            "invalid issue label or add event",
+        ),
+        (
+            "DELETE FROM issue_labels",
+            "inconsistent issue label event history",
+        ),
+        (
+            "UPDATE activity SET actor='missing' WHERE kind='issue_labels_removed'",
+            "inconsistent membership or runner consent history",
+        ),
+    ] {
+        fs::write(&image, &original)?;
+        assert_eq!(Connection::open(&image)?.execute(corrupt, [])?, 1);
+        (metadata.bytes, metadata.sha256) = fingerprint(regular(&image)?)?;
+        fs::write(&manifest, serde_json::to_vec(&metadata)?)?;
+        for result in [
+            verify(&bundle, &reference),
+            restore(&bundle, &refused, &reference),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(expected), "{corrupt}: {error}");
+        }
+        assert!(!refused.exists());
+    }
+    Ok(())
+}

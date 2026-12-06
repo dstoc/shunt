@@ -211,7 +211,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
     assert_eq!(
         serde_json::to_value(row)?,
         json!({
-            "issue_version": 2, "sequence": row.receipt.sequence,
+            "issue_version": 2, "sequence": row.receipt.sequence, "revision": 1,
             "timestamp": row.timestamp, "body": "comment 0",
         })
     );
@@ -3640,19 +3640,52 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
         ),
         Err(Error::Invalid(_))
     ));
-    // Exercise projected kind matching alongside the real previous run's
-    // claim and settlement, without depending on separate write features.
-    for name in [
-        "issue_runner_opted_out",
-        "issue_labels_added",
-        "issue_labels_removed",
+    store.db.execute(
+        "INSERT INTO activity(kind,actor,issue_id,issue_version)
+         SELECT 'issue_runner_opted_out','user',id,version FROM issues WHERE id=?",
+        [&reference],
+    )?;
+    // Exercise both real label changes, not just their projected names.
+    let mut version = store
+        .issue_labels("test-user", agent_work::PROJECT, &reference)?
+        .version;
+    for operation in [
+        crate::issue_labels::Operation::Add,
+        crate::issue_labels::Operation::Remove,
     ] {
-        store.db.execute(
-            "INSERT INTO activity(kind,actor,issue_id,issue_version)
-             SELECT ?1,'user',id,version FROM issues WHERE id=?2",
-            params![name, reference],
+        let (labels, changed) = store.change_issue_label(
+            "test-user",
+            agent_work::PROJECT,
+            &reference,
+            Ok(crate::issue_labels::Change {
+                operation,
+                label: "watch fixture".into(),
+                base_version: version,
+            }),
         )?;
+        assert!(changed);
+        version = labels.version;
     }
+    let original = store.append_comment(
+        "test-user",
+        issue,
+        Ok(crate::issue_comments::AppendComment {
+            body: "original private body".into(),
+            base_version: Some(version),
+            blind: false,
+            request_id: Uuid::new_v4(),
+        }),
+    )?;
+    store.edit_comment(
+        "test-user",
+        issue,
+        original.issue_version,
+        Ok(crate::issue_comments::EditComment {
+            body: "current private body".into(),
+            base_revision: 1,
+            request_id: Uuid::new_v4(),
+        }),
+    )?;
     let watch = store.open_run_issue_watch(
         key.clone(),
         (run, execution),
@@ -3662,6 +3695,11 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
         false,
     )?;
     let page = store.run_issue_watch_page(&watch, watch.after, Some(watch.opening))?;
+    for (event, _) in &page.events {
+        let wire = serde_json::to_value(event)?;
+        assert!(wire.get("body").is_none());
+        assert!(wire.get("label").is_none());
+    }
     let kinds: Vec<_> = page
         .events
         .into_iter()
@@ -3673,6 +3711,8 @@ fn run_issue_watch_filters_peer_claim_and_consent_and_binds_cursor_to_execution(
             json!("issue_created"),
             json!("issue_labels_added"),
             json!("issue_labels_removed"),
+            json!("comment_added"),
+            json!("comment_edited"),
         ]
     );
     // Isolate the watch epoch check from the runner revocation that a real

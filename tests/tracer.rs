@@ -40,6 +40,8 @@ mod integration_recovery_gate;
 mod issue_create;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
+#[path = "tracer/issue_labels.rs"]
+mod issue_labels;
 #[path = "tracer/issue_parking.rs"]
 mod issue_parking;
 #[path = "tracer/lifecycle_actions.rs"]

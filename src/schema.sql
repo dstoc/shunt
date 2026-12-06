@@ -153,6 +153,13 @@ CREATE TABLE issues (
     CHECK((workflow_state IS NULL) = (state_entry_version IS NULL))
 ) STRICT;
 
+CREATE TABLE issue_labels (
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    label TEXT COLLATE BINARY NOT NULL CHECK(octet_length(label) BETWEEN 1 AND 64),
+    added_sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    PRIMARY KEY(issue_id,label)
+) STRICT;
+
 CREATE TABLE issue_runner_opt_ins (
     issue_id TEXT NOT NULL REFERENCES issues(id),
     user_id TEXT NOT NULL REFERENCES instance_users(id),
@@ -420,6 +427,8 @@ CREATE TABLE activity (
     project_pickup_revision INTEGER,
     project_archive_revision INTEGER,
     project_default_workflow_revision INTEGER,
+    -- Binds each correction event to its original comment, not to the displayed revision.
+    comment_version INTEGER,
     -- Only registered instance, project, and run events may omit the issue.
     valid_subject INTEGER GENERATED ALWAYS AS (CASE
         WHEN kind IN ('member_granted','member_revoked') THEN
@@ -509,7 +518,10 @@ CREATE TABLE activity (
     CHECK ((route_project_id IS NULL AND route_grant_id IS NULL)
         OR (route_project_id IS NOT NULL
             AND route_grant_id IS NOT NULL AND route_actor IS NOT NULL AND issue_id IS NOT NULL)),
-    CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL))
+    CHECK (claim_id IS NULL OR (issue_id IS NOT NULL AND run_id IS NOT NULL)),
+    CHECK ((kind='comment_edited') = (comment_version IS NOT NULL)),
+    CHECK (comment_version IS NULL OR (comment_version>1 AND issue_version IS NOT NULL
+                                      AND issue_version>comment_version))
 ) STRICT;
 
 CREATE TRIGGER require_activity_subject
@@ -651,6 +663,19 @@ CREATE TABLE issue_comments (
     base_version INTEGER CHECK (base_version > 0 AND issue_version = base_version+1),
     body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) BETWEEN 1 AND 4096),
     PRIMARY KEY (issue_id,issue_version)
+) STRICT;
+
+CREATE TABLE issue_comment_edits (
+    issue_id TEXT NOT NULL,
+    comment_version INTEGER NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 2),
+    issue_version INTEGER NOT NULL CHECK (issue_version > comment_version),
+    sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
+    request_id TEXT NOT NULL UNIQUE,
+    body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) BETWEEN 1 AND 4096),
+    PRIMARY KEY (issue_id,comment_version,revision),
+    UNIQUE (issue_id,issue_version),
+    FOREIGN KEY (issue_id,comment_version) REFERENCES issue_comments(issue_id,issue_version)
 ) STRICT;
 
 -- Artifacts and guidance.
