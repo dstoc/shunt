@@ -297,6 +297,14 @@ fn routes(app: App) -> Router {
                 .post(comments::append)
                 .layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
         )
+        .route(
+            "/v1/issues/{id}/comments/{comment}",
+            axum::routing::patch(comments::edit).layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
+        )
+        .route(
+            "/v1/issues/{id}/comments/{comment}/history",
+            get(comments::history),
+        )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(
             "/v1/projects/{project}/issues/{id}/runs/{run}",

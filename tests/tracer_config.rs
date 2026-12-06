@@ -3380,3 +3380,128 @@ async fn issue_labels_make_one_qualified_request() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                let seen = seen.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer sk-shu-fixture");
+                    let body =
+                        (!body.is_empty()).then(|| serde_json::from_slice::<Value>(&body).unwrap());
+                    seen.send((method, uri.to_string(), body)).unwrap();
+                    Json(json!({}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let request_id = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    const ISSUE: &str = "eb0faf33-2116-4cbd-89ee-173476481c96";
+    for (project, args, expected) in [
+        (
+            None,
+            &[
+                "comment-edit",
+                "ops/42",
+                "3",
+                "--base-revision",
+                "2",
+                "--request-id",
+                request_id,
+                "--body",
+                "New note",
+            ][..],
+            (
+                Method::PATCH,
+                "/instances/lab/v1/projects/ops/issues/42/comments/3".to_owned(),
+                Some(json!({
+                    "base_revision":2,"request_id":request_id,"body":"New note",
+                })),
+            ),
+        ),
+        (
+            None,
+            &["comment-history", "ops/42", "3", "--after", "1"][..],
+            (
+                Method::GET,
+                "/instances/lab/v1/projects/ops/issues/42/comments/3/history?after=1".to_owned(),
+                None,
+            ),
+        ),
+        (
+            Some("explicit"),
+            &["comment-history", ISSUE, "3"][..],
+            (
+                Method::GET,
+                format!("/instances/lab/v1/projects/explicit/issues/{ISSUE}/comments/3/history"),
+                None,
+            ),
+        ),
+        (
+            None,
+            &["comment-history", ISSUE, "3"][..],
+            (
+                Method::GET,
+                format!("/instances/lab/v1/projects/ambient/issues/{ISSUE}/comments/3/history"),
+                None,
+            ),
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", "sk-shu-fixture")
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "ambient")
+            .args(["--instance", "lab"]);
+        if let Some(project) = project {
+            command.args(["--project", project]);
+        }
+        command.arg("issue").args(args);
+        let output = bounded_output(command).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(requests.try_recv().unwrap(), expected);
+        assert!(requests.try_recv().is_err());
+    }
+    let mut rejected = cli();
+    rejected
+        .env("SHUNT_API_KEY", "sk-shu-fixture")
+        .env("SHUNT_SERVER", &origin)
+        .args([
+            "--project",
+            "different",
+            "issue",
+            "comment-history",
+            "ops/42",
+            "3",
+        ]);
+    let output = bounded_output(rejected).await;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--project does not match"));
+    assert!(
+        requests.try_recv().is_err(),
+        "mismatched project reached server"
+    );
+    for key in ["sk-shr-fixture", "sk-she-fixture"] {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &origin)
+            .args(["issue", "--help"]);
+        let output = bounded_output(command).await;
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !help.contains("comment-edit") && !help.contains("comment-history"),
+            "{help}"
+        );
+    }
+    server.abort();
+}

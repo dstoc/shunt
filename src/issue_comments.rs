@@ -43,39 +43,66 @@ pub(crate) struct AppendComment {
 
 impl AppendComment {
     pub(crate) fn resolve_cli_body(mut self) -> anyhow::Result<Self> {
-        if self.body != "-" {
-            return Ok(self);
-        }
-
-        let stdin = io::stdin();
-        ensure!(
-            !stdin.is_terminal(),
-            "--body - requires a pipe or input redirection"
-        );
-        let mut bytes = Vec::new();
-        stdin
-            .lock()
-            .take((MAX_COMMENT_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .context("could not read comment from stdin")?;
-        ensure!(
-            bytes.len() <= MAX_COMMENT_BYTES,
-            "stdin comment exceeds {MAX_COMMENT_BYTES} bytes"
-        );
-        self.body = String::from_utf8(bytes).context("comment stdin must be valid UTF-8")?;
-        self.validate_body().map_err(anyhow::Error::msg)?;
+        self.body = resolve_cli_body(self.body)?;
         Ok(self)
     }
 
     pub(crate) fn validate_body(&self) -> Result<(), &'static str> {
-        if self.body.len() > MAX_COMMENT_BYTES
-            || self.body.contains('\0')
-            || self.body.trim().is_empty()
-        {
-            return Err("expected nonblank comment text of at most 4096 bytes without NUL");
-        }
-        Ok(())
+        validate_body(&self.body)
     }
+}
+
+#[derive(clap::Args, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditComment {
+    /// Replacement text, or "-" to read from stdin.
+    #[arg(long)]
+    pub body: String,
+    /// Current comment revision.
+    #[arg(long)]
+    pub base_revision: i64,
+    /// Reuse this ID to retry the same edit.
+    #[arg(long, default_value_t = Uuid::new_v4())]
+    pub request_id: Uuid,
+}
+
+impl EditComment {
+    pub(crate) fn resolve_cli_body(mut self) -> anyhow::Result<Self> {
+        self.body = resolve_cli_body(self.body)?;
+        Ok(self)
+    }
+}
+
+fn resolve_cli_body(body: String) -> anyhow::Result<String> {
+    if body != "-" {
+        return Ok(body);
+    }
+
+    let stdin = io::stdin();
+    ensure!(
+        !stdin.is_terminal(),
+        "--body - requires a pipe or input redirection"
+    );
+    let mut bytes = Vec::new();
+    stdin
+        .lock()
+        .take((MAX_COMMENT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .context("could not read comment from stdin")?;
+    ensure!(
+        bytes.len() <= MAX_COMMENT_BYTES,
+        "stdin comment exceeds {MAX_COMMENT_BYTES} bytes"
+    );
+    let body = String::from_utf8(bytes).context("comment stdin must be valid UTF-8")?;
+    validate_body(&body).map_err(anyhow::Error::msg)?;
+    Ok(body)
+}
+
+pub(crate) fn validate_body(body: &str) -> Result<(), &'static str> {
+    if body.len() > MAX_COMMENT_BYTES || body.contains('\0') || body.trim().is_empty() {
+        return Err("expected nonblank comment text of at most 4096 bytes without NUL");
+    }
+    Ok(())
 }
 
 #[derive(clap::Args, Deserialize, Serialize)]
@@ -96,6 +123,7 @@ pub(crate) struct CommentReceipt {
 pub(crate) struct Comment {
     #[serde(flatten)]
     pub receipt: CommentReceipt,
+    pub revision: i64,
     pub timestamp: i64,
     pub body: String,
 }
@@ -103,5 +131,33 @@ pub(crate) struct Comment {
 #[derive(Serialize, ts_rs::TS)]
 pub(crate) struct CommentPage {
     pub items: Vec<Comment>,
+    pub next_after: Option<i64>,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct CommentEditReceipt {
+    pub revision: i64,
+    pub issue_version: i64,
+    pub sequence: i64,
+}
+
+#[derive(clap::Args, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListCommentHistory {
+    /// Resume after this comment revision.
+    #[arg(long)]
+    pub after: Option<i64>,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct CommentRevision {
+    pub revision: i64,
+    pub timestamp: i64,
+    pub body: String,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct CommentHistory {
+    pub items: Vec<CommentRevision>,
     pub next_after: Option<i64>,
 }

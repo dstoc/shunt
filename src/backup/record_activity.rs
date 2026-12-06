@@ -520,11 +520,69 @@ pub(super) fn verify_comments(db: &Connection) -> Result<()> {
                             OR s.sequence<=r.agent_activity_cutoff OR s.sequence>=a.sequence
                             OR (r.settlement_sequence IS NOT NULL AND a.sequence>=r.settlement_sequence)
                   END
+        ) AND NOT EXISTS (
+            SELECT 1 FROM activity a WHERE a.kind='comment_added'
+              AND NOT EXISTS(SELECT 1 FROM issue_comments c WHERE c.sequence=a.sequence)
         )",
         [],
         |row| row.get(0),
     )?;
     ensure!(consistent, "inconsistent comment activity");
+    let consistent: bool = db.query_row(
+        "WITH history AS (
+            SELECT e.*,
+                   row_number() OVER revisions AS step,
+                   lag(e.sequence,1,c.sequence) OVER revisions AS previous_sequence,
+                   lag(e.issue_version,1,c.issue_version) OVER revisions AS previous_issue_version,
+                   c.sequence AS original_sequence
+            FROM issue_comment_edits e
+            JOIN issue_comments c ON c.issue_id=e.issue_id AND c.issue_version=e.comment_version
+            WINDOW revisions AS (PARTITION BY e.issue_id,e.comment_version ORDER BY e.revision)
+        )
+        SELECT NOT EXISTS (
+            SELECT 1 FROM history e
+            JOIN issues i ON i.id=e.issue_id
+            JOIN activity original ON original.sequence=e.original_sequence
+            LEFT JOIN activity edit ON edit.sequence=e.sequence
+            WHERE e.revision<>e.step+1 OR e.sequence<=e.previous_sequence
+               OR e.issue_version<=e.previous_issue_version OR e.issue_version>i.version
+               OR edit.kind IS NOT 'comment_edited' OR edit.issue_id IS NOT e.issue_id
+               OR edit.issue_version IS NOT e.issue_version OR edit.actor IS NOT original.actor
+               OR edit.comment_version IS NOT e.comment_version
+               OR original.run_id IS NOT NULL OR edit.run_id IS NOT NULL OR edit.claim_id IS NOT NULL
+               OR edit.external_credential_id IS NOT NULL OR edit.route_actor IS NOT NULL
+               OR edit.action IS NOT NULL OR edit.workflow_revision IS NOT NULL
+               OR edit.from_state IS NOT NULL OR edit.from_entry_version IS NOT NULL
+               OR EXISTS(SELECT 1 FROM issue_comments other
+                         WHERE other.issue_id=e.issue_id AND other.issue_version=e.issue_version)
+               OR EXISTS(SELECT 1 FROM activity_related related WHERE related.sequence=e.sequence)
+               OR NOT EXISTS(
+                   SELECT 1 FROM instance_users u WHERE u.id=edit.actor
+                   AND (u.id='user' OR (u.grant_sequence<edit.sequence
+                        AND (u.revoke_sequence IS NULL OR u.revoke_sequence>edit.sequence))))
+        ) AND NOT EXISTS (
+            SELECT 1 FROM activity edit WHERE edit.kind='comment_edited'
+              AND NOT EXISTS(SELECT 1 FROM issue_comment_edits e WHERE e.sequence=edit.sequence)
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(consistent, "inconsistent comment edit activity");
+    let mut stmt = db.prepare(
+        "SELECT 'original comment',request_id,body FROM issue_comments
+         UNION ALL SELECT 'comment edit',request_id,body FROM issue_comment_edits",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let request_id: String = row.get(1)?;
+        let body: String = row.get(2)?;
+        ensure!(
+            uuid::Uuid::parse_str(&request_id).is_ok_and(|id| id.to_string() == request_id)
+                && crate::issue_comments::validate_body(&body).is_ok(),
+            "invalid {kind} record"
+        );
+    }
     Ok(())
 }
 

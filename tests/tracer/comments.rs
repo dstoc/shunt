@@ -544,6 +544,34 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     assert!(String::from_utf8_lossy(&stale_cli.stderr).contains("GET /v1/projects/ops/issues/1"));
     assert_eq!(cli(&url, &["show", reference]), before);
     assert_eq!(cli(&url, &["comments", reference]), sibling_page);
+
+    let edited = command()
+        .env("SHUNT_API_KEY", USER)
+        .env("SHUNT_SERVER", &url)
+        .args([
+            "--project",
+            "ops",
+            "issue",
+            "comment-edit",
+            sibling,
+            "2",
+            "--base-revision",
+            "1",
+            "--body",
+            "Corrected sibling note",
+        ])
+        .output()
+        .unwrap();
+    assert!(edited.status.success(), "{edited:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&edited.stdout).unwrap()["revision"],
+        2
+    );
+    let history = issue_cli(&url, Some("ops"), &["comment-history", sibling, "2"]);
+    assert_eq!(history["items"][0]["body"], note);
+    assert_eq!(history["items"][1]["body"], "Corrected sibling note");
+    let sibling_page = issue_cli(&url, Some("ops"), &["comments", "1"]);
+    assert_eq!(sibling_page["items"][0]["body"], "Corrected sibling note");
     http()
         .put(format!("{url}/v1/projects/ops/pickup"))
         .bearer_auth(USER)
@@ -1166,4 +1194,332 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     }
     assert_eq!(read(&url, &issue, key, &scope).status(), 403);
     assert_eq!(append(&url, &issue, key, &scope, &request).status(), 403);
+}
+
+fn comment_edit(request_id: Uuid, base: i64, body: &str) -> Value {
+    json!({"request_id":request_id,"base_revision":base,"body":body})
+}
+
+fn send_edit(url: &str, key: &str, request: &Value) -> reqwest::blocking::Response {
+    http()
+        .patch(url)
+        .bearer_auth(key)
+        .json(request)
+        .send()
+        .unwrap()
+}
+
+fn read_history(url: &str, key: &str) -> reqwest::blocking::Response {
+    http()
+        .get(format!("{url}/history"))
+        .bearer_auth(key)
+        .send()
+        .unwrap()
+}
+
+fn comment_json(reply: reqwest::blocking::Response) -> Value {
+    reply.error_for_status().unwrap().json().unwrap()
+}
+
+#[test]
+fn comment_edits_follow_author_across_rotation_and_preserve_history_after_restore() {
+    let mut fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let issue = new_issue(&url, "Correction target");
+    let unrelated = new_issue(&url, "Wrong issue");
+    let make_key = |file: &str| {
+        let path = fixture.root.path().join(file);
+        let output = command()
+            .args(["member", "key", "--key-file"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (
+            fs::read_to_string(path).unwrap().trim().to_owned(),
+            json["fingerprint"].clone(),
+        )
+    };
+    let member = |name, file| {
+        let (key, fingerprint) = make_key(file);
+        post(
+            &format!("{url}/v1/members"),
+            USER,
+            json!({"id":name,"fingerprint":fingerprint}),
+        )
+        .error_for_status()
+        .unwrap();
+        key
+    };
+    let author = member("writer", "writer.key");
+    let other = member("reader", "reader.key");
+    let append = |id: &str, who: &str, body: &str| {
+        comment_json(post(
+            &comments(&url, id),
+            who,
+            checked(Uuid::new_v4(), 1, body),
+        ))
+    };
+    let original = append(&issue, &author, "Original body");
+    assert_eq!(original["issue_version"], 2);
+    append(&unrelated, &author, "Another issue's comment");
+    let edit_url = format!("{url}/v1/projects/default/issues/1/comments/2");
+    let initial = comment_edit(Uuid::new_v4(), 1, "First correction");
+    for denied in [USER, &other, RUNNER, EXTERNAL] {
+        assert_eq!(send_edit(&edit_url, denied, &initial).status(), 403);
+    }
+    for denied in [RUNNER, EXTERNAL] {
+        assert_eq!(read_history(&edit_url, denied).status(), 403);
+    }
+    let (rotated, fingerprint) = make_key("writer-rotated.key");
+    http()
+        .put(format!("{url}/v1/member-keys/default"))
+        .bearer_auth(&author)
+        .json(&json!({"generation":1,"fingerprint":fingerprint}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(send_edit(&edit_url, &author, &initial).status(), 403);
+
+    let output = command()
+        .env("SHUNT_API_KEY", &rotated)
+        .env("SHUNT_SERVER", &url)
+        .args([
+            "issue",
+            "comment-edit",
+            "default/1",
+            "2",
+            "--base-revision",
+            "1",
+            "--request-id",
+            initial["request_id"].as_str().unwrap(),
+            "--body",
+            "First correction",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["revision"], 2);
+    assert_eq!(first["issue_version"], 3);
+    assert_eq!(
+        send_edit(
+            &format!("{}/2", comments(&url, &unrelated)),
+            &rotated,
+            &initial
+        )
+        .status(),
+        409
+    );
+    for wrong in [
+        format!("{url}/v1/projects/missing/issues/{issue}/comments/2"),
+        format!("{url}/v1/projects/default/issues/{issue}/comments/999"),
+    ] {
+        assert_eq!(send_edit(&wrong, &rotated, &initial).status(), 404);
+        assert_eq!(read_history(&wrong, &rotated).status(), 404);
+    }
+    let contenders = [
+        comment_edit(Uuid::new_v4(), 2, "Concurrent first candidate"),
+        comment_edit(Uuid::new_v4(), 2, "Concurrent second candidate"),
+    ];
+    let (a, b) = thread::scope(|scope| {
+        let a = scope.spawn(|| send_edit(&edit_url, &rotated, &contenders[0]));
+        let b = scope.spawn(|| send_edit(&edit_url, &rotated, &contenders[1]));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (winner, latest, rejected) = match a.status().as_u16() {
+        200 => (0, comment_json(a), b),
+        409 => (1, comment_json(b), a),
+        unexpected => panic!("unexpected edit status {unexpected}: {}", a.text().unwrap()),
+    };
+    assert_eq!(rejected.status(), 409);
+    assert_eq!(rejected.text().unwrap(), "stale comment revision");
+    assert_eq!(latest["revision"], 3);
+    assert_eq!(latest["issue_version"], 4);
+    assert_eq!(
+        comment_json(send_edit(&edit_url, &rotated, &initial)),
+        first
+    );
+    assert_eq!(
+        send_edit(
+            &edit_url,
+            &rotated,
+            &json!({"request_id":initial["request_id"],"base_revision":1,"body":"Changed replay"})
+        )
+        .status(),
+        409
+    );
+
+    let replay_again = |url: &str| {
+        let path = format!("{url}/v1/projects/default/issues/1/comments/2");
+        let history = read_history(&path, &other);
+        assert_eq!(history.headers()["cache-control"], "no-store");
+        let history = comment_json(history);
+        let items = history["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        for (index, body) in [
+            json!("Original body"),
+            json!("First correction"),
+            contenders[winner]["body"].clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(items[index]["revision"], index + 1);
+            assert_eq!(items[index]["body"], body);
+            assert!(items[index].get("actor").is_none());
+        }
+        assert_eq!(history, cli(url, &["comment-history", "1", "2"]));
+        let displayed = cli(url, &["comments", "1"]);
+        assert_eq!(displayed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(displayed["items"][0]["body"], contenders[winner]["body"]);
+        assert_eq!(displayed["items"][0]["revision"], 3);
+        assert_eq!(displayed["items"][0]["sequence"], original["sequence"]);
+        assert_eq!(displayed["items"][0]["issue_version"], 2);
+        assert_eq!(
+            comment_json(send_edit(&path, &rotated, &contenders[winner])),
+            latest
+        );
+    };
+    let event = issue_activity(&url, &issue, 0)
+        .into_iter()
+        .find(|event| event["sequence"] == latest["sequence"])
+        .unwrap();
+    assert_eq!(event["kind"], "comment_edited");
+    assert_eq!(event["actor"], "writer");
+    assert_eq!(event["issue_version"], 4);
+    assert!(event.get("body").is_none());
+    replay_again(&url);
+
+    for (resource, body) in [
+        ("pickup", json!({"base_revision":1,"paused":true})),
+        ("archive", json!({"base_revision":1,"archived":true})),
+    ] {
+        http()
+            .put(format!("{url}/v1/projects/default/{resource}"))
+            .bearer_auth(USER)
+            .json(&body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let fresh = comment_edit(Uuid::new_v4(), 3, "New edit while archived");
+    assert_eq!(send_edit(&edit_url, &rotated, &fresh).status(), 409);
+    replay_again(&url);
+    restore::stop_server(server);
+    let (server, url) = fixture.server("");
+    replay_again(&url);
+    fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
+    let db = Connection::open(&fixture.db).unwrap();
+    let event: (String, String, i64, i64) = db
+        .query_row(
+            "SELECT kind,actor,issue_version,comment_version FROM activity WHERE sequence=?",
+            [latest["sequence"].as_i64().unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(event, ("comment_edited".into(), "writer".into(), 4, 2));
+    drop(db);
+    let (_server, url) = fixture.server("");
+    replay_again(&url);
+}
+
+#[test]
+fn comment_edits_do_not_move_paged_comments_and_history_has_its_own_cursor() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let issue = new_issue(&url, "Paged corrections");
+    let path = comments(&url, &issue);
+    for index in 1..=33 {
+        post(
+            &path,
+            USER,
+            json!({
+                "request_id":Uuid::new_v4(),"blind":true,"body":format!("Comment {index}"),
+            }),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    let page_before = cli(&url, &["comments", &issue]);
+    let tail_before = cli(&url, &["comments", &issue, "--after", "33"]);
+    assert_eq!(page_before["next_after"], 33);
+    let edit_path = format!("{path}/2");
+    for revision in 2..=34 {
+        let body = format!("Revision {revision}");
+        let receipt = comment_json(send_edit(
+            &edit_path,
+            USER,
+            &comment_edit(Uuid::new_v4(), revision - 1, &body),
+        ));
+        assert_eq!(receipt["revision"], revision);
+    }
+    let display = cli(&url, &["comments", &issue]);
+    assert_eq!(display["next_after"], 33);
+    assert_eq!(display["items"][0]["issue_version"], 2);
+    assert_eq!(
+        display["items"][0]["sequence"],
+        page_before["items"][0]["sequence"]
+    );
+    assert_eq!(display["items"][0]["body"], "Revision 34");
+    assert_eq!(display["items"][0]["revision"], 34);
+    assert_eq!(
+        cli(&url, &["comments", &issue, "--after", "33"]),
+        tail_before
+    );
+    let first = cli(&url, &["comment-history", &issue, "2"]);
+    assert_eq!(first["items"].as_array().unwrap().len(), 32);
+    assert_eq!(first["items"][0]["body"], "Comment 1");
+    assert_eq!(first["items"][31]["body"], "Revision 32");
+    assert_eq!(first["next_after"], 32);
+    let tail = cli(&url, &["comment-history", &issue, "2", "--after", "32"]);
+    assert_eq!(tail["items"].as_array().unwrap().len(), 2);
+    assert_eq!(tail["items"][1]["body"], "Revision 34");
+    assert!(tail["next_after"].is_null());
+}
+
+#[test]
+fn run_comment_reader_sees_current_body_without_edit_or_history_access() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let issue = new_issue(&url, "Run comment visibility");
+    let path = comments(&url, &issue);
+    comment_json(post(
+        &path,
+        USER,
+        checked(Uuid::new_v4(), 1, "Original direct note"),
+    ));
+    let edit = format!("{path}/2");
+    let correction = comment_edit(Uuid::new_v4(), 1, "Corrected direct note");
+    comment_json(send_edit(&edit, USER, &correction));
+    install_agent_policy(&url);
+    let (_stream, offer) = launch_fixture(&url);
+    let run = offer["run_id"].as_str().unwrap();
+    let key = offer["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    post(
+        &format!("{url}/v1/runs/{run}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let scope = format!("run_id={run}&execution_id={execution}");
+    let page = comment_json(
+        http()
+            .get(format!("{path}?{scope}"))
+            .bearer_auth(key)
+            .send()
+            .unwrap(),
+    );
+    assert_eq!(page["items"][0]["body"], "Corrected direct note");
+    assert_eq!(page["items"][0]["issue_version"], 2);
+    assert!(
+        page["items"][0].get("revision").is_none() && page["items"][0].get("sequence").is_none()
+    );
+    assert_eq!(read_history(&edit, key).status(), 403);
+    assert_eq!(send_edit(&edit, key, &correction).status(), 403);
 }

@@ -108,6 +108,20 @@ impl ConfiguredProject<'_> {
         Ok(id)
     }
 
+    pub(crate) fn owner_scoped_issue_path(
+        &self,
+        reference: &IssueReference,
+        selector: Option<&str>,
+    ) -> Result<String> {
+        let (operand, embedded) = reference.relation_path_operand();
+        ensure!(
+            !matches!((selector, embedded), (Some(explicit), Some(project)) if explicit != project),
+            "--project does not match the issue reference"
+        );
+        let collection = self.owner_collection_path(embedded.or(selector))?;
+        Ok(format!("{collection}/{operand}"))
+    }
+
     pub(crate) fn owner_show_path(
         &self,
         reference: &IssueReference,

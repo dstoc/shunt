@@ -105,7 +105,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 76;
+pub(crate) const SCHEMA_VERSION: u32 = 77;
 
 #[cfg(test)]
 enum RunAccess {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::issue_comments::{
-    AppendComment, CommentPage, CommentReceipt, CommentTarget, ListComments,
+    AppendComment, CommentEditReceipt, CommentHistory, CommentPage, CommentReceipt, CommentTarget,
+    EditComment, ListCommentHistory, ListComments,
 };
 use axum::extract::RawQuery;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -221,4 +222,112 @@ pub(super) async fn list_selected(
         agent,
     )
     .await
+}
+
+pub(super) async fn edit(
+    State(app): State<App>,
+    Path((id, comment)): Path<(Uuid, i64)>,
+    raw_query: RawQuery,
+    headers: HeaderMap,
+    body: Result<Json<EditComment>, JsonRejection>,
+) -> Result<Json<CommentEditReceipt>, ApiError> {
+    edit_response(
+        app,
+        CommentListTarget::Unscoped(id),
+        comment,
+        raw_query,
+        headers,
+        body,
+    )
+    .await
+}
+
+pub(super) async fn edit_selected(
+    State(app): State<App>,
+    Path((project, reference, comment)): Path<(String, String, i64)>,
+    raw_query: RawQuery,
+    headers: HeaderMap,
+    body: Result<Json<EditComment>, JsonRejection>,
+) -> Result<Json<CommentEditReceipt>, ApiError> {
+    edit_response(
+        app,
+        CommentListTarget::Scoped { project, reference },
+        comment,
+        raw_query,
+        headers,
+        body,
+    )
+    .await
+}
+
+async fn edit_response(
+    app: App,
+    target: CommentListTarget,
+    comment: i64,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: Result<Json<EditComment>, JsonRejection>,
+) -> Result<Json<CommentEditReceipt>, ApiError> {
+    let key = bearer(&headers)?;
+    if query.is_some_and(|query| !query.is_empty()) {
+        return Err(ApiError::Domain(Error::Invalid(
+            "invalid comment edit query",
+        )));
+    }
+    let body = body
+        .map(|Json(body)| body)
+        .map_err(|_| Error::Invalid("invalid comment edit request"));
+    Ok(Json(
+        app.change(move |db| db.edit_comment(&key, target.as_target(), comment, body))
+            .await?,
+    ))
+}
+
+pub(super) async fn history(
+    State(app): State<App>,
+    Path((id, comment)): Path<(Uuid, i64)>,
+    headers: HeaderMap,
+    query: Result<Query<ListCommentHistory>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    history_response(
+        app,
+        CommentListTarget::Unscoped(id),
+        comment,
+        headers,
+        query,
+    )
+    .await
+}
+
+pub(super) async fn history_selected(
+    State(app): State<App>,
+    Path((project, reference, comment)): Path<(String, String, i64)>,
+    headers: HeaderMap,
+    query: Result<Query<ListCommentHistory>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    history_response(
+        app,
+        CommentListTarget::Scoped { project, reference },
+        comment,
+        headers,
+        query,
+    )
+    .await
+}
+
+async fn history_response(
+    app: App,
+    target: CommentListTarget,
+    comment: i64,
+    headers: HeaderMap,
+    query: Result<Query<ListCommentHistory>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let key = bearer(&headers)?;
+    let query = query
+        .map(|Query(query)| query)
+        .map_err(|_| Error::Invalid("invalid comment history query"));
+    let page: CommentHistory = app
+        .db(move |db| db.comment_history(&key, target.as_target(), comment, query))
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
