@@ -357,7 +357,7 @@ Use the observed versions and exact action name. Pass one `--evidence-version UU
 
 The direct-user HTTP endpoints are `GET /v1/projects/{project}/issues/{id}/workflow` and `POST /v1/projects/{project}/issues/{id}/transition/{action}`. Both accept an issue UUID or number. The direct-user response has a null `route_decision`. Each CLI command sends one request.
 
-Backlog and terminal issues stay outside normal route queues. The qualified transition endpoint also applies explicit backlog activation without a route. Existing lifecycle-only requests are unchanged: `POST /v1/issues/{id}/activation/{action}` activates backlog, and `POST /v1/issues/{id}/workflow/{action}` can also reopen in the configured project. Reopening remains HTTP-only and can block dependent issues again. No actions are offered for archived projects or while dispatch is held after restore.
+Backlog and terminal issues stay outside normal route queues. Use `shunt issue actions ops/1` to inspect a configured backlog activation or terminal reopening action, then `shunt issue transition ops/1 ACTION` with the observed versions and any required evidence. Neither action needs a route. Reopening can block dependent issues again. The unqualified lifecycle-only HTTP endpoints retain their configured-project behavior. No actions are offered for archived projects or while dispatch is held after restore.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 

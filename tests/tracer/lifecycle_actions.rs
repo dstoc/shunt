@@ -842,7 +842,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     assert_eq!(completed["workflow_state"], terminal.to_string());
     let terminal_actions = cli(&url, &["actions", reference]);
     assert_eq!(terminal_actions["workflow_state"], terminal.to_string());
-    assert_eq!(terminal_actions["available_actions"], json!([]));
+    assert_eq!(terminal_actions["available_actions"], json!(["reopen"]));
     let pin = &completed["transition_evidence"];
     assert_eq!(pin["actor"], "user");
     assert_eq!(pin["action"], "activate");
@@ -1067,19 +1067,20 @@ fn human_routed_sibling_actions_require_current_route_and_pin_evidence() {
             .clone()
     };
     assert_eq!(pin(&url), second["version_id"]);
-    // Sibling terminal reopening stays outside this slice.
+    // The explicit reopen action does not reuse proof from the prior visit.
     let closed = preview(&url, member, 1);
-    assert_eq!(closed["available_actions"], json!([]));
+    assert_eq!(closed["available_actions"], json!(["reopen"]));
+    let refused = post(
+        &format!("{url}{path}/transition/reopen"),
+        member,
+        json!({
+            "base_version":closed["version"],"workflow_revision":80
+        }),
+    );
+    assert_eq!(refused.status(), 409);
     assert_eq!(
-        post(
-            &format!("{url}{path}/transition/reopen"),
-            member,
-            json!({
-                "base_version":closed["version"],"workflow_revision":80
-            })
-        )
-        .status(),
-        409
+        refused.json::<Value>().unwrap()["artifact_gates"][0]["status"],
+        "stale"
     );
 
     let park = |verb: &str, view: &Value| {
