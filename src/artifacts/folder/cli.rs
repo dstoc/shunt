@@ -11,125 +11,35 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
 use tempfile::TempDir;
-use uuid::Uuid;
 
 use super::{Entry, Publish, source, validate_manifest};
-use crate::artifacts::Receipt;
 use crate::client;
 use crate::issue_reference::{ConfiguredProject, IssueReference};
 
 // Sixteen manifest entries with 240-byte paths and hex digests fit in 8 KiB.
 const MAX_METADATA_BYTES: u64 = 8 * 1024;
 
-#[derive(clap::Subcommand)]
-pub(crate) enum Command {
-    /// Publish an immutable snapshot of a local directory.
-    Upload {
-        issue: IssueReference,
-        name: String,
-        /// A stable directory containing 1 to 16 regular files.
-        directory: PathBuf,
-        /// The observed issue version.
-        #[arg(long)]
-        base_version: i64,
-        /// Supply and retain a UUID to retry the same upload across invocations.
-        #[arg(long, default_value_t = Uuid::new_v4())]
-        request_id: Uuid,
-    },
-    /// Print the current version receipt for an exact folder name.
-    Current { issue: IssueReference, name: String },
-    /// Show the manifest of an exact folder version.
-    Show {
-        issue: IssueReference,
-        version: Uuid,
-        /// Print the manifest as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Download an exact folder version into a new local directory.
-    Download {
-        issue: IssueReference,
-        version: Uuid,
-        /// Create this destination directory.
-        #[arg(long)]
-        out: PathBuf,
-    },
-}
-
-impl Command {
-    pub(crate) fn run(self, project: &ConfiguredProject<'_>) -> Result<()> {
-        match self {
-            Self::Upload {
-                issue,
-                name,
-                directory,
-                base_version,
-                request_id,
-            } => {
-                let publish = Publish {
-                    name,
-                    request_id,
-                    base_version,
-                };
-                publish.validate()?;
-                let path = project.owner_issue_path(&issue)?;
-                let body = source::encode(&directory)
-                    .with_context(|| format!("read source directory {directory:?}"))?;
-                let request = project
-                    .api
-                    .request(
-                        reqwest::Method::POST,
-                        &format!("{path}/folders"),
-                        project.owner_key,
-                    )
-                    .query(&publish)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body);
-                crate::print_json(&client::request_bounded(request, MAX_METADATA_BYTES)?)
-            }
-            Self::Current { issue, name } => {
-                let path = project.owner_issue_path(&issue)?;
-                let request = project
-                    .api
-                    .get(&format!("{path}/folders"), project.owner_key)
-                    .query(&[("name", name)]);
-                let bytes = client::request_bounded(request, MAX_METADATA_BYTES)?;
-                let receipt: Receipt = serde_json::from_slice(&bytes)
-                    .map_err(|_| anyhow!("invalid folder version receipt"))?;
-                ensure!(
-                    Uuid::parse_str(&receipt.version_id).is_ok() && receipt.issue_version > 0,
-                    "invalid folder version receipt"
-                );
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
-                Ok(())
-            }
-            Self::Show {
-                issue,
-                version,
-                json,
-            } => {
-                let path = project.owner_issue_path(&issue)?;
-                let entries = read_manifest(project, &format!("{path}/folders/{version}"))?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&entries)?);
-                } else {
-                    println!("PATH\tBYTES\tSHA-256");
-                    for entry in entries {
-                        println!("{}\t{}\t{}", entry.path, entry.bytes, entry.sha256);
-                    }
-                }
-                Ok(())
-            }
-            Self::Download {
-                issue,
-                version,
-                out,
-            } => {
-                let path = project.owner_issue_path(&issue)?;
-                download(project, &format!("{path}/folders/{version}"), &out)
-            }
-        }
-    }
+pub(crate) fn attach(
+    project: &ConfiguredProject<'_>,
+    issue: &IssueReference,
+    directory: &Path,
+    publish: Publish,
+) -> Result<()> {
+    publish.validate()?;
+    let path = project.owner_issue_path(issue)?;
+    let body = source::encode(directory)
+        .with_context(|| format!("read source directory {directory:?}"))?;
+    let request = project
+        .api
+        .request(
+            reqwest::Method::POST,
+            &format!("{path}/folders"),
+            project.owner_key,
+        )
+        .query(&publish)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
+    crate::print_json(&client::request_bounded(request, MAX_METADATA_BYTES)?)
 }
 
 fn read_manifest(project: &ConfiguredProject<'_>, route: &str) -> Result<Vec<Entry>> {
@@ -141,7 +51,7 @@ fn read_manifest(project: &ConfiguredProject<'_>, route: &str) -> Result<Vec<Ent
     Ok(entries)
 }
 
-fn download(project: &ConfiguredProject<'_>, route: &str, out: &Path) -> Result<()> {
+pub(crate) fn download(project: &ConfiguredProject<'_>, route: &str, out: &Path) -> Result<()> {
     let name = out
         .file_name()
         .context("expected a destination directory name")?;

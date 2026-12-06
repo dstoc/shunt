@@ -1132,10 +1132,24 @@ fn activation_commits_only_explicit_exact_evidence_and_restores_the_pin() {
                     );
                 }
                 "opposite kind supersedes" => {
+                    let opposite = if kind == "file" {
+                        "artifact_folders"
+                    } else {
+                        "artifact_versions"
+                    };
+                    // Preserve the combined name's version sequence while backdating the pin.
                     assert_eq!(
                         tx.execute(
-                            &format!("UPDATE {table} SET base_version=3 WHERE id=?"),
+                            &format!("UPDATE {table} SET base_version=3,version=3 WHERE id=?"),
                             [&selected]
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    assert_eq!(
+                        tx.execute(
+                            &format!("UPDATE {opposite} SET version=4 WHERE id=?"),
+                            [&wrong_kind]
                         )
                         .unwrap(),
                         1

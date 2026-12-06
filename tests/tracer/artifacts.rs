@@ -29,6 +29,7 @@ fn run(url: &str, args: &[&str]) -> Result<Value> {
 fn file_metadata(receipt: &Value) -> Value {
     serde_json::json!({
         "version_id": receipt["version_id"],
+        "version": receipt["version"],
         "issue_version": receipt["issue_version"],
         "kind": "file",
         "content_type": null
@@ -51,9 +52,10 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
         &url,
         &[
             "artifact",
-            "upload",
+            "attach",
             &number,
             name,
+            "--file",
             path.to_str().unwrap(),
             "--base-version",
             "1",
@@ -73,9 +75,9 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout)?;
     assert!(help.contains("JSON Output (--json)"));
-    assert!(help.contains("\n  current: Version,\n  history: Array<Version>,\n"));
+    assert!(help.contains("\n  current: ArtifactRevision,\n  history: Array<ArtifactRevision>,\n"));
     assert!(help.contains("\n  next_before: number | null,\n"));
-    assert_eq!(help.matches("type Version =").count(), 1);
+    assert_eq!(help.matches("type ArtifactRevision =").count(), 1);
     for field in receipt.as_object().unwrap().keys() {
         assert!(help.contains(&format!("\n  {field}: ")));
     }
@@ -85,7 +87,7 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     assert_eq!(
         run(&url, &["artifact", "list", &number, "--json"])?,
         serde_json::json!({
-            "items": [{"name": name, "version_id": receipt["version_id"], "issue_version": 2, "kind": "file", "content_type": null}],
+            "items": [{"name": name, "version_id": receipt["version_id"], "version": 1, "issue_version": 2, "kind": "file", "content_type": null}],
             "next_after": null
         })
     );
@@ -235,7 +237,7 @@ fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
     let show = run(&url, &["artifact", "show", id, "file-00", "--json"])?;
     assert_eq!(show["current"], versions[0]);
     assert_eq!(show["history"].as_array().unwrap(), &versions[1..33]);
-    assert_eq!(show["next_before"], versions[32]["issue_version"]);
+    assert_eq!(show["next_before"], versions[32]["version"]);
     let newer = publish("file-00")?;
     let tail = run(
         &url,
@@ -269,9 +271,10 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let req = Uuid::new_v4().to_string();
     let upload = [
         "artifact",
-        "upload",
+        "attach",
         issue,
         "log",
+        "--file",
         file,
         "--base-version",
         "1",
@@ -284,9 +287,10 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let req2 = Uuid::new_v4().to_string();
     let replace = [
         "artifact",
-        "upload",
+        "attach",
         issue,
         "log",
+        "--file",
         file,
         "--base-version",
         "2",
@@ -376,9 +380,10 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         &url,
         &[
             "artifact",
-            "upload",
+            "attach",
             issue,
             "copy",
+            "--file",
             file,
             "--base-version",
             "3",
@@ -402,21 +407,21 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let shown = run(&url, &["artifact", "show", issue, "log", "--json"])?;
     assert_eq!(shown["current"], file_metadata(&v2));
     assert_eq!(shown["history"], serde_json::json!([file_metadata(&v1)]));
-    for (id, expected) in [
-        (id1, first.as_slice()),
-        (
-            v2["version_id"].as_str().unwrap(),
-            b"<html>second version</html>".as_slice(),
-        ),
+    for (version, expected) in [
+        ("1", first.as_slice()),
+        ("2", b"<html>second version</html>".as_slice()),
     ] {
-        let dest = root.path().join(id);
+        let dest = root.path().join(version);
         run(
             &url,
             &[
                 "artifact",
-                "download",
+                "get",
                 issue,
-                id,
+                "log",
+                "--version",
+                version,
+                "--out",
                 dest.to_str().context("test path")?,
             ],
         )?;
@@ -426,9 +431,12 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
                 &url,
                 &[
                     "artifact",
-                    "download",
+                    "get",
                     issue,
-                    id,
+                    "log",
+                    "--version",
+                    version,
+                    "--out",
                     dest.to_str().context("test path")?
                 ],
             )
@@ -457,7 +465,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         issue,
         "log",
         "--version",
-        id1,
+        "1",
         "--out",
         historical_path.to_str().unwrap(),
     ];
@@ -470,7 +478,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         (other["issue_id"].as_str().unwrap(), "log"),
     ] {
         let output = owner_cli(&url)
-            .args(["artifact", "get", scope, name, "--version", id1, "--out"])
+            .args(["artifact", "get", scope, name, "--version", "2", "--out"])
             .arg(&rejected_path)
             .output()?;
         assert!(!output.status.success());
@@ -480,7 +488,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
 
     let denied = owner_cli(&url)
         .env("SHUNT_API_KEY", "sk-shn-synthetic-test-runner")
-        .args(["artifact", "get", issue, "log", "--version", id1, "--out"])
+        .args(["artifact", "get", issue, "log", "--version", "1", "--out"])
         .arg(&rejected_path)
         .output()?;
     assert!(!denied.status.success());

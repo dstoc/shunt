@@ -60,6 +60,68 @@ fn removed_server_flag_is_rejected_before_or_after_the_command() {
     }
 }
 
+#[test]
+fn artifact_attach_requires_one_source_and_keeps_folders_owner_only() {
+    const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let sources: [&[&str]; 5] = [
+        &["--file", "not-a-file"],
+        &["--folder", "not-a-folder"],
+        &["--text"],
+        &["--link", "https://example.invalid/evidence"],
+        &["--pull-request", "https://example.invalid/pull/42"],
+    ];
+    let attach = || {
+        let mut command = cli();
+        command.env("SHUNT_API_KEY", "sk-shu-fixture-only").args([
+            "artifact",
+            "attach",
+            ISSUE,
+            "proof",
+            "--base-version",
+            "1",
+        ]);
+        command
+    };
+    let missing = attach().output().unwrap();
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+    for (i, source) in sources.iter().enumerate() {
+        for other in &sources[i + 1..] {
+            let multiple = attach().args(*source).args(*other).output().unwrap();
+            assert_eq!(multiple.status.code(), Some(2), "{multiple:?}");
+            assert!(String::from_utf8_lossy(&multiple.stderr).contains("cannot be used with"));
+        }
+    }
+    let wrong_flag = attach()
+        .args(sources[1])
+        .args(["--content-type", "text/markdown"])
+        .output()
+        .unwrap();
+    assert_eq!(wrong_flag.status.code(), Some(2), "{wrong_flag:?}");
+
+    for key in [
+        "sk-shr-fixture-only",
+        "sk-shn-fixture-only",
+        "sk-she-fixture-only",
+    ] {
+        let folder = attach()
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_AGENT_RUN", ISSUE)
+            .env("SHUNT_AGENT_EXECUTION", ISSUE)
+            .args(sources[1])
+            .output()
+            .unwrap();
+        assert!(!folder.status.success() && folder.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&folder.stderr).contains("--folder requires an owner key"));
+    }
+    for args in [
+        &["artifact", "upload"][..],
+        &["artifact", "folder", "upload"],
+    ] {
+        let retired = cli().args(args).output().unwrap();
+        assert_eq!(retired.status.code(), Some(2), "{retired:?}");
+    }
+}
+
 async fn bounded_output(command: Command) -> Output {
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -168,7 +230,18 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                     ),
                     path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders") => (
                         StatusCode::OK,
-                        Json(json!({"version_id":FOREIGN,"issue_version":2,"kind":"file","content_type":null})),
+                        Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2})),
+                    ),
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts") => (
+                        StatusCode::OK,
+                        Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null})),
+                    ),
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts/versions") => (
+                        StatusCode::OK,
+                        Json(json!({"name":"proof", "current":{
+                            "version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null,
+                            "manifest":[{"path":"one.txt","bytes":1,"sha256":"0".repeat(64)}]
+                        }, "history":[], "next_before":null})),
                     ),
                     path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders/{FOREIGN}") => (
                         StatusCode::OK,
@@ -426,25 +499,26 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let mut folder_current = owner();
     folder_current
         .env("SHUNT_PROJECT", NAME)
-        .args(["artifact", "folder", "current", "42", "proof"]);
+        .args(["artifact", "current", "42", "proof"]);
     assert!(bounded_output(folder_current).await.status.success());
     let folders = format!("/v1/projects/ops-7/issues/{ISSUE}/folders");
+    let artifacts = format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts");
     expect(&[
         (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::GET, &format!("{folders}?name=proof")),
+        (Method::GET, &format!("{artifacts}?name=proof")),
     ]);
 
     let version = format!("{folders}/{FOREIGN}");
     let mut folder_show = owner();
     folder_show
         .env("SHUNT_PROJECT", "default")
-        .args(["artifact", "folder", "show", &reference, FOREIGN, "--json"]);
+        .args(["artifact", "show", &reference, "proof", "--json"]);
     assert!(bounded_output(folder_show).await.status.success());
     expect(&[
         (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::GET, &version),
+        (Method::GET, &format!("{artifacts}/versions?name=proof")),
     ]);
 
     let root = tempfile::tempdir().unwrap();
@@ -454,7 +528,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let mut folder_upload = owner();
     folder_upload
         .env("SHUNT_PROJECT", NAME)
-        .args(["artifact", "folder", "upload", "42", "proof"])
+        .args(["artifact", "attach", "42", "proof", "--folder"])
         .arg(&source)
         .args(["--base-version", "1", "--request-id", FOREIGN]);
     let output = bounded_output(folder_upload).await;
@@ -472,13 +546,14 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let mut folder_download = owner();
     folder_download
         .env("SHUNT_PROJECT", NAME)
-        .args(["artifact", "folder", "download", "42", FOREIGN, "--out"])
+        .args(["artifact", "get", "42", "proof", "--version", "1", "--out"])
         .arg(&out);
     let output = bounded_output(folder_download).await;
     assert!(!output.status.success() && !out.exists(), "{output:?}");
     expect(&[
         (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::GET, &format!("{artifacts}?name=proof&version=1")),
         (Method::GET, &version),
         (Method::GET, &format!("{version}/member?path=one.txt")),
     ]);
@@ -1114,17 +1189,23 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
                 page.lines()
                     .any(|line| line.split_whitespace().next() == Some(name))
             };
-            assert!(listed("upload"));
-            for verb in [
-                "list", "show", "get", "current", "download", "reaffirm", "folder",
-            ] {
+            assert!(listed("attach"));
+            assert!(!listed("upload"));
+            assert!(!listed("download") && !listed("folder"));
+            for verb in ["list", "show", "get", "current", "reaffirm"] {
                 assert_eq!(listed(verb), owner, "{verb}: {page}");
             }
         }
     }
-    let upload = help(bounded_output(render(run, &["artifact", "upload", "--help"])).await);
-    assert!(upload.contains("Agents use their admitted execution"));
-    assert!(upload.contains("type Receipt ="));
+    for (key, folders) in [(run, false), (owner, true)] {
+        let attach = help(bounded_output(render(key, &["artifact", "attach", "--help"])).await);
+        assert!(attach.contains("Agents use their admitted execution"));
+        assert!(attach.contains("type Receipt ="));
+        for source in ["--file", "--text", "--link", "--pull-request"] {
+            assert!(attach.contains(source), "{attach}");
+        }
+        assert_eq!(attach.contains("--folder"), folders, "{attach}");
+    }
     let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
     assert!(issue_help.contains("handoff"));
     assert!(
@@ -1727,4 +1808,80 @@ fn utility_json_help_uses_config_restore_usage_and_assignment_types() {
         assert!(!short.contains("JSON Input") && !short.contains("JSON Output"));
     }
     assert!(!render(&["execute"], "--help").contains("JSON Output"));
+}
+
+#[tokio::test]
+async fn artifact_show_validates_every_manifest_and_caps_current_metadata() {
+    const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309839";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(|uri: Uri| async move {
+            let mut folder = json!({"version_id":ID,"version":1,"issue_version":2,"kind":"folder","content_type":null});
+            let mut current = json!({"version_id":ID,"version":2,"issue_version":3,"kind":"file","content_type":null});
+            let entry = json!({"path":"report.txt","bytes":1,"sha256":"0".repeat(64)});
+            let mut history = json!([]);
+            match uri.query().unwrap_or("") {
+                "name=missing" => current = folder,
+                "name=unexpected" => current["manifest"] = json!([entry]),
+                "name=null" => current["manifest"] = json!(null),
+                "name=bad-history" => {
+                    let mut invalid = entry;
+                    invalid["path"] = json!("../escape");
+                    folder["manifest"] = json!([invalid]);
+                    history = json!([folder]);
+                }
+                "name=oversized" => return Json(json!({"padding":"x".repeat(9000)})),
+                _ => {
+                    folder["manifest"] = json!([entry]);
+                    history = json!([folder]);
+                }
+            }
+            Json(json!({"name":"proof","current":current,"history":history,"next_before":null}))
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let owner = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_API_KEY", "sk-shu-synthetic-owner");
+        command
+    };
+    for (name, error) in [
+        ("missing", "missing folder manifest"),
+        ("unexpected", "unexpected manifest"),
+        ("null", "invalid artifact history response"),
+        ("bad-history", "invalid folder member path"),
+    ] {
+        for format in [None, Some("--json")] {
+            let mut command = owner();
+            command.args(["artifact", "show", ISSUE, name]).args(format);
+            let output = bounded_output(command).await;
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(error),
+                "{output:?}"
+            );
+        }
+    }
+    let mut command = owner();
+    command.args(["artifact", "show", ISSUE, "proof", "--json"]);
+    let response = parse_report(bounded_output(command).await);
+    assert_eq!(response["history"][0]["manifest"][0]["path"], "report.txt");
+    let mut command = owner();
+    command.args(["artifact", "current", ISSUE, "oversized"]);
+    let output = bounded_output(command).await;
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds 8192 bytes"));
+    server.abort();
 }

@@ -370,7 +370,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 61 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 62 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Pause runner pickup
 
@@ -577,81 +577,48 @@ The time window uses Unix seconds in UTC and includes the start but excludes the
 
 The API is `GET /v1/runs/usage` for the configured project or `GET /v1/projects/{project}/runs/usage` with a stable project ID. Both use the query parameters `since` and `until` and return an `items` array and `next_cursor`. Pass that cursor with the same project and time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
 
-## Store one file as issue evidence
+## Attach issue evidence
 
-A direct user can publish a named file of up to 64 KiB. Use the issue version from `issue show` and a fresh request UUID. Keep that UUID if you retry after a lost response. An exact retry returns the original receipt even after a later upload. A changed upload with the same request ID or a new upload against a stale issue version returns HTTP 409.
-
-```bash
-SHUNT_SERVER="$url" "$bin" artifact upload "$id" test-output ./result.txt \
+```sh
+SHUNT_SERVER="$url" "$bin" artifact attach "$id" test-output --file ./result.txt \
     --base-version "$issue_version" --request-id "$request_id"
-SHUNT_SERVER="$url" "$bin" artifact current "$id" test-output
-SHUNT_SERVER="$url" "$bin" artifact download "$id" "$version_id" ./saved-result.txt
-```
-
-Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue reference, the exact version UUID, and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
-
-Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish or download non-folder evidence in a selected project. The HTTP forms are `POST /v1/projects/{project}/issues/{id}/artifacts` and `GET /v1/projects/{project}/issues/{id}/artifacts/{version}`. Retain the returned version UUID for evidence selection and historical downloads. Owner `artifact list`, `artifact show`, `artifact current`, and `artifact get` also support qualified references. Owner folder reads also accept qualified references.
-
-For non-folder evidence, pass one input to `artifact upload`: a file path, `--text` to read UTF-8 from standard input, `--link URL`, or `--pull-request URL`. Links require absolute HTTP(S) URLs without user information; pull-request references require HTTPS. Shunt saves the URL as supplied and does not open it or verify a pull request. A file or text upload can declare `--content-type` for workflow gates. Text defaults to `text/plain`; an untyped file has no declared media type. Exact downloads are always byte attachments.
-
-An admitted agent uses the same upload command with an issue reference, the observed issue version, and the run credentials injected by the executor. Shunt resolves the agent's live claim on that issue in its current state visit. An exact retry returns the original receipt only while that same claim remains live. Use a fresh request UUID for new evidence under a later claim. The HTTP form is `POST /v1/agents/{run}/executions/{execution}/issues/{issue}/artifacts` with the same metadata and file bytes as the owner upload.
-
-Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.
-
-### Find file artifacts and versions
-
-```bash
 SHUNT_SERVER="$url" "$bin" artifact list "$id"
+SHUNT_SERVER="$url" "$bin" artifact current "$id" test-output
 SHUNT_SERVER="$url" "$bin" artifact show "$id" test-output --json
-```
-
-The owner commands `artifact list`, `artifact show`, and `artifact current` accept a qualified reference such as `PROJECT/NUMBER`. A bare number uses `SHUNT_PROJECT` or the sole accessible project. A bare UUID uses the configured-project endpoint. Use `--json` for machine-readable metadata. Pass an exact, case-sensitive name to `artifact show`. Use a returned version UUID with `artifact download`.
-
-`artifact list` returns up to 32 names in ascending order, with the current version UUID and issue version at publication for each name. Pass `next_after` to `--after` for the next page. `artifact show` returns the current version and up to 32 older versions in descending issue version order. Pass `next_before` to `--before` for the next history page. The current version reflects the latest publication when each page is read. A null continuation value means the page reached the end.
-
-For a selected project, use `GET /v1/projects/{project}/issues/{id}/artifacts/names` with optional `after` or `GET /v1/projects/{project}/issues/{id}/artifacts/versions` with `name` and optional `before`. For the configured project, the same reads are available under `/v1/issues/{id}/artifacts`.
-
-### Download a file by name
-
-```bash
 SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --out ./saved-result.txt
-SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --version "$version_id" --out ./earlier-result.txt
+SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --version 1 --out ./earlier-result.txt
 ```
 
-`artifact get` accepts `PROJECT/NUMBER`. A bare number uses `SHUNT_PROJECT` or the sole accessible project, and a bare UUID uses the configured-project endpoint. The command resolves the current version of the exact name and downloads that version from the same issue. With `--version`, the version UUID must belong to that issue and name. Use a fresh destination path. The command creates the file after receiving all the bytes and leaves an existing destination intact.
+Each exact name on an issue has one history, numbered from 1. Attaching or reaffirming appends a version, even when the new value has a different kind. The receipt includes `version` (the number for this name), `version_id` (the immutable UUID for workflow evidence), and `issue_version` at publication. Use the current issue version from `issue show` when attaching. Keep the request UUID to recover the same receipt after a lost response. An exact retry keeps its number. A changed request, including reuse of the request ID for a different source kind, or a stale issue version returns HTTP 409.
 
-The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current version receipt. Add `version` to look up an exact version UUID for that name. The same lookup is available at `GET /v1/projects/{project}/issues/{id}/artifacts` for a selected project. To download the returned version, append `/{version_id}` to the same issue’s `/artifacts` path and omit the metadata query parameters.
+Pass one source to `artifact attach`: `--file PATH` (up to 64 KiB), `--folder DIR` (owner only), `--text` (UTF-8 from stdin), `--link URL`, or `--pull-request URL`. Links require absolute HTTP(S) URLs without user information. Pull request references require HTTPS. Shunt stores URLs as supplied and does not open them. Use `--content-type` for file or text evidence. Text defaults to `text/plain`.
 
-## Publish a folder snapshot
+An admitted agent can attach a non-folder artifact using its live claim, an issue reference in its project, and the current issue version. An exact retry requires that same claim to remain live. Use a fresh request ID for evidence under a later claim.
 
-Use the direct-user key and the observed issue version from `issue show`. The upload returns the immutable `version_id` and the issue version at publication.
+### Inspect and download a version
 
-```bash
-SHUNT_SERVER="$url" "$bin" artifact folder upload "$id" proof ./results \
+Owner commands accept `PROJECT/NUMBER`. A bare number uses `SHUNT_PROJECT` or the sole accessible project. A bare UUID uses the configured-project endpoint.
+
+`artifact list` returns up to 32 names in ascending order. Pass `next_after` to `--after` for the next page. `artifact show` returns the current version and up to 32 older versions in descending numeric order. Pass `next_before` to `--before` for the next page. Only `show` prints folder manifests. Use `--json` for machine-readable list and show output.
+
+`artifact get` downloads the current version by default. Use `--version` with a positive number to select an older version. Pass a fresh path to `--out`: Shunt creates a file for file, text, and URL artifacts, or a directory for folder snapshots. An existing path stays intact.
+
+The owner API resolves metadata at `GET /v1/projects/{project}/issues/{id}/artifacts?name=...` with optional numeric `version`. The configured-project form omits `/projects/{project}`. List names at `/artifacts/names` with optional `after`, or read history at `/artifacts/versions` with `name` and optional `before`. To read immutable contents, use the returned `version_id` at `/artifacts/{version_id}`, or use `/folders/{version_id}` and `/folders/{version_id}/member?path=...` for a folder’s manifest and members.
+
+### Attach and retrieve a folder snapshot
+
+```sh
+SHUNT_SERVER="$url" "$bin" artifact attach "$id" proof --folder ./results \
     --base-version "$issue_version" --request-id "$request_id"
+SHUNT_SERVER="$url" "$bin" artifact show "$id" proof
+SHUNT_SERVER="$url" "$bin" artifact get "$id" proof --version 1 --out ./saved-proof
 ```
 
-On Linux with procfs mounted at `/proc`, choose a directory you control and keep its path and contents stable during the upload. Shunt recursively reads regular files, including dotfiles and zero-byte files. It rejects symlinks, special files, empty directories, invalid member paths, and sources over the limits below. Use a directory containing only the files you intend to publish.
+On Linux with procfs at `/proc`, choose a source directory you control and keep it stable during the upload. Shunt snapshots regular files, including dotfiles and empty files. It rejects symlinks, special files, empty directories, and invalid paths. Download requires an existing parent directory you control, on a case-sensitive filesystem with no-replace rename. Shunt validates the manifest, checks every member's length and SHA-256, and publishes the complete directory without replacing anything.
 
-If the response is lost, retry with the same issue, name, base version, request UUID, member paths, and bytes. Supply and retain your own `--request-id` for this purpose. Omitting it generates a new UUID on each invocation. An exact retry returns the original receipt, even after a later upload. A changed upload with the same request ID or a new upload with a stale issue version returns HTTP 409.
+For an HTTP upload, POST to the selected issue’s `/folders` path using the owner key and the `name`, `base_version`, and `request_id` query parameters. Send a JSON object with a `files` array. Each file has an `entry` with `path`, `bytes`, and lowercase `sha256`, and a `content_base64` string with standard padded Base64. Paths are case-sensitive and relative, with ASCII letters, digits, periods, underscores, and hyphens in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB total decoded content, and 512 KiB on the wire.
 
-Use the direct-user key to send a single JSON body to `POST /v1/projects/{project}/issues/{issue_id}/folders` for a selected project or `POST /v1/issues/{issue_id}/folders` for a bare issue UUID. Supply `name`, `base_version` and `request_id` as query parameters. The body contains a `files` array. Each file has an `entry` object with `path`, `bytes` and lowercase `sha256`, and a `content_base64` string with standard padded Base64. The server sorts paths and validates the entire payload before publishing it. Paths are case-sensitive relative names with ASCII letters, digits, underscores, hyphens and periods in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB decoded content and 512 KiB on the wire.
-
-Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version receipt. Use `GET /v1/issues/{issue_id}/folders/{version_id}` to read the exact sorted manifest. Add `/member?path=...` to download one member as an opaque attachment. Numbered issue references use `/v1/projects/{project}/issues/{issue_id}/folders` for upload and current, with the same version and member suffixes for reads. Bare UUIDs keep the unqualified paths. Folder operations require the owner key and an issue in the selected project. Bare UUIDs remain limited to the configured project. File and folder names and request IDs have separate namespaces. Both publication operations use the issue's current version.
-
-A failed upload leaves the prior folder version current. Replaying a matching request returns its original version receipt even after replacement. Offline backup verifies the manifest hash and member lengths in addition to the referenced file digests.
-
-Use the direct user key to inspect or download a folder. Use an issue UUID or a numbered reference such as `PROJECT/NUMBER`. Bare numbers use `SHUNT_PROJECT` or the sole accessible project.
-
-```bash
-SHUNT_SERVER="$url" "$bin" artifact folder current "$id" proof
-SHUNT_SERVER="$url" "$bin" artifact folder show "$id" "$version_id" --json
-SHUNT_SERVER="$url" "$bin" artifact folder download "$id" "$version_id" --out ./saved-proof
-```
-
-`current` returns the version UUID and issue version at publication as JSON. Pass that UUID to `show` to inspect its exact manifest. Omit `--json` to display a table of member paths, byte counts, and SHA-256 digests.
-
-The download requires an exact version UUID, Linux with procfs mounted at `/proc`, and a fresh destination on a case-sensitive filesystem that supports no-replace rename. Use an existing, stable parent hierarchy you control. Shunt verifies the manifest against the version's stored digest and checks every member's length and SHA-256 before publishing the complete directory. An existing destination, including a symlink, stays intact.
+Offline backup includes all versions and validates their numbering, content hashes, folder manifests, and member lengths. Equal file bytes share one blob.
 
 ## Create and list projects
 
@@ -668,7 +635,7 @@ Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name
 
 Run commands that take an issue reference accept a UUID, an exact project name or ID followed by `/NUMBER`, or a bare number in the run's project. `SHUNT_PROJECT` does not change that project. All command permissions still apply. Integration actions and transitions, and the existing workflow activity stream, still take issue UUIDs.
 
-For owner issue show, edit, comment, comments, actions, transition, approve, reject, move, block and unblock, and artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue show, edit, comment, comments, actions, transition, approve, reject, move, block and unblock, and artifact attach, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
 Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits, and folder operations follow the same project rules. Duplicate edits remain limited to the configured project. UUID handling is unchanged.
 

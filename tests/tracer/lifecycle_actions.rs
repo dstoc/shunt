@@ -783,9 +783,10 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     fs::write(&evidence, "owner evidence for this backlog visit").unwrap();
     let receipt: Value = serde_json::from_slice(&owner_command(&[
         "artifact",
-        "upload",
+        "attach",
         reference,
         "proof",
+        "--file",
         evidence.to_str().unwrap(),
         "--base-version",
         &approved["version"].to_string(),

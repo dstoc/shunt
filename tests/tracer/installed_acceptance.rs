@@ -249,9 +249,10 @@ fn installed_command_acceptance() {
             USER,
             &[
                 "artifact",
-                "upload",
+                "attach",
                 id,
                 "verification",
+                "--file",
                 file.to_str().unwrap(),
                 "--base-version",
                 &version(&url, id),
@@ -490,7 +491,16 @@ fn installed_command_acceptance() {
         call(
             &url,
             USER,
-            &["artifact", "download", id, proof, dest.to_str().unwrap()]
+            &[
+                "artifact",
+                "get",
+                id,
+                "verification",
+                "--version",
+                &uploaded["version"].to_string(),
+                "--out",
+                dest.to_str().unwrap()
+            ]
         )
         .status
         .success()

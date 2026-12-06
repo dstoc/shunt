@@ -3,7 +3,7 @@
 
 mod cli;
 mod source;
-pub(crate) use cli::Command;
+pub(crate) use cli::{attach, download};
 
 use std::collections::BTreeSet;
 
@@ -152,7 +152,9 @@ pub(crate) fn manifest_digest<'a>(
     Ok(digest(&SHA256, &bytes).as_ref().try_into().unwrap())
 }
 
-fn validate_manifest<'a>(entries: impl ExactSizeIterator<Item = &'a Entry>) -> Result<()> {
+pub(super) fn validate_manifest<'a>(
+    entries: impl ExactSizeIterator<Item = &'a Entry>,
+) -> Result<()> {
     ensure!(
         (1..=MAX_FILES).contains(&entries.len()),
         "folder requires 1 to 16 files"

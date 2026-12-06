@@ -50,7 +50,7 @@ fn snapshot(db: &Path, id: &str) -> Result<(u64, u64, u64, u64, u64)> {
 }
 
 #[test]
-fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
+fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = root.path().join("folder-cli.sqlite");
     let (server, url) = start_server(&db, root.path())?;
@@ -74,25 +74,28 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
     };
     let page = file("out/page.html", b"original file bytes");
     let empty = file("empty", b"");
-    let first = publish(1, vec![page.clone(), empty.clone()])?;
-    let recent = publish(2, vec![file("replacement", b"latest bytes")])?;
-    let file_bytes = b"same-named single file";
-    let file_receipt: Value = web
-        .post(format!("{url}/v1/issues/{id}/artifacts"))
-        .query(&json!({
-            "name":name, "base_version":3, "request_id":Uuid::new_v4(),
-            "sha256":hex::encode(digest(&SHA256, file_bytes))
-        }))
-        .bearer_auth(USER)
-        .body(file_bytes.as_slice())
-        .send()?
-        .error_for_status()?
-        .json()?;
+    let publish_file = |base, file_bytes: &[u8]| -> Result<Value> {
+        Ok(web
+            .post(format!("{url}/v1/issues/{id}/artifacts"))
+            .query(&json!({
+                "name":name, "base_version":base, "request_id":Uuid::new_v4(),
+                "sha256":hex::encode(digest(&SHA256, file_bytes))
+            }))
+            .bearer_auth(USER)
+            .body(file_bytes.to_vec())
+            .send()?
+            .error_for_status()?
+            .json()?)
+    };
+    let first = publish_file(1, b"first ordinary file")?;
+    let middle = publish(2, vec![page.clone(), empty.clone()])?;
+    assert_eq!(middle["version"], 2);
+    let version_id = middle["version_id"].as_str().unwrap();
     let invoke = |key: &str, args: &[&str]| -> Result<std::process::Output> {
         let output = cli()
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_SERVER", &url)
-            .args(["artifact", "folder"])
+            .arg("artifact")
             .args(args)
             .output()?;
         for bytes in [&output.stdout, &output.stderr] {
@@ -102,31 +105,50 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
         }
         Ok(output)
     };
+    let folder_list = invoke(USER, &["list", &id, "--json"])?;
+    let folder_list: Value = serde_json::from_slice(&folder_list.stdout)?;
+    assert_eq!(folder_list["items"][0]["kind"], "folder");
+    assert_eq!(folder_list["items"][0]["version"], 2);
+    assert!(folder_list["items"][0].get("manifest").is_none());
+    let folder_current = invoke(USER, &["current", &id, name])?;
+    let folder_current: Value = serde_json::from_slice(&folder_current.stdout)?;
+    assert_eq!(folder_current["kind"], "folder");
+    assert_eq!(folder_current["version_id"], version_id);
+    assert!(folder_current.get("manifest").is_none());
+    let latest = publish_file(3, b"latest ordinary file")?;
+    assert_eq!(first["version"], 1);
+    assert_eq!(latest["version"], 3);
     for reference in ["default/1", id.as_str()] {
         let current = invoke(USER, &["current", reference, name])?;
         assert!(current.status.success(), "{current:?}");
-        assert_eq!(serde_json::from_slice::<Value>(&current.stdout)?, recent);
+        let current: Value = serde_json::from_slice(&current.stdout)?;
+        assert_eq!(current["version_id"], latest["version_id"]);
+        assert_eq!(current["version"], 3);
+        assert_eq!(current["kind"], "file");
     }
-    let first_id = first["version_id"].as_str().unwrap();
-    let shown = invoke(USER, &["show", &id, first_id, "--json"])?;
+    let shown = invoke(USER, &["show", &id, name, "--json"])?;
     assert!(shown.status.success());
     assert_eq!(
-        serde_json::from_slice::<Value>(&shown.stdout)?,
+        serde_json::from_slice::<Value>(&shown.stdout)?["history"][0]["manifest"],
         json!([empty["entry"], page["entry"]])
     );
+    let listed = invoke(USER, &["list", &id, "--json"])?;
+    let listed: Value = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["version_id"], latest["version_id"]);
     let help = invoke(USER, &["show", "--help"])?;
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout)?;
-    assert!(help.contains("type FolderManifest = Array<Entry>;"));
+    assert!(help.contains("manifest?: Array<Entry>"));
     assert!(help.contains("bytes: number"));
-    let plain = invoke(USER, &["show", "default/1", first_id])?;
+    let plain = invoke(USER, &["show", "default/1", name])?;
     assert!(plain.status.success());
     let text = String::from_utf8(plain.stdout)?;
-    assert!(text.starts_with("PATH\tBYTES\tSHA-256\nempty\t0\t"));
+    assert!(text.contains("  PATH\tBYTES\tSHA-256\n  empty\t0\t"));
     assert!(text.contains("out/page.html\t19\t"));
     assert!(!text.contains("replacement"));
     let out = root.path().join("saved-proof");
-    let downloaded = download(&url, USER, "default/1", first_id, &out)?;
+    let downloaded = download(&url, USER, "default/1", name, "2", &out)?;
     assert!(downloaded.status.success(), "{downloaded:?}");
     assert!(downloaded.stdout.is_empty());
     assert_eq!(fs::read(out.join("out/page.html"))?, b"original file bytes");
@@ -141,7 +163,7 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
     let unused = root.path().join("unused");
     std::os::unix::fs::symlink(&unused, &dangling)?;
     for existing in [&out, &link, &dangling, &existing_file] {
-        let refused = download(&url, USER, &id, first_id, existing)?;
+        let refused = download(&url, USER, &id, name, "2", existing)?;
         assert!(!refused.status.success());
         assert!(String::from_utf8_lossy(&refused.stderr).contains("destination already exists"));
     }
@@ -154,15 +176,15 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
         (USER, other.as_str(), "HTTP 404"),
         (RUNNER, id.as_str(), "HTTP 403"),
     ] {
-        let denied = download(&url, key, scope, first_id, &unused)?;
+        let denied = download(&url, key, scope, name, "2", &unused)?;
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains(error));
         assert!(!unused.exists());
     }
     for (suffix, query) in [
         (String::new(), ("name", name)),
-        (format!("/{first_id}"), ("name", name)),
-        (format!("/{first_id}/member"), ("path", "out/page.html")),
+        (format!("/{version_id}"), ("name", name)),
+        (format!("/{version_id}/member"), ("path", "out/page.html")),
     ] {
         let get = |project: &str, key: &str| -> Result<_> {
             Ok(web
@@ -181,20 +203,39 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
             assert_eq!(accepted.bytes()?.as_ref(), b"original file bytes");
         }
     }
-    let file_id = file_receipt["version_id"].as_str().unwrap();
+    let rejected = download(&url, USER, &id, name, "4", &unused)?;
+    assert!(!rejected.status.success() && !unused.exists());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 404"));
+    let earlier = root.path().join("earlier-file");
+    assert!(
+        download(&url, USER, &id, name, "1", &earlier)?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&earlier)?, b"first ordinary file");
+    let current_file = root.path().join("current-file");
+    assert!(
+        invoke(
+            USER,
+            &["get", &id, name, "--out", current_file.to_str().unwrap()]
+        )?
+        .status
+        .success()
+    );
+    assert_eq!(fs::read(&current_file)?, b"latest ordinary file");
     for (key, args, error) in [
         (USER, &["current", &id, "missing"][..], "HTTP 404"),
-        (USER, &["show", &id, file_id][..], "HTTP 404"),
-        (USER, &["show", &other, first_id][..], "HTTP 404"),
+        (USER, &["show", &id, "missing"][..], "HTTP 404"),
+        (USER, &["show", &other, name][..], "HTTP 404"),
         (RUNNER, &["current", &id, name][..], "HTTP 403"),
-        (RUNNER, &["show", &id, first_id][..], "HTTP 403"),
+        (RUNNER, &["show", &id, name][..], "HTTP 403"),
     ] {
         let denied = invoke(key, args)?;
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains(error));
     }
     server.stop()?;
-    assert_eq!(snapshot(&db, &id)?, (4, 2, 3, 4, 3));
+    assert_eq!(snapshot(&db, &id)?, (4, 1, 2, 4, 3));
     Ok(())
 }
 
@@ -202,13 +243,22 @@ fn download(
     url: &str,
     key: &str,
     issue: &str,
+    name: &str,
     version: &str,
     out: &Path,
 ) -> Result<std::process::Output> {
     Ok(cli()
         .env("SHUNT_API_KEY", key)
         .env("SHUNT_SERVER", url)
-        .args(["artifact", "folder", "download", issue, version, "--out"])
+        .args([
+            "artifact",
+            "get",
+            issue,
+            name,
+            "--version",
+            version,
+            "--out",
+        ])
         .arg(out)
         .output()?)
 }
@@ -232,7 +282,7 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
         cli()
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_SERVER", &url)
-            .args(["artifact", "folder", "upload", issue, "proof"])
+            .args(["artifact", "attach", issue, "proof", "--folder"])
             .arg(directory)
             .args(["--base-version", base, "--request-id", request])
             .output()
@@ -242,11 +292,13 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
         Ok(serde_json::from_slice(&output.stdout)?)
     };
     let a = accepted(upload(USER, "1", &source, "1", &first)?)?;
-    let a_id = a["version_id"].as_str().unwrap();
     assert_eq!(a["issue_version"], 2);
 
     fs::write(&member, b"replacement")?;
-    for (key, base, error) in [(USER, "1", "HTTP 409"), (RUNNER, "2", "HTTP 403")] {
+    for (key, base, error) in [
+        (USER, "1", "HTTP 409"),
+        (RUNNER, "2", "--folder requires an owner key"),
+    ] {
         let refused = upload(key, &id, &source, base, &second)?;
         assert!(!refused.status.success() && refused.stdout.is_empty());
         assert!(String::from_utf8_lossy(&refused.stderr).contains(error));
@@ -283,9 +335,11 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     let current = cli()
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", &url)
-        .args(["artifact", "folder", "current", &id, "proof"])
+        .args(["artifact", "current", &id, "proof"])
         .output()?;
-    assert_eq!(accepted(current)?, a);
+    let current = accepted(current)?;
+    assert_eq!(current["version_id"], a["version_id"]);
+    assert_eq!(current["version"], 1);
 
     let b = accepted(upload(USER, &id, &source, "2", &second)?)?;
     assert_eq!(b["issue_version"], 3);
@@ -293,11 +347,11 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     fs::write(&member, original)?;
     assert_eq!(accepted(upload(USER, &id, &source, "1", &first)?)?, a);
     let out = root.path().join("download");
-    accepted_download(&url, &id, a_id, &out)?;
+    accepted_download(&url, &id, "1", &out)?;
     assert_eq!(fs::read(out.join("out/page.html"))?, original);
     assert!(fs::read(out.join("empty"))?.is_empty());
     let out = root.path().join("updated");
-    accepted_download(&url, &id, b["version_id"].as_str().unwrap(), &out)?;
+    accepted_download(&url, &id, "2", &out)?;
     assert_eq!(fs::read(out.join("out/page.html"))?, b"replacement");
     server.stop()?;
     assert_eq!(snapshot(&db, &id)?, (3, 2, 4, 3, 2));
@@ -305,7 +359,7 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
 }
 
 fn accepted_download(url: &str, issue: &str, version: &str, out: &Path) -> Result<()> {
-    let result = download(url, USER, issue, version, out)?;
+    let result = download(url, USER, issue, "proof", version, out)?;
     assert!(result.status.success(), "{result:?}");
     Ok(())
 }
@@ -378,7 +432,7 @@ fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Re
                 .send()?;
             assert_eq!(manifest.status(), 500, "{label}");
         }
-        let failed = download(&url, USER, &id, version, &target)?;
+        let failed = download(&url, USER, &id, "proof", "1", &target)?;
         assert!(
             !failed.status.success() && failed.stdout.is_empty(),
             "{failed:?}"
@@ -666,5 +720,163 @@ fn file_and_folder_publishers_share_the_issue_version() -> Result<()> {
         })?;
     assert_eq!(folders + files, 1);
     assert_eq!(members, folders);
+    Ok(())
+}
+
+#[test]
+fn artifact_history_numbers_ignore_an_issue_edit_and_other_names() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("history.sqlite");
+    let (_server, url) = start_server(&db, root.path())?;
+    let id = issue(&url, "one name, multiple kinds")?;
+    let owner = || {
+        let mut cmd = cli();
+        cmd.env("SHUNT_API_KEY", USER).env("SHUNT_SERVER", &url);
+        cmd
+    };
+    let run = |args: &[&str]| -> Result<Value> {
+        let output = owner().args(args).output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let dir = root.path().join("input");
+    fs::create_dir(&dir)?;
+    let attach_folder = |base: &str| {
+        run(&[
+            "artifact",
+            "attach",
+            &id,
+            "proof",
+            "--folder",
+            dir.to_str().unwrap(),
+            "--base-version",
+            base,
+        ])
+    };
+    fs::write(dir.join("report"), b"first folder")?;
+    let first = attach_folder("1")?;
+    assert_eq!(first["version"], 1);
+    let edited = owner()
+        .args([
+            "issue",
+            "edit",
+            &id,
+            "--task",
+            "renamed",
+            "--base-version",
+            "2",
+        ])
+        .output()?;
+    assert!(edited.status.success(), "{edited:?}");
+
+    let blob = root.path().join("blob");
+    fs::write(&blob, b"ordinary file")?;
+    let attach_file = |name: &str, base: &str| {
+        run(&[
+            "artifact",
+            "attach",
+            &id,
+            name,
+            "--file",
+            blob.to_str().unwrap(),
+            "--base-version",
+            base,
+        ])
+    };
+    assert_eq!(attach_file("independent", "3")?["version"], 1);
+    fs::write(dir.join("report"), b"second folder")?;
+    let second = attach_folder("4")?;
+    assert_eq!(second["version"], 2);
+    assert_eq!(second["issue_version"], 5);
+    let third = attach_file("proof", "5")?;
+    assert_eq!(third["version"], 3);
+
+    let page = run(&["artifact", "show", &id, "proof", "--json"])?;
+    assert_eq!(page["current"]["version_id"], third["version_id"]);
+    assert_eq!(page["history"][0]["version_id"], second["version_id"]);
+    assert_eq!(page["history"][1]["version_id"], first["version_id"]);
+    for (ordinal, expected) in [
+        ("1", b"first folder".as_slice()),
+        ("2", b"second folder".as_slice()),
+    ] {
+        let out = root.path().join(format!("v{ordinal}"));
+        accepted_download(&url, &id, ordinal, &out)?;
+        assert_eq!(fs::read(out.join("report"))?, expected);
+    }
+    for (out, flags) in [("v3", &["--version", "3"][..]), ("latest", &[][..])] {
+        let path = root.path().join(out);
+        let output = owner()
+            .args(["artifact", "get", &id, "proof", "--out"])
+            .arg(&path)
+            .args(flags)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read(path)?, b"ordinary file");
+    }
+    Ok(())
+}
+
+#[test]
+fn upload_request_id_cannot_change_between_blob_and_folder() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("retry.sqlite");
+    let (server, url) = start_server(&db, root.path())?;
+    let id = issue(&url, "request id fence")?;
+    let web = reqwest::blocking::Client::new();
+    let post = |directory, base: i64, request: Uuid, key: &str| -> Result<_> {
+        let meta = json!({"name":"proof", "base_version":base, "request_id":request});
+        Ok(if directory {
+            web.post(format!("{url}/v1/issues/{id}/folders"))
+                .query(&meta)
+                .json(&json!({"files":[file("member", b"folder evidence")]}))
+        } else {
+            let mut meta = meta;
+            meta["sha256"] = json!(hex::encode(digest(&SHA256, b"blob evidence")));
+            web.post(format!("{url}/v1/issues/{id}/artifacts"))
+                .query(&meta)
+                .body("blob evidence")
+        }
+        .bearer_auth(key)
+        .send()?)
+    };
+    let file_request = Uuid::new_v4();
+    let folder_request = Uuid::new_v4();
+    let file: Value = post(false, 1, file_request, USER)?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(file["version"], 1);
+    let denied = post(true, 2, file_request, RUNNER)?;
+    assert_eq!(denied.status(), 403);
+    let invalid = post(true, 2, file_request, USER)?;
+    assert_eq!(invalid.status(), 409);
+    let conflict = invalid.text()?;
+    assert_eq!(conflict, "request ID already used for an artifact upload");
+    let folder: Value = post(true, 2, folder_request, USER)?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(folder["version"], 2);
+    let denied = post(false, 3, folder_request, RUNNER)?;
+    assert_eq!(denied.status(), 403);
+    let invalid = post(false, 3, folder_request, USER)?;
+    assert_eq!(invalid.status(), 409);
+    assert_eq!(invalid.text()?, conflict);
+    assert_eq!(
+        post(false, 1, file_request, USER)?
+            .error_for_status()?
+            .json::<Value>()?,
+        file
+    );
+    assert_eq!(
+        post(true, 2, folder_request, USER)?
+            .error_for_status()?
+            .json::<Value>()?,
+        folder
+    );
+    let latest: Value = post(false, 3, Uuid::new_v4(), USER)?
+        .error_for_status()?
+        .json()?;
+    assert_eq!(latest["version"], 3);
+    server.stop()?;
+    assert_eq!(snapshot(&db, &id)?, (4, 1, 1, 2, 3));
     Ok(())
 }

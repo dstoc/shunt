@@ -402,7 +402,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             .env("SHUNT_AGENT_RUN", &run.id)
             .env("SHUNT_AGENT_EXECUTION", run.execution.to_string())
             .env("SHUNT_SERVER", url)
-            .args(["artifact", "upload", &issue, "proof"])
+            .args(["artifact", "attach", &issue, "proof", "--file"])
             .arg(&proof_file)
             .args([
                 "--base-version",
@@ -1301,7 +1301,15 @@ fn terminal_reopen_requires_current_owner_observation_evidence_and_active_store(
         command()
             .env("SHUNT_API_KEY", USER)
             .env("SHUNT_SERVER", &url)
-            .args(["artifact", "download", &issue, &proof])
+            .args([
+                "artifact",
+                "get",
+                &issue,
+                "proof",
+                "--version",
+                "1",
+                "--out"
+            ])
             .arg(&download)
             .status()
             .unwrap()
@@ -1602,7 +1610,15 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
         artifact(
             &url,
             "default",
-            &["upload", issue, "proof", path, "--base-version", base],
+            &[
+                "attach",
+                issue,
+                "proof",
+                "--file",
+                path,
+                "--base-version",
+                base,
+            ],
         )
     };
     fs::write(&source, b"retired").unwrap();
@@ -1656,6 +1672,7 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
     ];
     let receipt = artifact(&url, "default", &args);
     assert_ne!(receipt["version_id"], current_id);
+    assert_eq!(receipt["version"], 3);
     assert_eq!(receipt["issue_version"], 4);
     args[1] = "1";
     assert_eq!(artifact(&url, name, &args), receipt);
@@ -1667,9 +1684,12 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
         &url,
         name,
         &[
-            "download",
+            "get",
             "1",
-            &version(&receipt),
+            "proof",
+            "--version",
+            &receipt["version"].to_string(),
+            "--out",
             download.to_str().unwrap(),
         ],
     );
@@ -1750,10 +1770,10 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
         &url,
         "default",
         &[
-            "folder",
-            "upload",
+            "attach",
             REF,
             "results",
+            "--folder",
             source.to_str().unwrap(),
             "--base-version",
             "1",
@@ -1761,11 +1781,11 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     );
     let first = upload["version_id"].as_str().unwrap();
     assert_eq!(upload["issue_version"], 2);
-    assert_eq!(
-        run(&url, NAME, &["folder", "current", "1", "results"]),
-        upload
-    );
-    let before_manifest = run(&url, NAME, &["folder", "show", "1", first, "--json"]);
+    let info = run(&url, NAME, &["current", "1", "results"]);
+    assert_eq!(info["version_id"], upload["version_id"]);
+    assert_eq!(info["version"], 1);
+    let inspect = ["show", "1", "results", "--json"];
+    let before_manifest = run(&url, NAME, &inspect)["current"]["manifest"].clone();
 
     let folder = |origin: &str, project, issue: &str| {
         format!("{origin}/v1/projects/{project}/issues/{issue}/folders")
@@ -1898,18 +1918,18 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     let receipt = run(&url, "default", &reaffirm);
     let confirmed = show(&url, REF);
     let second = receipt["version_id"].as_str().unwrap();
+    assert_eq!(receipt["version"], 2);
     assert_ne!(second, first);
     assert_eq!(confirmed["version"], receipt["issue_version"]);
     assert_eq!(
         confirmed["state_entry_version"],
         observed["state_entry_version"]
     );
+    let info = run(&url, NAME, &["current", "1", "results"]);
+    assert_eq!(info["version_id"], receipt["version_id"]);
+    assert_eq!(info["version"], 2);
     assert_eq!(
-        run(&url, NAME, &["folder", "current", "1", "results"]),
-        receipt
-    );
-    assert_eq!(
-        run(&url, NAME, &["folder", "show", "1", second, "--json"]),
+        run(&url, NAME, &inspect)["current"]["manifest"],
         before_manifest
     );
     assert_eq!(
@@ -1922,10 +1942,11 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
         &url,
         NAME,
         &[
-            "folder",
-            "download",
+            "get",
             "1",
-            second,
+            "results",
+            "--version",
+            "2",
             "--out",
             destination.to_str().unwrap(),
         ],
@@ -1986,7 +2007,7 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     let (_server, url) = fixture.server("");
     assert_eq!(run(&url, "default", &reaffirm), receipt);
     assert_eq!(
-        run(&url, NAME, &["folder", "show", "1", second, "--json"]),
+        run(&url, NAME, &inspect)["current"]["manifest"],
         before_manifest
     );
     assert_eq!(
@@ -2828,7 +2849,7 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
             &url,
             USER,
             &[
-                "upload",
+                "attach",
                 &issue,
                 "notes",
                 "--text",
@@ -2871,7 +2892,7 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
             &url,
             USER,
             &[
-                "upload",
+                "attach",
                 &issue,
                 "notes",
                 kind,
@@ -2941,7 +2962,7 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
     let request = Uuid::new_v4().to_string();
     let pr_version = version(&url, &issue).to_string();
     let pr_args = [
-        "upload",
+        "attach",
         &issue,
         "review",
         "--pull-request",
@@ -3016,16 +3037,24 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
         show(&url, &issue)["transition_evidence"]["artifacts"][0],
         pinned
     );
-    for (version_id, kind, body) in [
-        (link["version_id"].as_str().unwrap(), "link", note),
-        (pr["version_id"].as_str().unwrap(), "pull_request", pr_url),
-        (fresh_id, "text", note),
+    for (receipt, name, kind, body) in [
+        (&link, "notes", "link", note),
+        (&pr, "review", "pull_request", pr_url),
+        (&fresh, "notes", "text", note),
     ] {
         let path = fixture.root.path().join(kind);
         let out = command_line(
             &url,
             USER,
-            &["download", &issue, version_id, path.to_str().unwrap()],
+            &[
+                "get",
+                &issue,
+                name,
+                "--version",
+                &receipt["version"].to_string(),
+                "--out",
+                path.to_str().unwrap(),
+            ],
         )
         .output()
         .unwrap();

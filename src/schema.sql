@@ -485,12 +485,13 @@ CREATE TABLE artifact_versions (
     publication_sequence INTEGER UNIQUE REFERENCES activity(sequence),
     kind TEXT NOT NULL DEFAULT 'file' CHECK(kind IN ('text','link','pull_request','file')),
     content_type TEXT CHECK(length(content_type) BETWEEN 1 AND 128),
+    version INTEGER NOT NULL CHECK(version>0),
     CHECK(kind IN ('text','file') OR content_type IS NULL),
     CHECK(kind <> 'text' OR content_type IS NOT NULL),
     CHECK ((request_id IS NULL) = (publication_sequence IS NULL)),
     UNIQUE(issue,request_id),
-    -- The last publication by issue version is the current pointer for the name.
-    UNIQUE(issue,name,base_version)
+    UNIQUE(issue,name,base_version),
+    UNIQUE(issue,name,version)
 ) STRICT;
 
 CREATE TABLE artifact_folders (
@@ -501,8 +502,10 @@ CREATE TABLE artifact_folders (
     base_version INTEGER NOT NULL CHECK(base_version>0),
     state_entry_version INTEGER,
     manifest_sha256 BLOB NOT NULL CHECK(length(manifest_sha256)=32),
+    version INTEGER NOT NULL CHECK(version>0),
     UNIQUE(issue,request_id),
-    UNIQUE(issue,name,base_version)
+    UNIQUE(issue,name,base_version),
+    UNIQUE(issue,name,version)
 ) STRICT;
 
 CREATE TABLE artifact_folder_members (

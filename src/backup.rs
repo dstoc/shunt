@@ -98,6 +98,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::runner_pickup::verify(db)?;
     verify_artifact_blobs(db)?;
     crate::store::artifacts::verify_types(db)?;
+    crate::store::artifacts::verify_history(db)?;
     crate::store::folders::verify_manifests(db)?;
     crate::store::artifact_reaffirmations::verify(db)?;
     verify_configured_evidence(db)?;
