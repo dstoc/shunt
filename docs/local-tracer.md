@@ -523,7 +523,7 @@ SHUNT_SERVER="$url" "$bin" artifact download "$id" "$version_id" ./saved-result.
 
 Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue reference, the exact version UUID, and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
 
-Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish or download a file in a selected project. The HTTP forms are `POST /v1/projects/{project}/issues/{id}/artifacts` and `GET /v1/projects/{project}/issues/{id}/artifacts/{version}`. Retain the returned version UUID for evidence selection and historical downloads. Other artifact read commands use the configured project.
+Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish or download a file in a selected project. The HTTP forms are `POST /v1/projects/{project}/issues/{id}/artifacts` and `GET /v1/projects/{project}/issues/{id}/artifacts/{version}`. Retain the returned version UUID for evidence selection and historical downloads. Owner `artifact list`, `artifact show`, and `artifact current` also support qualified references. `artifact get` and folder reads use the configured project.
 
 An admitted agent uses the same upload command with the issue UUID, the observed issue version, and the run credentials injected by the executor. Shunt resolves the agent's live claim on that issue in its current state visit. An exact retry returns the original receipt only while that same claim remains live. Use a fresh request UUID for new evidence under a later claim. The HTTP form is `POST /v1/agents/{run}/executions/{execution}/issues/{issue}/artifacts` with the same metadata and file bytes as the owner upload.
 
@@ -551,7 +551,7 @@ SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --version "$version_id
 
 `artifact get` accepts an issue UUID or its number in the configured project. It resolves the current version of the exact name before downloading. With `--version`, the version UUID must belong to that issue and name. Use a fresh destination path. The command creates the file after receiving all the bytes and leaves an existing destination intact.
 
-The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current version receipt. Add `version` to look up an exact version UUID for that name. The same lookup is available at `GET /v1/projects/{project}/issues/{id}/artifacts` for a selected project. Download the returned version from `GET /v1/issues/{id}/artifacts/{version_id}`.
+The owner-only `GET /v1/issues/{id}/artifacts?name=...` returns the current version receipt. Add `version` to look up an exact version UUID for that name. The same lookup is available at `GET /v1/projects/{project}/issues/{id}/artifacts` for a selected project. To download the returned version, append `/{version_id}` to the same issue’s `/artifacts` path and omit the metadata query parameters.
 
 ## Publish a folder snapshot
 
