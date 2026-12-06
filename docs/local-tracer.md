@@ -607,7 +607,7 @@ Use the direct owner key. Run `shunt --project NAME project show` to read `defau
 
 The default applies to new owner-created issues that omit `--workflow-revision`. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID, project, task, links, and workflow selector. If the original used the default workflow, omit `--workflow-revision` again.
 
-The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base_revision` and `workflow_id`. Use `PUT /v1/project/default-workflow` for the configured project.
+The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base_revision` and `workflow_id`.
 
 ## Pause project pickup
 
@@ -627,4 +627,4 @@ Pause pickup first. Use `shunt --project NAME project show` to read `archived` a
 
 Archived projects remain readable, including their agent-pair settings. They accept no fresh work or project writes, including changes to agent-pair settings. Run `shunt --project NAME project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `project resume --base-revision N` with the pickup `revision` from `project show`.
 
-The HTTP update uses `PUT /v1/projects/{project_id}/archive` or `PUT /v1/project/archive` with `base_revision` and `archived`. An exact retry of a committed change returns the current project status without repeating the update.
+The HTTP update uses `PUT /v1/projects/{project_id}/archive` with `base_revision` and `archived`. An exact retry of a committed change returns the current project status without repeating the update.

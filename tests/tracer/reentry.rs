@@ -2250,7 +2250,7 @@ fn unarchive_rejects_old_workflow_action_while_pickup_stays_paused() {
     let pre_archive = show(&url, &local);
     let control = |url: &str, resource, body: Value| -> Value {
         http()
-            .put(format!("{url}/v1/project/{resource}"))
+            .put(format!("{url}/v1/projects/default/{resource}"))
             .bearer_auth(USER)
             .json(&body)
             .send()
