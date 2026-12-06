@@ -2781,6 +2781,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let frozen = sibling(&url);
     let initial_control = show(&url, &control);
     assert_eq!(frozen["status"], "blocked");
+    assert_eq!(frozen["pickup_hold_reason"], "project_archived");
     assert!(link(&url, "block").status.success());
     denied(409, link(&url, "unblock"));
     denied(409, owner(&url, &["issue", "block", "ops/1", "default/2"]));
@@ -2825,7 +2826,9 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
     f.db = restored.join("shunt.sqlite");
     let (server_process, url) = f.server("");
-    assert_eq!(sibling(&url), frozen);
+    let mut held = frozen.clone();
+    held["pickup_hold_reason"] = json!("restore_hold");
+    assert_eq!(sibling(&url), held);
     denied(
         409,
         owner(
