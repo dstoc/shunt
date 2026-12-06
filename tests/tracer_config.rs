@@ -455,13 +455,36 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         let mut comment = owner();
         comment.env("SHUNT_PROJECT", "ops-7").args(args);
         parse_report(bounded_output(comment).await);
-        expect(&[
-            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-            (
-                method,
-                &format!("/v1/projects/ops-7/issues/{ISSUE}/comments"),
-            ),
-        ]);
+        expect(&[(method, "/v1/projects/ops-7/issues/42/comments")]);
+    }
+    for (args, method, target) in [
+        (
+            &["issue", "comments", "42", "--after", "3"][..],
+            Method::GET,
+            "/v1/projects/auto/issues/42/comments",
+        ),
+        (
+            &["issue", "comment", "ops-7/42", "--blind", "--body", "note"][..],
+            Method::POST,
+            "/v1/projects/ops-7/issues/42/comments",
+        ),
+    ] {
+        let mut run = owner();
+        run.env("SHUNT_PROJECT", "ignored")
+            .env("SHUNT_API_KEY", "sk-shr-fixture-only")
+            .env("SHUNT_AGENT_RUN", ISSUE)
+            .env("SHUNT_AGENT_EXECUTION", FOREIGN)
+            .args(args);
+        parse_report(bounded_output(run).await);
+        let after = if method == Method::GET {
+            "&after=3"
+        } else {
+            ""
+        };
+        expect(&[(
+            method,
+            &format!("{target}?run_id={ISSUE}&execution_id={FOREIGN}{after}"),
+        )]);
     }
     let mut agent = owner();
     agent

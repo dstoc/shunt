@@ -475,17 +475,15 @@ fn require_agent_work_credentials() -> Result<(Uuid, Uuid, String)> {
     Ok((run, execution, key))
 }
 
-fn agent_issue_request(
-    api: &client::Api,
-    id: IssueReference,
-    method: reqwest::Method,
-    suffix: &str,
-) -> Result<reqwest::blocking::RequestBuilder> {
-    let (run, execution, key) = agent_issue_credentials()?;
-    let id = resolve_agent_issue(api, &key, (run, execution), &id)?;
-    Ok(api
-        .request(method, &format!("/v1/issues/{id}{suffix}"), &key)
-        .query(&[("run_id", run), ("execution_id", execution)]))
+fn agent_comment_path(reference: &IssueReference) -> String {
+    let (id, project) = reference.relation_path_operand();
+    match reference {
+        IssueReference::Id(_) => format!("/v1/issues/{id}/comments"),
+        IssueReference::Number { .. } => {
+            let project = project.unwrap_or(store::AUTO_PROJECT_ID);
+            format!("/v1/projects/{project}/issues/{id}/comments")
+        }
+    }
 }
 
 fn path() -> OsString {
@@ -726,9 +724,8 @@ fn main() -> Result<()> {
                 }
                 Issue::Comments { id, page } if agent_issue_selected() => {
                     let (run, execution, key) = require_agent_work_credentials()?;
-                    let id = resolve_agent_issue(&api, &key, (run, execution), &id)?;
                     return print_json(&client::request(
-                        api.get(&format!("/v1/issues/{id}/comments"), &key)
+                        api.get(&agent_comment_path(&id), &key)
                             .query(&[("run_id", run), ("execution_id", execution)])
                             .query(&page),
                     )?);
@@ -761,10 +758,12 @@ fn main() -> Result<()> {
                     return print_json(&client::request(request)?);
                 }
                 Issue::Comment { id, comment } if agent_issue_selected() => {
-                    let request =
-                        agent_issue_request(&api, id, reqwest::Method::POST, "/comments")?;
+                    let (run, execution, key) = agent_issue_credentials()?;
                     let comment = comment.resolve_cli_body()?;
-                    let bytes = client::request(request.json(&comment))
+                    let request = api
+                        .post(&agent_comment_path(&id), &key, &comment)
+                        .query(&[("run_id", run), ("execution_id", execution)]);
+                    let bytes = client::request(request)
                         .context("comment failed. Inspect with `shunt issue show` using the same issue reference and agent environment")?;
                     return print_json(&bytes);
                 }
@@ -779,7 +778,7 @@ fn main() -> Result<()> {
                 Issue::List(options) => return options.run(&project, cli.project.as_deref()),
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     client::request(api.post(&format!("{path}/comments"), &key, &comment))
                         .with_context(|| match path.strip_prefix("/v1/issues/") {
                             Some(id) => {
@@ -791,7 +790,7 @@ fn main() -> Result<()> {
                         })?
                 }
                 Issue::Comments { id, page } => {
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     client::request(api.get(&format!("{path}/comments"), &key).query(&page))?
                 }
                 Issue::Edit { id, edit } => {

@@ -1,5 +1,7 @@
 use super::*;
-use crate::issue_comments::{AppendComment, CommentPage, CommentReceipt, ListComments};
+use crate::issue_comments::{
+    AppendComment, CommentPage, CommentReceipt, CommentTarget, ListComments,
+};
 use axum::extract::RawQuery;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 
@@ -31,23 +33,50 @@ pub(super) async fn append(
     append_response(result, &format!("/v1/issues/{id}{scope_hint}"))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScopedCommentWrite {
+    run_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
+}
+
 pub(super) async fn append_selected(
     State(app): State<App>,
-    Path((project, id)): Path<(String, Uuid)>,
-    RawQuery(query): RawQuery,
+    Path((project, reference)): Path<(String, String)>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
+    actor: Result<Query<ScopedCommentWrite>, QueryRejection>,
     body: Result<Json<AppendComment>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    if query.is_some_and(|query| !query.is_empty()) {
+    let Query(actor) =
+        actor.map_err(|_| ApiError::Domain(Error::Invalid("invalid comment query")))?;
+    let scope = issue_scope(actor.run_id, actor.execution_id)?;
+    if (scope.is_none() || Kind::of(&key) == Some(Kind::Owner))
+        && raw_query.is_some_and(|query| !query.is_empty())
+    {
         return Err(ApiError::Domain(Error::Invalid("invalid comment query")));
     }
     let request = body
         .map(|Json(value)| value)
         .map_err(|_| Error::Invalid("invalid comment request"));
-    let path = format!("/v1/projects/{project}/issues/{id}");
+    let hint = if scope.is_some() {
+        " with the same run_id and execution_id query parameters"
+    } else {
+        ""
+    };
+    let path = format!("/v1/projects/{project}/issues/{reference}{hint}");
     let result = app
-        .change(move |db| db.append_comment_in_scope(&key, Some(&project), id, request))
+        .change(move |db| {
+            let target = CommentTarget::Scoped {
+                project: &project,
+                reference: &reference,
+            };
+            match scope {
+                Some(scope) => db.append_agent_comment(&key, scope, target, request),
+                None => db.append_comment(&key, target, request),
+            }
+        })
         .await;
     append_response(result, &path)
 }
@@ -115,8 +144,39 @@ pub(super) async fn list(
     owner: Result<Query<ListComments>, QueryRejection>,
     agent: Result<Query<AgentCommentsQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
-    let key = bearer(&headers)?;
-    let actor = issue_actor(actor)?;
+    list_response(
+        app,
+        bearer(&headers)?,
+        CommentListTarget::Unscoped(id),
+        issue_actor(actor)?,
+        owner,
+        agent,
+    )
+    .await
+}
+
+enum CommentListTarget {
+    Unscoped(Uuid),
+    Scoped { project: String, reference: String },
+}
+
+impl CommentListTarget {
+    fn as_target(&self) -> CommentTarget<'_> {
+        match self {
+            Self::Unscoped(id) => CommentTarget::Unscoped(*id),
+            Self::Scoped { project, reference } => CommentTarget::Scoped { project, reference },
+        }
+    }
+}
+
+async fn list_response(
+    app: App,
+    key: String,
+    target: CommentListTarget,
+    actor: Option<(Uuid, Uuid)>,
+    owner: Result<Query<ListComments>, QueryRejection>,
+    agent: Result<Query<AgentCommentsQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
     let invalid = |_| Error::Invalid("invalid comment list query");
     let page = app
         .db(move |db| match actor {
@@ -124,12 +184,12 @@ pub(super) async fn list(
                 let query = agent
                     .map(|Query(query)| ListComments { after: query.after })
                     .map_err(invalid);
-                let page = db.list_comments_for_agent(&key, scope, id, query)?;
+                let page = db.list_comments_for_agent(&key, scope, target.as_target(), query)?;
                 Ok(Json(AgentCommentPage::from(page)).into_response())
             }
             None => {
                 let query = owner.map(|Query(query)| query).map_err(invalid);
-                let page = db.list_comments(&key, id, query)?;
+                let page = db.list_comments(&key, target.as_target(), query)?;
                 Ok(Json(page).into_response())
             }
         })
@@ -139,16 +199,26 @@ pub(super) async fn list(
 
 pub(super) async fn list_selected(
     State(app): State<App>,
-    Path((project, id)): Path<(String, Uuid)>,
+    Path((project, reference)): Path<(String, String)>,
     headers: HeaderMap,
-    query: Result<Query<ListComments>, QueryRejection>,
+    actor: Result<Query<IssueActor>, QueryRejection>,
+    owner: Result<Query<ListComments>, QueryRejection>,
+    agent: Result<Query<AgentCommentsQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    let query = query
-        .map(|Query(query)| query)
-        .map_err(|_| Error::Invalid("invalid comment list query"));
-    let page = app
-        .db(move |db| db.list_comments_in_scope(&key, Some(&project), id, query))
-        .await?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
+    let actor = issue_actor(actor)?;
+    if actor.is_some() && Kind::of(&key) == Some(Kind::Owner) {
+        return Err(ApiError::Domain(Error::Invalid(
+            "invalid comment list query",
+        )));
+    }
+    list_response(
+        app,
+        key,
+        CommentListTarget::Scoped { project, reference },
+        actor,
+        owner,
+        agent,
+    )
+    .await
 }

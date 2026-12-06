@@ -1,88 +1,99 @@
 use super::*;
-use crate::issue_comments::{AppendComment, Comment, CommentPage, CommentReceipt, ListComments};
+use crate::issue_comments::{
+    AppendComment, Comment, CommentPage, CommentReceipt, CommentTarget, ListComments,
+};
 
 const PAGE_ROWS: usize = 32;
 
-impl Store {
-    pub(crate) fn append_comment(
-        &mut self,
-        key: &str,
-        id: Uuid,
-        request: Result<AppendComment>,
-    ) -> Result<CommentReceipt> {
-        self.append_comment_in_scope(key, None, id, request)
+impl<'a> CommentTarget<'a> {
+    fn owner_project(self, store: &Store, key: &str) -> Result<&'a str> {
+        match self {
+            Self::Unscoped(_) => store.owner_issue_project(key, None),
+            Self::Scoped { project, .. } => store.owner_registry_project(key, project),
+        }
     }
 
-    pub(crate) fn append_comment_in_scope(
+    fn resolve(self, db: &Connection, project: &str) -> Result<String> {
+        match self {
+            Self::Unscoped(id) => {
+                let issue = id.to_string();
+                issues::require_project_issue(db, project, &issue)?;
+                Ok(issue)
+            }
+            Self::Scoped { reference, .. } => {
+                Ok(issues::resolve_project_path_issue(db, project, reference)?.to_string())
+            }
+        }
+    }
+
+    fn resolve_for_run(self, tx: &Transaction<'_>, run: &str) -> Result<String> {
+        let (project, _) = agents::agent_scope(tx, run)?;
+        if let Self::Scoped {
+            project: selected, ..
+        } = self
+            && selected != AUTO_PROJECT_ID
+            && selected != project
+        {
+            return Err(Error::Missing);
+        }
+        self.resolve(tx, &project)
+    }
+}
+
+impl Store {
+    pub(crate) fn append_comment<'a>(
         &mut self,
         key: &str,
-        project: Option<&str>,
-        id: Uuid,
+        target: impl Into<CommentTarget<'a>>,
         request: Result<AppendComment>,
     ) -> Result<CommentReceipt> {
-        let project = match project {
-            Some(project) => self.owner_registry_project(key, project)?,
-            None => self.owner_issue_project(key, None)?,
-        };
+        let target = target.into();
+        let project = target.owner_project(self, key)?;
         let request = request?;
         let tx = self.db.transaction()?;
-        let issue = id.to_string();
-        issues::require_project_issue(&tx, project, &issue)?;
+        let issue = target.resolve(&tx, project)?;
         let receipt = append_in(&tx, &issue, None, request)?;
         tx.commit()?;
         Ok(receipt)
     }
 
-    pub(crate) fn append_agent_comment(
+    pub(crate) fn append_agent_comment<'a>(
         &mut self,
         key: &str,
         (run, execution): (Uuid, Uuid),
-        id: Uuid,
+        target: impl Into<CommentTarget<'a>>,
         request: Result<AppendComment>,
     ) -> Result<CommentReceipt> {
+        let target = target.into();
         self.agent_transaction(run, key, execution, |tx, run| {
-            let issue = id.to_string();
-            issues::require_agent_issue(tx, run, &issue)?;
+            let issue = target.resolve_for_run(tx, run)?;
             append_in(tx, &issue, Some(run), request?)
         })
     }
 
-    pub(crate) fn list_comments(
+    pub(crate) fn list_comments<'a>(
         &self,
         key: &str,
-        id: Uuid,
+        target: impl Into<CommentTarget<'a>>,
         query: Result<ListComments>,
     ) -> Result<CommentPage> {
-        self.list_comments_in_scope(key, None, id, query)
-    }
-
-    pub(crate) fn list_comments_in_scope(
-        &self,
-        key: &str,
-        project: Option<&str>,
-        id: Uuid,
-        query: Result<ListComments>,
-    ) -> Result<CommentPage> {
-        let project = match project {
-            Some(project) => self.owner_registry_project(key, project)?,
-            None => self.owner_issue_project(key, None)?,
-        };
+        let target = target.into();
+        let project = target.owner_project(self, key)?;
         let after = comment_after(query?)?;
-        let issue = id.to_string();
-        issues::require_project_issue(&self.db, project, &issue)?;
+        let issue = target.resolve(&self.db, project)?;
         comment_page(&self.db, &issue, after)
     }
 
-    pub(crate) fn list_comments_for_agent(
+    pub(crate) fn list_comments_for_agent<'a>(
         &mut self,
         key: &str,
         (run, execution): (Uuid, Uuid),
-        id: Uuid,
+        target: impl Into<CommentTarget<'a>>,
         query: Result<ListComments>,
     ) -> Result<CommentPage> {
+        let target = target.into();
         self.agent_transaction(run, key, execution, |tx, run| {
-            let issue = id.to_string();
-            issues::require_agent_issue(tx, run, &issue)?;
+            let issue = target.resolve_for_run(tx, run)?;
             comment_page(tx, &issue, comment_after(query?)?)
         })
     }

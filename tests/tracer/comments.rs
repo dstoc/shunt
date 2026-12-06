@@ -509,6 +509,8 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
         comments(&url, sibling),
         format!("{url}/v1/projects/default/issues/{sibling}/comments"),
         format!("{url}/v1/projects/ops/issues/{local}/comments"),
+        format!("{url}/v1/projects/auto/issues/1/comments"),
+        format!("{url}/v1/projects/ops/issues/999/comments"),
     ] {
         assert_eq!(read(&path, USER).status(), 404);
         assert_eq!(post(&path, USER, retry.clone()).status(), 404);
@@ -539,7 +541,7 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
         .output()
         .unwrap();
     assert!(!stale_cli.status.success() && stale_cli.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&stale_cli.stderr).contains(&format!("GET {recovery}")));
+    assert!(String::from_utf8_lossy(&stale_cli.stderr).contains("GET /v1/projects/ops/issues/1"));
     assert_eq!(cli(&url, &["show", reference]), before);
     assert_eq!(cli(&url, &["comments", reference]), sibling_page);
     http()
@@ -953,8 +955,31 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         "--body",
         "agent observation",
     ];
-    let receipt = agent_cli(&comment_args);
+    let mut numbered_comment_args = comment_args;
+    numbered_comment_args[1] = &number;
+    let receipt = agent_cli(&numbered_comment_args);
     assert_eq!(receipt["issue_version"], 2);
+    let auto = "/v1/projects/auto/issues/1/comments";
+    let wrong = "/v1/projects/other/issues/1/comments";
+    let auto_page = get(&url, auto, key, &scope);
+    assert_eq!(auto_page.status(), 200);
+    assert_eq!(auto_page.headers()["cache-control"], "no-store");
+    assert_eq!(
+        auto_page.json::<Value>().unwrap(),
+        agent_cli(&["comments", &issue])
+    );
+    assert_eq!(get(&url, auto, key, &wrong_run).status(), 403);
+    assert_eq!(get(&url, wrong, key, &scope).status(), 404);
+    assert_eq!(
+        post(&format!("{url}{wrong}{scope}"), key, request.clone()).status(),
+        404
+    );
+    assert_eq!(
+        post(&format!("{url}{auto}{scope}"), key, request.clone())
+            .json::<Value>()
+            .unwrap(),
+        receipt
+    );
     for (id, receipt, actor) in [(&issue, &receipt, "run"), (&peer, &owner_receipt, "user")] {
         let events = issue_activity(&url, id, 0);
         let event = events
