@@ -321,12 +321,10 @@ impl Command {
                 version,
                 out,
             } => {
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let query = FindVersion { name, version };
-                let bytes = read_version(&project, &format!("/v1/issues/{issue}"), &query)
-                    .with_context(|| {
-                        format!("find file artifact {:?} on issue {issue}", query.name)
-                    })?;
+                let bytes = read_version(&project, &path, &query)
+                    .with_context(|| format!("find file artifact {:?} at {path}", query.name))?;
                 let receipt: Receipt = serde_json::from_slice(&bytes)?;
                 let resolved =
                     Uuid::parse_str(&receipt.version_id).context("invalid artifact version ID")?;
@@ -334,7 +332,7 @@ impl Command {
                     version.is_none_or(|requested| requested == resolved),
                     "server did not return the requested artifact version"
                 );
-                download(&project, &format!("/v1/issues/{issue}"), resolved, out)
+                download(&project, &path, resolved, out)
             }
             Self::Download {
                 issue,
