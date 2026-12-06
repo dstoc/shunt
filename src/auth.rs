@@ -10,13 +10,35 @@ pub struct Keys {
     seed: hmac::Key,
     user_tag: hmac::Tag,
     runner_tag: hmac::Tag,
-    external_tag: Option<hmac::Tag>,
-    external_audit_id: Option<Uuid>,
+    #[cfg(test)]
+    fixture_integration: Option<String>,
     fingerprint: String,
 }
 
 impl Keys {
+    #[cfg(test)]
     pub fn new(seed: &str, user: &str, runner: &str, external: Option<&str>) -> Result<Self> {
+        let mut keys = Self::server(seed, user, runner)?;
+        if let Some(external) = external {
+            ensure!(
+                external
+                    .strip_prefix(EXTERNAL_PREFIX)
+                    .is_some_and(|tail| !tail.is_empty())
+                    && external != user
+                    && external != runner,
+                "invalid synthetic integration fixture"
+            );
+            keys.fixture_integration = Some(external.into());
+        }
+        Ok(keys)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_integration(&self) -> Option<&str> {
+        self.fixture_integration.as_deref()
+    }
+
+    pub fn server(seed: &str, user: &str, runner: &str) -> Result<Self> {
         let bytes = hex::decode(seed).map_err(|_| anyhow::anyhow!("server seed must be hex"))?;
         ensure!(
             bytes.len() == 32,
@@ -30,36 +52,17 @@ impl Keys {
                 && runner != seed,
             "configure independent user, runner, and server credentials"
         );
-        if let Some(key) = external {
-            ensure!(
-                key.strip_prefix(EXTERNAL_PREFIX)
-                    .is_some_and(|s| !s.is_empty())
-                    && key != user
-                    && key != runner,
-                "configure an independent external key with the {EXTERNAL_PREFIX} prefix"
-            );
-        }
         let seed = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
         let user_tag = hmac::sign(&seed, user.as_bytes());
         let runner_tag = hmac::sign(&seed, runner.as_bytes());
-        let external_tag = external.map(|key| hmac::sign(&seed, key.as_bytes()));
-        let external_audit_id = external.map(|key| {
-            let mut audit = hmac::Context::with_key(&seed);
-            audit.update(b"shunt/external-audit-id/v1\0");
-            audit.update(key.as_bytes());
-            let tag = audit.sign();
-            let mut id = [0; 16];
-            id.copy_from_slice(&tag.as_ref()[..16]);
-            uuid::Builder::from_custom_bytes(id).into_uuid()
-        });
         let check = hmac::sign(&seed, b"shunt/seed-check/v1");
         let fingerprint = hex::encode(ring::digest::digest(&ring::digest::SHA256, check.as_ref()));
         Ok(Self {
             seed,
             user_tag,
             runner_tag,
-            external_tag,
-            external_audit_id,
+            #[cfg(test)]
+            fixture_integration: None,
             fingerprint,
         })
     }
@@ -72,14 +75,56 @@ impl Keys {
         hmac::verify(&self.seed, key.as_bytes(), self.runner_tag.as_ref()).is_ok()
     }
 
-    pub fn external(&self, key: &str) -> bool {
-        self.external_tag
-            .as_ref()
-            .is_some_and(|tag| hmac::verify(&self.seed, key.as_bytes(), tag.as_ref()).is_ok())
+    fn integration_input(integration: Uuid, credential: Uuid, bearer: &str) -> Vec<u8> {
+        [
+            b"shunt/integration-verifier/v1\0".as_slice(),
+            integration.as_bytes(),
+            credential.as_bytes(),
+            bearer.as_bytes(),
+        ]
+        .concat()
     }
 
-    pub(crate) fn external_audit_id(&self) -> Option<Uuid> {
-        self.external_audit_id
+    pub(crate) fn integration_verifier(
+        &self,
+        integration: Uuid,
+        credential: Uuid,
+        bearer: &str,
+    ) -> hmac::Tag {
+        hmac::sign(
+            &self.seed,
+            &Self::integration_input(integration, credential, bearer),
+        )
+    }
+
+    pub(crate) fn valid_integration(
+        &self,
+        integration: Uuid,
+        credential: Uuid,
+        bearer: &str,
+        verifier: &[u8],
+    ) -> bool {
+        let Some(payload) = bearer.strip_prefix(EXTERNAL_PREFIX) else {
+            return false;
+        };
+        if payload.len() != 64
+            || !payload
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            #[cfg(not(test))]
+            return false;
+            #[cfg(test)]
+            if self.fixture_integration.as_deref() != Some(bearer) {
+                return false;
+            }
+        }
+        hmac::verify(
+            &self.seed,
+            &Self::integration_input(integration, credential, bearer),
+            verifier,
+        )
+        .is_ok()
     }
 
     pub(crate) fn qualified_resume_key(&self, salt: &[u8]) -> ring::aead::LessSafeKey {
@@ -137,7 +182,10 @@ mod tests {
         let keys = Keys::new(&seed, "user", "runner", None).unwrap();
         let id = Uuid::new_v4();
         let run = keys.issue(id);
-        assert!(!keys.external(external));
+        let integration = Uuid::new_v4();
+        let credential = Uuid::new_v4();
+        let verifier = keys.integration_verifier(integration, credential, external);
+        assert!(!keys.valid_integration(integration, credential, external, verifier.as_ref()));
         for invalid in [
             "",
             EXTERNAL_PREFIX,
@@ -152,15 +200,25 @@ mod tests {
         assert!(Keys::new(&seed, external, "runner", Some(external)).is_err());
         assert!(Keys::new(&seed, "user", external, Some(external)).is_err());
         let configured = Keys::new(&seed, "user", "runner", Some(external)).unwrap();
-        assert!(configured.external(external));
-        assert!(!configured.external("synthetic"));
-        assert!(!configured.external("ext_synthetic"));
+        assert!(configured.valid_integration(integration, credential, external, verifier.as_ref()));
+        assert!(!configured.valid_integration(
+            integration,
+            credential,
+            "synthetic",
+            verifier.as_ref()
+        ));
+        assert!(!configured.valid_integration(
+            integration,
+            credential,
+            "ext_synthetic",
+            verifier.as_ref()
+        ));
         assert!(configured.valid_run(id, &run));
         assert!(!configured.valid_run(Uuid::new_v4(), &run));
         let payload = run.strip_prefix(RUN_PREFIX).unwrap();
         assert!(!configured.valid_run(id, payload));
         assert!(!configured.valid_run(id, &format!("{EXTERNAL_PREFIX}{payload}")));
         assert!(!configured.valid_run(id, external));
-        assert!(!configured.external(&run));
+        assert!(!configured.valid_integration(integration, credential, &run, verifier.as_ref()));
     }
 }

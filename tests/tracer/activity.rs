@@ -16,7 +16,11 @@ fn write(url: &str, key: &str, body: Value) -> Response {
 }
 
 pub(super) fn stream(route: &str) -> BufReader<Response> {
-    BufReader::new(read(route, EXTERNAL).error_for_status().unwrap())
+    stream_as(route, EXTERNAL)
+}
+
+pub(super) fn stream_as(route: &str, key: &str) -> BufReader<Response> {
+    BufReader::new(read(route, key).error_for_status().unwrap())
 }
 
 fn checkpoint(phase: &str, through: i64) -> Value {

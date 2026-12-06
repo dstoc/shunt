@@ -1,4 +1,4 @@
-use super::blockers::{issue_activity, new_issue};
+use super::blockers::new_issue;
 use super::declarations::{
     COMPLETE_FIRST, agent_history, connect_work, install_agent_policy, register,
 };
@@ -175,7 +175,8 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     drop(stream);
 
     f.db = restore_copy(&f, server).join("shunt.sqlite");
-    let (_server, url) = f.server("");
+    let events_before = mutation_audit(&f.db, &issue, dependent);
+    let (server, url) = f.server("");
     let route = format!("{url}/v1/runs/{run}");
     let restore = format!("{url}/v1/restore");
     let hold: Value = http()
@@ -193,8 +194,17 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     assert_eq!(prerequisite_before["claim"]["id"], claim);
     assert_eq!(dependent_before["status"], "blocked");
     assert_eq!(dependent_before["blockers"][0]["complete"], false);
-    let issue_events = issue_activity(&url, &issue, 0);
-    let dependent_events = issue_activity(&url, dependent, 0);
+    for id in [&issue, dependent] {
+        assert_eq!(
+            http()
+                .get(format!("{url}/v1/issues/{id}/activity"))
+                .bearer_auth(EXTERNAL)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
+    }
 
     let complete = |execution: &str| {
         post(
@@ -232,8 +242,6 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     );
     assert_eq!(cli(&url, &["show", &issue]), prerequisite_before);
     assert_eq!(cli(&url, &["show", dependent]), dependent_before);
-    assert_eq!(issue_activity(&url, &issue, 0), issue_events);
-    assert_eq!(issue_activity(&url, dependent, 0), dependent_events);
 
     let finish = |execution: &str| {
         post(
@@ -290,4 +298,26 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     stop(&url, run, &owner);
     assert_eq!(agent_history(&url, run)["stop_pending"], false);
     assert_eq!(activate(), 200);
+    stop_server(server);
+    // The dispatch hold retires the external watcher credential. Inspect the
+    // persisted domain audit once this isolated server has stopped.
+    assert_eq!(mutation_audit(&f.db, &issue, dependent), events_before);
+}
+
+fn mutation_audit(db: &Path, issue: &str, dependent: &str) -> Vec<(i64, String)> {
+    let db = Connection::open(db).unwrap();
+    let mut query = db.prepare(
+        "SELECT a.sequence,a.kind FROM activity a
+         WHERE a.kind IN ('issue_transitioned','blocking_relations_added','blocking_relations_removed')
+           AND (a.issue_id IN (?1,?2) OR EXISTS (
+                SELECT 1 FROM activity_related p WHERE p.sequence=a.sequence AND p.issue_id IN (?1,?2)))
+         ORDER BY a.sequence",
+    ).unwrap();
+    query
+        .query_map(rusqlite::params![issue, dependent], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
 }

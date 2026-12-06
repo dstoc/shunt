@@ -1,13 +1,12 @@
-//! Durable qualified grants for the one configured external actor.
+//! Durable qualified grants for the one configured integration.
 //!
-//! Revocation here ends qualified access. Configured-project legacy authority
-//! remains governed independently by the configured external credential.
+//! A grant is bound to the principal, not its current bearer incarnation.
 
 use super::*;
 use crate::integration_grant::{DesiredGrant, GrantVersion, GrantView, MAX_PROJECTS, Scope};
 use std::collections::BTreeSet;
 
-const ACTOR_NAME: &str = "tracer";
+use integration_keys::{ACTOR as ACTOR_NAME, Principal, Proof};
 const GRANTED: &str = "external_project_granted";
 const REVOKED: &str = "external_project_revoked";
 
@@ -51,6 +50,7 @@ pub(crate) struct GrantObservation {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ProjectGrant {
     pub grant: GrantObservation,
+    pub(crate) principal: Principal,
     /// Exclusive lower bound for replay using this generation and project.
     pub replay_floor: i64,
 }
@@ -134,12 +134,11 @@ fn write(
     })
 }
 
-// A configured key change or an offline restore ends the previous grant.
-// Restoring an older key configuration cannot reopen a historical grant.
-pub(crate) fn reconcile_credential(tx: &Transaction<'_>, configured: Option<Uuid>) -> Result<()> {
+// Credential revocation and offline restore pass no active principal and
+// retire the grant in the same transaction as credential invalidation.
+pub(crate) fn retire(tx: &Transaction<'_>, author: &str) -> Result<()> {
     if let Some(grant) = latest(tx)?
         && grant.scope.active()
-        && configured != Some(grant.key_audit_id)
     {
         write(
             tx,
@@ -147,7 +146,7 @@ pub(crate) fn reconcile_credential(tx: &Transaction<'_>, configured: Option<Uuid
             grant.key_audit_id,
             GrantScope::Revoked,
             &BTreeSet::new(),
-            "server",
+            author,
         )?;
     }
     Ok(())
@@ -250,9 +249,8 @@ impl Store {
                     return Err(Error::Missing);
                 }
             }
-            let audit_id = self
-                .keys
-                .external_audit_id()
+            let audit_id = integration_keys::active(&tx)?
+                .map(|principal| principal.integration)
                 .ok_or(Error::Conflict("no external credential configured"))?;
             if let Some(grant) = current.as_ref()
                 && grant.scope == scope
@@ -314,30 +312,42 @@ pub(crate) fn explicit_grant(
     actor: &str,
     project: &str,
 ) -> Result<Option<ProjectGrant>> {
-    if actor != ACTOR_NAME || !keys.external(key) {
+    if actor != ACTOR_NAME {
         return Err(Error::Unauthorized);
     }
-    configured_project_grant(db, keys.external_audit_id(), project)
+    configured_for(
+        db,
+        integration_keys::authorize(db, keys, Proof::Bearer(key))?,
+        project,
+    )
 }
 
-// Shared by authenticated requests and the trusted scheduler. The caller
-// provides the audit identity from the current instance configuration.
-pub(super) fn configured_grant(
-    db: &Connection,
-    configured: Option<Uuid>,
-) -> Result<Option<GrantObservation>> {
-    if restore::identity(db)?.is_some() {
+pub(super) fn configured_grant(db: &Connection) -> Result<Option<GrantObservation>> {
+    let Some(principal) = integration_keys::active(db)? else {
         return Ok(None);
-    }
-    Ok(latest(db)?.filter(|grant| grant.scope.active() && configured == Some(grant.key_audit_id)))
+    };
+    Ok(latest(db)?
+        .filter(|grant| grant.scope.active() && principal.integration == grant.key_audit_id))
 }
 
 pub(super) fn configured_project_grant(
     db: &Connection,
-    configured: Option<Uuid>,
     project: &str,
 ) -> Result<Option<ProjectGrant>> {
-    let Some(grant) = configured_grant(db, configured)? else {
+    let Some(principal) = integration_keys::active(db)? else {
+        return Ok(None);
+    };
+    configured_for(db, principal, project)
+}
+
+fn configured_for(
+    db: &Connection,
+    principal: Principal,
+    project: &str,
+) -> Result<Option<ProjectGrant>> {
+    let Some(grant) = latest(db)?
+        .filter(|grant| grant.scope.active() && principal.integration == grant.key_audit_id)
+    else {
         return Ok(None);
     };
     let creation: Option<i64> = db
@@ -354,10 +364,16 @@ pub(super) fn configured_project_grant(
     Ok(creation.map(|sequence| ProjectGrant {
         replay_floor: grant.sequence.max(sequence),
         grant,
+        principal,
     }))
 }
 
 pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !latest(db)?.is_some_and(|grant| grant.scope.active())
+            || integration_keys::active(db)?.is_some(),
+        "active project grant has no active integration credential"
+    );
     let invalid: bool = db.query_row(
         "WITH history AS (
            SELECT g.*, a.kind, a.valid_subject,
@@ -401,13 +417,16 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     while let Some(row) = rows.next()? {
         let grant_id: String = row.get(0)?;
         anyhow::ensure!(
-            parse_grant_id(&grant_id).is_ok(),
+            parse_grant_id(&grant_id).is_ok() && grant_id != row.get::<_, String>(1)?,
             "invalid external project grant ID"
         );
         let id: String = row.get(1)?;
         anyhow::ensure!(
-            Uuid::parse_str(&id)
-                .is_ok_and(|value| value.get_version_num() == 8 && value.to_string() == id),
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM integration_key WHERE id=?1)",
+                [&id],
+                |r| r.get::<_, bool>(0)
+            )?,
             "invalid external key audit ID"
         );
     }
@@ -549,7 +568,7 @@ mod tests {
         let path = directory.path().join("source");
         let mut store = open(&path, Some(KEY))?;
         project(&mut store, "ops", "Operations");
-        assert!(store.keys.external(KEY));
+        assert!(integration_keys::authorize(&store.db, &store.keys, Proof::Bearer(KEY)).is_ok());
         assert!(read(&store, KEY, "default")?.is_none());
         assert!(matches!(
             store.fixture_set_external_project_grant(
@@ -581,15 +600,10 @@ mod tests {
             Err(Error::Unauthorized)
         ));
 
-        let seed = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[0xab; 32]);
-        let audit_id = |bearer: &str| {
-            let mut input = b"shunt/external-audit-id/v1\0".to_vec();
-            input.extend_from_slice(bearer.as_bytes());
-            let signed = ring::hmac::sign(&seed, &input);
-            uuid::Builder::from_custom_bytes(signed.as_ref()[..16].try_into().unwrap()).into_uuid()
-        };
-        assert_eq!(first.key_audit_id, audit_id(KEY));
-        assert_ne!(first.key_audit_id, audit_id(payload));
+        assert_eq!(
+            first.key_audit_id,
+            store.integration_key(USER)?.integration_id
+        );
         assert_eq!(
             set(&mut store, 1, &["default", "ops"])?.as_ref(),
             Some(&first)
@@ -619,7 +633,7 @@ mod tests {
         assert_eq!(revoked.key_audit_id, first.key_audit_id);
         assert!(read(&store, KEY, "ops")?.is_none());
         assert!(set(&mut store, 3, &[])?.is_none());
-        assert!(store.keys.external(KEY));
+        assert!(integration_keys::authorize(&store.db, &store.keys, Proof::Bearer(KEY)).is_ok());
         verify(&store.db)?;
         drop(store);
 
@@ -713,8 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn restart_with_a_different_credential_revokes_without_reopening_the_old_grant()
-    -> anyhow::Result<()> {
+    fn rotation_preserves_grant_identity_but_revocation_retires_it() -> anyhow::Result<()> {
+        use crate::integration_key::{Change, Mutation, Operation};
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("source");
         let mut store = open(&path, Some(KEY))?;
@@ -722,33 +736,68 @@ mod tests {
         let original = store
             .fixture_set_external_project_grant(USER, 0, GrantRequest::All)?
             .unwrap();
-        drop(store);
-
-        let mut store = open(&path, Some(NEW_KEY))?;
-        let revoked = latest(&store.db)?.unwrap();
-        assert_eq!(revoked.scope, GrantScope::Revoked);
-        assert_eq!(revoked.generation, 2);
-        assert_eq!(revoked.key_audit_id, original.key_audit_id);
-        assert!(revoked.sequence > original.sequence);
-        assert!(read(&store, NEW_KEY, "ops")?.is_none());
+        let old = store.integration_key(USER)?;
+        let Mutation::Provisioned(new) = store.change_integration_key(
+            USER,
+            Change {
+                expected: old.version,
+                operation: Operation::Rotate,
+            },
+        )?
+        else {
+            unreachable!()
+        };
+        assert_eq!(new.view.integration_id, old.integration_id);
+        assert_eq!(read(&store, &new.bearer, "ops")?.unwrap().grant, original);
         assert!(matches!(read(&store, KEY, "ops"), Err(Error::Unauthorized)));
-        let replacement = set(&mut store, 2, &["ops"])?.unwrap();
-        assert_ne!(replacement.key_audit_id, original.key_audit_id);
         drop(store);
-
-        let mut store = open(&path, Some(KEY))?;
-        assert!(read(&store, KEY, "ops")?.is_none());
-        let grant = set(&mut store, 4, &["ops"])?.unwrap();
-        assert_eq!(grant.key_audit_id, original.key_audit_id);
-        assert_eq!(grant.generation, 5);
-        drop(store);
-
         let mut store = open(&path, None)?;
+        assert_eq!(read(&store, &new.bearer, "ops")?.unwrap().grant, original);
+        store.change_integration_key(
+            USER,
+            Change {
+                expected: new.view.version,
+                operation: Operation::Revoke,
+            },
+        )?;
         assert!(matches!(
-            set(&mut store, 6, &["ops"]),
-            Err(Error::Conflict(_))
+            read(&store, &new.bearer, "ops"),
+            Err(Error::Unauthorized)
         ));
-        assert_eq!(latest(&store.db)?.unwrap().generation, 6);
+        assert_eq!(latest(&store.db)?.unwrap().scope, GrantScope::Revoked);
+        let inactive = store.integration_key(USER)?;
+        let Mutation::Provisioned(next) = store.change_integration_key(
+            USER,
+            Change {
+                expected: inactive.version,
+                operation: Operation::Register,
+            },
+        )?
+        else {
+            unreachable!()
+        };
+        assert_eq!(next.view.integration_id, original.key_audit_id);
+        assert!(read(&store, &next.bearer, "ops")?.is_none());
+        verify(&store.db)?;
+        Ok(())
+    }
+
+    #[test]
+    fn verify_rejects_an_active_grant_with_no_active_credential() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut fixture = open(&root.path().join("source"), Some(KEY))?;
+        project(&mut fixture, "ops", "Operations");
+        fixture.fixture_set_external_project_grant(USER, 0, GrantRequest::All)?;
+        fixture.db.execute(
+            "UPDATE integration_key SET credential_id=NULL, verifier=NULL",
+            [],
+        )?;
+        assert!(
+            verify(&fixture.db)
+                .unwrap_err()
+                .to_string()
+                .contains("no active integration credential")
+        );
         Ok(())
     }
 
@@ -841,7 +890,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             (
                 "restore hold",
                 "UPDATE restore_control SET restore_id=?1",
-                ERROR,
+                "invalid integration key state",
             ),
             ("latest grant revoked", "", ERROR),
             (
@@ -870,7 +919,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             if case == "latest grant revoked" {
                 let tx = db.transaction()?;
                 tx.execute_batch("CREATE TEMP TABLE saved_routes AS SELECT * FROM agent_routes")?;
-                reconcile_credential(&tx, None)?;
+                retire(&tx, "server")?;
                 tx.execute_batch("INSERT INTO agent_routes SELECT * FROM saved_routes")?;
                 tx.commit()?;
             } else if case == "restore hold" {
@@ -888,9 +937,17 @@ destination := {"kind":"external_actor","actor":"tracer"}
                     .next()?
                     .is_none()
             );
+            // Full verification rejects the held credential before verifying
+            // the grants. Verify the refusal at the grant boundary too.
+            let direct_expected = if case == "restore hold" {
+                "active project grant has no active integration credential"
+            } else {
+                expected
+            };
+            let direct_error = verify(&db).unwrap_err();
             assert!(
-                verify(&db).unwrap_err().to_string().contains(expected),
-                "{case}"
+                direct_error.to_string().contains(direct_expected),
+                "{case}: {direct_error}"
             );
             drop(db);
 
@@ -950,8 +1007,11 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(revoked.scope, GrantScope::Revoked);
         assert_eq!(revoked.key_audit_id, original.key_audit_id);
         assert_eq!(revoked.generation, 3);
-        assert!(read(&store, KEY, "ops")?.is_none());
-        assert!(read(&store, KEY, "later")?.is_none());
+        assert!(matches!(read(&store, KEY, "ops"), Err(Error::Unauthorized)));
+        assert!(matches!(
+            read(&store, KEY, "later"),
+            Err(Error::Unauthorized)
+        ));
         assert_eq!(
             store.external_project_grant(USER)?.version,
             revoked.version()
@@ -967,8 +1027,11 @@ destination := {"kind":"external_actor","actor":"tracer"}
 
         let mut store = open(&target.join("shunt.sqlite"), Some(KEY))?;
         store.activate_restored(USER, restore_id, true)?;
-        assert!(read(&store, KEY, "ops")?.is_none());
-        assert!(read(&store, KEY, "later")?.is_none());
+        assert!(matches!(read(&store, KEY, "ops"), Err(Error::Unauthorized)));
+        assert!(matches!(
+            read(&store, KEY, "later"),
+            Err(Error::Unauthorized)
+        ));
         let restored_version = store.external_project_grant(USER)?.version;
         assert_eq!(source_revoked.generation, restored_version.generation);
         assert_ne!(Some(source_revoked.grant_id), restored_version.grant_id);
@@ -982,11 +1045,12 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store.external_project_grant(USER)?.version,
             restored_version
         );
+        let fresh = store.fixture_register_integration(USER)?;
         store.set_external_project_grant(USER, restored_version, selected())?;
         let restored_regrant = latest(&store.db)?.unwrap();
         assert_eq!(restored_regrant.generation, 4);
         assert_eq!(restored_regrant.generation, source_regrant.generation);
-        assert_eq!(restored_regrant.sequence, source_regrant.sequence);
+        assert_ne!(restored_regrant.sequence, source_regrant.sequence);
         assert_eq!(restored_regrant.key_audit_id, source_regrant.key_audit_id);
         assert_ne!(restored_regrant.grant_id, source_regrant.grant_id);
         let activity = activity::high_water(&store.db)?;
@@ -1000,7 +1064,10 @@ destination := {"kind":"external_actor","actor":"tracer"}
         assert_eq!(activity::high_water(&store.db)?, activity);
         drop(store);
         let store = open(&target.join("shunt.sqlite"), Some(KEY))?;
-        assert_eq!(read(&store, KEY, "ops")?.unwrap().grant, restored_regrant);
+        assert_eq!(
+            read(&store, &fresh, "ops")?.unwrap().grant,
+            restored_regrant
+        );
         drop(store);
 
         let image = bundle.join("shunt.sqlite");

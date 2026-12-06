@@ -26,6 +26,7 @@ pub(crate) struct QualifiedActorSnapshot {
 pub(crate) struct QualifiedActorPosition {
     project: String,
     grant_id: Uuid,
+    principal: integration_keys::Principal,
     snapshot: i64,
     last: Option<QualifiedEventKey>,
 }
@@ -61,6 +62,7 @@ pub(crate) struct QualifiedActorIssue {
 }
 
 pub(crate) struct ActorActivity {
+    pub(crate) principal: integration_keys::Principal,
     pub high_water: i64,
     pub issues: Vec<ActorIssue>,
     pub state: Option<WorkflowStateId>,
@@ -286,6 +288,7 @@ impl Store {
             position: QualifiedActorPosition {
                 project: project.to_owned(),
                 grant_id,
+                principal: scope.principal,
                 snapshot: high_water,
                 last: None,
             },
@@ -306,6 +309,7 @@ impl Store {
                 project != agent_work::PROJECT
                     && project == position.project
                     && scope.grant.grant_id == position.grant_id
+                    && scope.principal == position.principal
             })
             .ok_or(Error::Unauthorized)?;
         if position.snapshot < scope.replay_floor
@@ -384,10 +388,9 @@ impl Store {
         state: Option<WorkflowStateId>,
         kind: Option<String>,
     ) -> Result<ActorActivity> {
-        if !self.keys.external(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self.db.transaction()?;
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
         let high_water = activity::high_water(&tx)?;
         let mut issues = Vec::new();
         if snapshot {
@@ -419,6 +422,7 @@ impl Store {
         }
         tx.commit()?;
         Ok(ActorActivity {
+            principal,
             high_water,
             issues,
             state,
@@ -435,6 +439,7 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<ActorPage> {
+        self.check_integration_subscription(query.principal)?;
         let mut stmt = self.db.prepare(ACTIVITY_SQL)?;
         if through == after {
             return Ok(ActorPage {
@@ -984,22 +989,27 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
         ));
+        let fresh = store.fixture_register_integration("test-user")?;
         let current = store
             .fixture_set_external_project_grant("test-user", 2, GrantRequest::All)?
             .unwrap();
         assert_ne!(current.grant_id, prior.grant_id);
         assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));
-        assert!(matches!(open_resume(&mut store), Err(Error::Invalid(_))));
-        let empty = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
+        assert!(matches!(open_resume(&mut store), Err(Error::Unauthorized)));
+        assert!(matches!(
+            store.open_qualified_actor_resume(&fresh, "tracer", "ops", &token),
+            Err(Error::Invalid(_))
+        ));
+        let empty = store.qualified_actor_snapshot(&fresh, "tracer", "ops")?;
         assert_eq!(empty.position.grant_id, current.grant_id);
         assert!(empty.issues.is_empty());
         let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
         store.publish_destination("ops", route)?;
-        let snapshot = store.qualified_actor_snapshot("sk-she-test", "tracer", "ops")?;
+        let snapshot = store.qualified_actor_snapshot(&fresh, "tracer", "ops")?;
         assert_eq!(snapshot.position.grant_id, current.grant_id);
         assert_eq!(snapshot.issues.len(), 1);
         assert!(snapshot.position.snapshot > empty.position.snapshot);
-        let page = store.qualified_actor_replay("sk-she-test", "tracer", "ops", &empty.position)?;
+        let page = store.qualified_actor_replay(&fresh, "tracer", "ops", &empty.position)?;
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.events[0].membership, Membership::Entered);
         assert_eq!(page.events[0].issue_id, snapshot.issues[0].issue_id);

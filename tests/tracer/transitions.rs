@@ -16,9 +16,13 @@ pub(super) fn post(path: &str, key: &str, body: Value) -> Response {
 }
 
 pub(super) fn inspect(url: &str, issue: &str) -> Value {
+    inspect_as(url, issue, EXTERNAL)
+}
+
+fn inspect_as(url: &str, issue: &str, key: &str) -> Value {
     http()
         .get(format!("{url}/v1/issues/{issue}/workflow"))
-        .bearer_auth(EXTERNAL)
+        .bearer_auth(key)
         .send()
         .unwrap()
         .error_for_status()
@@ -28,9 +32,13 @@ pub(super) fn inspect(url: &str, issue: &str) -> Value {
 }
 
 pub(super) fn observed(url: &str, issue: &str) -> Value {
+    observed_as(url, issue, EXTERNAL)
+}
+
+pub(super) fn observed_as(url: &str, issue: &str, key: &str) -> Value {
     let mut view = Value::Null;
     wait_until(|| {
-        view = inspect(url, issue);
+        view = inspect_as(url, issue, key);
         view["route_decision"].is_string()
     });
     view

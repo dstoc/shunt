@@ -7,6 +7,7 @@ mod folders;
 mod guidance;
 mod health;
 mod integration_grant;
+mod integration_key;
 mod issues;
 mod journals;
 mod owner_activation;
@@ -70,30 +71,23 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         "the tracer requires a loopback listen address"
     );
     ensure!(o.guidance.len() <= 8192, "invalid launch configuration");
-    let external = match std::env::var("SHUNT_EXTERNAL_KEY") {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(_) => anyhow::bail!("SHUNT_EXTERNAL_KEY must be valid UTF-8"),
-    };
+    ensure!(
+        std::env::var_os("SHUNT_EXTERNAL_KEY").is_none(),
+        "SHUNT_EXTERNAL_KEY is no longer supported; register an integration key through the owner CLI"
+    );
     let user = crate::secret("SHUNT_USER_KEY")?;
     let runner = crate::secret("SHUNT_RUNNER_KEY")?;
     for (name, key, kind) in [
-        ("SHUNT_USER_KEY", Some(user.as_str()), Kind::Owner),
-        ("SHUNT_RUNNER_KEY", Some(runner.as_str()), Kind::Runner),
-        ("SHUNT_EXTERNAL_KEY", external.as_deref(), Kind::Integration),
+        ("SHUNT_USER_KEY", user.as_str(), Kind::Owner),
+        ("SHUNT_RUNNER_KEY", runner.as_str(), Kind::Runner),
     ] {
         ensure!(
-            key.is_none_or(|key| Kind::of(key) == Some(kind)),
+            Kind::of(key) == Some(kind),
             "{name} must be a typed bearer with prefix {}",
             kind.prefix()
         );
     }
-    let keys = Keys::new(
-        &crate::secret("SHUNT_SERVER_SEED")?,
-        &user,
-        &runner,
-        external.as_deref(),
-    )?;
+    let keys = Keys::server(&crate::secret("SHUNT_SERVER_SEED")?, &user, &runner)?;
     // Install handlers before opening SQLite or publishing the listening address.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -162,6 +156,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .merge(owner_projects::routes())
         .merge(integration_grant::routes())
+        .merge(integration_key::routes())
         .merge(owner_activation::routes())
         .route("/v1/issues", get(issues::list_configured).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))

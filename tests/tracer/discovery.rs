@@ -627,8 +627,8 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(actor_issue["workflow_state"], QUEUE_INITIAL);
     assert_eq!(actor_issue["hold_reason"], "runner_unavailable");
 
-    let actor_snapshot = |url: &str| {
-        let mut stream = activity::stream(&format!("{url}/v1/activity?snapshot=true"));
+    let actor_snapshot = |url: &str, key: &str| {
+        let mut stream = activity::stream_as(&format!("{url}/v1/activity?snapshot=true"), key);
         let packet = frame(&mut stream);
         assert_eq!(packet["type"], "snapshot");
         packet["issues"]
@@ -638,19 +638,19 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             .map(|item| item["issue_id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    let check_actor = |url: &str| {
-        wait_until(|| actor_snapshot(url) == [root_id]);
+    let check_actor = |url: &str, key: &str| {
+        wait_until(|| actor_snapshot(url, key) == [root_id]);
         assert_eq!(
             http()
                 .get(format!("{url}/v1/issues/{actor_id}/workflow"))
-                .bearer_auth(EXTERNAL)
+                .bearer_auth(key)
                 .send()
                 .unwrap()
                 .status(),
             404
         );
     };
-    check_actor(&url);
+    check_actor(&url, EXTERNAL);
     allow_fixed_pair(&url, "default", QUEUE_INITIAL);
     let own_agent = default_issue_cli(
         &url,
@@ -724,7 +724,17 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         .unwrap();
     assert_eq!(queue.as_array().unwrap().len(), 1);
     assert_eq!(queue[0]["issue"], own_agent["issue_id"]);
-    check_actor(&address);
+    let old = http()
+        .get(format!("{address}/v1/activity?snapshot=true"))
+        .bearer_auth(EXTERNAL)
+        .send()
+        .unwrap();
+    assert_eq!(old.status(), 403);
+    let (_, restored_key) = super::integration_key::register(
+        &address,
+        &fixture.root.path().join("restored-integration"),
+    );
+    check_actor(&address, &restored_key);
 
     drop(stream);
     drop(restored);

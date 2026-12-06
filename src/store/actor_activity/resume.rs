@@ -26,7 +26,10 @@ impl Store {
     ) -> Result<String> {
         let tx = self.db.transaction()?;
         let scope = authorized_scope(&tx, &self.keys, key, actor, project)?;
-        if position.project != project || position.grant_id != scope.grant.grant_id {
+        if position.project != project
+            || position.grant_id != scope.grant.grant_id
+            || position.principal != scope.principal
+        {
             return Err(Error::Unauthorized);
         }
         validate_position(&tx, &scope, position)?;
@@ -65,7 +68,7 @@ impl Store {
                 &mut envelope[HEADER_LEN..],
             )
             .map_err(|_| INVALID)?;
-        let position = decode_record(plaintext, project, scope.grant.grant_id)?;
+        let position = decode_record(plaintext, project, scope.grant.grant_id, scope.principal)?;
         validate_position(&tx, &scope, &position)?;
         tx.commit()?;
         Ok(position)
@@ -90,6 +93,7 @@ fn associated_data(scope: &ProjectGrant, project: &str, actor: &str) -> Result<A
     data.push(VERSION);
     data.extend_from_slice(scope.grant.key_audit_id.as_bytes());
     data.extend_from_slice(scope.grant.grant_id.as_bytes());
+    data.extend_from_slice(scope.principal.credential.as_bytes());
     for field in [project, actor] {
         data.push(u8::try_from(field.len()).map_err(|_| INVALID)?);
         data.extend_from_slice(field.as_bytes());
@@ -133,7 +137,12 @@ fn record(position: &QualifiedActorPosition) -> [u8; RECORD_LEN] {
     record
 }
 
-fn decode_record(bytes: &[u8], project: &str, grant_id: Uuid) -> Result<QualifiedActorPosition> {
+fn decode_record(
+    bytes: &[u8],
+    project: &str,
+    grant_id: Uuid,
+    principal: integration_keys::Principal,
+) -> Result<QualifiedActorPosition> {
     let bytes: &[u8; RECORD_LEN] = bytes.try_into().map_err(|_| INVALID)?;
     let snapshot = i64::from_be_bytes(bytes[..8].try_into().map_err(|_| INVALID)?);
     let sequence = i64::from_be_bytes(bytes[8..16].try_into().map_err(|_| INVALID)?);
@@ -153,6 +162,7 @@ fn decode_record(bytes: &[u8], project: &str, grant_id: Uuid) -> Result<Qualifie
     Ok(QualifiedActorPosition {
         project: project.to_owned(),
         grant_id,
+        principal,
         snapshot,
         last,
     })

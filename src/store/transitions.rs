@@ -9,8 +9,12 @@ const EXTERNAL_ACTOR: &str = "external:tracer";
 // Authorization and activity attribution travel together to the writer.
 pub(super) enum ActionAuthor<'a> {
     Agent(&'a str),
-    External,
-    QualifiedExternal { project: &'a str, grant_id: Uuid },
+    External(Uuid),
+    QualifiedExternal {
+        project: &'a str,
+        grant_id: Uuid,
+        credential: Uuid,
+    },
     User,
 }
 
@@ -56,10 +60,8 @@ impl Store {
         if self.keys.user(key) {
             return self.owner_actions(id, key, None);
         }
-        if !self.keys.external(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self.db.transaction()?;
+        integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
         let issue = id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         let mut view = workflow(&tx, &issue, Actor::External)?;
@@ -111,11 +113,13 @@ impl Store {
         action: &str,
         body: TakeClaimAction,
     ) -> Result<WorkflowView> {
-        if !self.keys.external(key) {
-            return Err(Error::Unauthorized);
-        }
+        integration_keys::authorize(&self.db, &self.keys, integration_keys::Proof::Bearer(key))?;
         self.sweep_at((self.clock)())?;
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
         let issue = id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
         restore::allow_work(&tx)?;
@@ -129,7 +133,7 @@ impl Store {
         let result = change_state(
             &tx,
             &issue,
-            ActionAuthor::External,
+            ActionAuthor::External(principal.credential),
             None,
             action,
             TakeAction {
@@ -185,7 +189,11 @@ impl Store {
         let result = change_state(
             &tx,
             &issue,
-            ActionAuthor::QualifiedExternal { project, grant_id },
+            ActionAuthor::QualifiedExternal {
+                project,
+                grant_id,
+                credential: scope.principal.credential,
+            },
             None,
             action,
             TakeAction {
@@ -350,19 +358,16 @@ impl Store {
         action: &str,
         body: TakeAction,
     ) -> Result<WorkflowView> {
-        if !self.keys.external(key) {
-            return Err(Error::Unauthorized);
-        }
         // An already expired claim keeps its actual deadline-based disposition.
+        integration_keys::authorize(&self.db, &self.keys, integration_keys::Proof::Bearer(key))?;
         self.sweep_at((self.clock)())?;
         let tx = self.db.transaction()?;
-        if !self.keys.external(key) {
-            return Err(Error::Unauthorized);
-        }
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
         let result = change_state(
             &tx,
             &id.to_string(),
-            ActionAuthor::External,
+            ActionAuthor::External(principal.credential),
             None,
             action,
             body,
@@ -466,7 +471,7 @@ pub(super) fn change_state(
 ) -> Result<WorkflowView> {
     let (role, actor, author_run) = match author {
         ActionAuthor::Agent(run) => (Actor::Run, run, Some(run)),
-        ActionAuthor::External | ActionAuthor::QualifiedExternal { .. } => {
+        ActionAuthor::External(_) | ActionAuthor::QualifiedExternal { .. } => {
             (Actor::External, EXTERNAL_ACTOR, None)
         }
         ActionAuthor::User => (Actor::User, "user", None),
@@ -536,18 +541,24 @@ pub(super) fn change_state(
         body.base_version,
         current.workflow_revision,
     )?;
-    let (route_actor, route_project, route_grant) = match author {
-        ActionAuthor::QualifiedExternal { project, grant_id } => (
+    let (route_actor, route_project, route_grant, credential) = match author {
+        ActionAuthor::QualifiedExternal {
+            project,
+            grant_id,
+            credential,
+        } => (
             Some(agent_work::ACTOR_NAME),
             Some(project),
             Some(grant_id.to_string()),
+            Some(credential.to_string()),
         ),
-        _ => (None, None, None),
+        ActionAuthor::External(credential) => (None, None, None, Some(credential.to_string())),
+        _ => (None, None, None, None),
     };
     tx.execute(
         "INSERT INTO activity(kind,issue_id,actor,run_id,claim_id,workflow_state,issue_version,
-            action,from_state,from_entry_version,workflow_revision,route_actor,route_project_id,route_grant_id)
-        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            action,from_state,from_entry_version,workflow_revision,route_actor,route_project_id,route_grant_id,external_credential_id)
+        VALUES('issue_transitioned',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             issue,
             actor,
@@ -562,6 +573,7 @@ pub(super) fn change_state(
             route_actor,
             route_project,
             route_grant,
+            credential,
         ],
     )?;
     let sequence = tx.last_insert_rowid();
@@ -897,10 +909,11 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
             "UPDATE restore_control SET restore_id=?",
             [Uuid::new_v4().to_string()],
         )?;
+        // A hold invalidates all integration credentials before issue lookup.
         for outside in [sibling, Uuid::nil()] {
             assert!(matches!(
                 store.actor_action(outside, EXTERNAL, "complete", routed()),
-                Err(Error::Missing)
+                Err(Error::Unauthorized)
             ));
             assert!(matches!(
                 store.lifecycle_action(outside, USER, "reopen", lifecycle()),
@@ -909,7 +922,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
         }
         assert!(matches!(
             store.actor_action(local, EXTERNAL, "complete", routed()),
-            Err(Error::Conflict("dispatch held after restore"))
+            Err(Error::Unauthorized)
         ));
         assert!(matches!(
             store.lifecycle_action(local, USER, "reopen", lifecycle()),
