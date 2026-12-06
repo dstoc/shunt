@@ -44,6 +44,7 @@ impl Drop for Process {
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_shunt"));
     command.env_clear().env("PATH", "/usr/bin:/bin");
+    command.env("SHUNT_PROJECT", "default");
     command
 }
 
