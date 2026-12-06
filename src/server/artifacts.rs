@@ -60,6 +60,19 @@ pub(super) async fn reaffirm(
     ))
 }
 
+pub(super) async fn reaffirm_selected(
+    State(app): State<App>,
+    Path((project, issue)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+    Json(body): Json<Reaffirm>,
+) -> Result<Json<Receipt>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.reaffirm_artifact_in_scope(&key, Some(&project), issue, body))
+            .await?,
+    ))
+}
+
 #[derive(serde::Deserialize)]
 pub(super) struct ArtifactMetadataPath {
     project: Option<String>,

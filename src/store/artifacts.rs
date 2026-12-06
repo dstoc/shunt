@@ -448,6 +448,16 @@ mod tests {
             )
         };
         let sibling_before = sibling_snapshot(&store)?;
+        // This seeded sibling has a current folder and a historical folder receipt.
+        for request in [
+            reaffirm(foreign_confirmed, 4, fresh),
+            reaffirm(foreign_folder, 3, foreign_reaffirm_request),
+        ] {
+            assert!(matches!(
+                store.reaffirm_artifact_in_scope(USER, Some("sibling"), foreign, request),
+                Err(Error::MissingArtifact)
+            ));
+        }
         for issue in [foreign, Uuid::nil()] {
             for result in [
                 store.publish_artifact(

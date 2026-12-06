@@ -294,7 +294,7 @@ impl Command {
                 base_version,
                 request_id,
             } => {
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let body = Reaffirm {
                     name,
                     source_version,
@@ -302,7 +302,7 @@ impl Command {
                     request_id,
                 };
                 crate::print_json(&client::request(api.post(
-                    &format!("/v1/issues/{issue}/artifacts/reaffirm"),
+                    &format!("{path}/artifacts/reaffirm"),
                     &key,
                     &body,
                 ))?)

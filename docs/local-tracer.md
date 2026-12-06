@@ -226,6 +226,8 @@ original receipt. The HTTP equivalent is
 `POST /v1/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
 `source_version`, `base_version`, and `request_id`.
 
+For an owner reaffirming a file, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The corresponding HTTP route is `POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with the stable project ID and issue UUID. The qualified route accepts files in selected projects. In the configured project, folders can use either the qualified or legacy route. Bare UUIDs use the legacy route.
+
 ## Follow qualified project activity
 
 An integration with a current explicit grant can open `GET /v1/projects/{project}/activity` for a sibling project. Send its integration bearer on every connection. A fresh connection sends one complete snapshot frame. Apply the whole frame before saving its SSE event ID. Reconnect with that ID in `Last-Event-ID` to receive later scoped pages. The ID is opaque, and this endpoint takes no query parameters.
@@ -597,9 +599,9 @@ shunt --project 'Ops / Night Shift' issue list
 
 Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name match. For owner issue list and create, context, usage export, and project settings, `--project` overrides the environment. Without either selector, the CLI chooses the sole accessible project. If the registry lists zero projects or shows more than one, choose explicitly after checking `shunt project list`.
 
-For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload, download, list, show, current, and get, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
-Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including moves, resume, claim revoke, duplicate edits, file reaffirmation, and folders. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. UUID handling is unchanged.
+Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including moves, resume, claim revoke, duplicate edits, and the `artifact folder` subcommands. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. Folder reaffirmation is limited to the configured project. UUID handling is unchanged.
 
 Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
 

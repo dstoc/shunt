@@ -10,22 +10,34 @@ impl Store {
         issue: Uuid,
         request: Reaffirm,
     ) -> Result<Receipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        self.reaffirm_artifact_in_scope(key, None, issue, request)
+    }
+
+    pub(crate) fn reaffirm_artifact_in_scope(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        request: Reaffirm,
+    ) -> Result<Receipt> {
+        let project = match project {
+            Some(project) => self.owner_registry_project(key, project)?,
+            None => self.owner_issue_project(key, None)?,
+        };
+        let allow_folder = project == agent_work::PROJECT;
         check_name(&request.name)?;
         if request.base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
         }
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&tx, project, &issue)?;
         let request_id = request.request_id.to_string();
         let source = request.source_version.to_string();
         let previous = tx
             .query_row(
                 "SELECT coalesce(r.file_id,r.folder_id),coalesce(r.source_file,r.source_folder),
-                    coalesce(f.name,d.name),coalesce(f.base_version,d.base_version)
+                    coalesce(f.name,d.name),coalesce(f.base_version,d.base_version),r.file_id IS NOT NULL
              FROM artifact_reaffirmations r LEFT JOIN artifact_versions f ON f.id=r.file_id
              LEFT JOIN artifact_folders d ON d.id=r.folder_id WHERE r.issue=? AND r.request_id=?",
                 params![issue, request_id],
@@ -35,11 +47,15 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((version_id, previous_source, name, base)) = previous {
+        if let Some((version_id, previous_source, name, base, file)) = previous {
+            if !allow_folder && !file {
+                return Err(Error::MissingArtifact);
+            }
             if (previous_source, name, base) != (source, request.name, request.base_version) {
                 return Err(Error::Conflict(
                     "request ID already used for a different artifact reaffirmation",
@@ -76,6 +92,9 @@ impl Store {
         let issue_version = next_version(base)?;
         let kind = current.kind;
         let file = kind == ArtifactKind::File;
+        if !allow_folder && !file {
+            return Err(Error::MissingArtifact);
+        }
         let copy = match kind {
             ArtifactKind::File => "INSERT INTO artifact_versions(id,issue,name,base_version,state_entry_version,sha256)
                  SELECT ?1,issue,name,?2,?3,sha256 FROM artifact_versions WHERE id=?4",

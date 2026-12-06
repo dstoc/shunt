@@ -53,6 +53,10 @@ pub(super) fn routes() -> Router<App> {
             get(artifacts::versions),
         )
         .route(
+            "/v1/projects/{project}/issues/{id}/artifacts/reaffirm",
+            post(artifacts::reaffirm_selected).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/v1/projects/{project}/issues/{id}/artifacts/{version}",
             get(artifacts::download),
         )
