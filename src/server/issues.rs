@@ -49,8 +49,8 @@ pub(super) async fn edit_with_scope(
 
 #[derive(serde::Deserialize)]
 pub(super) struct OwnerIssuePath {
-    project: Option<String>,
-    id: Uuid,
+    pub(super) project: Option<String>,
+    pub(super) id: Uuid,
 }
 
 pub(super) async fn move_issue(

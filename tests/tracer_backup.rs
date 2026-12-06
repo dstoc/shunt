@@ -442,7 +442,7 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
     assert!(!wrong_duplicate.status.success(), "{wrong_duplicate:?}");
     assert!(
         String::from_utf8_lossy(&wrong_duplicate.stderr)
-            .contains("only supports the configured project")
+            .contains("duplicate references must use the same project")
     );
     // Keep one current edge and a second pair whose latest event is a remove.
     for (operation, dependent) in [

@@ -462,6 +462,47 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         (Method::GET, &format!("{version}/member?path=one.txt")),
     ]);
 
+    let qualified_duplicate = format!("/v1/projects/ops-7/issues/{ISSUE}/duplicate");
+    let mut duplicate = owner();
+    duplicate.env("SHUNT_PROJECT", "default").args([
+        "issue",
+        "duplicate",
+        "add",
+        FOREIGN,
+        &reference,
+    ]);
+    assert!(bounded_output(duplicate).await.status.success());
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (
+            Method::POST,
+            &format!("/v1/projects/ops-7/issues/{FOREIGN}/duplicate"),
+        ),
+    ]);
+
+    let mut duplicate = owner();
+    duplicate
+        .env("SHUNT_PROJECT", NAME)
+        .args(["issue", "duplicate", "move", "42", FOREIGN, ISSUE]);
+    assert!(bounded_output(duplicate).await.status.success());
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::POST, &qualified_duplicate),
+    ]);
+
+    let mut duplicate = owner();
+    duplicate.env("SHUNT_PROJECT", "missing").args([
+        "issue",
+        "duplicate",
+        "remove",
+        ISSUE,
+        FOREIGN,
+    ]);
+    assert!(bounded_output(duplicate).await.status.success());
+    expect(&[(Method::POST, &format!("/v1/issues/{ISSUE}/duplicate"))]);
+
     let mut edit = owner();
     edit.args([
         "issue",

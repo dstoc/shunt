@@ -268,6 +268,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             put(set_blocker).delete(set_blocker),
         )
         .route("/v1/issues/{id}/duplicate", post(change_duplicate))
+        .route(
+            "/v1/projects/{project}/issues/{id}/duplicate",
+            post(change_duplicate),
+        )
         .route("/v1/issues/{id}/review", post(review_proposal))
         .route(
             "/v1/agents/{id}/issues/{parent}/proposals",
@@ -651,16 +655,17 @@ async fn set_blocker(
 
 async fn change_duplicate(
     State(app): State<App>,
-    Path(id): Path<Uuid>,
+    Path(issues::OwnerIssuePath { project, id }): Path<issues::OwnerIssuePath>,
     headers: HeaderMap,
     actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
     Json(edit): Json<ChangeDuplicate>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
     let actor = issue_actor(actor)?;
-    app.change(move |db| match actor {
-        Some(scope) => db.change_agent_duplicate(&key, scope, id, edit),
-        None => db.change_duplicate(&key, id, edit),
+    app.change(move |db| match (project.as_deref(), actor) {
+        (None, Some(scope)) => db.change_agent_duplicate(&key, scope, id, edit),
+        (Some(_), Some(_)) => Err(Error::Unauthorized),
+        (project, None) => db.change_duplicate(&key, project, id, edit),
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

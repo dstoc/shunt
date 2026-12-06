@@ -590,7 +590,28 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     let alias = new_issue(&url, "unclaimed alias");
     let other_alias = new_issue(&url, "another unclaimed alias");
     let claimed_alias = new_issue(&url, "claimed alias");
-    duplicate_cli(&url, &["add", &other_alias, &unclaimed]);
+    let add = json!({"action": "add", "target": unclaimed});
+    let qualified = |project: &str| {
+        http()
+            .post(format!(
+                "{url}/v1/projects/{project}/issues/{other_alias}/duplicate"
+            ))
+            .bearer_auth(USER)
+            .json(&add)
+            .send()
+            .unwrap()
+            .status()
+    };
+    let before = view(&url, &other_alias);
+    assert_eq!(qualified("default"), 204);
+    let after = view(&url, &other_alias);
+    assert_eq!(after["duplicate_of"], unclaimed);
+    assert_eq!(
+        after["version"].as_i64(),
+        before["version"].as_i64().map(|v| v + 1)
+    );
+    assert_eq!(qualified("default"), 204);
+    assert_eq!(view(&url, &other_alias), after);
 
     let owner = |args: &[&str]| {
         let output = command()
@@ -616,6 +637,8 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     ]);
     let sibling = owner(&["--project", "Ops", "issue", "create", "--task", "sibling"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
+    assert_eq!(qualified("ops"), 404);
+    assert_eq!(view(&url, &other_alias), after);
 
     let agent = Agent::start(&url);
     let old_claim = agent.claim(&url, &old);
@@ -643,6 +666,22 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     };
 
     let before = view(&url, &alias);
+    assert_eq!(
+        http()
+            .post(format!(
+                "{url}/v1/projects/default/issues/{alias}/duplicate"
+            ))
+            .bearer_auth(agent.key())
+            .query(&[
+                ("run_id", agent.id()),
+                ("execution_id", &agent.execution.to_string())
+            ])
+            .json(&json!({"action":"add", "target":old}))
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
     for (key, execution, expected) in [(USER, None, 422), (agent.key(), Some(Uuid::new_v4()), 403)]
     {
         let request = http()
