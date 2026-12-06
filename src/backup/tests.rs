@@ -413,7 +413,7 @@ fn invalid_schema_or_orphan_is_rejected_before_publication() -> Result<()> {
     let db = Connection::open(&f.source)?;
     db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO run_logs VALUES('absent',1,'{}')")?;
     assert!(f.backup().is_err());
-    db.execute_batch("DELETE FROM run_logs; DROP INDEX one_runner_slot")?;
+    db.execute_batch("DELETE FROM run_logs; DROP INDEX charged_runner_slots")?;
     assert!(f.backup().is_err());
     assert!(!f.bundle.exists());
     Ok(())

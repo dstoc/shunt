@@ -2,7 +2,8 @@
 use super::agent_routes::{self, Evaluated, Evaluation, Hold, Published, RouteView};
 use super::*;
 use shunt::claim_lifecycle::{IssueStatus, STALL_LIMIT};
-use shunt::runner_declaration::{Declaration, EnabledAgent};
+use shunt::routing::ModelEffort;
+use shunt::runner_declaration::{Declaration, EnabledAgent, RunnerConnection};
 use shunt_policy::Destination;
 use std::collections::BTreeMap;
 
@@ -23,13 +24,43 @@ pub(super) fn registered_scope(db: &Connection, run: &str) -> Result<(String, St
     )?)
 }
 
+fn pair_allowed(
+    db: &Connection,
+    run: &str,
+    project: &str,
+    state: &str,
+    connection: Option<&RunnerConnection>,
+) -> Result<bool> {
+    let (model, effort) = Store::registered_pair(db, run)?;
+    let pair = ModelEffort {
+        model: &model,
+        effort: &effort,
+    };
+    Ok(agent_settings::allows_pair(db, project, state, pair)?
+        && connection.is_none_or(|connection| connection.claim_group(pair, &[]).is_some()))
+}
+
+fn available_pairs<'a>(
+    connection: &'a RunnerConnection,
+    charges: &[shunt::runner_declaration::Charge<'_>],
+) -> Vec<ModelEffort<'a>> {
+    let mut pairs: Vec<_> = connection
+        .declaration()
+        .into_iter()
+        .flat_map(Declaration::capabilities)
+        .filter(|pair| connection.claim_group(*pair, charges).is_some())
+        .collect();
+    pairs.sort_unstable();
+    pairs
+}
+
 pub(super) fn allow_declared_scope(
     db: &Connection,
     connection: &shunt::runner_declaration::RunnerConnection,
     run: &str,
 ) -> Result<()> {
     let (project, workflow, state) = registered_scope(db, run)?;
-    if !agent_settings::allows_fixed(db, &project, &state)? {
+    if !pair_allowed(db, run, &project, &state, Some(connection))? {
         return Err(Error::CapabilityUnavailable);
     }
     // Retain the existing default lookup/recheck ordering.
@@ -213,7 +244,13 @@ fn availability_seek_sql() -> String {
 fn availability_with_settings_sql() -> String {
     // Resolve the set of eligible workflow states before touching issue rows.
     // Each state seeks its first candidate in the existing ordered range.
-    let allowed = agent_settings::allows_sql("?1", "s.id");
+    let allowed = "EXISTS (
+         SELECT 1 FROM project_state_agent_settings setting,
+         json_each(setting.pairs) allowed JOIN json_each(?2) available
+         ON (allowed.value->>'model',allowed.value->>'effort') =
+            (available.value->>'model',available.value->>'effort')
+         WHERE setting.project_id=?1 AND setting.state_id=s.id
+    )";
     let first = candidate_sql(
         "i.number",
         "issues i INDEXED BY issues_availability_tail",
@@ -236,6 +273,7 @@ fn first_availability(
     generation: Uuid,
     project: &str,
     scopes: Option<&[EnabledAgent]>,
+    pairs: &[ModelEffort<'_>],
 ) -> Result<Option<Availability>> {
     let read_offer = |row: &rusqlite::Row<'_>| {
         Ok(Availability {
@@ -248,10 +286,7 @@ fn first_availability(
     let Some(scopes) = scopes else {
         return Ok(db
             .prepare_cached(&availability_with_settings_sql())?
-            .query_row(
-                params![project, FIXED_CHOICE.model, FIXED_CHOICE.effort],
-                read_offer,
-            )
+            .query_row(params![project, serde_json::to_string(pairs)?], read_offer)
             .optional()?);
     };
     if scopes.is_empty() {
@@ -284,6 +319,7 @@ fn next_project_offer(
     generation: Uuid,
     mut projects: Vec<String>,
     scopes: Option<&[EnabledAgent]>,
+    pairs: &[ModelEffort<'_>],
 ) -> Result<Option<Availability>> {
     if projects.len() > 1 {
         // A reservation consumes the slot even if it never starts. The newest
@@ -311,14 +347,14 @@ fn next_project_offer(
         let mut eligible = Vec::new();
         if let Some(scopes) = scopes {
             for scope in scopes.iter().filter(|scope| scope.project_id == project) {
-                if agent_settings::allows_fixed(db, &project, &scope.state)?
+                if agent_settings::accepts_any(db, &project, &scope.state, pairs)?
                     && agents::repository_selection_valid(db, &project, &scope.state, cutoff)?
                 {
                     eligible.push(scope.clone());
                 }
             }
         } else {
-            let Some(first) = first_availability(db, generation, &project, None)? else {
+            let Some(first) = first_availability(db, generation, &project, None, pairs)? else {
                 continue;
             };
             if agents::repository_selection_valid(db, &project, &first.state, cutoff)? {
@@ -336,14 +372,14 @@ fn next_project_offer(
                 })
             })? {
                 let scope = scope?;
-                if agent_settings::allows_fixed(db, &project, &scope.state)?
+                if agent_settings::accepts_any(db, &project, &scope.state, pairs)?
                     && agents::repository_selection_valid(db, &project, &scope.state, cutoff)?
                 {
                     eligible.push(scope);
                 }
             }
         }
-        if let Some(offer) = first_availability(db, generation, &project, Some(&eligible))? {
+        if let Some(offer) = first_availability(db, generation, &project, Some(&eligible), pairs)? {
             return Ok(Some(offer));
         }
     }
@@ -695,11 +731,20 @@ impl Store {
             {
                 return Ok(Some("runner_pickup_paused"));
             }
-            if agent && let Some(hold) = agent_settings::hold(&tx, project, state)? {
+            let declared = self
+                .connection
+                .declaration()
+                .map(|d| {
+                    d.capabilities()
+                        .filter(|p| self.connection.claim_group(*p, &[]).is_some())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| vec![FIXED_CHOICE]);
+            if agent && let Some(hold) = agent_settings::hold(&tx, project, state, &declared)? {
                 return Ok(Some(hold));
             }
             if project != PROJECT
-                && (self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
+                && (declared.is_empty()
                     || !self
                         .connection
                         .declaration()
@@ -731,25 +776,30 @@ impl Store {
             return Ok(None);
         };
         let tx = self.db.unchecked_transaction()?;
-        if restore::identity(&tx)?.is_some()
-            || runner_pickup::paused(&tx, runner)?
-            || self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
-        {
+        if restore::identity(&tx)?.is_some() || runner_pickup::paused(&tx, runner)? {
             return Ok(None);
         }
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
-            ((finish IS NULL AND recovery IS NULL) OR stop_pending=1))",
-            [runner.to_string()],
-            |r| r.get::<_, bool>(0),
-        )? {
+        let reservations = dispatch::Reservation::read(&tx, runner)?;
+        let charges: Vec<_> = reservations
+            .iter()
+            .map(dispatch::Reservation::charge)
+            .collect();
+        let pairs = available_pairs(&self.connection, &charges);
+        if pairs.is_empty() {
             return Ok(None);
         }
         let scopes = self
             .connection
             .declaration()
             .and_then(|d| d.enabled_agents());
-        next_project_offer(&tx, runner, generation, self.dispatch_projects(), scopes)
+        next_project_offer(
+            &tx,
+            runner,
+            generation,
+            self.dispatch_projects(),
+            scopes,
+            &pairs,
+        )
     }
 
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
@@ -763,28 +813,47 @@ impl Store {
         if !self.active_runner_generation(runner, generation) {
             return Err(Error::CapabilityUnavailable);
         }
-        let group = self
-            .connection
-            .claim_group(FIXED_CHOICE, &[])
-            .ok_or(Error::CapabilityUnavailable)?
-            .to_owned();
         let connection = self.connection.clone();
         let projects = self.dispatch_projects();
-        let run = self.register_agent(
+        self.reserve_agent(
             key,
             body.request,
             (&project_id, &workflow, &state),
-            &group,
-            |(tx, project)| {
+            |tx, runner| {
+                let project = &project_id;
                 if !connection
                     .declaration()
                     .is_some_and(|d| permits_agent(d, project, &workflow, &state))
                 {
                     return Err(Error::Conflict("work is no longer available"));
                 }
-                if !agent_settings::allows_fixed(tx, project, &state)? {
-                    return Err(Error::OfferPairWithdrawn);
+                let reservations = dispatch::Reservation::read(tx, runner)?;
+                let charges: Vec<_> = reservations
+                    .iter()
+                    .map(dispatch::Reservation::charge)
+                    .collect();
+                let pairs = available_pairs(&connection, &charges);
+                let mut selection = None;
+                for pair in &pairs {
+                    if agent_settings::allows_pair(tx, project, &state, *pair)? {
+                        let group = connection
+                            .claim_group(*pair, &charges)
+                            .ok_or(Error::CapabilityUnavailable)?;
+                        selection = Some((*pair, group));
+                        break;
+                    }
                 }
+                let Some(selection) = selection else {
+                    if agent_settings::accepts_any(
+                        tx,
+                        project,
+                        &state,
+                        &available_pairs(&connection, &[]),
+                    )? {
+                        return Err(Error::Conflict("runner slot is occupied"));
+                    }
+                    return Err(Error::OfferPairWithdrawn);
+                };
                 if !agents::repository_selection_valid(
                     tx,
                     project,
@@ -800,8 +869,9 @@ impl Store {
                         generation,
                         projects,
                         connection.declaration().and_then(|d| d.enabled_agents()),
+                        &pairs,
                     )?
-                    .is_some_and(|offer| offer.project_id != project)
+                    .is_some_and(|offer| offer.project_id != *project)
                 {
                     return Err(Error::OfferProjectChanged);
                 }
@@ -809,15 +879,9 @@ impl Store {
                 if candidates(tx, project, Some(&workflow), Some(&state))?.is_empty() {
                     return Err(Error::Conflict("work is no longer available"));
                 }
-                Ok(())
+                Ok(selection)
             },
-        )?;
-        Ok(Assignment {
-            run_id: run,
-            run_key: self.keys.issue(run),
-            model: FIXED_CHOICE.model.into(),
-            effort: FIXED_CHOICE.effort.into(),
-        })
+        )
     }
 
     pub(crate) fn finish_registered_admission(
@@ -834,7 +898,7 @@ impl Store {
             project_pause::allow_pickup(tx, &project)?;
             let runner = runner_registry::run_runner(tx, &id)?;
             if connected != Some(runner)
-                || !agent_settings::allows_fixed(tx, &project, &state)?
+                || !pair_allowed(tx, &id, &project, &state, Some(&connection))?
                 || !dispatch::pending_can_start(tx, &connection, runner, &id)?
             {
                 return Err(Error::CapabilityUnavailable);
@@ -874,7 +938,13 @@ impl Store {
                 registered_scope(tx, &run.to_string())?;
             if project_pause::paused(tx, &project)?
                 || runner_pickup::paused(tx, runner_registry::run_runner(tx, &run.to_string())?)?
-                || !agent_settings::allows_fixed(tx, &project, &state)?
+                || !pair_allowed(
+                    tx,
+                    &run.to_string(),
+                    &project,
+                    &state,
+                    connection.declaration().map(|_| &connection),
+                )?
             {
                 return Ok(Vec::new());
             }
@@ -896,7 +966,6 @@ impl Store {
         run: Uuid,
         body: Claim,
     ) -> Result<Uuid> {
-        let supported = self.connection.claim_group(FIXED_CHOICE, &[]).is_some();
         let connected = self.connected_runner;
         let connection = self.connection.clone();
         let c = body.candidate;
@@ -911,7 +980,7 @@ impl Store {
             },
             |tx, stamp| {
                 project_pause::allow_pickup(tx, stamp.project)?;
-                if !supported || connected != Some(runner_registry::run_runner(tx, &run.to_string())?) || !agent_settings::allows_fixed(tx, stamp.project, stamp.state)?
+                if connected != Some(runner_registry::run_runner(tx, &run.to_string())?) || !pair_allowed(tx, &run.to_string(), stamp.project, stamp.state, Some(&connection))?
                     || !connection.declaration().is_some_and(|d| permits_agent(d, stamp.project, stamp.workflow, stamp.state)) {
                     return Err(Error::CapabilityUnavailable);
                 }
@@ -1050,7 +1119,7 @@ mod tests {
             .db
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
             .query_map(
-                params![PROJECT, FIXED_CHOICE.model, FIXED_CHOICE.effort],
+                params![PROJECT, serde_json::to_string(&[FIXED_CHOICE])?],
                 |row| row.get::<_, String>(3),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -384,17 +384,39 @@ impl Store {
         Ok(pending.then_some("repository_unavailable"))
     }
 
-    // The caller supplies the landed, transactional pickup check. No transport
-    // route may register an agent without it.
+    #[cfg(test)]
     pub(super) fn register_agent(
         &mut self,
         key: &str,
         request: Uuid,
-        (project, workflow, state): (&str, &str, &str),
+        scope: (&str, &str, &str),
         group: &str,
         pickup: impl FnOnce((&Transaction<'_>, &str)) -> Result<()>,
     ) -> Result<Uuid> {
-        let runner = self.runner(key)?.to_string();
+        self.reserve_agent(key, request, scope, |tx, runner| {
+            pickup((tx, scope.0))?;
+            if !dispatch::Reservation::read(tx, runner)?.is_empty() {
+                return Err(Error::Conflict("runner slot is occupied"));
+            }
+            Ok((FIXED_CHOICE, group))
+        })
+        .map(|assignment| assignment.run_id)
+    }
+
+    // Select and freeze capacity inside the transaction. Live exact retries use
+    // the original assignment even when current settings have changed.
+    pub(super) fn reserve_agent<'a>(
+        &mut self,
+        key: &str,
+        request: Uuid,
+        (project, workflow, state): (&str, &str, &str),
+        pickup: impl FnOnce(
+            &Transaction<'_>,
+            Uuid,
+        ) -> Result<(shunt::routing::ModelEffort<'a>, &'a str)>,
+    ) -> Result<Assignment> {
+        let runner_id = self.runner(key)?;
+        let runner = runner_id.to_string();
         let now = (self.clock)();
         self.sweep_at(now)?;
         let tx = self
@@ -403,7 +425,7 @@ impl Store {
         let previous = tx
             .query_row(
                 "SELECT id, agent_workflow=?2 AND agent_state=?3 AND agent_project=?6,
-                    recovery IS NULL AND finish IS NULL
+                    recovery IS NULL AND finish IS NULL, launch
              FROM runs WHERE runner=?4 AND agent_launch_request=?1 AND seed_id=?5",
                 params![
                     request.to_string(),
@@ -418,13 +440,21 @@ impl Store {
                         row.get::<_, String>(0)?,
                         row.get::<_, bool>(1)?,
                         row.get::<_, bool>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((id, exact, live)) = previous {
+        if let Some((id, exact, live, launch)) = previous {
             return if exact && live {
-                parse_id(&id)
+                let run_id = parse_id(&id)?;
+                let launch: AgentLaunch = serde_json::from_str(&launch)?;
+                Ok(Assignment {
+                    run_id,
+                    run_key: self.keys.issue(run_id),
+                    model: launch.model,
+                    effort: launch.effort,
+                })
             } else {
                 Err(Error::Conflict(
                     "launch request changed or is no longer live",
@@ -442,21 +472,12 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Conflict("agent requires an active workflow state"))?;
-        pickup((&tx, project))?;
-        let available: bool = tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM runs WHERE runner=? AND
-                ((recovery IS NULL AND finish IS NULL) OR stop_pending=1))",
-            [&runner],
-            |row| row.get(0),
-        )?;
-        if !available {
-            return Err(Error::Conflict("runner slot is occupied"));
-        }
+        let (pair, group) = pickup(&tx, runner_id)?;
         let id = Uuid::new_v4();
         let launch = serde_json::to_string(&AgentLaunch {
             repositories: Vec::new(),
-            model: FIXED_CHOICE.model.into(),
-            effort: FIXED_CHOICE.effort.into(),
+            model: pair.model.into(),
+            effort: pair.effort.into(),
             guidance: self.guidance.clone(),
             workflow_revision,
             admitted_at: None,
@@ -469,7 +490,20 @@ impl Store {
         )?;
         run_event(&tx, "agent_registered", &runner, &id.to_string())?;
         tx.commit()?;
-        Ok(id)
+        Ok(Assignment {
+            run_id: id,
+            run_key: self.keys.issue(id),
+            model: pair.model.into(),
+            effort: pair.effort.into(),
+        })
+    }
+
+    pub(super) fn registered_pair(db: &Connection, run: &str) -> Result<(String, String)> {
+        Ok(db.query_row(
+            "SELECT json_extract(launch,'$.model'), json_extract(launch,'$.effort') FROM runs WHERE id=?",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     }
 
     pub(crate) fn plan_registered_admission(

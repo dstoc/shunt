@@ -3293,3 +3293,130 @@ fn manual_and_retry_parking_share_resume_without_inventing_strikes() -> anyhow::
     }
     Ok(())
 }
+
+#[test]
+fn restored_parallel_reservations_release_only_the_matching_execution() -> anyhow::Result<()> {
+    use crate::backup::{backup, restore};
+    use shunt::runner_declaration::Declaration;
+    let fixture = Fixture::new();
+    let reference = schema_reference()?;
+    let project = agent_work::PROJECT;
+    let state = WorkflowStateId::IMPLEMENT.as_str();
+    let declaration = || {
+        serde_json::from_value::<Declaration>(json!({
+            "version":1, "sequence":1, "total_slots":2,
+            "groups":[
+                {"id":"a","slots":1,"pairs":[{"model":"a","effort":"high"}]},
+                {"id":"b","slots":1,"pairs":[{"model":"b","effort":"low"}]}
+            ]
+        }))
+        .unwrap()
+    };
+    let mut store = fixture.open();
+    let issues = [issue(&mut store), issue(&mut store), issue(&mut store)];
+    store.set_agent_pairs(
+        "test-user",
+        project,
+        parse_id(state)?,
+        agent_settings::SetPairs {
+            base_revision: 1,
+            pairs: vec![
+                agent_settings::Pair {
+                    model: "a".into(),
+                    effort: "high".into(),
+                },
+                agent_settings::Pair {
+                    model: "b".into(),
+                    effort: "low".into(),
+                },
+            ],
+        },
+    )?;
+    store.install_destination(
+        "test-user",
+        ReplacePolicy {
+            base_revision: 1,
+            source: r#"package shunt.routing
+destination := {"kind":"agent"}"#
+                .into(),
+        },
+    )?;
+    while let Some(work) = store.next_destination(project)? {
+        store.publish_destination(project, work.evaluate().unwrap())?;
+    }
+    let generation = store.declare(RUNNER, None, declaration())?;
+    let mut claims = Vec::new();
+    for (id, model) in issues.into_iter().zip(["a", "b"]) {
+        let request = agent_work::Register {
+            request: Uuid::new_v4(),
+            available: store.availability(generation)?.unwrap(),
+        };
+        let run = store.register_available(RUNNER, request.clone())?;
+        assert_eq!(run.model, model);
+        let execution = Uuid::new_v4();
+        store.admit_registered(run.run_id, &run.run_key, execution)?;
+        let candidate = store
+            .agent_candidates(&run.run_key, run.run_id, execution)?
+            .into_iter()
+            .find(|candidate| candidate.issue == id)
+            .unwrap();
+        store.take_published_claim(
+            &run.run_key,
+            run.run_id,
+            agent_work::Claim {
+                execution_id: execution,
+                request: Uuid::new_v4(),
+                candidate,
+            },
+        )?;
+        claims.push((run, execution, request));
+    }
+    assert!(store.availability(generation)?.is_none());
+    for (i, (assignment, _, request)) in claims.iter().enumerate() {
+        let replay = store.register_available(RUNNER, request.clone())?;
+        assert_eq!(replay.run_id, assignment.run_id);
+        assert_eq!(replay.model, ["a", "b"][i]);
+    }
+    let (first, first_execution, _) = &claims[0];
+    let (second, second_execution, _) = &claims[1];
+    drop(store);
+
+    let scratch = tempfile::tempdir()?;
+    let bundle = scratch.path().join("bundle");
+    let restored = scratch.path().join("restored");
+    let summary = backup(&fixture.path(), &bundle, &reference)?;
+    assert_eq!((summary.live_claims, summary.stop_holds), (2, 2));
+    let hold = restore(&bundle, &restored, &reference)?
+        .restore
+        .unwrap()
+        .restore_id;
+    let mut store = fixture.open_path(&restored.join("shunt.sqlite"));
+    let generation = store.declare(RUNNER, None, declaration())?;
+    assert!(store.availability(generation)?.is_none());
+    let stop = |store: &mut Store, id, execution_id| {
+        store.ownership(
+            id,
+            RUNNER,
+            OwnershipReport {
+                execution_id,
+                observation: Ownership::Stopped,
+            },
+        )
+    };
+    assert!(!stop(&mut store, first.run_id, *second_execution)?.1);
+    assert!(store.activate_restored("test-user", hold, true).is_err());
+    assert!(stop(&mut store, first.run_id, *first_execution)?.1);
+    assert_eq!(
+        json!(store.agent_history("test-user", first.run_id)?)["stop_pending"],
+        false
+    );
+    assert_eq!(
+        json!(store.agent_history("test-user", second.run_id)?)["stop_pending"],
+        true
+    );
+    assert!(store.activate_restored("test-user", hold, true).is_err());
+    assert!(stop(&mut store, second.run_id, *second_execution)?.1);
+    store.activate_restored("test-user", hold, true)?;
+    assert!(store.availability(generation)?.is_some());
+    Ok(())
+}

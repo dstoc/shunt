@@ -31,7 +31,7 @@ impl Store {
             return Ok(Vec::new());
         };
         // Match the partial slot index, which bounds this read to the owned runner's
-        // occupied slot even when the runs table contains unbounded settled history.
+        // occupied slots even when the runs table contains unbounded settled history.
         // An admitted execution already owes a stop report. Show the hold as its
         // status only after the run settles.
         let mut query = self.db.prepare(
@@ -39,7 +39,7 @@ impl Store {
                     json_extract(launch,'$.model'),json_extract(launch,'$.effort'),
                     execution_id IS NOT NULL,
                     (finish IS NOT NULL OR recovery IS NOT NULL) AND stop_pending=1
-             FROM runs INDEXED BY one_runner_slot
+             FROM runs INDEXED BY charged_runner_slots
              WHERE runner=? AND issue_id IS NULL
                AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)",
         )?;

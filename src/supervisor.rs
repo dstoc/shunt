@@ -1,4 +1,4 @@
-//! Local Linux runner supervision. Each daemon owns a single execution tree.
+//! Local Linux supervision. Each reaper owns a single execution tree.
 //! A stop is verified only after the kernel reports no remaining children.
 
 #[cfg(target_os = "linux")]
@@ -10,6 +10,10 @@ mod linux {
     use anyhow::{Context, Result, ensure};
     use rustix::io::Errno;
     use rustix::process::{self, Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions};
+
+    pub fn has_parent(expected: u32) -> bool {
+        process::getppid().is_some_and(|pid| pid.as_raw_nonzero().get() as u32 == expected)
+    }
 
     pub fn enable() -> Result<()> {
         // A namespace init can adopt unrelated orphans. An exec'd daemon
@@ -52,41 +56,68 @@ mod linux {
             }
             // Reparenting can reveal more children as each parent exits. A
             // scan merely supplies candidates; only wait(ECHILD) proves stop.
-            let parent = std::process::id().to_string();
-            for entry in fs::read_dir("/proc")? {
-                let entry = entry?;
-                let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.parse().ok())
-                    .and_then(Pid::from_raw)
-                else {
-                    continue;
-                };
-                let stat = match fs::read(entry.path().join("stat")) {
-                    Ok(value) => value,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                // The command name in parentheses can itself contain spaces or ')'.
-                let ppid = stat.rsplit(|b| *b == b')').next().and_then(|rest| {
-                    rest.split(|b| b.is_ascii_whitespace())
-                        .filter(|s| !s.is_empty())
-                        .nth(1)
-                });
-                if ppid == Some(parent.as_bytes()) {
-                    stop_child(pid)?;
-                }
+            for pid in direct_children()? {
+                stop_child(pid)?;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A lost supervisor's descendants reparent here. Leave the healthy
+    /// direct supervisor children alone; their PIDs are pinned by the caller.
+    /// This cleanup never serves as proof for an individual reservation.
+    pub fn stop_adopted(protected: &[u32]) -> Result<()> {
+        loop {
+            let mut found = false;
+            for pid in direct_children()? {
+                if !protected.contains(&(pid.as_raw_nonzero().get() as u32)) {
+                    found = true;
+                    stop_child(pid)?;
+                }
+            }
+            if !found {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn direct_children() -> Result<Vec<Pid>> {
+        let parent = std::process::id().to_string();
+        let mut children = Vec::new();
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse().ok())
+                .and_then(Pid::from_raw)
+            else {
+                continue;
+            };
+            let stat = match fs::read(entry.path().join("stat")) {
+                Ok(value) => value,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            // The command name in parentheses can itself contain spaces or ')'.
+            let ppid = stat.rsplit(|b| *b == b')').next().and_then(|rest| {
+                rest.split(|b| b.is_ascii_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .nth(1)
+            });
+            if ppid == Some(parent.as_bytes()) {
+                children.push(pid);
+            }
+        }
+        Ok(children)
     }
 
     fn stop_child(pid: Pid) -> Result<()> {
@@ -96,7 +127,7 @@ mod linux {
         };
         // The number may have been recycled since the scan. Verify our
         // parent/child relationship on the same handle used for signaling.
-        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG;
         match process::waitid(WaitId::PidFd(handle.as_fd()), options) {
             Err(Errno::CHILD | Errno::SRCH) | Ok(Some(_)) => return Ok(()),
             Err(e) => return Err(e.into()),
@@ -110,7 +141,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{enable, stop_descendants};
+pub use linux::{enable, has_parent, stop_adopted, stop_descendants};
 
 #[cfg(not(target_os = "linux"))]
 pub fn enable() -> anyhow::Result<()> {
@@ -119,4 +150,14 @@ pub fn enable() -> anyhow::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub fn stop_descendants() -> anyhow::Result<()> {
     anyhow::bail!("local runner supervision requires Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn stop_adopted(_: &[u32]) -> anyhow::Result<()> {
+    anyhow::bail!("local runner supervision requires Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn has_parent(_: u32) -> bool {
+    false
 }

@@ -195,7 +195,7 @@ CREATE TABLE runs (
 
 CREATE UNIQUE INDEX one_live_issue ON runs(issue_id) WHERE finish IS NULL AND recovery IS NULL;
 
-CREATE UNIQUE INDEX one_runner_slot ON runs(runner)
+CREATE INDEX charged_runner_slots ON runs(runner)
     WHERE (finish IS NULL AND recovery IS NULL) OR stop_pending=1;
 
 CREATE INDEX issue_attempts ON runs(issue_id);

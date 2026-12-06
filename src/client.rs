@@ -1,8 +1,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -12,7 +12,7 @@ use reqwest::{
     blocking::{Client, RequestBuilder, Response},
     redirect::Policy,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use shunt::protocol::*;
 use shunt::runner_declaration::{Declaration, EnabledAgent};
 
@@ -257,6 +257,9 @@ pub(crate) struct RunnerConfig {
         value_name = "PROJECT_ID/WORKFLOW_UUID/STATE_UUID"
     )]
     enabled_agents: Vec<EnabledAgent>,
+    /// Read local capabilities and slot limits from a declaration file.
+    #[arg(long, conflicts_with = "enabled_agents")]
+    declaration: Option<PathBuf>,
     #[command(flatten)]
     command: CommandConfig,
 }
@@ -271,8 +274,18 @@ impl RunnerConfig {
 }
 
 fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
-    let enabled_agents = (!config.enabled_agents.is_empty()).then_some(config.enabled_agents);
-    let declaration = Declaration::local_command().with_enabled_agents(enabled_agents);
+    let declaration = match config.declaration {
+        Some(path) => {
+            let bytes = bounded_input(std::fs::File::open(path)?, 4096)?;
+            serde_json::from_slice::<Declaration>(&bytes)?
+        }
+        None => {
+            let enabled_agents =
+                (!config.enabled_agents.is_empty()).then_some(config.enabled_agents);
+            Declaration::local_command().with_enabled_agents(enabled_agents)
+        }
+    };
+    let slots = usize::from(declaration.total_slots());
     ensure!(
         serde_json::to_vec(&declaration)?.len() <= 4096,
         "runner declaration exceeds 4 KiB"
@@ -301,48 +314,205 @@ fn runner(endpoint: &str, config: RunnerConfig) -> Result<()> {
             }
         })
     });
-    for available in availability {
-        crate::supervisor::stop_descendants().context("runner capacity held pending local stop")?;
-        let registration = Register {
-            request: Uuid::new_v4(),
-            available,
-        };
-        let registered = match request(api.post("/v1/agent-launches", &key, &registration)) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                eprintln!("agent launch unavailable: {error}");
+    if slots > 1 {
+        supervise_concurrently(&api, &key, &config, availability, slots)?;
+    } else {
+        for available in availability {
+            crate::supervisor::stop_descendants()
+                .context("runner capacity held pending local stop")?;
+            let Some(assignment) = register(&api, &key, available) else {
                 continue;
-            }
-        };
-        let assignment: Assignment = serde_json::from_slice(&registered)?;
-        let Some((child, capture)) = (0..3).find_map(|attempt| {
-            if attempt != 0 {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            match spawn_executor(&api, &config, assignment.run_id) {
-                Ok(spawned) => Some(spawned),
-                Err(error) => {
-                    eprintln!("executor spawn failed for {}: {error:#}", assignment.run_id);
-                    None
-                }
-            }
-        }) else {
-            continue;
-        };
-        // A handoff can fail before stop is proved. Do not let a destructor
-        // remove files that a descendant may still be writing.
-        let capture = capture.keep();
-        if let Err(e) = handoff(child, &api, &key, &assignment, &capture) {
-            // After spawn, an ambiguous handoff must retain the run ID.
-            eprintln!("executor handoff failed: {e}");
-            if capture.exists() {
-                eprintln!("usage capture retained at {}", capture.display());
-            }
+            };
+            run_assignment(&api, &key, &config, &assignment, None)?;
         }
     }
     listener
         .join()
         .map_err(|_| anyhow::anyhow!("runner stream thread failed"))?
+}
+
+fn register(api: &Api, key: &str, available: Availability) -> Option<Assignment> {
+    let registration = Register {
+        request: Uuid::new_v4(),
+        available,
+    };
+    let result = request(api.post("/v1/agent-launches", key, &registration))
+        .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?));
+    match result {
+        Ok(assignment) => Some(assignment),
+        Err(error) => {
+            eprintln!("agent launch unavailable: {error}");
+            None
+        }
+    }
+}
+
+fn run_assignment(
+    api: &Api,
+    key: &str,
+    config: &CommandConfig,
+    assignment: &Assignment,
+    parent: Option<u32>,
+) -> Result<()> {
+    let Some((child, capture)) = (0..3).find_map(|attempt| {
+        if attempt != 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if parent.is_some_and(|pid| !crate::supervisor::has_parent(pid)) {
+            return None;
+        }
+        match spawn_executor(api, config, assignment.run_id) {
+            Ok(spawned) => Some(spawned),
+            Err(error) => {
+                eprintln!("executor spawn failed for {}: {error:#}", assignment.run_id);
+                None
+            }
+        }
+    }) else {
+        return Ok(());
+    };
+    // A handoff can fail before stop is proved. Do not remove files that
+    // could still be in use by an unconfirmed executor.
+    let capture = capture.keep();
+    if let Err(error) = handoff(child, api, key, assignment, &capture, parent) {
+        eprintln!("executor handoff failed: {error}");
+        if capture.exists() {
+            eprintln!("usage capture retained at {}", capture.display());
+        }
+        // This reaper owns only this assignment. Clean up even if the
+        // handoff failed before we could associate an execution nonce.
+        crate::supervisor::stop_descendants().context("cleanup after ambiguous handoff")?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) const SUPERVISE_RUN: &str = "--supervise-local-run";
+
+#[derive(Serialize, Deserialize)]
+struct Supervision {
+    parent: u32,
+    runner_key: String,
+    assignment: Assignment,
+}
+
+fn bounded_input(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "runner input exceeds size limit"
+    );
+    Ok(bytes)
+}
+
+pub(crate) fn supervise_local_run(config: CommandConfig) -> Result<()> {
+    config.validate()?;
+    let work: Supervision =
+        serde_json::from_slice(&bounded_input(std::io::stdin().lock(), 16 * 1024)?)?;
+    ensure!(
+        crate::supervisor::has_parent(work.parent),
+        "runner exited before its supervisor started"
+    );
+    crate::supervisor::enable()?;
+    let endpoint = std::env::var(SERVER_ENV)?;
+    let api = Api::new(&endpoint)?;
+    run_assignment(
+        &api,
+        &work.runner_key,
+        &config,
+        &work.assignment,
+        Some(work.parent),
+    )
+}
+
+fn spawn_supervisor(
+    api: &Api,
+    key: &str,
+    config: &CommandConfig,
+    assignment: Assignment,
+) -> Result<Child> {
+    let work = Supervision {
+        parent: std::process::id(),
+        runner_key: key.to_owned(),
+        assignment,
+    };
+    let bytes = serde_json::to_vec(&work)?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .env_clear()
+        .env("PATH", crate::path())
+        .env(SERVER_ENV, &api.endpoint)
+        .arg(SUPERVISE_RUN)
+        .args(&config.command)
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("start per-run supervisor")?;
+    let mut input = child.stdin.take().context("open supervisor handoff")?;
+    if let Err(e) = input.write_all(&bytes) {
+        drop(input);
+        let _ = child.wait();
+        return Err(e).context("send supervisor handoff");
+    }
+    Ok(child)
+}
+
+fn supervise_concurrently(
+    api: &Api,
+    key: &str,
+    config: &CommandConfig,
+    offers: Receiver<Availability>,
+    slots: usize,
+) -> Result<()> {
+    let mut children: Vec<Child> = Vec::new();
+    let mut closed = false;
+    let mut lost = None;
+    loop {
+        let mut i = 0;
+        while i < children.len() {
+            match children[i].try_wait()? {
+                Some(status) => {
+                    children.swap_remove(i).wait()?;
+                    if !status.success() {
+                        lost = Some(anyhow::anyhow!(
+                            "a per-run supervisor exited without a confirmed stop"
+                        ));
+                    }
+                }
+                None => i += 1,
+            }
+        }
+        if lost.is_some() {
+            let protected: Vec<_> = children.iter().map(Child::id).collect();
+            crate::supervisor::stop_adopted(&protected)?;
+        }
+        if closed || lost.is_some() {
+            if children.is_empty() {
+                // Only now is process-wide reaping safe. Any recovered orphan
+                // still cannot prove the exact failed supervisor's stop.
+                crate::supervisor::stop_descendants()?;
+                return lost.map_or(Ok(()), Err);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        if children.len() >= slots {
+            std::thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        match offers.recv_timeout(Duration::from_millis(100)) {
+            Ok(offer) => {
+                let Some(assignment) = register(api, key, offer) else {
+                    continue;
+                };
+                match spawn_supervisor(api, key, config, assignment) {
+                    Ok(child) => children.push(child),
+                    Err(error) => lost = Some(error),
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => closed = true,
+        }
+    }
 }
 
 fn listen(
@@ -438,6 +608,7 @@ fn handoff(
     runner_key: &str,
     assignment: &Assignment,
     capture: &Path,
+    parent: Option<u32>,
 ) -> Result<()> {
     let mut input = child.stdin.take().context("open executor handoff")?;
     let sent = serde_json::to_writer(&mut input, assignment)
@@ -465,6 +636,10 @@ fn handoff(
         loop {
             if let Some(status) = child.try_wait()? {
                 break status;
+            }
+            if parent.is_some_and(|pid| !crate::supervisor::has_parent(pid)) {
+                child.kill()?;
+                break child.wait()?;
             }
             if Instant::now() >= next_renewal {
                 let response = report(id, Ownership::Live)
@@ -518,7 +693,13 @@ fn handoff(
             }
         }
     }
-    sent?;
-    ensure!(status.success(), "executor did not acknowledge completion");
+    // Handoff or executor failure is reportable but does not undo the
+    // verified local cleanup and exact stop acknowledgment above.
+    if let Err(error) = sent {
+        eprintln!("executor did not receive the assignment: {error}");
+    }
+    if !status.success() {
+        eprintln!("executor did not acknowledge completion");
+    }
     Ok(())
 }

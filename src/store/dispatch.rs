@@ -1,4 +1,4 @@
-//! One instance policy and one authenticated, single-slot runner.
+//! One instance policy and one authenticated runner.
 use super::*;
 use shunt::routing::ModelEffort;
 #[cfg(test)]
@@ -75,8 +75,8 @@ impl Capacity {
     }
 }
 
-// The one-slot index permits at most one pending, admitted, or unverified run.
-struct Reservation {
+// Pending runs and runs without verified stops both consume capacity.
+pub(super) struct Reservation {
     id: String,
     group: String,
     model: String,
@@ -85,26 +85,32 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn read(db: &Connection, runner: Uuid) -> Result<Option<Self>> {
-        Ok(db.query_row(
+    pub(super) fn read(db: &Connection, runner: Uuid) -> Result<Vec<Self>> {
+        let mut statement = db.prepare_cached(
             "SELECT id, capacity_group, json_extract(launch,'$.model'), json_extract(launch,'$.effort'),
                     execution_id IS NOT NULL FROM runs
-             WHERE runner=? AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)",
-            [runner.to_string()],
-            |row| {
+             WHERE runner=? AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)
+             ORDER BY id",
+        )?;
+        Ok(statement
+            .query_map([runner.to_string()], |row| {
                 let admitted: bool = row.get(4)?;
                 Ok(Self {
                     id: row.get(0)?,
                     group: row.get(1)?,
                     model: row.get(2)?,
                     effort: row.get(3)?,
-                    state: if admitted { ReservationState::Admitted } else { ReservationState::Pending },
+                    state: if admitted {
+                        ReservationState::Admitted
+                    } else {
+                        ReservationState::Pending
+                    },
                 })
-            },
-        ).optional()?)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
-    fn charge(&self) -> Charge<'_> {
+    pub(super) fn charge(&self) -> Charge<'_> {
         Charge {
             group: &self.group,
             pair: ModelEffort {
@@ -122,8 +128,12 @@ pub(super) fn pending_can_start(
     runner: Uuid,
     id: &str,
 ) -> Result<bool> {
-    Ok(Reservation::read(db, runner)?
-        .is_some_and(|r| r.id == id && connection.can_start_pending(r.charge(), &[r.charge()])))
+    let reservations = Reservation::read(db, runner)?;
+    let charges: Vec<_> = reservations.iter().map(Reservation::charge).collect();
+    Ok(reservations
+        .iter()
+        .find(|r| r.id == id)
+        .is_some_and(|r| connection.can_start_pending(r.charge(), &charges)))
 }
 
 #[cfg(test)]
@@ -309,9 +319,6 @@ impl Store {
         if self.connected_runner.is_some_and(|id| id != runner) {
             return Err(Error::Unauthorized);
         }
-        if d.total_slots() > 1 {
-            return Err(Error::Invalid("this runner supports one slot"));
-        }
         if let Some(scopes) = d.enabled_agents() {
             let mut known = self
                 .db
@@ -322,11 +329,11 @@ impl Store {
                 }
             }
         }
-        let reservation = Reservation::read(&self.db, runner)?;
-        let charge = reservation.as_ref().map(Reservation::charge);
+        let reservations = Reservation::read(&self.db, runner)?;
+        let charges: Vec<_> = reservations.iter().map(Reservation::charge).collect();
         let generation = match generation {
-            Some(g) => self.connection.replace(g, d, charge.as_slice()).map(|()| g),
-            None => self.connection.open(d, charge.as_slice()),
+            Some(g) => self.connection.replace(g, d, &charges).map(|()| g),
+            None => self.connection.open(d, &charges),
         }
         .map_err(|e| match e {
             Rejected::StaleGeneration | Rejected::InvalidSequence => {
@@ -475,9 +482,11 @@ impl Store {
         if restore::identity(&self.db)?.is_some() {
             return Ok(Delivery::Pending(None));
         }
-        let reservation = Reservation::read(&self.db, runner)?;
-        let Some(r) =
-            reservation.filter(|r| self.connection.can_start_pending(r.charge(), &[r.charge()]))
+        let reservations = Reservation::read(&self.db, runner)?;
+        let charges: Vec<_> = reservations.iter().map(Reservation::charge).collect();
+        let Some(r) = reservations
+            .iter()
+            .find(|r| self.connection.can_start_pending(r.charge(), &charges))
         else {
             return Ok(Delivery::Pending(None));
         };
@@ -485,8 +494,8 @@ impl Store {
         Ok(Delivery::Pending(Some(Assignment {
             run_id,
             run_key: self.keys.issue(run_id),
-            model: r.model,
-            effort: r.effort,
+            model: r.model.clone(),
+            effort: r.effort.clone(),
         })))
     }
 }
