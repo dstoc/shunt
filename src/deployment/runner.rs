@@ -387,6 +387,10 @@ impl Registry {
                 "UPDATE deployment_runner_credentials SET retired=1 WHERE runner=? AND generation=?",
                 params![id, generation],
             )?;
+            tx.execute(
+                "DELETE FROM deployment_runner_backoff WHERE runner=?",
+                [&id],
+            )?;
             let verifier = keys.runner_verifier(runner, next, bearer);
             tx.execute(
                 "INSERT INTO deployment_runner_credentials(runner,generation,locator,verifier) VALUES(?,?,?,?)",
@@ -407,6 +411,10 @@ impl Registry {
                 "UPDATE deployment_runner_credentials SET retired=1 WHERE runner=? AND generation=?",
                 params![id, generation],
             )?;
+            tx.execute(
+                "DELETE FROM deployment_runner_backoff WHERE runner=?",
+                [&id],
+            )?;
             disconnect(&tx, runner)?;
             tx.commit()?;
         }
@@ -416,11 +424,64 @@ impl Registry {
         })
     }
 
-    pub(crate) fn note_runner_connected(&mut self, runner: Uuid, changed: bool) -> Result<()> {
+    pub(crate) fn runner_backoff_clock(&self) -> Result<crate::store::runner_backoff::Clock> {
+        crate::store::runner_backoff::Clock::anchored(self.db.query_row(
+            "SELECT observed FROM deployment_backoff_clock WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn observe_runner_backoff(&mut self, runner: Uuid, now: i64) -> Result<bool> {
+        let Some(active) = self
+            .db
+            .query_row(
+                "SELECT b.until>max(?2,clock.observed)
+             FROM deployment_runner_backoff b
+             JOIN deployment_runner_credentials c USING(runner,generation)
+             CROSS JOIN deployment_backoff_clock clock
+             WHERE b.runner=?1 AND c.retired=0 AND clock.singleton=1",
+                params![runner.to_string(), now],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        // Record the expiry boundary too: a later backward clock or restart
+        // must not resurrect a hold that has already stopped gating pickup.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE deployment_backoff_clock SET observed=?1 WHERE singleton=1 AND observed<?1",
+            [now],
+        )?;
+        if !active {
+            tx.execute(
+                "DELETE FROM deployment_runner_backoff WHERE runner=?",
+                [runner.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(active)
+    }
+
+    pub(crate) fn note_runner_connected(
+        &mut self,
+        runner: Credential,
+        changed: bool,
+        report: Option<u16>,
+        now: i64,
+    ) -> Result<()> {
         use crate::store::runner_activity::Kind;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(seconds) = report {
+            crate::store::runner_backoff::record_registry(&tx, runner, now, seconds)?;
+        }
+        let runner = runner.runner;
         if !connected(&tx, runner)? {
             record(&tx, runner, Kind::Connected)?;
         } else if changed {

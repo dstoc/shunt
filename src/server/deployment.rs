@@ -17,6 +17,7 @@ struct Deployment {
     keys: Arc<Keys>,
     instances: Arc<BTreeMap<Id, (App, Router)>>,
     sessions: Arc<Mutex<BTreeMap<Uuid, Session>>>,
+    backoff_clock: crate::store::runner_backoff::Clock,
 }
 
 impl Deployment {
@@ -39,6 +40,7 @@ pub(super) fn routes(
     registry: Registry,
     keys: Keys,
     instances: BTreeMap<Id, (App, Router)>,
+    backoff_clock: crate::store::runner_backoff::Clock,
 ) -> Router {
     Router::new()
         .route("/readyz", get(ready))
@@ -87,6 +89,7 @@ pub(super) fn routes(
             keys: Arc::new(keys),
             instances: Arc::new(instances),
             sessions: Arc::default(),
+            backoff_clock,
         })
 }
 

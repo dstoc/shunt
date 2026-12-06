@@ -96,6 +96,7 @@ pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report
     crate::store::definitions::verify_project_references(db)?;
     crate::store::restore::identity(db)?;
     crate::store::runner_registry::verify(db)?;
+    crate::store::runner_backoff::verify_local(db)?;
     crate::store::runner_activity::verify(db)?;
     verify_artifact_blobs(db)?;
     crate::store::artifacts::verify_types(db)?;
@@ -632,6 +633,7 @@ pub(crate) fn prepare_restore(
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction()?;
         crate::store::integration_keys::retire_for_restore(&tx)?;
+        tx.execute("DELETE FROM runner_backoff", [])?;
         tx.execute(
             "DELETE FROM agent_routes WHERE outcome IN ('external_actor','any_actor')",
             [],

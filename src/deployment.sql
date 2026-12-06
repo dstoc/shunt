@@ -68,6 +68,21 @@ CREATE TABLE deployment_runner_credentials (
 CREATE UNIQUE INDEX deployment_active_runner_key
     ON deployment_runner_credentials(runner) WHERE retired=0;
 
+CREATE TABLE deployment_runner_backoff (
+    runner TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    reported_at INTEGER NOT NULL CHECK(reported_at>=0),
+    until INTEGER NOT NULL CHECK(until-reported_at BETWEEN 1 AND 3600),
+    FOREIGN KEY(runner,generation) REFERENCES deployment_runner_credentials(runner,generation)
+) STRICT;
+CREATE INDEX deployment_runner_backoff_expiry ON deployment_runner_backoff(until);
+
+CREATE TABLE deployment_backoff_clock (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    observed INTEGER NOT NULL CHECK(observed>=0)
+) STRICT;
+INSERT INTO deployment_backoff_clock VALUES (1,0);
+
 -- Runner changes are not instance activity; one stream belongs to each user.
 CREATE TABLE deployment_runner_activity (
     user_id TEXT NOT NULL REFERENCES deployment_users(id),
@@ -98,4 +113,4 @@ CREATE TABLE deployment_runner_charges (
 CREATE INDEX deployment_charged_runner
     ON deployment_runner_charges(runner_id,group_id) WHERE charged=1;
 
-PRAGMA user_version=1;
+PRAGMA user_version=2;

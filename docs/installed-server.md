@@ -126,6 +126,21 @@ stop report.
 
 Use [`shunt runner activity`](runner-activity.md) to read connection, pickup, and capability changes for runners you own.
 
+### Report a runner cooldown
+
+A runner can include `"backoff_seconds": N` on a replacement declaration
+(`PUT /v1/runner/declarations/{generation}`). Use a newer declaration sequence
+on the active stream, with a whole number from 1 to 3600. The server starts the
+timer when it accepts the update. Omit the field in ordinary updates and when
+opening or reopening a stream. Repeating a declaration sequence cannot extend
+the timer; a new report can extend it but cannot shorten it.
+
+The cooldown affects new reservations and starts for that runner only. It
+does not stop admitted agents, release their claims, or change exact replay.
+A deployment runner's cooldown applies across its instances. It expires
+automatically, survives normal server restart, and is cleared by key
+replacement, revocation, or backup restore. It is separate from owner pause.
+
 ### Replace or revoke a runner key
 
 Use `shunt runner list` to find the runner ID and current credential

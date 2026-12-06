@@ -30,7 +30,7 @@ const LOCK: &str = ".shunt.lock";
 pub(crate) const DB: &str = "registry.sqlite3";
 pub(crate) const INSTANCES_PATH: &str = "/v1/instances";
 const INSTANCES: &str = "instances";
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Id(String);
@@ -482,6 +482,7 @@ impl Registry {
                 .parse::<UserId>()
                 .context("invalid deployment user ID")?;
         }
+        crate::store::runner_backoff::verify_registry(&self.db)?;
         crate::store::runner_activity::verify_deployment(&self.db)?;
         crate::store::member_keys::verify_deployment(&self.db)?;
         self.verify_runner_inventory()?;
@@ -802,6 +803,140 @@ mod tests {
             )?;
             Ok(())
         })
+    }
+
+    #[test]
+    fn registered_runner_backoff_is_global_and_not_inherited_by_a_restored_deployment()
+    -> anyhow::Result<()> {
+        use crate::runner_registration::Register;
+        let dir = private_tempdir()?;
+        let source = dir.path().join("source");
+        create_private_directory(&source)?;
+        let (owner, owner_bearer, locator, keys) = user();
+        let mut registry = Registry::initialize(&source, keys.fingerprint(), &owner, &locator)?;
+        provision(&mut registry, "alpha", "alice")?;
+        provision(&mut registry, "beta", "alice")?;
+        let key = format!("sk-shn-{}", "ef".repeat(32));
+        let runner = registry
+            .register_runner(
+                &keys,
+                &owner_bearer,
+                Register {
+                    name: "fixture".into(),
+                    bearer: key.clone(),
+                },
+            )?
+            .id;
+        let credential = registry.authenticate_runner(&keys, &key)?;
+        registry.note_runner_connected(credential, false, Some(20), 1000)?;
+        registry.note_runner_connected(credential, false, None, 1011)?;
+        drop(registry);
+
+        let bundle = dir.path().join("bundle");
+        maintenance::backup(&source, &bundle, keys.fingerprint())?;
+        let restored = dir.path().join("restored");
+        maintenance::restore(&bundle, &restored, keys.fingerprint())?;
+        let mut copy = Registry::open(&restored, keys.fingerprint())?;
+        assert!(!copy.observe_runner_backoff(runner, 1006)?);
+        for instance in copy.instances()? {
+            let connection = Registry::database(&copy.instance_file(&instance))?;
+            Boundary {
+                registry: &copy.database_path(),
+                deployment: copy.deployment_id()?,
+                instance: &instance,
+            }
+            .attach(&connection)?;
+            assert!(crate::store::restore::identity(&connection)?.is_some());
+            assert!(!crate::store::runner_backoff::active(
+                &connection,
+                runner,
+                1006
+            )?);
+        }
+
+        let registry = Registry::open(&source, keys.fingerprint())?;
+        for instance in registry.instances()? {
+            let connection = Registry::database(&registry.instance_file(&instance))?;
+            Boundary {
+                registry: &registry.database_path(),
+                deployment: registry.deployment_id()?,
+                instance: &instance,
+            }
+            .attach(&connection)?;
+            assert!(crate::store::runner_backoff::active(
+                &connection,
+                runner,
+                1006
+            )?);
+            assert!(!crate::store::runner_backoff::active(
+                &connection,
+                runner,
+                1020
+            )?);
+        }
+        // A stale offer or an admission can arrive without an availability
+        // stream polling. Its fresh write may be the first to observe expiry.
+        let instance = registry.instances()?.remove(0);
+        let mut connection = Registry::database(&registry.instance_file(&instance))?;
+        Boundary {
+            registry: &registry.database_path(),
+            deployment: registry.deployment_id()?,
+            instance: &instance,
+        }
+        .attach(&connection)?;
+        {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert!(matches!(
+                crate::store::runner_backoff::allow_fresh_launch(&tx, runner, 1019),
+                Err(crate::store::Error::Conflict("runner is backing off"))
+            ));
+            crate::store::runner_backoff::allow_fresh_launch(&tx, runner, 1020)?;
+            // If the launch fails later, its expiry observation rolls back too.
+            tx.rollback()?;
+        }
+        assert!(crate::store::runner_backoff::active(
+            &connection,
+            runner,
+            1002
+        )?);
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::store::runner_backoff::allow_fresh_launch(&tx, runner, 1020)?;
+        tx.commit()?;
+        drop(connection);
+        drop(registry);
+
+        // Restart with an earlier clock in a sibling instance too. No SSE
+        // expiry poll took place in the source deployment.
+        let mut reopened = Registry::open(&source, keys.fingerprint())?;
+        let clock: i64 = reopened.db.query_row(
+            "SELECT observed FROM deployment_backoff_clock WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(clock, 1020);
+        for instance in reopened.instances()? {
+            let connection = Registry::database(&reopened.instance_file(&instance))?;
+            Boundary {
+                registry: &reopened.database_path(),
+                deployment: reopened.deployment_id()?,
+                instance: &instance,
+            }
+            .attach(&connection)?;
+            assert!(!crate::store::runner_backoff::active(
+                &connection,
+                runner,
+                1002
+            )?);
+        }
+
+        // Exercise ordinary polling separately; this cannot account for the
+        // expiry already committed by the fresh-launch transaction above.
+        let credential = reopened.authenticate_runner(&keys, &key)?;
+        reopened.note_runner_connected(credential, false, Some(10), 1030)?;
+        assert!(reopened.observe_runner_backoff(runner, 1031)?);
+        assert!(!reopened.observe_runner_backoff(runner, 1040)?);
+        assert!(!reopened.observe_runner_backoff(runner, 1031)?);
+        Ok(())
     }
 
     fn bound(registry: &Registry, instance: &Instance) -> Result<Store> {
