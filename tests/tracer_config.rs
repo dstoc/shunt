@@ -2602,6 +2602,73 @@ async fn member_key_changes_send_the_fingerprint_in_one_request() {
 }
 
 #[tokio::test]
+async fn scoped_proposal_review_uses_one_request() {
+    const KEY: &str = "sk-she-fixture-only";
+    const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send((
+                        method,
+                        uri.to_string(),
+                        headers["authorization"].clone(),
+                        body,
+                    ))
+                    .unwrap();
+                    StatusCode::NO_CONTENT
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (decision, reference, issue, explicit, fallback) in [
+        ("approve", ISSUE, ISSUE, true, Some("other")),
+        ("reject", "ops/42", "42", false, Some("other")),
+        ("approve", "42", "42", false, Some("ops")),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", KEY)
+            .env("SHUNT_SERVER", &origin);
+        if explicit {
+            command.args(["--project", "ops"]);
+        }
+        if let Some(project) = fallback {
+            command.env("SHUNT_PROJECT", project);
+        }
+        command.args(["issue", decision, reference, "--base-version", "2"]);
+        let output = bounded_output(command).await;
+        assert!(
+            output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        let (method, path, authorization, body) = seen.try_recv().unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(path, format!("/v1/projects/ops/issues/{issue}/review"));
+        assert_eq!(authorization, format!("Bearer {KEY}"));
+        assert_eq!(body, json!({"decision":decision,"base_version":2}));
+        assert!(seen.try_recv().is_err());
+    }
+    let mut missing_project = cli();
+    missing_project
+        .env("SHUNT_API_KEY", KEY)
+        .env("SHUNT_SERVER", &origin)
+        .env_remove("SHUNT_PROJECT")
+        .args(["issue", "approve", ISSUE, "--base-version", "2"]);
+    let output = bounded_output(missing_project).await;
+    assert!(!output.status.success());
+    assert!(seen.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
 async fn named_integration_controls_use_one_actor_qualified_request() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -2639,7 +2706,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
                         }
                         view
                     } else {
-                        json!({"scope":"none","project_ids":[],"direct_move":false,"create_issue":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
+                        json!({"scope":"none","project_ids":[],"direct_move":false,"create_issue":false,"review_proposals":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
                     };
                     sent.send((method, path, body)).unwrap();
                     Json(reply)
@@ -2756,8 +2823,8 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
     for (verb, flags, grant, generation, grant_id) in [
         (
             "set",
-            &["ops", "ship"][..],
-            json!({"scope":"selected","project_ids":["ops","ship"]}),
+            &["ops", "ship", "--review-proposals"][..],
+            json!({"scope":"selected","project_ids":["ops","ship"],"review_proposals":true}),
             "0",
             "none",
         ),

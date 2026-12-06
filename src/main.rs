@@ -353,7 +353,7 @@ enum Issue {
     Approve {
         /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
-        /// Issue version from issue show.
+        /// Observed issue version.
         #[arg(long)]
         base_version: i64,
     },
@@ -361,7 +361,7 @@ enum Issue {
     Reject {
         /// Issue UUID, project/number, or number in scope.
         id: IssueReference,
-        /// Issue version from issue show.
+        /// Observed issue version.
         #[arg(long)]
         base_version: i64,
     },
@@ -520,6 +520,8 @@ fn main() -> Result<()> {
                         command: Issue::List(_)
                             | Issue::Create { .. }
                             | Issue::Move { .. }
+                            | Issue::Approve { .. }
+                            | Issue::Reject { .. }
                             | Issue::Show { run: None, .. }
                     }
                     | Command::Project {
@@ -533,7 +535,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, usage export, issue list/create/show/move, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, usage export, issue list/create/show/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
@@ -935,7 +937,16 @@ fn main() -> Result<()> {
                     ref id,
                     base_version,
                 } => {
-                    let path = project.owner_show_path(id, None)?;
+                    let selected = if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
+                        let qualified = match id {
+                            IssueReference::Number { project, .. } => project.as_deref(),
+                            IssueReference::Id(_) => None,
+                        };
+                        Some(project.resolve_owner_project(qualified.or(cli.project.as_deref()))?)
+                    } else {
+                        cli.project.clone()
+                    };
+                    let path = project.owner_show_path(id, selected.as_deref())?;
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve
                     } else {

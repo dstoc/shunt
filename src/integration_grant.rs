@@ -35,6 +35,7 @@ pub(crate) struct GrantView {
     pub project_ids: Vec<String>,
     pub direct_move: bool,
     pub create_issue: bool,
+    pub review_proposals: bool,
     pub version: GrantVersion,
 }
 
@@ -54,12 +55,16 @@ pub(crate) enum DesiredGrant {
         direct_move: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         create_issue: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        review_proposals: bool,
     },
     All {
         #[serde(default, skip_serializing_if = "is_false")]
         direct_move: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         create_issue: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        review_proposals: bool,
     },
     Revoked {},
 }
@@ -105,6 +110,9 @@ pub(crate) enum Grant {
         /// Allow issue creation in the granted projects.
         #[arg(long)]
         create_issue: bool,
+        /// Allow approval and rejection of quarantined issues.
+        #[arg(long)]
+        review_proposals: bool,
         #[command(flatten)]
         base: Observed,
     },
@@ -169,12 +177,14 @@ impl Command {
                 all,
                 direct_move,
                 create_issue,
+                review_proposals,
                 base,
             } => {
                 let grant = if all {
                     DesiredGrant::All {
                         direct_move,
                         create_issue,
+                        review_proposals,
                     }
                 } else {
                     for id in &projects {
@@ -185,6 +195,7 @@ impl Command {
                         project_ids,
                         direct_move,
                         create_issue,
+                        review_proposals,
                     }
                 };
                 (

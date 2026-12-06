@@ -36,7 +36,7 @@ pub(super) fn register(url: &str, path: &Path) -> (Value, String) {
     register_actor(url, "tracer", path)
 }
 
-fn register_actor(url: &str, actor: &str, path: &Path) -> (Value, String) {
+pub(super) fn register_actor(url: &str, actor: &str, path: &Path) -> (Value, String) {
     let observed = get(url, &format!("/v1/integrations/{actor}/key"), USER);
     let mut cmd = command();
     cmd.env("SHUNT_API_KEY", USER)

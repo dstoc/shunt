@@ -361,7 +361,9 @@ CREATE TABLE proposals (
     initial_description TEXT CHECK (initial_description IS NULL OR length(CAST(initial_description AS BLOB))<=8192),
     initial_links TEXT NOT NULL CHECK (json_valid(initial_links) AND json_type(initial_links)='array'),
     decision TEXT CHECK(decision IN ('approved','rejected')), reviewer TEXT REFERENCES instance_users(id),
-    CHECK ((decision IS NULL) = (reviewer IS NULL)), UNIQUE(creator_run,request_id)
+    review_integration TEXT REFERENCES integration_key(id),
+    CHECK ((reviewer IS NOT NULL)+(review_integration IS NOT NULL)=(decision IS NOT NULL)),
+    UNIQUE(creator_run,request_id)
 ) STRICT;
 
 CREATE VIEW resumable_issues AS
@@ -526,6 +528,7 @@ CREATE TABLE external_project_grants (
     scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked')),
     direct_move INTEGER NOT NULL DEFAULT 0 CHECK(direct_move IN (0,1) AND (scope<>'revoked' OR NOT direct_move)),
     create_issue INTEGER NOT NULL DEFAULT 0 CHECK(create_issue IN (0,1) AND (scope<>'revoked' OR NOT create_issue)),
+    review_proposals INTEGER NOT NULL DEFAULT 0 CHECK(review_proposals IN (0,1) AND (scope<>'revoked' OR NOT review_proposals)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -540,6 +543,14 @@ CREATE TABLE external_project_grant_members (
 CREATE TABLE external_issue_create_audit (
     sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
     issue_id TEXT NOT NULL UNIQUE REFERENCES issues(id),
+    credential_id TEXT NOT NULL REFERENCES integration_key_history(credential_id),
+    grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)
+) STRICT;
+
+-- A named integration can decide quarantine without consuming a workflow route.
+CREATE TABLE external_proposal_review_audit (
+    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
+    child TEXT NOT NULL UNIQUE REFERENCES proposals(child),
     credential_id TEXT NOT NULL REFERENCES integration_key_history(credential_id),
     grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)
 ) STRICT;

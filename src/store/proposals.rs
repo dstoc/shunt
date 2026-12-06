@@ -1,4 +1,4 @@
-//! Agents propose work and hand off claimed issues. The direct owner reviews.
+//! Quarantined agent proposals, supervisor decisions, and claim handoffs.
 use std::collections::BTreeSet;
 
 use super::*;
@@ -64,8 +64,10 @@ pub(super) struct ProposalView {
 pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<ProposalView>> {
     Ok(db
         .query_row(
-            "SELECT creator_run,COALESCE(decision,'pending'),reviewer
-        FROM proposals WHERE child=?",
+            "SELECT p.creator_run,COALESCE(p.decision,'pending'),
+                    coalesce(p.reviewer,'external:'||k.actor)
+             FROM proposals p LEFT JOIN integration_key k ON k.id=p.review_integration
+             WHERE p.child=?",
             [child],
             |r| {
                 Ok(ProposalView {
@@ -76,6 +78,78 @@ pub(super) fn proposal(db: &Connection, child: &str) -> Result<Option<ProposalVi
             },
         )
         .optional()?)
+}
+
+pub(super) fn verify_external_reviews(db: &Connection) -> anyhow::Result<()> {
+    let valid: bool = db.query_row(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM proposals p JOIN issues i ON i.id=p.child
+             LEFT JOIN integration_key actor ON actor.id=p.review_integration
+             LEFT JOIN external_proposal_review_audit audit ON audit.child=p.child
+             LEFT JOIN activity a ON a.sequence=audit.sequence
+             LEFT JOIN integration_key_history key ON key.credential_id=audit.credential_id
+             LEFT JOIN external_project_grants g ON g.grant_id=audit.grant_id
+             LEFT JOIN workflow_definitions graph ON graph.revision=a.definition_revision
+             WHERE p.review_integration IS NOT NULL AND (actor.id IS NULL
+                OR a.kind IS NOT CASE p.decision WHEN 'approved' THEN 'proposal_approved'
+                                                   WHEN 'rejected' THEN 'proposal_rejected' END
+                OR a.issue_id IS NOT i.id OR a.issue_version IS NULL
+                OR a.issue_version NOT BETWEEN 2 AND i.version
+                OR a.run_id IS NOT NULL OR a.claim_id IS NOT NULL OR a.route_actor IS NOT NULL
+                OR a.actor IS NOT ('external:'||actor.actor)
+                OR CASE p.decision
+                       WHEN 'approved' THEN a.workflow_state IS NOT graph.initial OR i.workflow_state IS NULL
+                         OR (i.state_entry_version,i.workflow_state) IS NOT (
+                             SELECT entry.issue_version,entry.workflow_state FROM activity entry
+                             WHERE entry.issue_id=i.id AND entry.sequence>=a.sequence
+                               AND entry.kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+                             ORDER BY entry.issue_version DESC LIMIT 1
+                         )
+                       ELSE a.workflow_state IS NOT NULL OR i.workflow_state IS NOT NULL
+                   END
+                OR NOT EXISTS (
+                   SELECT 1 FROM activity origin JOIN workflow_definitions original
+                     ON original.revision=origin.definition_revision
+                   WHERE origin.kind='issue_proposed' AND origin.issue_id=i.id
+                     AND origin.sequence<a.sequence AND original.workflow_id=graph.workflow_id
+                )
+                OR graph.revision IS NOT (
+                   SELECT publication.definition_revision FROM activity publication
+                   JOIN workflow_definitions published ON published.revision=publication.definition_revision
+                   WHERE publication.kind='workflow_definition_published'
+                     AND published.workflow_id=graph.workflow_id AND publication.sequence<a.sequence
+                   ORDER BY publication.sequence DESC LIMIT 1
+                )
+                OR key.integration_id IS NOT actor.id OR g.integration_id IS NOT actor.id
+                OR g.review_proposals IS NOT 1 OR key.sequence>=a.sequence OR g.sequence>=a.sequence
+                OR EXISTS (
+                   SELECT 1 FROM integration_key_history changed
+                   WHERE changed.integration_id=actor.id AND changed.sequence>key.sequence AND changed.sequence<a.sequence
+                )
+                OR EXISTS (
+                   SELECT 1 FROM external_project_grants changed
+                   WHERE changed.integration_id=actor.id AND changed.sequence>g.sequence AND changed.sequence<a.sequence
+                )
+                OR NOT EXISTS (
+                   SELECT 1 FROM activity birth
+                   WHERE birth.project_id=i.project_id AND birth.kind='project_created'
+                     AND birth.sequence<a.sequence
+                )
+                OR NOT (g.scope='all' OR (g.scope='selected' AND EXISTS (
+                   SELECT 1 FROM external_project_grant_members allowed
+                   WHERE allowed.grant_id=g.grant_id AND allowed.project_id=i.project_id
+                )))
+                OR (SELECT count(*) FROM activity e WHERE e.issue_id=i.id
+                    AND e.kind IN ('proposal_approved','proposal_rejected'))<>1)
+         ) AND NOT EXISTS (
+             SELECT 1 FROM external_proposal_review_audit audit JOIN proposals p ON p.child=audit.child
+             WHERE p.review_integration IS NULL
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    anyhow::ensure!(valid, "inconsistent integration proposal review");
+    Ok(())
 }
 
 fn resolve_create_links(
@@ -163,8 +237,27 @@ impl Store {
         body: Review,
     ) -> Result<()> {
         let selected = project;
-        let (project, principal) = self.work_project(user, selected)?;
+        let project = selected.unwrap_or(agent_work::PROJECT);
         let tx = self.db.transaction()?;
+        let (actor, external) = match execution_access::direct_principal(&tx, &self.keys, user) {
+            Ok(principal) => (principal.id().to_owned(), None),
+            Err(Error::Unauthorized) if selected.is_some() => {
+                let principal = integration_keys::authorize(
+                    &tx,
+                    &self.keys,
+                    integration_keys::Proof::Bearer(user),
+                )?;
+                let grant = external_project_grants::project_grant_for(&tx, principal, project)?
+                    .filter(|scope| scope.grant.review_proposals)
+                    .ok_or(Error::Unauthorized)?;
+                let name = integration_keys::actor_name(&tx, principal.integration)?;
+                (
+                    format!("external:{name}"),
+                    Some((principal, grant.grant.grant_id)),
+                )
+            }
+            Err(error) => return Err(error),
+        };
         let child = child.into().resolve(&tx, selected)?;
         let (version, proposed, prior): (i64, bool, Option<String>) = tx.query_row(
             "SELECT i.version,p.child IS NOT NULL,p.decision FROM issues i LEFT JOIN proposals p ON i.id=p.child
@@ -203,11 +296,28 @@ impl Store {
             }
         };
         tx.execute(
-            "UPDATE proposals SET decision=?,reviewer=? WHERE child=?",
-            params![decision, principal.id(), child],
+            "UPDATE proposals SET decision=?,reviewer=?,review_integration=? WHERE child=?",
+            params![
+                decision,
+                external.is_none().then_some(actor.as_str()),
+                external.map(|(principal, _)| principal.integration.to_string()),
+                child
+            ],
         )?;
-        event(&tx, kind, principal.id(), &child, None)?;
+        event(&tx, kind, &actor, &child, None)?;
         let sequence = tx.last_insert_rowid();
+        if let Some((principal, grant)) = external {
+            tx.execute(
+                "INSERT INTO external_proposal_review_audit(sequence,child,credential_id,grant_id)
+                 VALUES(?,?,?,?)",
+                params![
+                    sequence,
+                    child,
+                    principal.credential.to_string(),
+                    grant.to_string()
+                ],
+            )?;
+        }
         for (dependent, rows) in before {
             if rows != blockers::direct(&tx, &dependent)? {
                 blockers::related(
