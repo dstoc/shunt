@@ -31,8 +31,12 @@ fn head(url: &str, id: &str) -> Value {
 }
 
 fn edit(url: &str, key: &str, graph: &Value) -> Response {
+    edit_for(url, STARTER, key, graph)
+}
+
+fn edit_for(url: &str, workflow: &str, key: &str, graph: &Value) -> Response {
     http()
-        .put(format!("{url}/v1/workflows/{STARTER}"))
+        .put(format!("{url}/v1/workflows/{workflow}"))
         .bearer_auth(key)
         .json(graph)
         .send()
@@ -1115,55 +1119,169 @@ fn without_starter_done(mut graph: Value) -> Value {
 }
 
 #[test]
-fn state_removal_checks_current_issues_in_a_sibling_project() {
-    let f = Fixture::new();
+fn shared_workflow_deletion_follows_real_sibling_references_and_preserves_history() {
+    let mut f = Fixture::new();
     let (server, url) = f.server("");
-    let original = head(&url, STARTER);
-    quarantine::post(
-        &format!("{url}/v1/projects"),
+    let id = Uuid::new_v4().to_string();
+    let initial = Uuid::new_v4().to_string();
+    let removable = Uuid::new_v4().to_string();
+    let original: Value = quarantine::post(
+        &format!("{url}/v1/workflows"),
         USER,
-        json!({"id":"ops","name":"Ops","workflow_id":STARTER,"workflow_revision":original["revision"]}),
-    )
-    .error_for_status()
-    .unwrap();
-    let sibling: Value = quarantine::post(
-        &format!("{url}/v1/projects/ops/issues"),
-        USER,
-        json!({"title":"Sibling issue","request_id":Uuid::new_v4()}),
+        json!({
+            "id":id,"name":"Shared workflow retirement","initial_state_id":initial,
+            "states":[
+                {"id":initial,"name":"Start","position":0,"category":"active"},
+                {"id":removable,"name":"Temporarily used","position":1,"category":"active"},
+            ],
+            "transitions":[]
+        }),
     )
     .error_for_status()
     .unwrap()
     .json()
     .unwrap();
+    select_fixture_workflow(&url, "default", &id);
+    quarantine::post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Operations","workflow_id":id,"workflow_revision":original["revision"]}),
+    )
+    .error_for_status()
+    .unwrap();
+
+    let sibling = issue_cli(
+        &url,
+        Some("ops"),
+        &["create", "--title", "Real sibling issue"],
+    );
     let issue = sibling["issue_id"].as_str().unwrap();
-    stop_activity_server(server);
-    // Seed the current entry of this real sibling issue without launching
-    // another runner. The edit and owner read both use the running server.
+    let move_issue = |state: &str, workflow: Option<&str>| {
+        let before = cli(&url, &["show", "ops/1"]);
+        let mut command = command();
+        command
+            .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
+            .args([
+                "issue",
+                "move",
+                "ops/1",
+                "--state",
+                state,
+                "--base-version",
+                &before["version"].to_string(),
+            ]);
+        if let Some(workflow) = workflow {
+            command.args(["--workflow-id", workflow]);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let after = cli(&url, &["show", "ops/1"]);
+        assert_eq!(after["issue_id"], issue);
+        assert_eq!(after["workflow_state"], state);
+        assert_ne!(after["state_entry_version"], before["state_entry_version"]);
+        after
+    };
+    let occupied = move_issue(&removable, None);
+    let mut reduced = original.clone();
+    reduced["states"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|state| state["id"] != removable);
+    let refused = edit_for(&url, &id, USER, &reduced);
+    assert_eq!(refused.status(), 409);
     assert_eq!(
-        Connection::open(&f.db)
+        refused.text().unwrap(),
+        format!("cannot remove state {removable}: referenced by issue {issue}")
+    );
+    assert_eq!(head(&url, &id), original);
+    assert_eq!(cli(&url, &["show", "ops/1"]), occupied);
+
+    let definition_cli = |url: &str, args: &[&str]| {
+        command()
+            .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", url)
+            .args(["workflow", "definition"])
+            .args(args)
+            .output()
             .unwrap()
-            .execute(
-                "UPDATE issues SET workflow_state=?,version=2,state_entry_version=2 WHERE id=?",
-                [WorkflowStateId::DONE.as_str(), issue],
-            )
-            .unwrap(),
-        1
-    );
-    let (_server, url) = f.server("");
-    let before = cli(&url, &["show", "ops/1"]);
-    assert_eq!(before["issue_id"], issue);
-    assert_eq!(before["workflow_state"], WorkflowStateId::DONE.as_str());
-    let result = edit(&url, USER, &without_starter_done(original.clone()));
-    assert_eq!(result.status(), 409);
-    assert_eq!(
-        result.text().unwrap(),
-        format!(
-            "cannot remove state {}: referenced by issue {issue}",
-            WorkflowStateId::DONE.as_str()
+    };
+    let retire = |graph: &Value| {
+        definition_cli(
+            &url,
+            &[
+                "retire",
+                &id,
+                "--base-revision",
+                &graph["revision"].to_string(),
+            ],
         )
-    );
-    assert_eq!(head(&url, STARTER), original);
-    assert_eq!(cli(&url, &["show", "ops/1"]), before);
+    };
+    let refuse_retirement = |graph: &Value, reference: &str| {
+        let denied = retire(graph);
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            stderr.contains("HTTP 409") && stderr.contains(reference),
+            "{stderr}"
+        );
+        assert_eq!(head(&url, &id), *graph);
+    };
+
+    select_fixture_workflow(&url, "default", STARTER);
+    refuse_retirement(&original, "referenced by project default ops");
+    select_fixture_workflow(&url, "ops", STARTER);
+    refuse_retirement(&original, &format!("referenced by issue {issue}"));
+
+    move_issue(&initial, None);
+    let edited: Value = edit_for(&url, &id, USER, &reduced)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(head(&url, &id), edited);
+    assert_eq!(edited["states"], reduced["states"]);
+    assert_ne!(edited["revision"], original["revision"]);
+    // Removing the state does not remove the issue's reference to the definition.
+    refuse_retirement(&edited, &format!("referenced by issue {issue}"));
+    let target = WorkflowStateId::IMPLEMENT.as_str();
+    let moved = move_issue(target, Some(STARTER));
+    let retired = retire(&edited);
+    assert!(retired.status.success(), "{retired:?}");
+
+    let check_history = |url: &str| {
+        assert_eq!(read(url, &id, None, USER).status(), 404);
+        for graph in [&original, &edited] {
+            let history = definition_cli(
+                url,
+                &["show", &id, "--revision", &graph["revision"].to_string()],
+            );
+            assert!(history.status.success(), "{history:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&history.stdout).unwrap(),
+                *graph
+            );
+        }
+        let current = cli(url, &["show", "ops/1"]);
+        assert_eq!(current["issue_id"], issue);
+        assert_eq!(current["workflow_state"], target);
+        assert_eq!(current["state_entry_version"], moved["state_entry_version"]);
+    };
+    check_history(&url);
+
+    f.db = restore::restore_copy(&f, server).join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    let held: Value = http()
+        .get(format!("{url}/v1/restore"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(held["restore_id"].is_string());
+    check_history(&url);
 }
 
 #[test]
