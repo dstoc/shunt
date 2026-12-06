@@ -1,5 +1,26 @@
 # Follow one issue's activity
 
+## Watch a selected project's issue
+
+A direct owner or member can follow a single issue with the same visibility as
+`issue show`. In a selected project, pass the project-local number or an issue
+UUID. The CLI opens one request to `GET /v1/projects/{project}/issues/{id}/activity`.
+
+```bash
+shunt issue watch ops/42 --snapshot
+shunt --project ops issue watch 42 --after 120
+```
+
+Use `--state`, `--kind`, `--since`, `--until`, and `--history-through` as
+described below. A snapshot and its opening high-water mark describe the same
+transaction. A UUID from a different project is not found, and the stream
+closes when the member's access or credential is withdrawn. Private runner
+logs and other users' run and claim identifiers are not part of this feed.
+The existing run-only watch and integration streams keep their own scopes and
+resume formats.
+
+## Follow an issue as an external actor
+
 An external actor can follow one issue in the server's configured project. Supply its UUID in `GET /v1/issues/{id}/activity` and use the same external credential as for `shunt issue actions`. An issue outside the configured project returns the same HTTP 404 as an unknown issue. [Local tracer setup](local-tracer.md)
 
 Use the issue UUID from `shunt issue list --json` or `shunt issue create`. With the server running, use the external actor key to read the current workflow state UUID and follow that state. Omit `--state` to follow the issue across states, including an issue with a null `workflow_state`. Stop the command with Ctrl-C.

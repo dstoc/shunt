@@ -1,22 +1,32 @@
-//! One read-only, project- and execution-scoped issue stream.
+//! One project-qualified issue route for direct readers and admitted runs.
 
 use super::*;
 use crate::store::{
     issue_watch::{RunIssueChange, Subscription},
     issues::AgentIssueView,
 };
-use axum::{Extension, response::sse::Event};
+use axum::{Extension, http::Uri, response::sse::Event};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
 
 const STREAM_LIMIT: usize = 8;
 const IDLE_CHECK: Duration = Duration::from_millis(250);
 
+#[derive(Clone)]
+struct Slots {
+    run: Arc<Semaphore>,
+    direct: Arc<Semaphore>,
+}
+
 pub(super) fn routes() -> Router<App> {
     Router::new().route(
         "/v1/projects/{project}/issues/{id}/activity",
-        get(subscribe).layer(Extension(Arc::new(Semaphore::new(STREAM_LIMIT)))),
+        get(subscribe).layer(Extension(Slots {
+            run: Arc::new(Semaphore::new(STREAM_LIMIT)),
+            direct: Arc::new(Semaphore::new(STREAM_LIMIT)),
+        })),
     )
 }
 
@@ -76,19 +86,65 @@ fn encode(frame: Frame<'_>) -> io::Result<Event> {
 
 async fn subscribe(
     State(app): State<App>,
-    Extension(slots): Extension<Arc<Semaphore>>,
+    Extension(slots): Extension<Slots>,
     Path((project, issues::BareIssuePath(issue))): Path<(String, issues::BareIssuePath)>,
     headers: HeaderMap,
-    Query(options): Query<Options>,
+    uri: Uri,
 ) -> Result<Response, ApiError> {
-    let key = bearer(&headers)?;
-    let Ok(permit) = slots.try_acquire_owned() else {
+    let key = bearer(&headers);
+    let Query(options) = match Query::<Options>::try_from_uri(&uri) {
+        Ok(run) => run,
+        Err(run_error) => {
+            // Credential shape only preserves the original parser for run,
+            // runner and integration requests. The store authenticates
+            // direct readers before resolving a project or issue.
+            let Ok(key) = key else {
+                return Ok(run_error.into_response());
+            };
+            if matches!(
+                crate::api_key::Kind::of(&key),
+                Some(
+                    crate::api_key::Kind::Run
+                        | crate::api_key::Kind::Runner
+                        | crate::api_key::Kind::Integration
+                )
+            ) {
+                return Ok(run_error.into_response());
+            }
+            let Query(direct) = match Query::<activity::Options>::try_from_uri(&uri) {
+                Ok(direct) => direct,
+                Err(error) => return Ok(error.into_response()),
+            };
+            let Ok(permit) = slots.direct.try_acquire_owned() else {
+                return Ok((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "direct issue watch limit reached",
+                )
+                    .into_response());
+            };
+            return activity::subscribe_direct_issue(app, key, direct, project, issue, permit)
+                .await;
+        }
+    };
+    let key = key?;
+    let Ok(permit) = slots.run.try_acquire_owned() else {
         return Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             "run issue watch limit reached",
         )
             .into_response());
     };
+    subscribe_run(app, key, project, issue, options, permit).await
+}
+
+async fn subscribe_run(
+    app: App,
+    key: String,
+    project: String,
+    issue: String,
+    options: Options,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
     let sub = Arc::new(
         app.db(move |db| {
             db.open_run_issue_watch(

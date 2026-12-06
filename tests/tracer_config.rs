@@ -3303,6 +3303,77 @@ async fn integration_context_and_journal_use_one_instance_project_request() {
 }
 
 #[tokio::test]
+async fn direct_issue_watch_opens_only_one_scoped_request() {
+    const KEY: &str = "sk-shu-fixture-only";
+    const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let tx = tx.clone();
+            async move {
+                assert_eq!(
+                    headers["authorization"].to_str().unwrap(),
+                    format!("Bearer {KEY}")
+                );
+                tx.send((method, uri)).unwrap();
+                (
+                    [(reqwest::header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"type\":\"opened\",\"high_water\":9}\n\n",
+                )
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let run = |extra: &[&str], issue| {
+        let mut cmd = cli();
+        cmd.env("SHUNT_API_KEY", KEY)
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "ops")
+            .args(extra)
+            .args([
+                "issue",
+                "watch",
+                issue,
+                "--kind",
+                "blocker_completed",
+                "--snapshot",
+                "--after",
+                "8",
+            ]);
+        cmd
+    };
+    for (flags, reference, path) in [
+        (&[][..], "ops/42", "/v1/projects/ops/issues/42/activity"),
+        (&[][..], "42", "/v1/projects/ops/issues/42/activity"),
+        (
+            &["--project", "ops"],
+            ISSUE,
+            "/v1/projects/ops/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/activity",
+        ),
+    ] {
+        let out = bounded_output(run(flags, reference)).await;
+        assert_eq!(parse_report(out), json!({"type":"opened","high_water":9}));
+        let (method, uri) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.path(), path);
+        let query: Vec<_> = uri.query().unwrap().split('&').collect();
+        assert_eq!(
+            query,
+            ["snapshot=true", "after=8", "kind=blocker_completed"]
+        );
+        assert!(received.try_recv().is_err());
+    }
+    let conflict = bounded_output(run(&["--project", "wrong"], "ops/42")).await;
+    assert!(!conflict.status.success());
+    assert!(received.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
 async fn issue_watch_uses_one_open_request_and_fails_on_interrupted_replay() {
     use tokio::io::AsyncBufReadExt;
 

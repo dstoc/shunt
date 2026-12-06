@@ -310,12 +310,13 @@ fn watch_command(url: &str, id: &str, key: &str) -> Command {
 }
 
 fn watch(url: &str, id: &str, options: &[&str]) -> (Process, mpsc::Receiver<Value>) {
-    let mut process = Process(
-        watch_command(url, id, EXTERNAL)
-            .args(options)
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = watch_command(url, id, EXTERNAL);
+    command.args(options);
+    watch_frames(command)
+}
+
+fn watch_frames(mut command: Command) -> (Process, mpsc::Receiver<Value>) {
+    let mut process = Process(command.stdout(Stdio::piped()).spawn().unwrap());
     let stdout = process.0.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -518,6 +519,252 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     // A later unrelated change must advance the checkpoint without repeating the update.
     create(&url, "after resuming");
     assert_eq!(next(&frames), checkpoint("tail", through + 1));
+}
+
+#[test]
+fn direct_member_follows_the_selected_issue_through_restart_and_revocation() {
+    use super::declarations::{install_agent_policy, launch_fixture};
+    use super::transitions::Agent;
+
+    let f = Fixture::new();
+    let (server, url) = f.server("");
+    install_agent_policy(&url);
+    let prerequisite = create(&url, "owner's prerequisite");
+    let workflow = Uuid::new_v4();
+    let state = Uuid::new_v4().to_string();
+    let other_state = Uuid::new_v4().to_string();
+    let graph: Value = write(
+        &format!("{url}/v1/workflows"),
+        USER,
+        json!({
+            "id":workflow,"name":"Watch workflow","initial_state_id":state,
+            "states":[
+                {"id":state,"name":"Watching","category":"active","position":0},
+                {"id":other_state,"name":"Off filter","category":"active","position":1}
+            ],"transitions":[]
+        }),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    write(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Operations","workflow_id":workflow,"workflow_revision":graph["revision"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    let dependent: Value = write(
+        &format!("{url}/v1/projects/ops/issues"),
+        USER,
+        json!({"title":"dependent in ops","request_id":Uuid::new_v4()}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let issue = dependent["issue_id"].as_str().unwrap();
+    assert_eq!(
+        super::blockers::set(&url, reqwest::Method::PUT, issue, &prerequisite, USER),
+        204
+    );
+
+    let invoke = |url: &str, key: &str, args: &[&str]| {
+        let output = command()
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", url)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let member_file = f.root.path().join("watcher.key");
+    let proof: Value = serde_json::from_slice(&invoke(
+        &url,
+        USER,
+        &["member", "key", "--key-file", member_file.to_str().unwrap()],
+    ))
+    .unwrap();
+    let member = fs::read_to_string(member_file).unwrap();
+    let member = member.trim();
+    invoke(
+        &url,
+        USER,
+        &[
+            "member",
+            "grant",
+            "watcher",
+            "--fingerprint",
+            proof["fingerprint"].as_str().unwrap(),
+        ],
+    );
+    let path = |project: &str, reference: &str| {
+        format!("/v1/projects/{project}/issues/{reference}/activity")
+    };
+    let snap = |project, reference, key| {
+        frame(&mut stream_as(
+            &format!("{url}{}?snapshot=true", path(project, reference)),
+            key,
+        ))
+    };
+    assert_eq!(
+        snap("default", "1", USER)["issue"]["issue_id"],
+        prerequisite
+    );
+    let selected = snap("ops", "1", member);
+    assert_eq!(selected["issue"]["issue_id"], issue);
+    assert_eq!(snap("ops", issue, USER)["issue"]["issue_id"], issue);
+    for reference in [&prerequisite, &Uuid::new_v4().to_string()] {
+        assert_eq!(
+            read(&format!("{url}{}", path("ops", reference)), member).status(),
+            404
+        );
+    }
+    for denied in [RUNNER, EXTERNAL] {
+        assert!(
+            read(&format!("{url}{}", path("ops", "1")), denied)
+                .status()
+                .is_client_error()
+        );
+    }
+
+    let open = |url: &str, reference: &str, after: Option<i64>| {
+        let mut command = command();
+        command
+            .env("SHUNT_API_KEY", member)
+            .env("SHUNT_SERVER", url)
+            .args([
+                "issue",
+                "watch",
+                reference,
+                "--snapshot",
+                "--state",
+                &state,
+                "--kind",
+                "blocker_completed",
+            ]);
+        if let Some(after) = after {
+            command.args(["--after", &after.to_string()]);
+        }
+        watch_frames(command)
+    };
+    let next =
+        |frames: &mpsc::Receiver<Value>| frames.recv_timeout(WAIT).expect("direct watch frame");
+    let read_event = |frames: &mpsc::Receiver<Value>| loop {
+        let packet = next(frames);
+        if packet["type"] != "checkpoint" {
+            break packet;
+        }
+    };
+    let (mut follower, frames) = open(&url, "ops/1", None);
+    let first = next(&frames);
+    assert_eq!(first["issue"]["issue_id"], issue);
+    assert_eq!(first["issue"]["workflow_state"], state);
+    let resume = first["high_water"].as_i64().unwrap();
+
+    let (launch, registration) = launch_fixture(&url);
+    let run = Agent::registered(&registration);
+    run.start(&url).error_for_status().unwrap();
+    let candidates: Vec<Value> = run
+        .queue(&url, &run.key)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|item| item["issue"] == prerequisite)
+        .unwrap();
+    let claim = run.claim(&url, candidate);
+    let current = cli(&url, &["show", &prerequisite]);
+    run.action(
+        &url,
+        &claim,
+        "complete",
+        current["version"].as_i64().unwrap(),
+        current["workflow_revision"]
+            .as_u64()
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    )
+    .error_for_status()
+    .unwrap();
+    let related = read_event(&frames);
+    assert_eq!(related["type"], "tail");
+    assert_eq!(related["event"]["kind"], "blocker_completed");
+    assert_eq!(related["event"]["membership"], "updated");
+    assert_eq!(related["event"]["issue_id"], issue);
+    assert_eq!(related["event"]["actor"], "run");
+    assert!(related["event"]["run_id"].is_null() && related["event"]["claim_id"].is_null());
+    let packet = related.to_string();
+    for protected in [&run.id, &run.key, &claim, &prerequisite] {
+        assert!(!packet.contains(protected));
+    }
+    run.finish(
+        &url,
+        &json!({"process":{"status":"exited","code":0,"checkouts":[]}}),
+    );
+    run.stop(&url, run.execution);
+    drop(launch);
+    stop_activity_server(server);
+    assert!(follower.wait_for_exit().success());
+
+    let (_server, url) = f.server("");
+    let move_to = |state: &str| {
+        let view: Value = read(&format!("{url}/v1/projects/ops/issues/1"), member)
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        invoke(
+            &url,
+            member,
+            &[
+                "issue",
+                "move",
+                "ops/1",
+                "--state",
+                state,
+                "--base-version",
+                &view["version"].to_string(),
+            ],
+        );
+    };
+    move_to(&other_state);
+    let (mut follower, frames) = open(&url, "ops/1", Some(resume));
+    let snapshot = next(&frames);
+    assert_eq!(snapshot["type"], "snapshot");
+    assert!(snapshot["issue"].is_null());
+    let replay = read_event(&frames);
+    assert_eq!(replay["type"], "replay");
+    assert_eq!(replay["event"], related["event"]);
+    let exit = read_event(&frames);
+    assert_eq!(exit["type"], "replay");
+    assert_eq!(exit["event"]["kind"], "issue_directly_moved");
+    assert_eq!(exit["event"]["membership"], "exited");
+    assert_eq!(exit["event"]["issue_id"], issue);
+    move_to(&state);
+    let entered = read_event(&frames);
+    assert_eq!(entered["type"], "tail");
+    assert_eq!(entered["event"]["membership"], "entered");
+    assert_eq!(entered["event"]["issue_id"], issue);
+
+    invoke(&url, USER, &["member", "revoke", "watcher"]);
+    loop {
+        match frames.recv_timeout(WAIT) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(frame) if frame["type"] == "checkpoint" => continue,
+            unexpected => panic!("direct issue watch did not close: {unexpected:?}"),
+        }
+    }
+    assert!(follower.wait_for_exit().success());
+    assert_eq!(
+        read(&format!("{url}{}", path("ops", "1")), member).status(),
+        403
+    );
 }
 
 pub(super) fn actor_queue(url: &str, options: &[&str]) -> (Process, mpsc::Receiver<Value>) {
