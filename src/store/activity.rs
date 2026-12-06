@@ -13,7 +13,9 @@ pub struct Subscription {
 }
 
 enum FeedPrincipal {
-    Owner,
+    Owner {
+        locator: Option<Vec<u8>>,
+    },
     Member {
         id: String,
         locator: Vec<u8>,
@@ -49,8 +51,14 @@ impl Store {
     pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
         let tx = self.db.transaction()?;
         let mut replay_floor = 0;
-        let principal = if self.keys.user(key) {
-            FeedPrincipal::Owner
+        let principal = if execution_access::is_owner(&tx, &self.keys, key)? {
+            let locator = if crate::deployment::attached(&tx)? {
+                let proof = execution_access::fingerprint(key).ok_or(Error::Unauthorized)?;
+                Some(self.keys.member_locator(&proof).as_ref().to_vec())
+            } else {
+                None
+            };
+            FeedPrincipal::Owner { locator }
         } else {
             match member_keys::actor(&tx, &self.keys, key) {
                 Ok((id, locator)) => FeedPrincipal::Member { id, locator },
@@ -78,7 +86,7 @@ impl Store {
         let issue_id = query.issue_id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
         let mut view = match &principal {
-            FeedPrincipal::Owner | FeedPrincipal::Member { .. } => {
+            FeedPrincipal::Owner { .. } | FeedPrincipal::Member { .. } => {
                 transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::User)?
             }
             FeedPrincipal::Integration { principal, .. } => {
@@ -122,7 +130,14 @@ impl Store {
             .filter(|scope| scope.grant.grant_id == *grant_id)
             .map(|_| ())
             .ok_or(Error::Unauthorized),
-            FeedPrincipal::Owner => Ok(()),
+            FeedPrincipal::Owner { locator } => {
+                if let Some(locator) = locator
+                    && !execution_access::owner_locator_active(&self.db, locator)?
+                {
+                    return Err(Error::Unauthorized);
+                }
+                Ok(())
+            }
             FeedPrincipal::Member { id, locator } => {
                 if member_keys::active_account(&self.db, locator)? == *id {
                     Ok(())
@@ -161,7 +176,7 @@ impl Store {
         self.check_issue_subscription(subscription)?;
         let query = &subscription.query;
         let viewer = match &subscription.principal {
-            FeedPrincipal::Owner => Some("user"),
+            FeedPrincipal::Owner { .. } => Some("user"),
             FeedPrincipal::Member { id, .. } => Some(id.as_str()),
             FeedPrincipal::Integration { .. } => None,
         };

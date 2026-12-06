@@ -566,9 +566,13 @@ CREATE TABLE direct_move_audit (
     external_grant TEXT REFERENCES external_project_grants(grant_id),
     member_credential BLOB REFERENCES member_credentials(locator),
     member_key_through INTEGER CHECK(member_key_through>=0),
+    deployment_credential BLOB CHECK(length(deployment_credential)=32),
+    deployment_key_through INTEGER CHECK(deployment_key_through>=0),
     CHECK((external_credential IS NULL) = (external_grant IS NULL)),
     CHECK((member_credential IS NULL) = (member_key_through IS NULL)),
-    CHECK(external_credential IS NULL OR member_credential IS NULL)
+    CHECK((deployment_credential IS NULL) = (deployment_key_through IS NULL)),
+    CHECK((external_credential IS NOT NULL)+(member_credential IS NOT NULL)
+                           +(deployment_credential IS NOT NULL)<=1)
 ) STRICT;
 CREATE INDEX direct_move_issue_history ON direct_move_audit(issue_id,sequence);
 
@@ -822,3 +826,13 @@ INSERT INTO restore_control(singleton,restore_id) VALUES (1,NULL);
 
 CREATE INDEX consent_history ON activity(issue_id,actor,sequence DESC)
     WHERE kind IN ('issue_runner_opted_in','issue_runner_opted_out');
+
+-- One optional binding for a registry-managed file. Standalone schema
+-- fixtures have no binding. A swapped file must not acquire another owner.
+CREATE TABLE deployment_instance_binding (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    deployment_id TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL
+) STRICT;

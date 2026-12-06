@@ -24,13 +24,22 @@ pub(super) fn run_runner(db: &Connection, run: &str) -> Result<Uuid> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Credential {
+pub(crate) struct Credential {
     pub runner: Uuid,
     pub generation: i64,
     pub retired: bool,
 }
 
+impl Credential {
+    pub(crate) fn is_active_generation(self, runner: Uuid, generation: i64) -> bool {
+        self.runner == runner && self.generation == generation && !self.retired
+    }
+}
+
 pub(super) fn authenticate(db: &Connection, keys: &Keys, bearer: &str) -> Result<Credential> {
+    if crate::deployment::attached(db)? {
+        return crate::deployment::runner::authenticate(db, keys, bearer, true);
+    }
     let locator = keys.runner_locator(bearer);
     let row = db
         .query_row(
@@ -75,6 +84,16 @@ pub(super) fn ensure_owned(db: &Connection, runner: Uuid, principal: &str) -> Re
 }
 
 pub(super) fn active_user(db: &Connection, runner: Uuid) -> Result<String> {
+    if crate::deployment::attached(db)? {
+        return db.query_row(
+            "SELECT u.id FROM registry.deployment_runners r
+             JOIN main.deployment_instance_binding b ON b.singleton=1
+             LEFT JOIN registry.deployment_memberships m ON m.instance=b.instance_id AND m.user_id=r.owner
+             JOIN main.instance_users u ON u.id=CASE WHEN r.owner=b.owner_id THEN 'user' ELSE r.owner END
+             WHERE r.id=? AND (r.owner=b.owner_id OR m.active=1) AND u.active=1",
+            [runner.to_string()], |r| r.get(0),
+        ).optional()?.ok_or(Error::Unauthorized);
+    }
     db.query_row(
         "SELECT u.id FROM runners r JOIN instance_users u ON u.id=r.owner WHERE r.id=? AND u.active=1",
         [runner.to_string()], |r| r.get(0)
@@ -200,11 +219,11 @@ pub(super) fn verify_seed(db: &Connection, keys: &Keys) -> anyhow::Result<()> {
 
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct RunnerInfo {
-    id: Uuid,
-    name: String,
-    paused: bool,
-    revision: i64,
-    credential: KeyStatus,
+    pub(crate) id: Uuid,
+    pub(crate) name: String,
+    pub(crate) paused: bool,
+    pub(crate) revision: i64,
+    pub(crate) credential: KeyStatus,
 }
 
 impl Store {
@@ -277,7 +296,7 @@ impl Store {
                 && current == expected
                 && !retired
                 && authenticate(&tx, &self.keys, bearer)
-                    .is_ok_and(|credential| credential.runner == runner)
+                    .is_ok_and(|credential| credential.is_active_generation(runner, expected))
             {
                 return Ok(KeyStatus {
                     generation: current,
@@ -333,6 +352,9 @@ impl Store {
     }
 
     pub(crate) fn register_runner(&mut self, key: &str, request: Register) -> Result<Registered> {
+        if crate::deployment::attached(&self.db)? {
+            return Err(Error::Unauthorized);
+        }
         if !valid_name(&request.name) || !valid_bearer(&request.bearer) {
             return Err(Error::Invalid("invalid runner name or key format"));
         }
@@ -381,4 +403,145 @@ impl Store {
             name: request.name,
         })
     }
+}
+
+impl Store {
+    /// Copy the scoped provenance needed by local foreign keys, never by authority.
+    /// A deployment runner is authenticated and its pickup state is read globally.
+    pub(crate) fn prepare_deployment_runner(
+        &mut self,
+        runner: Credential,
+        connection: &RunnerConnection,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM registry.deployment_runner_credentials
+             WHERE runner=? AND generation=? AND retired=0)",
+            params![runner.runner.to_string(), runner.generation],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(Error::Unauthorized);
+        }
+        let owner = active_user(&tx, runner.runner)?;
+        let declaration = connection
+            .declaration()
+            .ok_or(Error::CapabilityUnavailable)?;
+        if let Some(scopes) = declaration.enabled_agents() {
+            let mut knows =
+                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")?;
+            for scope in scopes {
+                if !knows.query_row([&scope.project_id], |row| row.get::<_, bool>(0))? {
+                    return Err(Error::Invalid("enabled agent project is unknown"));
+                }
+            }
+        }
+        let id = runner.runner.to_string();
+        tx.execute(
+            "INSERT INTO main.runners(id,name,owner,seed_id)
+             SELECT id,name,?2,?3 FROM registry.deployment_runners WHERE id=?1
+             ON CONFLICT(id) DO NOTHING",
+            params![id, owner, self.keys.fingerprint()],
+        )?;
+        // Global authority is already fenced. Settle this runner's old live
+        // attempts before retiring their local provenance, but retain exact
+        // process stop debt. Clear the unique active slot before inserting the
+        // newly authoritative generation.
+        let settled = settle_retired_runs(&tx, Some(&id), None)?;
+        tx.execute(
+            "UPDATE main.runner_credentials AS local SET retired=1
+             WHERE local.runner=?1 AND local.retired=0 AND EXISTS (
+                 SELECT 1 FROM registry.deployment_runner_credentials global
+                 WHERE (global.runner,global.generation)=(local.runner,local.generation)
+                   AND global.retired=1
+             )",
+            [&id],
+        )?;
+        tx.execute(
+            "INSERT INTO main.runner_credentials(runner,generation,locator,verifier,retired)
+             SELECT runner,generation,randomblob(32),zeroblob(32),retired
+             FROM registry.deployment_runner_credentials WHERE runner=?1
+             ON CONFLICT(runner,generation) DO NOTHING",
+            [&id],
+        )?;
+        tx.commit()?;
+        self.dispatch_changed |= settled;
+        Ok(())
+    }
+
+    pub(crate) fn project_deployment_runner(
+        &mut self,
+        runner: Uuid,
+        connection: Option<RunnerConnection>,
+    ) {
+        let connections = Arc::make_mut(&mut self.connections);
+        if let Some(connection) = connection {
+            connections.insert(runner, connection);
+        } else {
+            connections.remove(&runner);
+        }
+    }
+}
+
+/// A retired deployment credential fences existing run access immediately,
+/// even if the affected instance has not recorded local cancellation yet.
+pub(super) fn require_live_generation(db: &Connection, id: &str) -> Result<()> {
+    if !crate::deployment::attached(db)? {
+        return Ok(());
+    }
+    restore::allow_work(db)?;
+    if !db.query_row(
+        "SELECT EXISTS(
+               SELECT 1 FROM registry.deployment_runner_charges a
+               JOIN registry.deployment_runner_credentials c
+                 ON (c.runner,c.generation)=(a.runner_id,a.credential_generation)
+               JOIN main.deployment_instance_binding b ON b.instance_id=a.instance
+               WHERE a.run_id=? AND c.retired=0
+             )",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+pub(super) fn settle_retired_deployment_runs(tx: &Transaction<'_>) -> Result<bool> {
+    if !crate::deployment::attached(tx)? {
+        return Ok(false);
+    }
+    settle_retired_runs(tx, None, None)
+}
+
+// Called only by ownership after authenticating both the generation and the
+// named execution's pending stop. A background cleanup batch is not a receipt.
+pub(super) fn settle_reported_retired_run(
+    tx: &Transaction<'_>,
+    runner: &str,
+    run: &str,
+) -> Result<()> {
+    if crate::deployment::attached(tx)? {
+        settle_retired_runs(tx, Some(runner), Some(run))?;
+    }
+    Ok(())
+}
+
+fn settle_retired_runs(
+    tx: &Transaction<'_>,
+    runner: Option<&str>,
+    run: Option<&str>,
+) -> Result<bool> {
+    let runs = tx.prepare(
+        "SELECT r.id,r.runner_user FROM main.runs r
+         JOIN registry.deployment_runner_credentials c ON (c.runner,c.generation)=(r.runner,r.runner_credential)
+         WHERE r.issue_id IS NULL AND r.finish IS NULL AND r.recovery IS NULL AND c.retired=1
+           AND (?1 IS NULL OR r.runner=?1) AND (?2 IS NULL OR r.id=?2)
+         ORDER BY r.id LIMIT CASE WHEN ?1 IS NULL THEN 32 ELSE -1 END",
+    )?.query_map(params![runner, run], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, actor) in &runs {
+        agent_controls::cancel_active_run(tx, id, actor)?;
+    }
+    Ok(!runs.is_empty())
 }

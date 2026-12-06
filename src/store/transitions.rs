@@ -220,11 +220,21 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let project_id = project.unwrap_or(agent_work::PROJECT);
+        let mut registry_key = None;
+        let in_deployment = crate::deployment::attached(&tx)?;
         let (actor, member_credential, member_key_through, external_credential, grant) =
-            if self.keys.user(key) {
+            if execution_access::is_owner(&tx, &self.keys, key)? {
+                if in_deployment {
+                    let proof = execution_access::fingerprint(key).ok_or(Error::Unauthorized)?;
+                    registry_key = Some(self.keys.member_locator(&proof).as_ref().to_vec());
+                }
                 ("user".to_owned(), None, None, None, None)
             } else {
                 match member_keys::actor(&tx, &self.keys, key) {
+                    Ok((member, credential)) if in_deployment => {
+                        registry_key = Some(credential);
+                        (member, None, None, None, None)
+                    }
                     Ok((member, credential)) => {
                         let through: i64 = tx.query_row(
                             "SELECT coalesce(max(sequence),0) FROM member_key_events",
@@ -330,10 +340,20 @@ impl Store {
                 target_revision,
             ],
         )?;
+        let registry_key_through = if registry_key.is_some() {
+            Some(tx.query_row(
+                "SELECT coalesce(max(sequence),0) FROM registry.deployment_user_key_events",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        } else {
+            None
+        };
         tx.execute(
             "INSERT INTO direct_move_audit(sequence,issue_id,source_revision,revoked_claim,
-                external_credential,external_grant,member_credential,member_key_through)
-             VALUES(?,?,?,?,?,?,?,?)",
+                external_credential,external_grant,member_credential,member_key_through,
+                deployment_credential,deployment_key_through)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![
                 tx.last_insert_rowid(),
                 issue,
@@ -342,7 +362,9 @@ impl Store {
                 external_credential,
                 grant,
                 member_credential,
-                member_key_through
+                member_key_through,
+                registry_key,
+                registry_key_through
             ],
         )?;
         if let Some(claim) = claim {

@@ -111,10 +111,8 @@ impl Store {
         item: Uuid,
         edit: EditPrompt,
     ) -> Result<PromptVersion> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self.db.transaction()?;
+        execution_access::require_owner(&tx, &self.keys, key)?;
         let workflow_id = match (edit.workflow_revision, &edit.state) {
             (Some(revision), Some(state)) => Some(current_scope(&tx, revision, state)?),
             (None, None) => None,
@@ -168,9 +166,7 @@ impl Store {
     }
 
     pub fn prompts(&self, key: &str, cursor: Option<&str>) -> Result<Value> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, key)?;
         let (after, through) = match cursor {
             Some(cursor) => {
                 let (after, through) = cursor
@@ -235,9 +231,7 @@ impl Store {
     }
 
     pub fn prompt(&self, key: &str, item: Uuid, revision: Option<i64>) -> Result<Value> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, key)?;
         self.db.query_row("SELECT v.revision,v.state,v.name,v.body,h.revision FROM prompt_versions v
             LEFT JOIN workflow_heads h ON h.id=v.workflow_id WHERE v.item=?1 AND
             (?2 IS NULL OR v.revision=?2) ORDER BY v.revision DESC LIMIT 1",params![item.to_string(),revision],|r| Ok(json!({
@@ -253,9 +247,7 @@ impl Store {
         state: WorkflowStateId,
         after: i64,
     ) -> Result<Value> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, key)?;
         let workflow_id = current_scope(&self.db, workflow_revision, &state)?;
         page(
             &self.db,

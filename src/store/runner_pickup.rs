@@ -4,16 +4,17 @@ use crate::runner_pickup::{Pickup, SetPickup};
 use rusqlite::TransactionBehavior;
 
 fn read(db: &Connection, runner: Uuid) -> Result<Pickup> {
-    db.query_row(
-        "SELECT paused,revision FROM runners WHERE id=?",
-        [runner.to_string()],
-        |r| {
-            Ok(Pickup {
-                paused: r.get(0)?,
-                revision: r.get(1)?,
-            })
-        },
-    )
+    let query = if crate::deployment::attached(db)? {
+        "SELECT paused,revision FROM registry.deployment_runners WHERE id=?"
+    } else {
+        "SELECT paused,revision FROM runners WHERE id=?"
+    };
+    db.query_row(query, [runner.to_string()], |r| {
+        Ok(Pickup {
+            paused: r.get(0)?,
+            revision: r.get(1)?,
+        })
+    })
     .optional()?
     .ok_or(Error::Missing)
 }

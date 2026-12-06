@@ -319,9 +319,7 @@ impl Store {
         key: &str,
         requested: Option<&str>,
     ) -> Result<&'static str> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, key)?;
         let configured = agent_work::PROJECT;
         if requested.is_some_and(|project| project != configured) {
             return Err(Error::Missing);

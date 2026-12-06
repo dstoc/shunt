@@ -23,6 +23,15 @@ use crate::store::agent_work::{Availability, Register};
 pub(crate) const SERVER_ENV: &str = "SHUNT_SERVER";
 pub(crate) const DEFAULT_ORIGIN: &str = "http://127.0.0.1:3000";
 
+static SELECTED_INSTANCE: std::sync::OnceLock<Option<crate::deployment::Id>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn select_instance(instance: Option<crate::deployment::Id>) -> Result<()> {
+    SELECTED_INSTANCE
+        .set(instance)
+        .map_err(|_| anyhow::anyhow!("instance selector was configured twice"))
+}
+
 #[derive(Clone)]
 pub struct Api {
     client: Client,
@@ -44,9 +53,19 @@ impl Api {
     }
 
     pub fn request(&self, method: reqwest::Method, path: &str, key: &str) -> RequestBuilder {
-        self.client
-            .request(method, format!("{}{path}", self.endpoint))
-            .bearer_auth(key)
+        use crate::api_key::Kind;
+        let url = match (
+            SELECTED_INSTANCE.get().and_then(Option::as_ref),
+            Kind::of(key),
+        ) {
+            (Some(instance), Some(Kind::Owner | Kind::Integration))
+                if !path.starts_with("/v1/runner") && !path.starts_with("/v1/member-keys") =>
+            {
+                format!("{}/instances/{instance}{path}", self.endpoint)
+            }
+            _ => format!("{}{path}", self.endpoint),
+        };
+        self.client.request(method, url).bearer_auth(key)
     }
 
     pub fn get(&self, path: &str, key: &str) -> RequestBuilder {
@@ -271,10 +290,10 @@ fn send(
 pub(crate) struct RunnerConfig {
     #[command(subcommand)]
     control: Option<crate::runner_pickup::Command>,
-    /// Restrict pickup to this project/workflow/state. Repeat to enable more states.
+    /// Enable pickup in this scope. Repeat to add scopes.
     #[arg(
         long = "enable-agent",
-        value_name = "PROJECT_ID/WORKFLOW_UUID/STATE_UUID"
+        value_name = "[INSTANCE_ID/]PROJECT_ID/WORKFLOW_UUID/STATE_UUID"
     )]
     enabled_agents: Vec<EnabledAgent>,
     /// Read local capabilities and slot limits from a declaration file.

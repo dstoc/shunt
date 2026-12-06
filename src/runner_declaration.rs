@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {
     version: u16,
@@ -21,6 +21,8 @@ pub struct Declaration {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnabledAgent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
     pub project_id: String,
     pub workflow: String,
     pub state: String,
@@ -28,7 +30,13 @@ pub struct EnabledAgent {
 
 impl EnabledAgent {
     fn valid(&self) -> bool {
-        crate::context::validate_id(&self.project_id, "invalid project ID").is_ok()
+        self.instance_id.as_deref().is_none_or(|id| {
+            (1..=64).contains(&id.len())
+                && id.as_bytes()[0].is_ascii_alphanumeric()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }) && crate::context::validate_id(&self.project_id, "invalid project ID").is_ok()
             && crate::context::parse_canonical_uuid(&self.workflow).is_some()
             && crate::context::parse_canonical_uuid(&self.state).is_some()
     }
@@ -38,10 +46,18 @@ impl std::str::FromStr for EnabledAgent {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = "expected PROJECT_ID/WORKFLOW_UUID/STATE_UUID using canonical IDs";
+        let invalid =
+            "expected [INSTANCE_ID/]PROJECT_ID/WORKFLOW_UUID/STATE_UUID using canonical IDs";
+        let (instance_id, value) = if value.bytes().filter(|&b| b == b'/').count() == 3 {
+            let (instance, value) = value.split_once('/').ok_or(invalid)?;
+            (Some(instance.to_owned()), value)
+        } else {
+            (None, value)
+        };
         let (project_id, rest) = value.split_once('/').ok_or(invalid)?;
         let (workflow, state) = rest.split_once('/').ok_or(invalid)?;
         let scope = Self {
+            instance_id,
             project_id: project_id.into(),
             workflow: workflow.into(),
             state: state.into(),
@@ -50,7 +66,7 @@ impl std::str::FromStr for EnabledAgent {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Group {
     id: String,
@@ -58,7 +74,7 @@ struct Group {
     pairs: Vec<Pair>,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pair {
     model: String,
@@ -306,6 +322,24 @@ impl RunnerConnection {
     pub fn claim_group(&self, pair: ModelEffort<'_>, charges: &[Charge<'_>]) -> Option<&str> {
         let (_, declaration) = self.current.as_ref()?;
         declaration.available_group(pair, charges.iter().copied())
+    }
+
+    /// Keep one authenticated global generation but expose only this store's scopes.
+    pub fn for_instance(&self, instance: &str) -> Option<Self> {
+        let (generation, declaration) = self.current.as_ref()?;
+        let mut declaration = Declaration::clone(declaration);
+        let mut scopes = declaration.enabled_agents.take()?;
+        scopes.retain(|scope| scope.instance_id.as_deref() == Some(instance));
+        if scopes.is_empty() {
+            return None;
+        }
+        for scope in &mut scopes {
+            scope.instance_id = None;
+        }
+        declaration.enabled_agents = Some(scopes);
+        Some(Self {
+            current: Some((*generation, Arc::new(declaration))),
+        })
     }
 
     /// Capacity check only for a pending run loaded by the caller. Exact retries

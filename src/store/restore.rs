@@ -24,9 +24,7 @@ pub(crate) fn allow_work(db: &Connection) -> Result<()> {
 
 impl Store {
     pub(crate) fn restore_status(&self, user: &str) -> Result<RestoreStatus> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::require_owner(&self.db, &self.keys, user)?;
         Ok(RestoreStatus {
             restore_id: identity(&self.db)?,
         })
@@ -38,13 +36,11 @@ impl Store {
         id: Uuid,
         original_fenced: bool,
     ) -> Result<RestoreStatus> {
-        if !self.keys.user(user) {
-            return Err(Error::Unauthorized);
-        }
         if !original_fenced {
             return Err(Error::Invalid("confirm original deployment fenced"));
         }
         let tx = self.db.transaction()?;
+        execution_access::require_owner(&tx, &self.keys, user)?;
         if identity(&tx)? != Some(id.to_string()) {
             return Err(Error::Conflict(
                 ActivationConflict::StaleIdentity.response_text(),

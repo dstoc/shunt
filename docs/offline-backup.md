@@ -1,5 +1,7 @@
 # Offline database maintenance
 
+This page covers standalone databases. For a registry and several instances, use [local deployment maintenance](local-deployment.md#back-up-and-restore).
+
 Stop the server before taking a backup. Use directories owned by the operator for the source, destination parent, and temporary files. Keep those paths stable for the entire command. Other processes with write access could replace a path between checks. Use a fresh destination name for each backup and restore.
 
 The bundle contains `manifest.json` and `shunt.sqlite`. The database can contain sensitive task text, comments, logs, routing policy, and execution history. Restrict access to the bundle. Back up the server seed, credentials, and Git repositories separately. The SHA-256 digest detects changes relative to the manifest. The operator must establish the provenance of the manifest.

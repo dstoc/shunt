@@ -6,6 +6,7 @@ mod backup;
 mod cli_config;
 mod cli_help;
 mod client;
+mod deployment;
 mod executor;
 mod integration_grant;
 mod integration_key;
@@ -44,6 +45,9 @@ mod usage_export;
 #[derive(Parser)]
 #[command(version, about = "Self-hosted work orchestration")]
 struct Cli {
+    /// Instance ID in a deployment.
+    #[arg(long, env = "SHUNT_INSTANCE", hide_env = true, global = true)]
+    instance: Option<deployment::Id>,
     /// Project ID.
     #[arg(long)]
     project: Option<String>,
@@ -81,6 +85,11 @@ enum Command {
     Artifact {
         #[command(subcommand)]
         command: artifacts::Command,
+    },
+    /// Provision a local deployment or instance.
+    Instance {
+        #[command(subcommand)]
+        command: deployment::Command,
     },
     /// Maintain an offline single-database backup.
     Backup {
@@ -538,6 +547,7 @@ fn main() -> Result<()> {
             ),
         "--project is supported only by context, journal, usage export, issue list/create/show/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
+    client::select_instance(cli.instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
         configured_server
@@ -559,6 +569,7 @@ fn main() -> Result<()> {
         Command::Journal { command } => command.run(server()?, cli.project.as_deref()),
         Command::Artifact { command } => command.run(server()?),
         Command::Backup { command } => command.run(),
+        Command::Instance { command } => command.run(),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
