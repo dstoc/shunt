@@ -251,6 +251,9 @@ impl WorkflowDefinitionCommand {
 
 #[derive(Subcommand)]
 enum Issue {
+    /// Follow changes to an issue.
+    #[command(hide = true)]
+    Watch(workflow_watch::RunWatch),
     /// Inspect or change your runners' consent for an issue.
     Consent(issue_consent::Cli),
     /// List eligible issues for this execution.
@@ -531,6 +534,7 @@ fn main() -> Result<()> {
                     | Command::Usage { .. }
                     | Command::Issue {
                         command: Issue::List(_)
+                            | Issue::Watch(_)
                             | Issue::Create { .. }
                             | Issue::Move { .. }
                             | Issue::Approve { .. }
@@ -550,7 +554,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, journal, usage export, issue list/create/show/actions/transition/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, journal, usage export, issue list/create/show/watch/actions/transition/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     client::select_instance(cli.instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
@@ -783,6 +787,10 @@ fn main() -> Result<()> {
                     };
                     return print_json(&client::request_action(request)?);
                 }
+                Issue::Watch(watch) => {
+                    let (run, execution, key) = require_agent_work_credentials()?;
+                    return watch.run(&api, (run, execution), &key, cli.project.as_deref());
+                }
                 Issue::List(options) if agent_issue_selected() => {
                     anyhow::ensure!(
                         cli.project.is_none(),
@@ -955,6 +963,7 @@ fn main() -> Result<()> {
                 }
                 Issue::Handoff { .. }
                 | Issue::Queue
+                | Issue::Watch(_)
                 | Issue::Claim { .. }
                 | Issue::Actions { .. }
                 | Issue::Transition { .. } => unreachable!(),

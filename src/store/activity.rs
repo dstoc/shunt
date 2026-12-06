@@ -39,6 +39,22 @@ pub(crate) fn high_water(db: &Connection) -> Result<i64> {
     )
 }
 
+pub(super) fn page_end(db: &Connection, after: i64, ceiling: Option<i64>) -> Result<i64> {
+    let upper = match ceiling {
+        Some(sequence) => sequence,
+        None => high_water(db)?,
+    };
+    Ok(db
+        .query_row(
+            "SELECT sequence FROM activity WHERE sequence>? AND sequence<=?
+             ORDER BY sequence LIMIT 1 OFFSET ?",
+            params![after, upper, PAGE_ROWS - 1],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(upper))
+}
+
 pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &str) -> Result<i64> {
     tx.execute(
         "INSERT INTO activity(kind, actor) VALUES(?1, ?2)",
@@ -149,20 +165,7 @@ impl Store {
     }
 
     pub(crate) fn activity_page_end(&self, after: i64, ceiling: Option<i64>) -> Result<i64> {
-        let upper = match ceiling {
-            Some(sequence) => sequence,
-            None => high_water(&self.db)?,
-        };
-        Ok(self
-            .db
-            .query_row(
-                "SELECT sequence FROM activity WHERE sequence>? AND sequence<=?
-             ORDER BY sequence LIMIT 1 OFFSET ?",
-                params![after, upper, PAGE_ROWS - 1],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(upper))
+        page_end(&self.db, after, ceiling)
     }
 
     pub fn activity_page(

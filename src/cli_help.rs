@@ -96,6 +96,10 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                 .mut_subcommand("consent", |consent| {
                     typed_help::<crate::issue_consent::Consent>(consent,"JSON Output",Some("RunnerConsent"))
                 })
+                .mut_subcommand("watch", |watch| {
+                    typed_help::<crate::server::issue_watch::Frame<'static>>(
+                        watch, "JSON Output\nOne object per line.", None)
+                })
                 .mut_subcommand("claim", |claim| with_json_help(claim, claim_json_help()))
                 .mut_subcommand("queue", |queue| {
                     with_json_help(
@@ -647,7 +651,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     | "duplicate" => {
                         matches!(kind, Owner | Run)
                     }
-                    "handoff" | "queue" | "claim" => kind == Run,
+                    "handoff" | "queue" | "claim" | "watch" => kind == Run,
                     "actions" => matches!(kind, Owner | Run | Integration),
                     "transition" => matches!(kind, Owner | Run | Integration),
                     "move" | "approve" | "reject" => matches!(kind, Owner | Integration),

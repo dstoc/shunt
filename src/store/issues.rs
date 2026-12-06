@@ -141,10 +141,7 @@ impl Store {
         reference: &str,
     ) -> Result<AgentIssueView> {
         self.with_run_project(key, actor, |tx, project| {
-            if selected != AUTO_PROJECT_ID && selected != project {
-                return Err(Error::Missing);
-            }
-            let id = resolve_project_path_issue(tx, project, reference)?;
+            let id = resolve_agent_show_reference(tx, project, selected, reference)?;
             read_agent_issue(tx, id)
         })
     }
@@ -518,7 +515,7 @@ impl Store {
     }
 }
 
-fn read_agent_issue(db: &Connection, id: Uuid) -> Result<AgentIssueView> {
+pub(super) fn read_agent_issue(db: &Connection, id: Uuid) -> Result<AgentIssueView> {
     Ok(db.query_row(
         "SELECT i.number,i.task,i.version,i.workflow_state,i.state_entry_version,h.revision,i.description,
                 EXISTS(SELECT 1 FROM claims c WHERE c.issue_id=i.id AND c.outcome IS NULL)
@@ -538,6 +535,18 @@ fn read_agent_issue(db: &Connection, id: Uuid) -> Result<AgentIssueView> {
             })
         },
     )?)
+}
+
+pub(super) fn resolve_agent_show_reference(
+    db: &Connection,
+    project: &str,
+    selected: &str,
+    reference: &str,
+) -> Result<Uuid> {
+    if selected != AUTO_PROJECT_ID && selected != project {
+        return Err(Error::Missing);
+    }
+    resolve_project_path_issue(db, project, reference)
 }
 
 pub(super) fn resolve_project_path_issue(
