@@ -728,6 +728,14 @@ scope `selected` with project IDs, or scope `all` or `revoked` without project I
 
 Add `--review-proposals` to `integration grant set ACTOR PROJECT` with the observed grant version to permit approvals and rejections in the selected scope. The grant and the actor’s name alone do not enable review. This grants decision authority, not a supervisor inbox. The caller must obtain the issue reference and version through an authorized source. Replacing the grant without the flag removes review authority. The flag does not allow issue creation, direct moves, ordinary workflow transitions, or changes to runner consent.
 
+### Maintain project context and journals with an integration
+
+Add `--edit-context` or `--edit-journal` to `integration grant set` with the observed grant version. Each flag grants read and write access to that resource only, in the granted projects. Both are off by default. Replacing the grant without a flag removes that capability.
+
+Use the ordinary `context` and `journal` commands with an explicit project ID. With `--edit-context`, listing and revision reads include only items in that project. Writes cannot take over an item in another scope or move it into or out of the project. Neither flag grants access to instance-wide context, including historical revisions.
+
+With `--edit-journal`, append and rewrite retain the named integration as author. An exact retry can recover the receipt after key rotation if the original grant is still current. Replacing or revoking the grant ends that retry authority. Archived projects reject new writes, and restore disables integration credentials and withdraws their grants.
+
 ### Create issues with an integration
 
 Add `--create-issue` when setting a grant to allow that actor to create ordinary issues in the granted scope. The flag does not allow direct moves, changes to personal runner consent, or quarantine approval. Replacing the grant without `--create-issue` removes creation authority.

@@ -2706,7 +2706,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
                         }
                         view
                     } else {
-                        json!({"scope":"none","project_ids":[],"direct_move":false,"create_issue":false,"review_proposals":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
+                        json!({"scope":"none","project_ids":[],"direct_move":false,"create_issue":false,"review_proposals":false,"edit_context":false,"edit_journal":false,"version":{"generation":0,"grant_id":null,"binding":BINDING}})
                     };
                     sent.send((method, path, body)).unwrap();
                     Json(reply)
@@ -2977,5 +2977,139 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
         );
         assert!(seen.try_recv().is_err(), "invalid scope reached the server");
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn integration_context_and_journal_use_one_instance_project_request() {
+    const KEY: &str = "sk-she-synthetic-maintenance";
+    const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, bytes: axum::body::Bytes| {
+                let send = send.clone();
+                async move {
+                    assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                    let body = (!bytes.is_empty())
+                        .then(|| serde_json::from_slice::<Value>(&bytes).unwrap());
+                    send.send((method, uri.to_string(), body)).unwrap();
+                    Json(json!({}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("context.json");
+    let text = directory.path().join("entry.txt");
+    let payload = json!({
+        "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"guide",
+        "payload":{"kind":"prompt","body":"fixture","required":true},
+    });
+    std::fs::write(&file, payload.to_string()).unwrap();
+    std::fs::write(&text, "fixture").unwrap();
+    let file = file.to_str().unwrap();
+    let text = text.to_str().unwrap();
+    let context = "/instances/work/v1/projects/ops/context/items";
+    let item = format!("{context}/{ID}");
+    let journal = format!("/instances/work/v1/projects/ops/states/{ID}/journal");
+    let run = |args: &[&str]| {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", KEY)
+            .env("SHUNT_PROJECT", "not-selected")
+            .env("SHUNT_INSTANCE", "not-selected")
+            .args(["--instance", "work", "--project", "ops"])
+            .args(args);
+        cmd
+    };
+    for (args, method, path, body) in [
+        (
+            vec!["context", "list"],
+            Method::GET,
+            context.to_owned(),
+            None,
+        ),
+        (
+            vec!["context", "show", ID, "--revision", "2"],
+            Method::GET,
+            format!("{item}?revision=2"),
+            None,
+        ),
+        (
+            vec!["context", "put", ID, "--base-revision", "1", "--file", file],
+            Method::PUT,
+            item.clone(),
+            Some(json!({"base_revision":1,"item":payload})),
+        ),
+        (
+            vec!["context", "delete", ID, "--base-revision", "2"],
+            Method::DELETE,
+            format!("{item}?base_revision=2"),
+            None,
+        ),
+        (
+            vec!["journal", "show", "--state", ID, "--version", "1"],
+            Method::GET,
+            format!("{journal}?version=1"),
+            None,
+        ),
+        (
+            vec!["journal", "history", "--state", ID],
+            Method::GET,
+            format!("{journal}/versions"),
+            None,
+        ),
+        (
+            vec![
+                "journal",
+                "append",
+                "--state",
+                ID,
+                "--request-id",
+                ID,
+                "--file",
+                text,
+            ],
+            Method::POST,
+            journal.clone(),
+            Some(json!({"request_id":ID,"entry":"fixture"})),
+        ),
+        (
+            vec![
+                "journal",
+                "rewrite",
+                "--state",
+                ID,
+                "--request-id",
+                ID,
+                "--base-version",
+                "1",
+                "--file",
+                text,
+            ],
+            Method::PUT,
+            journal,
+            Some(json!({"request_id":ID,"base_version":1,"body":"fixture"})),
+        ),
+    ] {
+        parse_report(bounded_output(run(&args)).await);
+        assert_eq!(seen.try_recv().unwrap(), (method, path, body), "{args:?}");
+        assert!(seen.try_recv().is_err(), "{args:?} made an extra request");
+    }
+    let help = bounded_output(run(&["--help"])).await;
+    let help = String::from_utf8(help.stdout).unwrap();
+    for command in ["context", "journal"] {
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(command))
+        );
+    }
+    assert!(seen.try_recv().is_err());
     server.abort();
 }

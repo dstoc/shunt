@@ -1,11 +1,17 @@
 use super::*;
+use project_maintenance::{Capability, Maintainer};
 
 const PAGE_SIZE: usize = 32;
 
-fn live_scope(tx: &Transaction<'_>, selected: &str, scope: &ContextScope) -> Result<()> {
+fn live_scope(
+    tx: &Transaction<'_>,
+    selected: &str,
+    scope: &ContextScope,
+    integration: bool,
+) -> Result<()> {
     scope.validate().map_err(Error::Invalid)?;
     let (project, state) = scope.as_ids();
-    if !writable_scope(selected, project) {
+    if !writable_scope(selected, project, integration) {
         return Err(Error::Invalid(
             "context scope does not match selected project",
         ));
@@ -25,29 +31,29 @@ fn live_scope(tx: &Transaction<'_>, selected: &str, scope: &ContextScope) -> Res
 
 // Shared items are writable through the configured adapter. A sibling
 // selection can read shared revisions but can only write its own.
-fn writable_scope(selected: &str, project: Option<&str>) -> bool {
-    project.map_or(selected == agent_work::PROJECT, |project| {
-        project == selected
+fn writable_scope(selected: &str, project: Option<&str>, integration: bool) -> bool {
+    project.map_or(!integration && selected == agent_work::PROJECT, |id| {
+        id == selected
     })
 }
 
-fn visible_head_exists(tx: &Transaction<'_>, item: Uuid, project: &str) -> Result<bool> {
-    let visible: Option<bool> = tx
-        .query_row(
-            "SELECT project_id FROM context_item_versions
-             WHERE item_id=?1 ORDER BY revision DESC LIMIT 1",
-            [canonical_uuid(item)],
-            |row| {
-                let scope: Option<String> = row.get(0)?;
-                Ok(writable_scope(project, scope.as_deref()))
-            },
-        )
-        .optional()?;
-    match visible {
-        Some(false) => Err(Error::Missing),
-        Some(true) => Ok(true),
-        None => Ok(false),
+fn visible_head(
+    tx: &Transaction<'_>,
+    item: Uuid,
+    project: &str,
+    integration: bool,
+) -> Result<Option<Option<String>>> {
+    let scope: Option<Option<String>> = tx.query_row(
+        "SELECT project_id FROM context_item_versions WHERE item_id=?1 ORDER BY revision DESC LIMIT 1",
+        [canonical_uuid(item)], |row| row.get(0),
+    ).optional()?;
+    if scope
+        .as_ref()
+        .is_some_and(|scope| !writable_scope(project, scope.as_deref(), integration))
+    {
+        return Err(Error::Missing);
     }
+    Ok(scope)
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -61,6 +67,7 @@ fn cursor<'a>(
     project: &str,
     value: &'a str,
     high_water: i64,
+    include_shared: bool,
 ) -> Result<(i64, &'a str)> {
     let invalid = || Error::Invalid("invalid context list cursor");
     let (scope, rest) = value.split_once(':').ok_or_else(invalid)?;
@@ -78,10 +85,10 @@ fn cursor<'a>(
     let revision: i64 = revision.parse().map_err(|_| invalid())?;
     let visible: Option<bool> = db
         .query_row(
-            "SELECT revision=?4 AND (project_id IS NULL OR project_id=?3)
+            "SELECT revision=?4 AND ((project_id IS NULL AND ?5) OR project_id IS ?3)
          FROM context_item_versions WHERE item_id=?2 AND activity_sequence<=?1
          ORDER BY activity_sequence DESC LIMIT 1",
-            params![sequence, id, project, revision],
+            params![sequence, id, project, revision, include_shared],
             |row| row.get(0),
         )
         .optional()?;
@@ -98,17 +105,28 @@ impl Store {
         project: Option<&str>,
         after: Option<&str>,
     ) -> Result<ContextPage> {
-        let (project, _) = self.work_project(key, project)?;
-        self.context_page(project, after)
+        let tx = self.db.unchecked_transaction()?;
+        let writer = Maintainer::authorize(&tx, &self.keys, key, project, Capability::Context)?;
+        Self::context_page_in(
+            &tx,
+            project.unwrap_or(agent_work::PROJECT),
+            after,
+            !writer.integration(),
+        )
     }
 
-    fn context_page(&self, project: &str, after: Option<&str>) -> Result<ContextPage> {
-        let high_water = activity::high_water(&self.db)?;
+    fn context_page_in(
+        db: &Connection,
+        project: &str,
+        after: Option<&str>,
+        include_shared: bool,
+    ) -> Result<ContextPage> {
+        let high_water = activity::high_water(db)?;
         let (sequence, after) = match after {
-            Some(after) => cursor(&self.db, project, after, high_water)?,
+            Some(after) => cursor(db, project, after, high_water, include_shared)?,
             None => (high_water, ""),
         };
-        let mut query = self.db.prepare(
+        let mut query = db.prepare(
             "SELECT i.id,i.kind,v.revision,v.activity_sequence,v.project_id,v.state_id,
                     v.position,v.name,v.content_bytes IS NULL
              FROM context_items i
@@ -117,10 +135,16 @@ impl Store {
                  WHERE latest.item_id=i.id AND latest.activity_sequence<=?1
                  ORDER BY latest.activity_sequence DESC LIMIT 1
              )
-             WHERE i.id>?2 AND (v.project_id IS NULL OR v.project_id=?3)
+             WHERE i.id>?2 AND ((v.project_id IS NULL AND ?5) OR v.project_id=?3)
              ORDER BY i.id LIMIT ?4",
         )?;
-        let mut rows = query.query(params![sequence, after, project, PAGE_SIZE + 1])?;
+        let mut rows = query.query(params![
+            sequence,
+            after,
+            project,
+            PAGE_SIZE + 1,
+            include_shared
+        ])?;
         let mut items = Vec::with_capacity(PAGE_SIZE);
         while let Some(row) = rows.next()? {
             if items.len() == PAGE_SIZE {
@@ -163,8 +187,15 @@ impl Store {
         item: Uuid,
         revision: Option<i64>,
     ) -> Result<ContextItemRecord> {
-        let (project, _) = self.work_project(key, project)?;
-        get_context_item_scoped(&self.db, item, revision, Some(project))
+        let tx = self.db.unchecked_transaction()?;
+        let writer = Maintainer::authorize(&tx, &self.keys, key, project, Capability::Context)?;
+        get_context_item_scoped(
+            &tx,
+            item,
+            revision,
+            Some(project.unwrap_or(agent_work::PROJECT)),
+            !writer.integration(),
+        )
     }
 
     pub(crate) fn owner_context_put(
@@ -173,26 +204,25 @@ impl Store {
         project: Option<&str>,
         edit: UpsertContextItem,
     ) -> Result<ContextRevisionReceipt> {
-        let (project, actor) = self.work_project(key, project)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let writer = Maintainer::authorize(&tx, &self.keys, key, project, Capability::Context)?;
+        let project = project.unwrap_or(agent_work::PROJECT);
         restore::allow_work(&tx)?;
-        if !visible_head_exists(&tx, edit.item_id, project)? && edit.base_revision != 0 {
+        let previous = visible_head(&tx, edit.item_id, project, writer.integration())?;
+        if previous.is_none() && edit.base_revision != 0 {
             return Err(Error::Missing);
         }
-        live_scope(&tx, project, &edit.scope)?;
+        live_scope(&tx, project, &edit.scope, writer.integration())?;
         if let Some(destination) = edit.scope.as_ids().0 {
             project_archive::allow_write(&tx, destination)?;
         }
-        let previous: Option<String> = tx.query_row(
-            "SELECT project_id FROM context_item_versions WHERE item_id=? ORDER BY revision DESC LIMIT 1",
-            [canonical_uuid(edit.item_id)], |r| r.get::<_,Option<String>>(0)
-        ).optional()?.flatten();
-        if let Some(previous) = previous {
+        if let Some(Some(previous)) = previous {
             project_archive::allow_write(&tx, &previous)?;
         }
-        let receipt = upsert_in(&tx, actor.id(), edit)?;
+        let receipt = upsert_in(&tx, writer.actor(), edit)?;
+        writer.record(&tx, receipt.activity_sequence)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -203,21 +233,23 @@ impl Store {
         project: Option<&str>,
         delete: DeleteContextItem,
     ) -> Result<ContextRevisionReceipt> {
-        let (project, actor) = self.work_project(key, project)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let writer = Maintainer::authorize(&tx, &self.keys, key, project, Capability::Context)?;
+        let project = project.unwrap_or(agent_work::PROJECT);
         restore::allow_work(&tx)?;
-        if !visible_head_exists(&tx, delete.item_id, project)? {
+        if visible_head(&tx, delete.item_id, project, writer.integration())?.is_none() {
             return Err(Error::Missing);
         }
-        let receipt = delete_in(&tx, actor.id(), delete, |scope| {
-            live_scope(&tx, project, scope)?;
+        let receipt = delete_in(&tx, writer.actor(), delete, |scope| {
+            live_scope(&tx, project, scope, writer.integration())?;
             if let Some(local) = scope.as_ids().0 {
                 project_archive::allow_write(&tx, local)?;
             }
             Ok(())
         })?;
+        writer.record(&tx, receipt.activity_sequence)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -281,7 +313,10 @@ mod tests {
             (1..=32).map(Uuid::from_u128).collect::<Vec<_>>()
         );
         let anchor = current.next_cursor.unwrap();
-        let foreign = store.context_page("sibling", None)?.next_cursor.unwrap();
+        let foreign = store
+            .owner_context_list(USER, Some("sibling"), None)?
+            .next_cursor
+            .unwrap();
         let relabeled = foreign.replacen("sibling:", &format!("{}:", agent_work::PROJECT), 1);
         let wrong_revision = format!("{}:2", anchor.rsplit_once(':').unwrap().0);
         for cursor in [&foreign, &relabeled, &wrong_revision] {

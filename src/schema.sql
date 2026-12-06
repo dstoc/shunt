@@ -529,6 +529,8 @@ CREATE TABLE external_project_grants (
     direct_move INTEGER NOT NULL DEFAULT 0 CHECK(direct_move IN (0,1) AND (scope<>'revoked' OR NOT direct_move)),
     create_issue INTEGER NOT NULL DEFAULT 0 CHECK(create_issue IN (0,1) AND (scope<>'revoked' OR NOT create_issue)),
     review_proposals INTEGER NOT NULL DEFAULT 0 CHECK(review_proposals IN (0,1) AND (scope<>'revoked' OR NOT review_proposals)),
+    edit_context INTEGER NOT NULL DEFAULT 0 CHECK(edit_context IN (0,1) AND (scope<>'revoked' OR NOT edit_context)),
+    edit_journal INTEGER NOT NULL DEFAULT 0 CHECK(edit_journal IN (0,1) AND (scope<>'revoked' OR NOT edit_journal)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -551,6 +553,13 @@ CREATE TABLE external_issue_create_audit (
 CREATE TABLE external_proposal_review_audit (
     sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
     child TEXT NOT NULL UNIQUE REFERENCES proposals(child),
+    credential_id TEXT NOT NULL REFERENCES integration_key_history(credential_id),
+    grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)
+) STRICT;
+
+-- Identify the grant and key in force for a project context or journal write.
+CREATE TABLE external_maintenance_audit (
+    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
     credential_id TEXT NOT NULL REFERENCES integration_key_history(credential_id),
     grant_id TEXT NOT NULL REFERENCES external_project_grants(grant_id)
 ) STRICT;

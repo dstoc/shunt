@@ -110,6 +110,7 @@ pub(crate) fn validate(db: &Connection, reference: &Connection) -> Result<Report
     record_activity::verify_comments(db)?;
     record_activity::verify_pending_cancellations(db)?;
     record_activity::verify_context_and_journals(db)?;
+    crate::store::project_maintenance::verify(db)?;
     crate::store::actor_activity::verify_provenance(db)?;
     crate::store::execution_access::verify(db)?;
     verify_workflow_publications(db)?;

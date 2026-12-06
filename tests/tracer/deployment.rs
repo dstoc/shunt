@@ -607,14 +607,53 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
         );
         let grant = json_response(get(&format!("{base}/grant"), owner));
         http().put(format!("{base}/grant")).bearer_auth(owner)
-            .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default"]}}))
+            .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default"],"edit_context":true,"edit_journal":true}}))
             .send().unwrap().error_for_status().unwrap();
         registered["bearer"].as_str().unwrap().to_owned()
     };
     let work_ci = register_actor("work", &alice);
     let lab_ci = register_actor("lab", &bob);
     assert_ne!(work_ci, lab_ci);
+    let item = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
+    let context = format!("context/items/{item}");
+    let journal = format!("states/{state}/journal");
+    let endpoint = |instance: &str, resource: &str| {
+        format!("{url}/instances/{instance}/v1/projects/default/{resource}")
+    };
+    for (instance, key) in [("work", &work_ci), ("lab", &lab_ci)] {
+        let put = http()
+            .put(endpoint(instance, &context))
+            .bearer_auth(key)
+            .json(&json!({
+                "base_revision":0,"item":{
+                    "scope":{"scope":"project","project_id":"default"},
+                    "position":0,"name":"local","payload":{"kind":"prompt","body":instance}
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(json_response(put)["revision"], 1);
+        let append = post(
+            &endpoint(instance, &journal),
+            key,
+            json!({"request_id":item,"entry":instance}),
+        );
+        assert_eq!(json_response(append)["version"], 1);
+    }
     for (own, other, bearer) in [("work", "lab", work_ci), ("lab", "work", lab_ci)] {
+        assert_eq!(
+            json_response(get(&endpoint(own, &context), &bearer))["payload"]["body"],
+            own
+        );
+        assert_eq!(
+            json_response(get(&endpoint(own, &journal), &bearer))["body"],
+            own
+        );
+        for resource in [&context, &journal] {
+            let foreign = endpoint(other, resource);
+            assert_eq!(get(&foreign, &bearer).status(), StatusCode::FORBIDDEN);
+        }
         let scoped = |id| format!("{url}/instances/{id}/v1/projects/default/activity");
         assert_eq!(get(&scoped(own), &bearer).status(), StatusCode::OK);
         assert_eq!(get(&scoped(other), &bearer).status(), StatusCode::FORBIDDEN);

@@ -29,6 +29,7 @@ pub(crate) mod member_keys;
 mod owner_project_tests;
 mod pending_cancel;
 pub(crate) mod project_archive;
+pub(crate) mod project_maintenance;
 pub(crate) mod project_pause;
 mod project_registry;
 pub(crate) use project_registry::AUTO_PROJECT_ID;
@@ -103,7 +104,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 74;
+pub(crate) const SCHEMA_VERSION: u32 = 75;
 
 #[cfg(test)]
 enum RunAccess {

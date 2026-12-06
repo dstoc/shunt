@@ -299,7 +299,7 @@ pub(crate) fn get_context_item(
     item_id: Uuid,
     revision: Option<i64>,
 ) -> Result<ContextItemRecord> {
-    get_context_item_scoped(db, item_id, revision, None)
+    get_context_item_scoped(db, item_id, revision, None, true)
 }
 
 fn get_context_item_scoped(
@@ -307,6 +307,7 @@ fn get_context_item_scoped(
     item_id: Uuid,
     revision: Option<i64>,
     project: Option<&str>,
+    include_shared: bool,
 ) -> Result<ContextItemRecord> {
     validate_uuid(item_id, "invalid context item ID").map_err(Error::Invalid)?;
     if revision.is_some_and(|rev| rev < 1) {
@@ -330,8 +331,8 @@ fn get_context_item_scoped(
              JOIN context_item_versions v ON v.item_id = i.id
              WHERE i.id = ?1 AND v.revision = coalesce(?2, (
                  SELECT max(revision) FROM context_item_versions WHERE item_id=?1
-             )) AND (?3 IS NULL OR v.project_id IS NULL OR v.project_id=?3)",
-            params![canonical_uuid(item_id), revision, project],
+             )) AND (?3 IS NULL OR (v.project_id IS NULL AND ?4) OR v.project_id=?3)",
+            params![canonical_uuid(item_id), revision, project, include_shared],
             |row| {
                 Ok(Row {
                     kind: row.get(0)?,

@@ -1,4 +1,5 @@
 use super::*;
+use project_maintenance::{Capability, Maintainer};
 
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct JournalVersionMetadata {
@@ -19,24 +20,6 @@ pub(crate) struct JournalPage {
     next_cursor: Option<String>,
 }
 
-fn owner_project(
-    db: &Connection,
-    keys: &crate::auth::Keys,
-    key: &str,
-    project: &str,
-) -> Result<execution_access::Principal> {
-    let principal = execution_access::direct_principal(db, keys, key)?;
-    let exists: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
-        [project],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        return Err(Error::Missing);
-    }
-    Ok(principal)
-}
-
 fn current_state(db: &Connection, state: Uuid) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM current_workflow_states WHERE id=?)",
@@ -45,7 +28,7 @@ fn current_state(db: &Connection, state: Uuid) -> Result<bool> {
     )?)
 }
 
-fn fresh_owner_write(tx: &Transaction<'_>, project: &str, state: Uuid) -> Result<()> {
+fn fresh_write(tx: &Transaction<'_>, project: &str, state: Uuid) -> Result<()> {
     project_archive::allow_write(tx, project)?;
     restore::allow_work(tx)?;
     if !current_state(tx, state)? {
@@ -116,9 +99,10 @@ impl Store {
         project: &str,
         state: Uuid,
     ) -> Result<LiveJournal> {
-        owner_project(&self.db, &self.keys, key, project)?;
-        let journal = read_journal(&self.db, project, state)?;
-        if journal.version == 0 && !current_state(&self.db, state)? {
+        let tx = self.db.unchecked_transaction()?;
+        Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        let journal = read_journal(&tx, project, state)?;
+        if journal.version == 0 && !current_state(&tx, state)? {
             return Err(Error::Missing);
         }
         Ok(journal)
@@ -131,8 +115,9 @@ impl Store {
         state: Uuid,
         version: i64,
     ) -> Result<JournalVersionRecord> {
-        owner_project(&self.db, &self.keys, key, project)?;
-        read_journal_version(&self.db, project, state, version)
+        let tx = self.db.unchecked_transaction()?;
+        Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        read_journal_version(&tx, project, state, version)
     }
 
     pub(crate) fn owner_journal_history(
@@ -142,19 +127,20 @@ impl Store {
         state: Uuid,
         cursor: Option<&str>,
     ) -> Result<JournalPage> {
-        owner_project(&self.db, &self.keys, key, project)?;
-        self.journal_history_in(project, state, cursor)
+        let tx = self.db.unchecked_transaction()?;
+        Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        Self::journal_history_in(&tx, project, state, cursor)
     }
 
     fn journal_history_in(
-        &self,
+        db: &Connection,
         project_id: &str,
         state: Uuid,
         cursor: Option<&str>,
     ) -> Result<JournalPage> {
-        let live = live_version(&self.db, project_id, state)?;
-        let (through_version, after) = history_bounds(&self.db, project_id, state, cursor, live)?;
-        let mut query = self.db.prepare(
+        let live = live_version(db, project_id, state)?;
+        let (through_version, after) = history_bounds(db, project_id, state, cursor, live)?;
+        let mut query = db.prepare(
             "SELECT version, activity_sequence, operation, actor, request_id, base_version
              FROM journal_versions
              WHERE project_id=? AND state_id=? AND version>? AND version<=?
@@ -208,18 +194,25 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let principal = owner_project(&tx, &self.keys, key, project)?;
+        let writer =
+            Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        let before = if writer.integration() {
+            activity::high_water(&tx)?
+        } else {
+            0
+        };
         let receipt = append_in(
             &tx,
             JournalAppendRequest {
                 project_id: project.to_owned(),
                 state_id,
-                actor: principal.id().into(),
+                actor: writer.actor().into(),
                 request_id,
                 entry,
             },
-            || fresh_owner_write(&tx, project, state_id),
+            || fresh_write(&tx, project, state_id),
         )?;
+        writer.record_journal(&tx, before, receipt.activity_sequence)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -236,19 +229,26 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let principal = owner_project(&tx, &self.keys, key, project)?;
+        let writer =
+            Maintainer::authorize(&tx, &self.keys, key, Some(project), Capability::Journal)?;
+        let before = if writer.integration() {
+            activity::high_water(&tx)?
+        } else {
+            0
+        };
         let receipt = rewrite_in(
             &tx,
             JournalRewriteRequest {
                 project_id: project.to_owned(),
                 state_id,
-                actor: principal.id().into(),
+                actor: writer.actor().into(),
                 request_id,
                 base_version,
                 body,
             },
-            || fresh_owner_write(&tx, project, state_id),
+            || fresh_write(&tx, project, state_id),
         )?;
+        writer.record_journal(&tx, before, receipt.activity_sequence)?;
         tx.commit()?;
         Ok(receipt)
     }
