@@ -613,7 +613,7 @@ The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base
 
 Use the direct owner key. Run `shunt --project NAME project show` to read the saved `paused` setting and its `revision`. Pass that revision to `shunt --project NAME project pause --base-revision N` or `shunt --project NAME project resume --base-revision N`. The selector accepts the exact project name or ID. Omitting it uses `SHUNT_PROJECT` or the sole accessible project.
 
-The API uses GET and PUT at `/v1/projects/{project_id}/pickup` and `/v1/project/pickup` for the configured-project shorthand. PUT accepts `base_revision` and `paused`.
+Read or update pickup at `/v1/projects/{project_id}/pickup`. PUT accepts `base_revision` and `paused`. Use `GET /v1/project/pickup` to read the configured project.
 
 `agent_pickup_supported` is true for the configured project and for sibling projects named by the connected runner. The saved `paused` setting is separate. Issue detail shows `runner_unavailable` for a sibling issue without a matching tuple and `project_pickup_paused` when the project is paused.
 
