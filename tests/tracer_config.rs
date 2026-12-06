@@ -2006,7 +2006,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not support --project"));
     let output = bounded_output(render(
         owner,
-        &["--project", "default", "issue", "actions", id],
+        &["--project", "default", "issue", "comments", id],
     ))
     .await;
     assert!(!output.status.success());
