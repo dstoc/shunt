@@ -47,7 +47,7 @@ impl Store {
         base_revision: i64,
         value: bool,
     ) -> Result<(crate::project_pause::ProjectView, bool)> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, actor) = self.work_project(key, project)?;
         let pickup_supported = self.project_supports_pickup(project);
         if base_revision < 1 {
             return Err(Error::Invalid("expected a positive archive revision"));
@@ -118,8 +118,8 @@ impl Store {
             params![value, next, project],
         )?;
         tx.execute(
-            "INSERT INTO activity(kind,actor,project_id,project_archive_revision) VALUES(?,'user',?,?)",
-            params![kind,project,next],
+            "INSERT INTO activity(kind,actor,project_id,project_archive_revision) VALUES(?,?,?,?)",
+            params![kind, actor.id(), project, next],
         )?;
         if !value {
             blockers::refresh_unarchived(&tx, project, tx.last_insert_rowid())?;

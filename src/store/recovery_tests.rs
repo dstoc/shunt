@@ -183,6 +183,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
             base_revision: 1,
             paused: true,
         },
+        "user",
     )?;
     assert!(changed);
     assert_eq!((before.paused, before.revision), (true, 2));
@@ -204,6 +205,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
             base_revision: 2,
             paused: false,
         },
+        "user",
     )?;
     assert!(changed);
     assert_eq!((resumed.paused, resumed.revision), (false, 3));
@@ -215,6 +217,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
             base_revision: 2,
             paused: false,
         },
+        "user",
     )?;
     assert!(!changed);
     Ok((primary, sibling, workflow.revision))

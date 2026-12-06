@@ -41,7 +41,11 @@ pub(crate) fn valid_name(name: &str) -> bool {
 }
 
 pub(crate) fn valid_bearer(key: &str) -> bool {
-    key.strip_prefix(PREFIX).is_some_and(|tail| {
+    valid_typed_bearer(key, PREFIX)
+}
+
+fn valid_typed_bearer(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix).is_some_and(|tail| {
         tail.len() == 64
             && tail
                 .bytes()
@@ -49,23 +53,23 @@ pub(crate) fn valid_bearer(key: &str) -> bool {
     })
 }
 
-fn read_private(file: &File) -> Result<String> {
+fn read_private(file: &File, prefix: &str, kind: &str) -> Result<String> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file()
             && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.nlink() == 1
             && metadata.mode() & 0o7777 == 0o600,
-        "runner key file must be a private regular file owned by you (mode 0600)"
+        "{kind} key file must be a private regular file owned by you (mode 0600)"
     );
     let mut buffer = Vec::new();
-    file.take((PREFIX.len() + 64 + 2) as u64)
+    file.take((prefix.len() + 64 + 2) as u64)
         .read_to_end(&mut buffer)?;
     let key = std::str::from_utf8(&buffer)
         .ok()
         .map(|key| key.strip_suffix('\n').unwrap_or(key))
-        .filter(|key| valid_bearer(key))
-        .context("existing file does not contain a runner key")?;
+        .filter(|key| valid_typed_bearer(key, prefix))
+        .with_context(|| format!("existing file does not contain a {kind} key"))?;
     Ok(key.to_owned())
 }
 
@@ -79,13 +83,13 @@ fn open_key(parent: &File, name: &OsStr) -> Result<File, Errno> {
     .map(File::from)
 }
 
-fn publish_key(parent: &File, name: &OsStr) -> Result<File> {
+fn publish_key(parent: &File, name: &OsStr, prefix: &str, kind: &str) -> Result<File> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("generate runner key"))?;
-    let key = format!("{PREFIX}{}", hex::encode(bytes));
-    let temp = format!(".shunt-runner-key-{}", Uuid::new_v4());
+        .map_err(|_| anyhow::anyhow!("generate {kind} key"))?;
+    let key = format!("{prefix}{}", hex::encode(bytes));
+    let temp = format!(".shunt-{kind}-key-{}", Uuid::new_v4());
     let mut file = File::from(openat(
         parent,
         &temp,
@@ -103,8 +107,10 @@ fn publish_key(parent: &File, name: &OsStr) -> Result<File> {
                 pending = false;
                 Ok(file)
             }
-            Err(Errno::EXIST) => open_key(parent, name).context("open runner key file"),
-            Err(error) => Err(error).context("save runner key file"),
+            Err(Errno::EXIST) => {
+                open_key(parent, name).with_context(|| format!("open {kind} key file"))
+            }
+            Err(error) => Err(error).with_context(|| format!("save {kind} key file")),
         }
     })();
     if pending {
@@ -114,7 +120,18 @@ fn publish_key(parent: &File, name: &OsStr) -> Result<File> {
 }
 
 fn key_file(path: &Path, sync: impl Fn(&File) -> io::Result<()>) -> Result<String> {
-    let name = path.file_name().context("provide a runner key file path")?;
+    durable_key_file(path, PREFIX, "runner", sync)
+}
+
+pub(crate) fn durable_key_file(
+    path: &Path,
+    prefix: &str,
+    kind: &str,
+    sync: impl Fn(&File) -> io::Result<()>,
+) -> Result<String> {
+    let name = path
+        .file_name()
+        .with_context(|| format!("provide a {kind} key file path"))?;
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -125,17 +142,17 @@ fn key_file(path: &Path, sync: impl Fn(&File) -> io::Result<()>) -> Result<Strin
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .context("open runner key directory")?,
+        .with_context(|| format!("open {kind} key directory"))?,
     );
     let file = match open_key(&parent, name) {
         Ok(file) => file,
-        Err(Errno::NOENT) => publish_key(&parent, name)?,
-        Err(error) => return Err(error).context("open runner key file"),
+        Err(Errno::NOENT) => publish_key(&parent, name, prefix, kind)?,
+        Err(error) => return Err(error).with_context(|| format!("open {kind} key file")),
     };
-    let key = read_private(&file)?;
+    let key = read_private(&file, prefix, kind)?;
     // A retry can open the winner's file before its publisher synced the directory.
-    sync(&file).context("sync runner key file")?;
-    sync(&parent).context("sync runner key directory")?;
+    sync(&file).with_context(|| format!("sync {kind} key file"))?;
+    sync(&parent).with_context(|| format!("sync {kind} key directory"))?;
     Ok(key)
 }
 

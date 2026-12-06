@@ -126,7 +126,7 @@ fn scoped_subscriber_preserves_related_blocker_event_and_causal_sequence() {
     let snapshot = frame(&mut follower);
     assert_eq!(snapshot["issue"]["version"], 1);
     let high_water = snapshot["high_water"].as_i64().unwrap();
-    assert_eq!(read(&route, USER).status(), 403);
+    assert_eq!(read(&route, USER).status(), 200);
     assert_eq!(read(&route, RUNNER).status(), 403);
     take(&url, &blocker, "complete");
     wait_until(|| workflow_view(&url, &dependent)["route_decision"].is_string());
@@ -358,9 +358,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
         assert!(stderr.contains(&format!("HTTP {status}")), "{stderr}");
         assert!(!stderr.contains(key));
     };
-    for wrong in [USER, RUNNER] {
-        assert_refused(watch_command(&url, &issue, wrong), 403, wrong);
-    }
+    assert_refused(watch_command(&url, &issue, RUNNER), 403, RUNNER);
 
     wait_until(|| {
         workflow_view(&url, &issue)["route_decision"].is_string()

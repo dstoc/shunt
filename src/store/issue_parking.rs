@@ -10,8 +10,7 @@ impl Store {
         base_version: Result<i64>,
     ) -> Result<()> {
         let selected = project;
-        let project =
-            self.owner_registry_project(owner, selected.unwrap_or(agent_work::PROJECT))?;
+        let (project, principal) = self.work_project(owner, selected)?;
         let base_version = base_version?;
         if base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
@@ -51,7 +50,7 @@ impl Store {
             "UPDATE issues SET manually_parked=1,version=? WHERE id=?",
             params![next, issue],
         )?;
-        event(&tx, "issue_manually_parked", "user", &issue, None)?;
+        event(&tx, "issue_manually_parked", principal.id(), &issue, None)?;
         if let Some(claim) = tx
             .query_row(
                 "SELECT id FROM claims WHERE issue_id=? AND outcome IS NULL",
@@ -60,7 +59,7 @@ impl Store {
             )
             .optional()?
         {
-            agent_controls::revoke(&tx, &claim)?;
+            agent_controls::revoke_as(&tx, &claim, principal.id())?;
         }
         tx.commit()?;
         Ok(())
@@ -146,7 +145,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                  OR (denial.sequence IS NOT NULL AND (
                    l.closed<denial.sequence OR
                    (l.closed=denial.sequence+1 AND ended.kind='claim_revoked'
-                    AND ended.actor='user' AND ended.issue_version=denial.issue_version)
+                    AND ended.actor=denial.actor AND ended.issue_version=denial.issue_version)
                  ) IS NOT TRUE)
                )
              )",

@@ -15,7 +15,7 @@ pub(super) enum ActionAuthor<'a> {
         grant_id: Uuid,
         credential: Uuid,
     },
-    User,
+    User(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -25,13 +25,12 @@ enum OwnerLifecycle<'a> {
 }
 
 impl<'a> OwnerLifecycle<'a> {
-    fn project(self, store: &Store, key: &str) -> Result<&'a str> {
-        match self {
-            Self::Configured => store.owner_issue_project(key, None),
-            Self::Backlog(project) => {
-                store.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))
-            }
-        }
+    fn project(self, store: &Store, key: &str) -> Result<(&'a str, execution_access::Principal)> {
+        let selector = match self {
+            Self::Configured => None,
+            Self::Backlog(project) => project,
+        };
+        store.work_project(key, selector)
     }
 
     fn permits_entry(self, db: &Connection, view: &WorkflowView) -> Result<bool> {
@@ -73,8 +72,10 @@ fn owner_workflow_issue(
 
 impl Store {
     pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
-        if self.keys.user(key) {
-            return self.owner_actions(&id.to_string(), key, None);
+        match execution_access::direct_principal(&self.db, &self.keys, key) {
+            Ok(_) => return self.owner_actions(&id.to_string(), key, None),
+            Err(Error::Unauthorized) => (),
+            Err(error) => return Err(error),
         }
         let tx = self.db.transaction()?;
         integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
@@ -100,7 +101,7 @@ impl Store {
         key: &str,
         selected: Option<&str>,
     ) -> Result<ExternalWorkflow> {
-        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let (project, _) = self.work_project(key, selected)?;
         let tx = self.db.transaction()?;
         let issue = owner_workflow_issue(&tx, project, selected.is_some(), reference)?;
         let mut view = workflow(&tx, &issue, Actor::User)?;
@@ -227,9 +228,7 @@ impl Store {
         id: impl Into<issues::OwnerIssueOperand<'a>>,
         body: DirectMove,
     ) -> Result<()> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let now = (self.clock)();
         let qualified = project.is_some();
         if !qualified {
@@ -289,9 +288,10 @@ impl Store {
         tx.execute(
             "INSERT INTO activity(kind,issue_id,actor,workflow_state,issue_version,
                 from_state,from_entry_version,workflow_revision)
-             VALUES('issue_directly_moved',?,'user',?,?,?,?,?)",
+             VALUES('issue_directly_moved',?,?,?,?,?,?,?)",
             params![
                 issue,
+                principal.id(),
                 next.state.as_str(),
                 next.entry_version,
                 entry.state.as_str(),
@@ -300,7 +300,7 @@ impl Store {
             ],
         )?;
         if let Some(claim) = claim {
-            super::agent_controls::revoke(&tx, &claim)?;
+            super::agent_controls::revoke_as(&tx, &claim, principal.id())?;
         }
         tx.commit()?;
         self.dispatch_changed |= recovered;
@@ -360,7 +360,7 @@ impl Store {
         action: &str,
         body: LifecycleAction,
     ) -> Result<WorkflowView> {
-        let project = scope.project(self, key)?;
+        let (project, principal) = scope.project(self, key)?;
         if matches!(scope, OwnerLifecycle::Configured) {
             self.sweep_at((self.clock)())?;
         }
@@ -377,7 +377,7 @@ impl Store {
         let view = change_state(
             &tx,
             &issue,
-            ActionAuthor::User,
+            ActionAuthor::User(principal.id()),
             None,
             action,
             TakeAction {
@@ -513,7 +513,7 @@ pub(super) fn change_state(
         ActionAuthor::External(_) | ActionAuthor::QualifiedExternal { .. } => {
             (Actor::External, EXTERNAL_ACTOR, None)
         }
-        ActionAuthor::User => (Actor::User, "user", None),
+        ActionAuthor::User(user) => (Actor::User, user, None),
     };
     let current = workflow(tx, issue, role)?;
     let entry = current

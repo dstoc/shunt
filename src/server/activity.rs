@@ -93,6 +93,14 @@ fn sse_frame(frame: Frame<'_>) -> std::io::Result<Event> {
         .map_err(std::io::Error::other)
 }
 
+async fn frame_still_authorized(app: &App, subscription: Arc<Feed>) -> Result<(), ApiError> {
+    app.db(move |db| match subscription.as_ref() {
+        Feed::Issue(s) => db.check_issue_subscription(s),
+        Feed::Actor(s) => db.check_integration_subscription(s.principal),
+    })
+    .await
+}
+
 async fn subscribe_feed(
     app: App,
     key: String,
@@ -123,10 +131,6 @@ async fn subscribe_feed(
     let high_water = match subscription.as_ref() {
         Feed::Issue(subscription) => subscription.high_water,
         Feed::Actor(subscription) => subscription.high_water,
-    };
-    let principal = match subscription.as_ref() {
-        Feed::Issue(s) => s.principal,
-        Feed::Actor(s) => s.principal,
     };
     let history_end = options.history_through.unwrap_or(high_water);
     let history_requested = options.after.is_some()
@@ -164,7 +168,7 @@ async fn subscribe_feed(
             Frame::Opened { high_water }
         };
         let opened = sse_frame(opened);
-        if app.db(move |db| db.check_integration_subscription(principal)).await.is_err() {
+        if frame_still_authorized(&app, Arc::clone(&subscription)).await.is_err() {
             return;
         }
         yield opened;
@@ -212,7 +216,7 @@ async fn subscribe_feed(
                     Phase::Tail => Frame::Tail { event: activity },
                 };
                 let encoded = sse_frame(message);
-                if app.db(move |db| db.check_integration_subscription(principal)).await.is_err() {
+                if frame_still_authorized(&app, Arc::clone(&subscription)).await.is_err() {
                     return;
                 }
                 yield encoded;
@@ -224,7 +228,7 @@ async fn subscribe_feed(
             if through > cursor {
                 cursor = through;
                 let checkpoint = sse_frame(Frame::Checkpoint { phase, through: cursor });
-                if app.db(move |db| db.check_integration_subscription(principal)).await.is_err() {
+                if frame_still_authorized(&app, Arc::clone(&subscription)).await.is_err() {
                     return;
                 }
                 yield checkpoint;

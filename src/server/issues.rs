@@ -29,10 +29,7 @@ pub(super) async fn edit_with_scope(
     );
     match app
         .change(move |db| match scope {
-            Some(project) => {
-                let project = db.owner_registry_project(&key, &project)?;
-                db.edit_issue_in_project(project, id.as_str(), edit)
-            }
+            Some(project) => db.edit_issue_as(&key, Some(&project), id.as_str(), edit),
             None => {
                 let id =
                     Uuid::parse_str(&id).map_err(|_| Error::Invalid("expected an issue UUID"))?;
@@ -103,6 +100,31 @@ impl TryFrom<OwnerIssuePathParams> for OwnerIssuePath {
             id: path.id,
         })
     }
+}
+
+pub(super) async fn consent(
+    State(app): State<App>,
+    Path(OwnerIssuePath { project, id }): Path<OwnerIssuePath>,
+    headers: HeaderMap,
+) -> Result<Json<crate::issue_consent::Consent>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.issue_consent(&key, project.as_deref(), id.as_str()))
+            .await?,
+    ))
+}
+
+pub(super) async fn set_consent(
+    State(app): State<App>,
+    Path(OwnerIssuePath { project, id }): Path<OwnerIssuePath>,
+    headers: HeaderMap,
+    Json(change): Json<crate::issue_consent::SetConsent>,
+) -> Result<Json<crate::issue_consent::Consent>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.set_issue_consent(&key, project.as_deref(), id.as_str(), change))
+            .await?,
+    ))
 }
 
 pub(super) async fn move_issue(
@@ -296,10 +318,7 @@ pub(super) async fn list(
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid issue list query"));
     Ok(Json(
-        app.db(move |db| {
-            let project = db.owner_registry_project(&key, &project)?;
-            db.list_project_issues(project, query?)
-        })
-        .await?,
+        app.db(move |db| db.list_issues(&key, Some(&project), query))
+            .await?,
     ))
 }

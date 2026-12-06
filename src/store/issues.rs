@@ -104,15 +104,32 @@ impl Store {
         })
     }
 
+    pub(crate) fn work_project<'a>(
+        &self,
+        key: &str,
+        requested: Option<&'a str>,
+    ) -> Result<(&'a str, execution_access::Principal)> {
+        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
+        let project = requested.unwrap_or(agent_work::PROJECT);
+        if !self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+            [project],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Missing);
+        }
+        Ok((project, principal))
+    }
+
     pub(crate) fn show_project_issue(
         &self,
         key: &str,
         project: &str,
         reference: &str,
     ) -> Result<Value> {
-        let project = self.owner_registry_project(key, project)?;
+        let (project, principal) = self.work_project(key, Some(project))?;
         let id = resolve_project_path_issue(&self.db, project, reference)?;
-        self.show_in_project(project, id)
+        self.show_in_project_as(project, id, principal.id())
     }
 
     pub(crate) fn show_project_issue_for_agent(
@@ -150,9 +167,7 @@ impl Store {
         id: impl Into<OwnerIssueOperand<'a>>,
         base_version: i64,
     ) -> Result<()> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         if base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
         }
@@ -193,7 +208,13 @@ impl Store {
                 "UPDATE issues SET manually_parked=0,strikes=?2,version=?3 WHERE id=?1",
                 params![issue, strikes, next],
             )?;
-            event(&tx, "issue_manual_park_cleared", "user", &issue, None)?;
+            event(
+                &tx,
+                "issue_manual_park_cleared",
+                principal.id(),
+                &issue,
+                None,
+            )?;
             tx.commit()?;
             return Ok(());
         }
@@ -210,7 +231,7 @@ impl Store {
         if changed != 1 {
             return Err(Error::Conflict("only a parked issue can resume"));
         }
-        event(&tx, "issue_retry_resumed", "user", &issue, None)?;
+        event(&tx, "issue_retry_resumed", principal.id(), &issue, None)?;
         tx.commit()?;
         Ok(())
     }
@@ -221,15 +242,36 @@ impl Store {
         id: Uuid,
         edit: Result<EditIssue>,
     ) -> Result<()> {
-        let project = self.owner_issue_project(key, None)?;
-        self.edit_issue_in_project(project, id, edit)
+        self.edit_issue_as(key, None, id, edit)
     }
 
+    pub(crate) fn edit_issue_as<'a>(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        id: impl Into<OwnerIssueOperand<'a>>,
+        edit: Result<EditIssue>,
+    ) -> Result<()> {
+        let (project, actor) = self.work_project(key, project)?;
+        self.edit_issue_in_project_as(project, id, edit, actor.id())
+    }
+
+    #[cfg(test)]
     pub(crate) fn edit_issue_in_project<'a>(
         &mut self,
         project: &str,
         id: impl Into<OwnerIssueOperand<'a>>,
         edit: Result<EditIssue>,
+    ) -> Result<()> {
+        self.edit_issue_in_project_as(project, id, edit, "user")
+    }
+
+    fn edit_issue_in_project_as<'a>(
+        &mut self,
+        project: &str,
+        id: impl Into<OwnerIssueOperand<'a>>,
+        edit: Result<EditIssue>,
+        actor: &str,
     ) -> Result<()> {
         let edit = edit?;
         blockers::validate_title(&edit.task)?;
@@ -257,7 +299,7 @@ impl Store {
             "UPDATE issues SET task=?,version=? WHERE id=?",
             params![edit.task, next, issue],
         )?;
-        event(&tx, "issue_edited", "user", &issue, None)?;
+        event(&tx, "issue_edited", actor, &issue, None)?;
         tx.commit()?;
         Ok(())
     }
@@ -268,7 +310,7 @@ impl Store {
         project: Option<&str>,
         query: Result<IssueList>,
     ) -> Result<IssuePage> {
-        let project = self.owner_issue_project(key, project)?;
+        let (project, _) = self.work_project(key, project)?;
         self.list_project_issues(project, query?)
     }
 
@@ -725,8 +767,16 @@ mod tests {
                 Some(sibling),
                 Err(Error::Invalid("invalid query"))
             ),
-            Err(Error::Missing)
+            Err(Error::Invalid("invalid query"))
         ));
+        let qualified = store
+            .list_issues(
+                "test-user",
+                Some(sibling),
+                Ok(serde_json::from_value(json!({"number":1})).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(qualified.items[0].issue_id, sibling_first.to_string());
         assert!(matches!(
             store.list_issues(
                 "test-runner",

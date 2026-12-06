@@ -279,9 +279,7 @@ impl Store {
         id: Uuid,
         revision: Option<u32>,
     ) -> Result<WorkflowDefinition> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        execution_access::direct_principal(&self.db, &self.keys, key)?;
         let revision = match revision {
             Some(revision) => revision,
             None => workflow_head(&self.db, id)?,
@@ -297,9 +295,7 @@ impl Store {
         key: &str,
         bytes: &[u8],
     ) -> Result<WorkflowDefinition> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let actor = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let mut definition: WorkflowDefinition = serde_json::from_slice(bytes)
             .map_err(|_| Error::Invalid("invalid workflow definition"))?;
         if definition.revision != 0 {
@@ -331,7 +327,7 @@ impl Store {
         }
         restore::allow_work(&tx)?;
         definition.revision = next_revision(&tx, WORKFLOW_REVISION)?;
-        insert_workflow(&tx, &definition, "user")?;
+        insert_workflow(&tx, &definition, actor.id())?;
         let published = read(&tx, definition.revision)
             .map_err(|_| Error::InvalidActivity)?
             .ok_or(Error::InvalidActivity)?;
@@ -340,9 +336,7 @@ impl Store {
     }
 
     pub(crate) fn retire_workflow(&mut self, key: &str, id: Uuid, observed: u32) -> Result<()> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let actor = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -390,8 +384,8 @@ impl Store {
             });
         }
         tx.execute(
-            "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_retired','user',?)",
-            [revision],
+            "INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_retired',?,?)",
+            params![actor.id(),revision],
         )?;
         tx.execute(
             "UPDATE workflow_heads SET retired_sequence=? WHERE id=?",
@@ -407,9 +401,7 @@ impl Store {
         id: Uuid,
         bytes: &[u8],
     ) -> Result<WorkflowDefinition> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let actor = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let mut definition: WorkflowDefinition = serde_json::from_slice(bytes)
             .map_err(|_| Error::Invalid("invalid workflow definition"))?;
         definition
@@ -459,7 +451,7 @@ impl Store {
                 "stale workflow revision. Read the workflow again",
             ));
         }
-        publish(&tx, definition.revision, "user")?;
+        publish(&tx, definition.revision, actor.id())?;
         let published = read(&tx, definition.revision)
             .map_err(|_| Error::InvalidActivity)?
             .ok_or(Error::InvalidActivity)?;

@@ -73,6 +73,13 @@ impl Keys {
         hmac::verify(&self.seed, key.as_bytes(), self.user_tag.as_ref()).is_ok()
     }
 
+    pub(crate) fn member_locator(&self, fingerprint: &[u8; 32]) -> hmac::Tag {
+        let mut hmac = hmac::Context::with_key(&self.seed);
+        hmac.update(b"shunt/member-locator/v1\0");
+        hmac.update(fingerprint);
+        hmac.sign()
+    }
+
     #[cfg(test)]
     pub(crate) fn fixture_runner(&self) -> Option<&str> {
         self.fixture_runner.as_deref()

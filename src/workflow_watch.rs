@@ -50,6 +50,10 @@ pub(crate) struct Watch {
 
 impl Watch {
     pub(crate) fn run(&self, api: &Api, key: &str) -> Result<()> {
+        ensure!(
+            !self.queue || crate::api_key::Kind::of(key) == Some(crate::api_key::Kind::Integration),
+            "watch an individual issue with this key"
+        );
         let path = self.issue.map_or_else(
             || "/v1/activity".to_owned(),
             |issue| format!("/v1/issues/{issue}/activity"),

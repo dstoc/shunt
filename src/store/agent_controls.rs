@@ -24,9 +24,7 @@ enum ActiveAgentStatus {
 
 impl Store {
     pub(crate) fn list_active_agents(&self, key: &str) -> Result<Vec<ActiveAgentRun>> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         // Match the partial slot index, which bounds this read to all
         // occupied slots even when the runs table contains unbounded settled history.
         // An admitted execution already owes a stop report. Show the hold as its
@@ -39,9 +37,10 @@ impl Store {
              FROM runs INDEXED BY charged_runner_slots
              WHERE issue_id IS NULL
                AND ((finish IS NULL AND recovery IS NULL) OR stop_pending=1)
+               AND runner IN (SELECT id FROM runners WHERE owner=?)
              ORDER BY runner,id",
         )?;
-        let runs = query.query_map([], |row| {
+        let runs = query.query_map([principal.id()], |row| {
             let status = if row.get::<_, bool>(8)? {
                 ActiveAgentStatus::StopPending
             } else if row.get::<_, bool>(7)? {
@@ -64,18 +63,16 @@ impl Store {
     }
 
     pub(crate) fn cancel_agent(&mut self, key: &str, run: Uuid) -> Result<()> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let principal = execution_access::direct_principal(&tx, &self.keys, key)?;
         let id = run.to_string();
         let (recovery, finished): (Option<String>, bool) = tx
             .query_row(
                 "SELECT recovery,finish IS NOT NULL FROM runs
-                 WHERE id=? AND issue_id IS NULL",
-                [&id],
+                 WHERE id=? AND issue_id IS NULL AND runner IN (SELECT id FROM runners WHERE owner=?)",
+                params![id,principal.id()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
@@ -87,17 +84,7 @@ impl Store {
             return Err(Error::Conflict("agent run is already settled"));
         }
 
-        let claims = tx
-            .prepare("SELECT id FROM claims WHERE run_id=? AND outcome IS NULL ORDER BY id")?
-            .query_map([&id], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for claim in claims {
-            revoke(&tx, &claim)?;
-        }
-        // Revokes the agent credential while retaining any admitted execution's stop hold.
-        tx.execute("UPDATE runs SET recovery='cancelled' WHERE id=?", [&id])?;
-        agents::run_event(&tx, "agent_cancelled", "user", &id)?;
-        record_settlement(&tx, &id, tx.last_insert_rowid())?;
+        cancel_active_run(&tx, &id, principal.id())?;
         tx.commit()?;
         Ok(())
     }
@@ -109,12 +96,10 @@ impl Store {
         issue: impl Into<issues::OwnerIssueOperand<'a>>,
         claim: Uuid,
     ) -> Result<()> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let principal = execution_access::direct_principal(&tx, &self.keys, key)?;
         let id = claim.to_string();
         let issue = issue.into().resolve(&tx, project)?;
         let (outcome, current, revoked_by_owner, version): (Option<String>, bool, bool, i64) = tx
@@ -122,11 +107,16 @@ impl Store {
                 "SELECT c.outcome,c.state_entry IS i.state_entry_version,
                     EXISTS(SELECT 1 FROM activity a WHERE a.claim_id=c.id
                            AND a.issue_id=c.issue_id AND a.run_id=c.run_id
-                           AND a.kind='claim_revoked' AND a.actor='user'),i.version
+                           AND a.kind='claim_revoked' AND a.actor=?4),i.version
                  FROM claims c JOIN issues i ON i.id=c.issue_id
                  JOIN runs r ON r.id=c.run_id AND r.agent_project=i.project_id
-                 WHERE c.id=? AND i.id=? AND i.project_id=?",
-                params![id, issue, project.unwrap_or(agent_work::PROJECT)],
+                 WHERE c.id=?1 AND i.id=?2 AND i.project_id=?3",
+                params![
+                    id,
+                    issue,
+                    project.unwrap_or(agent_work::PROJECT),
+                    principal.id()
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
@@ -148,16 +138,31 @@ impl Store {
             "UPDATE issues SET version=? WHERE id=?",
             params![next, issue],
         )?;
-        revoke(&tx, &id)?;
+        revoke_as(&tx, &id, principal.id())?;
         tx.commit()?;
         Ok(())
     }
 }
 
-pub(super) fn revoke(tx: &Transaction<'_>, claim: &str) -> Result<()> {
+pub(super) fn cancel_active_run(tx: &Transaction<'_>, id: &str, actor: &str) -> Result<()> {
+    let claims = tx
+        .prepare("SELECT id FROM claims WHERE run_id=? AND outcome IS NULL ORDER BY id")?
+        .query_map([id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for claim in claims {
+        revoke_as(tx, &claim, actor)?;
+    }
+    // Revokes the agent credential while retaining any admitted execution's stop hold.
+    tx.execute("UPDATE runs SET recovery='cancelled' WHERE id=?", [id])?;
+    agents::run_event(tx, "agent_cancelled", actor, id)?;
+    record_settlement(tx, id, tx.last_insert_rowid())?;
+    Ok(())
+}
+
+pub(super) fn revoke_as(tx: &Transaction<'_>, claim: &str, actor: &str) -> Result<()> {
     tx.execute(
         "UPDATE claims SET outcome='revoked' WHERE id=? AND outcome IS NULL",
         [claim],
     )?;
-    agents::claim_event_as(tx, "claim_revoked", claim, Some("user"))
+    agents::claim_event_as(tx, "claim_revoked", claim, Some(actor))
 }

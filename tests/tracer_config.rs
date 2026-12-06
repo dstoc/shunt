@@ -2304,3 +2304,75 @@ async fn runner_controls_use_the_given_id_in_one_request() {
     }
     listener_task.abort();
 }
+
+#[tokio::test]
+async fn membership_and_consent_invoke_one_operation_without_a_lookup() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let sent = sent.clone();
+            async move {
+                sent.send((method, uri)).unwrap();
+                Json(json!({}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let fingerprint = "ab".repeat(32);
+    for (args, method, path) in [
+        (vec!["member", "list"], Method::GET, "/v1/members"),
+        (
+            vec![
+                "member",
+                "grant",
+                "alice",
+                "--fingerprint",
+                fingerprint.as_str(),
+            ],
+            Method::POST,
+            "/v1/members",
+        ),
+        (
+            vec!["member", "revoke", "alice"],
+            Method::POST,
+            "/v1/members/alice/revoke",
+        ),
+        (
+            vec!["issue", "consent", "ops/42"],
+            Method::GET,
+            "/v1/projects/ops/issues/42/runner-consent",
+        ),
+        (
+            vec![
+                "issue",
+                "consent",
+                "ops/42",
+                "--deny",
+                "--base-version",
+                "4",
+            ],
+            Method::PUT,
+            "/v1/projects/ops/issues/42/runner-consent",
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shu-test")
+            .args(args);
+        let output = bounded_output(command).await;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (actual_method, uri) = received.try_recv().unwrap();
+        assert_eq!((actual_method, uri.path()), (method, path));
+        assert!(received.try_recv().is_err(), "unexpected lookup");
+    }
+    server.abort();
+}

@@ -1,10 +1,10 @@
-//! Independently authenticated runners owned by the direct owner.
+//! Independently authenticated runners owned by a direct user.
 use super::*;
 use crate::runner_registration::{Register, Registered, valid_bearer, valid_name};
 
-pub(super) fn only_id(db: &Connection) -> Result<Option<Uuid>> {
-    let mut db_query = db.prepare_cached("SELECT id FROM runners LIMIT 2")?;
-    let mut rows = db_query.query([])?;
+pub(super) fn only_id(db: &Connection, owner: &str) -> Result<Option<Uuid>> {
+    let mut db_query = db.prepare_cached("SELECT id FROM runners WHERE owner=? LIMIT 2")?;
+    let mut rows = db_query.query([owner])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
@@ -39,14 +39,38 @@ pub(super) fn authorize(db: &Connection, keys: &Keys, bearer: &str) -> Result<Uu
         .ok_or(Error::Unauthorized)
 }
 
-fn insert(db: &Connection, keys: &Keys, id: Uuid, name: &str, bearer: &str) -> Result<()> {
+pub(super) fn ensure_owned(db: &Connection, runner: Uuid, principal: &str) -> Result<()> {
+    let owns: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runners WHERE id=? AND owner=?)",
+        params![runner.to_string(), principal],
+        |r| r.get(0),
+    )?;
+    if owns { Ok(()) } else { Err(Error::Missing) }
+}
+
+pub(super) fn active_user(db: &Connection, runner: Uuid) -> Result<String> {
+    db.query_row(
+        "SELECT u.id FROM runners r JOIN instance_users u ON u.id=r.owner WHERE r.id=? AND u.active=1",
+        [runner.to_string()], |r| r.get(0)
+    ).optional()?.ok_or(Error::Unauthorized)
+}
+
+fn insert(
+    db: &Connection,
+    keys: &Keys,
+    id: Uuid,
+    name: &str,
+    bearer: &str,
+    owner: &str,
+) -> Result<()> {
     let locator = keys.runner_locator(bearer);
     let verifier = keys.runner_verifier(id, bearer);
     db.execute(
-        "INSERT INTO runners(id,name,owner,seed_id,locator,verifier) VALUES(?,?,'user',?,?,?)",
+        "INSERT INTO runners(id,name,owner,seed_id,locator,verifier) VALUES(?,?,?,?,?,?)",
         params![
             id.to_string(),
             name,
+            owner,
             keys.fingerprint(),
             locator.as_ref(),
             verifier.as_ref()
@@ -64,7 +88,7 @@ pub(crate) fn fixture(db: &Connection, keys: &Keys, bearer: &str) -> Result<()> 
         |row| row.get(0),
     )?;
     if !has_fixture {
-        insert(db, keys, runner, "runner", bearer)?;
+        insert(db, keys, runner, "runner", bearer, "user")?;
     }
     Ok(())
 }
@@ -91,14 +115,15 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                 && seed
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && owner == "user",
+                && !owner.is_empty(),
             "invalid runner registration"
         );
     }
     let consistent: bool = db.query_row(
         "SELECT NOT EXISTS(
             SELECT 1 FROM runs r LEFT JOIN runners p ON p.id=r.runner
-            WHERE p.id IS NULL OR (r.issue_id IS NULL AND r.seed_id<>p.seed_id)
+            WHERE p.id IS NULL OR r.runner_user<>p.owner OR (r.issue_id IS NULL AND r.seed_id<>p.seed_id)
+               OR NOT EXISTS(SELECT 1 FROM instance_users u WHERE u.id=p.owner)
         ) AND NOT EXISTS(
             SELECT 1 FROM activity a LEFT JOIN runs r ON r.id=a.run_id
             WHERE a.kind IN ('agent_registered','local_stop_verified')
@@ -131,13 +156,11 @@ pub(crate) struct RunnerInfo {
 
 impl Store {
     pub(crate) fn list_runners(&self, key: &str) -> Result<Vec<RunnerInfo>> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let owner = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let mut query = self
             .db
-            .prepare("SELECT id,name,paused,revision FROM runners ORDER BY name")?;
-        let rows = query.query_map([], |row| {
+            .prepare("SELECT id,name,paused,revision FROM runners WHERE owner=? ORDER BY name")?;
+        let rows = query.query_map([owner.id()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get(1)?,
@@ -158,19 +181,17 @@ impl Store {
     }
 
     pub(crate) fn register_runner(&mut self, key: &str, request: Register) -> Result<Registered> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
         if !valid_name(&request.name) || !valid_bearer(&request.bearer) {
             return Err(Error::Invalid("invalid runner name or key format"));
         }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let owner = execution_access::direct_principal(&tx, &self.keys, key)?;
         let existing = tx
             .query_row(
-                "SELECT id FROM runners WHERE name=?",
-                [&request.name],
+                "SELECT id FROM runners WHERE owner=? AND name=?",
+                params![owner.id(), request.name],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
@@ -194,7 +215,14 @@ impl Store {
         }
         restore::allow_work(&tx)?;
         let id = Uuid::new_v4();
-        insert(&tx, &self.keys, id, &request.name, &request.bearer)?;
+        insert(
+            &tx,
+            &self.keys,
+            id,
+            &request.name,
+            &request.bearer,
+            owner.id(),
+        )?;
         tx.commit()?;
         Ok(Registered {
             id,

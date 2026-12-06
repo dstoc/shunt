@@ -3420,3 +3420,69 @@ destination := {"kind":"agent"}"#
     assert!(store.availability(generation)?.is_some());
     Ok(())
 }
+
+#[test]
+fn revoked_member_can_verify_a_finished_stop_but_cannot_continue_or_replay() -> anyhow::Result<()> {
+    let f = Fixture::new();
+    let mut store = f.open();
+    let member = format!("sk-shu-{}", "ab".repeat(32));
+    let proof = hex::encode(execution_access::fingerprint(&member).unwrap());
+    store.grant_member("test-user", "member".into(), &proof)?;
+    let runner = format!("sk-shn-{}", "cd".repeat(32));
+    store.register_runner(
+        &member,
+        crate::runner_registration::Register {
+            name: "member runner".into(),
+            bearer: runner.clone(),
+        },
+    )?;
+    let run = store.register_agent(
+        &runner,
+        Uuid::new_v4(),
+        (
+            agent_work::PROJECT,
+            &definitions::STARTER_WORKFLOW.to_string(),
+            WorkflowStateId::IMPLEMENT.as_str(),
+        ),
+        "local",
+        |_| Ok(()),
+    )?;
+    let key = store.keys.issue(run);
+    let execution = Uuid::new_v4();
+    store.admit_agent(run, &key, execution, |_| Ok(()))?;
+    store.finish(run, &key, execution, finish_report())?;
+    let observation = |o| OwnershipReport {
+        execution_id: execution,
+        observation: o,
+    };
+    assert!(matches!(
+        store
+            .ownership(run, &runner, observation(Ownership::Live))?
+            .0,
+        Directive::Continue
+    ));
+    store.revoke_member("test-user", "member".into())?;
+    assert!(matches!(
+        store
+            .ownership(run, &runner, observation(Ownership::Live))?
+            .0,
+        Directive::Stop
+    ));
+    assert!(matches!(
+        store.finish(run, &key, execution, finish_report()),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        store
+            .ownership(run, &runner, observation(Ownership::Stopped))?
+            .0,
+        Directive::Stop
+    ));
+    let pending: bool = store.db.query_row(
+        "SELECT stop_pending FROM runs WHERE id=?",
+        [run.to_string()],
+        |r| r.get(0),
+    )?;
+    assert!(!pending);
+    Ok(())
+}

@@ -42,7 +42,7 @@ pub(super) fn allow_pickup(db: &Connection, project: &str) -> Result<()> {
 
 impl Store {
     pub(crate) fn project_pickup(&self, key: &str, project: Option<&str>) -> Result<ProjectView> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, _) = self.work_project(key, project)?;
         read(&self.db, project, self.project_supports_pickup(project))
     }
 
@@ -52,7 +52,7 @@ impl Store {
         project: Option<&str>,
         body: SetDefaultWorkflow,
     ) -> Result<(ProjectView, bool)> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, actor) = self.work_project(key, project)?;
         if body.base_revision < 1 {
             return Err(Error::Invalid(
                 "expected a positive default workflow revision",
@@ -86,8 +86,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO activity(kind,actor,project_id,project_default_workflow_revision,definition_revision)
-             VALUES('project_default_workflow_changed','user',?,?,?)",
-            params![control.project_id, next, revision],
+             VALUES('project_default_workflow_changed',?,?,?,?)",
+            params![actor.id(),control.project_id, next, revision],
         )?;
         tx.commit()?;
         control.default_workflow_id = workflow;
@@ -101,9 +101,9 @@ impl Store {
         project: Option<&str>,
         body: SetPickup,
     ) -> Result<(ProjectView, bool)> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let (project, actor) = self.work_project(key, project)?;
         let pickup_supported = self.project_supports_pickup(project);
-        set_pickup(&mut self.db, project, pickup_supported, body)
+        set_pickup(&mut self.db, project, pickup_supported, body, actor.id())
     }
 }
 
@@ -112,6 +112,7 @@ pub(super) fn set_pickup(
     project: &str,
     pickup_supported: bool,
     body: SetPickup,
+    actor: &str,
 ) -> Result<(ProjectView, bool)> {
     if body.base_revision < 1 {
         return Err(Error::Invalid("expected a positive pickup revision"));
@@ -143,8 +144,8 @@ pub(super) fn set_pickup(
         "project_pickup_resumed"
     };
     tx.execute(
-        "INSERT INTO activity(kind,actor,project_id,project_pickup_revision) VALUES(?,'user',?,?)",
-        params![kind, control.project_id, next],
+        "INSERT INTO activity(kind,actor,project_id,project_pickup_revision) VALUES(?,?,?,?)",
+        params![kind, actor, control.project_id, next],
     )?;
     tx.commit()?;
     control.revision = next;
@@ -195,7 +196,8 @@ pub(crate) fn verify_default_workflow_history(db: &Connection) -> anyhow::Result
                     target.workflow_id IS NULL
                     OR (a.project_default_workflow_revision=1 AND
                         (a.kind<>'project_created'
-                         OR a.actor IS NOT CASE WHEN p.id=?1 THEN 'server' ELSE 'user' END
+                         OR (p.id=?1 AND a.actor IS NOT 'server')
+                         OR (p.id<>?1 AND a.actor='server')
                          OR (p.id=?1 AND
                             (target.workflow_id IS NOT ?2 OR a.definition_revision IS NOT ?3))))
                     OR (a.project_default_workflow_revision>1 AND

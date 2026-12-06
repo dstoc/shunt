@@ -34,3 +34,12 @@ Activation checks for unresolved live claims and stop holds in the same transact
 If activation reports unresolved reservations or outstanding stop proof, reconcile the reservations and obtain any required verified stop from the supervising runner. A replacement runner cannot certify the previous runner's execution tree. Keep dispatch held when stop proof is unavailable. [Local stop recovery](local-tracer.md#recover-a-local-attempt)
 
 Scheduling and manual triggers are outside the current tracer.
+
+
+### Reconcile membership before exposing a restored copy
+
+Member grants in a backup reflect the snapshot, not any later withdrawals.
+Start the restored server on an isolated, trusted connection. Review
+`shunt member list` and revoke stale grants before you expose the server or
+release its restore hold. The hold blocks dispatch, not reads by credentials
+that were active in the snapshot.

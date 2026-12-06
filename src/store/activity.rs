@@ -5,10 +5,15 @@ use shunt::activity::IssueQuery;
 const PAGE_ROWS: i64 = 64;
 
 pub struct Subscription {
-    pub(crate) principal: integration_keys::Principal,
+    principal: FeedPrincipal,
     query: IssueQuery,
     pub high_water: i64,
     pub issue: Option<WorkflowView>,
+}
+
+enum FeedPrincipal {
+    Direct(execution_access::Principal),
+    Integration(integration_keys::Principal),
 }
 
 pub struct Page {
@@ -35,11 +40,22 @@ pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &st
 impl Store {
     pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
         let tx = self.db.transaction()?;
-        let principal =
-            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
+        let principal = match execution_access::direct_principal(&tx, &self.keys, key) {
+            Ok(owner) => FeedPrincipal::Direct(owner),
+            Err(Error::Unauthorized) => FeedPrincipal::Integration(integration_keys::authorize(
+                &tx,
+                &self.keys,
+                integration_keys::Proof::Bearer(key),
+            )?),
+            Err(error) => return Err(error),
+        };
         let issue_id = query.issue_id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
-        let mut view = transitions::workflow(&tx, &issue_id, shunt::workflow::Actor::External)?;
+        let role = match principal {
+            FeedPrincipal::Direct(_) => shunt::workflow::Actor::User,
+            FeedPrincipal::Integration(_) => shunt::workflow::Actor::External,
+        };
+        let mut view = transitions::workflow(&tx, &issue_id, role)?;
         if project_archive::archived(&tx, agent_work::PROJECT)? {
             view.available_actions.clear();
         }
@@ -54,6 +70,26 @@ impl Store {
             high_water,
             issue,
         })
+    }
+
+    pub(crate) fn check_issue_subscription(&self, subscription: &Subscription) -> Result<()> {
+        match &subscription.principal {
+            FeedPrincipal::Integration(principal) => {
+                self.check_integration_subscription(*principal)
+            }
+            FeedPrincipal::Direct(owner) => {
+                let active: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id=? AND active=1)",
+                    [owner.id()],
+                    |r| r.get(0),
+                )?;
+                if active {
+                    Ok(())
+                } else {
+                    Err(Error::Unauthorized)
+                }
+            }
+        }
     }
 
     pub(crate) fn activity_page_end(&self, after: i64, ceiling: Option<i64>) -> Result<i64> {
@@ -81,8 +117,12 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<Page> {
-        self.check_integration_subscription(subscription.principal)?;
+        self.check_issue_subscription(subscription)?;
         let query = &subscription.query;
+        let viewer = match &subscription.principal {
+            FeedPrincipal::Direct(owner) => Some(owner.id()),
+            FeedPrincipal::Integration(_) => None,
+        };
         let through = self.activity_page_end(after, ceiling)?;
         if through == after {
             return Ok(Page {
@@ -92,12 +132,16 @@ impl Store {
         }
         let mut stmt = self.db.prepare(
             "SELECT a.sequence,a.timestamp,a.kind,a.issue_id,
-                    CASE WHEN a.kind='issue_proposed' OR private_run.id IS NOT NULL THEN 'run' ELSE a.actor END,
-                    CASE WHEN a.kind='issue_proposed' OR private_run.id IS NOT NULL THEN NULL ELSE a.run_id END,
+                    CASE WHEN a.kind='issue_proposed' OR private_run.id IS NOT NULL
+                              OR (?6 IS NOT NULL AND a.actor=a.run_id AND direct_view.runner_user<>?6) THEN 'run' ELSE a.actor END,
+                    CASE WHEN a.kind='issue_proposed' OR private_run.id IS NOT NULL
+                              OR (?6 IS NOT NULL AND direct_view.runner_user<>?6) THEN NULL ELSE a.run_id END,
                     a.workflow_state,a.issue_version,a.action,a.from_state,a.from_entry_version,a.workflow_revision,
                     CASE WHEN a.kind<>'issue_proposed' AND private_run.id IS NULL
+                              AND (?6 IS NULL OR direct_view.runner_user=?6)
                               AND claimed.issue_id=a.issue_id AND claimed.run_id=a.run_id THEN a.claim_id END
              FROM activity a LEFT JOIN claims claimed ON claimed.id=a.claim_id
+             LEFT JOIN runs direct_view ON direct_view.id=a.run_id
              LEFT JOIN runs private_run
              ON a.actor=a.run_id AND private_run.id=a.run_id AND (
                  a.kind IN ('comment_added','artifact_published')
@@ -105,13 +149,18 @@ impl Store {
                      AND coalesce(private_run.issue_id,claimed.issue_id)<>a.issue_id)
              )
              WHERE a.sequence>?1 AND a.sequence<=?2 AND a.issue_id=?3
+             AND (a.kind NOT IN ('issue_runner_opted_in','issue_runner_opted_out') OR a.actor IS ?6)
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              UNION ALL
              SELECT a.sequence,a.timestamp,r.kind,r.issue_id,
-                    CASE WHEN a.run_id=a.actor AND r.run_id IS NOT a.run_id THEN 'run' ELSE a.actor END,
-                    r.run_id,r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL,NULL
+                    CASE WHEN a.run_id=a.actor AND (r.run_id IS NOT a.run_id
+                               OR (?6 IS NOT NULL AND peer_view.runner_user<>?6))
+                         THEN 'run' ELSE a.actor END,
+                    CASE WHEN ?6 IS NULL OR peer_view.runner_user=?6 THEN r.run_id END,
+                    r.workflow_state,r.issue_version,NULL,NULL,NULL,NULL,NULL
              FROM activity_related r JOIN activity a ON a.sequence=r.sequence
                AND (a.issue_id IS NOT NULL OR (a.kind='project_unarchived' AND r.kind=a.kind))
+             LEFT JOIN runs peer_view ON peer_view.id=r.run_id
              WHERE r.sequence>?1 AND r.sequence<=?2 AND r.issue_id=?3
              AND (?4 IS NULL OR a.timestamp>=?4) AND (?5 IS NULL OR a.timestamp<?5)
              ORDER BY sequence",
@@ -121,7 +170,8 @@ impl Store {
             through,
             query.issue_id.to_string(),
             since,
-            until
+            until,
+            viewer,
         ])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
@@ -196,10 +246,8 @@ mod tests {
                 Err(Error::Missing)
             ));
         }
-        assert!(matches!(
-            store.open_activity("test-user", query(local)),
-            Err(Error::Unauthorized)
-        ));
+        let direct = store.open_activity("test-user", query(local))?;
+        assert_eq!(direct.issue.unwrap().issue_id, local);
         let subscription = store.open_activity("sk-she-test", query(local))?;
         assert_eq!(subscription.issue.unwrap().issue_id, local);
         assert_eq!(subscription.high_water, high_water(&store.db)?);

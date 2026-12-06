@@ -214,7 +214,7 @@ pub(super) fn hold(
 
 impl Store {
     pub(crate) fn agent_setting(&self, key: &str, project: &str, state: Uuid) -> Result<Setting> {
-        self.owner_registry_project(key, project)?;
+        self.work_project(key, Some(project))?;
         active_revision(&self.db, state)?;
         read(&self.db, project, &state.to_string())
     }
@@ -226,7 +226,7 @@ impl Store {
         state: Uuid,
         mut body: SetPairs,
     ) -> Result<(Setting, bool)> {
-        self.owner_registry_project(key, project)?;
+        let (_, principal) = self.work_project(key, Some(project))?;
         if body.pairs.len() > MAX_PAIRS
             || !valid(&body.pairs.iter().map(Pair::borrowed).collect::<Vec<_>>())
         {
@@ -264,8 +264,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO activity(kind,actor,project_id,workflow_state,definition_revision)
-             VALUES('project_agent_pairs_changed','user',?,?,?)",
-            params![project, state, definition_revision],
+             VALUES('project_agent_pairs_changed',?,?,?,?)",
+            params![principal.id(), project, state, definition_revision],
         )?;
         tx.commit()?;
         Ok((
