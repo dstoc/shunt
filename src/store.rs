@@ -678,22 +678,36 @@ impl Store {
         })
     }
 
-    pub(crate) fn show_run(&self, user: &str, issue: Uuid, id: Uuid) -> Result<IssueRunHistory> {
-        self.require_issue_agent_run(user, issue, id)?;
+    pub(crate) fn show_run(
+        &self,
+        user: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        id: Uuid,
+    ) -> Result<IssueRunHistory> {
+        self.require_issue_agent_run(user, project, issue, id)?;
         Ok(IssueRunHistory {
             issue_id: issue,
             run: self.agent_history(user, id)?,
         })
     }
 
-    fn require_issue_agent_run(&self, user: &str, issue: Uuid, run: Uuid) -> Result<()> {
+    fn require_issue_agent_run(
+        &self,
+        user: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        run: Uuid,
+    ) -> Result<()> {
         if !self.keys.user(user) {
             return Err(Error::Unauthorized);
         }
         let claimed: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM claims c JOIN runs r ON r.id=c.run_id
-                           WHERE c.issue_id=? AND c.run_id=? AND r.issue_id IS NULL)",
-            params![issue.to_string(), run.to_string()],
+                            JOIN issues i ON i.id=c.issue_id
+                           WHERE c.issue_id=?1 AND c.run_id=?2 AND r.issue_id IS NULL
+                             AND (?3 IS NULL OR (i.project_id=?3 AND r.agent_project=?3)))",
+            params![issue.to_string(), run.to_string(), project],
             |row| row.get(0),
         )?;
         if !claimed {

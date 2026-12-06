@@ -208,6 +208,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route("/v1/issues/{id}/runs/{run}", get(show_run))
         .route(
+            "/v1/projects/{project}/issues/{id}/runs/{run}",
+            get(show_run),
+        )
+        .route(
             "/v1/issues/{id}/claims/{claim}/revoke",
             post(issues::revoke_claim),
         )
@@ -717,16 +721,30 @@ async fn show(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct IssueRun {
+    project: Option<String>,
+    id: Uuid,
+    run: Uuid,
+}
+
 async fn show_run(
     State(app): State<App>,
-    Path((issue, run)): Path<(Uuid, Uuid)>,
+    Path(path): Path<IssueRun>,
     h: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let key = bearer(&h)?;
     // Retain the existing JSON object ordering on the wire.
     Ok(Json(
-        app.db(move |db| Ok(serde_json::to_value(db.show_run(&key, issue, run)?)?))
-            .await?,
+        app.db(move |db| {
+            Ok(serde_json::to_value(db.show_run(
+                &key,
+                path.project.as_deref(),
+                path.id,
+                path.run,
+            )?)?)
+        })
+        .await?,
     ))
 }
 

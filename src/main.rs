@@ -1025,12 +1025,10 @@ fn main() -> Result<()> {
                     client::request(api.get(&format!("{path}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
+                    let path = project.owner_issue_path(&id)?;
                     let path = match run {
-                        Some(run) => format!(
-                            "/v1/issues/{}/runs/{run}",
-                            project.resolve_owner_issue(&id)?
-                        ),
-                        None => project.owner_issue_path(&id)?,
+                        Some(run) => format!("{path}/runs/{run}"),
+                        None => path,
                     };
                     client::request(api.get(&path, &key))?
                 }
