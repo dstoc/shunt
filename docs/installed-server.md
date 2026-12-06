@@ -95,3 +95,23 @@ Withdrawing consent releases that person's active claim, if any, without a
 strike. Membership revocation stops all new work for that member and releases
 their claims. Any already admitted process still owes its runner's verified
 stop report.
+
+### Replace or revoke a runner key
+
+Use `shunt runner list` to find the runner ID and current credential
+generation. Rotation saves a replacement key in a private file before
+contacting the server. Use a different file from the old key, and reuse the
+replacement file to retry the same request.
+
+```sh
+shunt runner rotate-key RUNNER_ID --generation 1 --key-file new-runner.key
+shunt runner revoke-key RUNNER_ID --generation 2
+```
+
+Both commands cancel active work authenticated by the old key and release
+its claims without a strike. They preserve runner identity and history.
+Keep the old daemon supervising its existing processes until it reports
+their stops. Its old key cannot get new work; it can only confirm stops
+for the exact executions that key admitted. A replacement key cannot
+confirm those stops, and the occupied slots remain held until confirmation.
+If you lose the old key or the execution record, the slot stays held.

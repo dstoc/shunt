@@ -415,7 +415,11 @@ impl Store {
             Uuid,
         ) -> Result<(shunt::routing::ModelEffort<'a>, &'a str)>,
     ) -> Result<Assignment> {
-        let runner_id = self.runner(key)?;
+        let credential = runner_registry::authenticate(&self.db, &self.keys, key)?;
+        if credential.retired {
+            return Err(Error::Unauthorized);
+        }
+        let runner_id = credential.runner;
         let runner = runner_id.to_string();
         let now = (self.clock)();
         self.sweep_at(now)?;
@@ -484,11 +488,11 @@ impl Store {
             admitted_at: None,
         })?;
         tx.execute(
-            "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group,runner_user)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO runs(id,runner,seed_id,launch,assignment_deadline,agent_launch_request,agent_workflow,agent_state,agent_project,capacity_group,runner_user,runner_credential)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             params![id.to_string(), runner, self.keys.fingerprint(), launch, now + recovery::GRACE,
                 request.to_string(), workflow, state, project, group,
-                runner_user],
+                runner_user, credential.generation],
         )?;
         run_event(&tx, "agent_registered", &runner, &id.to_string())?;
         tx.commit()?;

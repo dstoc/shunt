@@ -101,7 +101,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 66;
+pub(crate) const SCHEMA_VERSION: u32 = 67;
 
 #[cfg(test)]
 enum RunAccess {
@@ -406,12 +406,18 @@ impl Store {
     }
 
     pub fn holds(&self, bearer: &str) -> Result<Vec<String>> {
-        let runner = self.runner(bearer)?;
-        let mut stmt = self
-            .db
-            .prepare("SELECT id FROM runs WHERE runner=? AND stop_pending=1")?;
+        let credential = runner_registry::authenticate(&self.db, &self.keys, bearer)?;
+        if credential.retired {
+            return Err(Error::Unauthorized);
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT id FROM runs WHERE runner=? AND runner_credential=? AND stop_pending=1",
+        )?;
         Ok(stmt
-            .query_map([runner.to_string()], |r| r.get(0))?
+            .query_map(
+                params![credential.runner.to_string(), credential.generation],
+                |r| r.get(0),
+            )?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -422,8 +428,38 @@ impl Store {
         bearer: &str,
         report: OwnershipReport,
     ) -> Result<(Directive, bool)> {
-        let runner = self.runner(bearer)?;
+        let credential = runner_registry::authenticate(&self.db, &self.keys, bearer)?;
+        let runner = credential.runner;
         let tx = self.db.transaction()?;
+        let matches_generation: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=? AND runner=? AND runner_credential=?)",
+            params![id.to_string(), runner.to_string(), credential.generation],
+            |row| row.get(0),
+        )?;
+        if !matches_generation {
+            return Ok((Directive::Stop, false));
+        }
+        if credential.retired {
+            if !matches!(report.observation, Ownership::Stopped) {
+                return Ok((Directive::Stop, false));
+            }
+            let changed = tx.execute(
+                "UPDATE runs SET stop_pending=0 WHERE id=? AND runner=? AND runner_credential=?
+                 AND execution_id=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)
+                 AND issue_id IS NULL",
+                params![id.to_string(), runner.to_string(), credential.generation, report.execution_id.to_string()],
+            )? == 1;
+            if changed {
+                agents::run_event(
+                    &tx,
+                    "local_stop_verified",
+                    &runner.to_string(),
+                    &id.to_string(),
+                )?;
+            }
+            tx.commit()?;
+            return Ok((Directive::Stop, changed));
+        }
         let now = (self.clock)();
         if let Some(result) = agents::observe(&tx, runner, id, &report, now)? {
             tx.commit()?;

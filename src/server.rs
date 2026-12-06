@@ -323,6 +323,12 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .post(register_runner)
                 .layer(DefaultBodyLimit::max(1024)),
         )
+        .route(
+            crate::runner_registration::KEY_PATH,
+            axum::routing::put(rotate_runner_key)
+                .delete(revoke_runner_key)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/v1/runner/holds", get(holds))
         .route(
             crate::runner_pickup::PATH,
@@ -1136,6 +1142,34 @@ async fn register_runner(
     let key = bearer(&headers)?;
     let result = app.db(move |db| db.register_runner(&key, body)).await?;
     Ok(Json(result))
+}
+
+async fn rotate_runner_key(
+    State(app): State<App>,
+    Path(runner): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<crate::runner_registration::RotateKey>,
+) -> Result<Json<crate::runner_registration::KeyStatus>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| {
+            db.change_runner_key(&key, runner, body.generation, Some(&body.bearer))
+        })
+        .await?,
+    ))
+}
+
+async fn revoke_runner_key(
+    State(app): State<App>,
+    Path(runner): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<crate::runner_registration::RevokeKey>,
+) -> Result<Json<crate::runner_registration::KeyStatus>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.change(move |db| db.change_runner_key(&key, runner, body.generation, None))
+            .await?,
+    ))
 }
 
 async fn runner_pickup(

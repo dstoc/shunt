@@ -1,6 +1,6 @@
 //! Independently authenticated runners owned by a direct user.
 use super::*;
-use crate::runner_registration::{Register, Registered, valid_bearer, valid_name};
+use crate::runner_registration::{KeyStatus, Register, Registered, valid_bearer, valid_name};
 
 pub(super) fn only_id(db: &Connection, owner: &str) -> Result<Option<Uuid>> {
     let mut db_query = db.prepare_cached("SELECT id FROM runners WHERE owner=? LIMIT 2")?;
@@ -23,20 +23,46 @@ pub(super) fn run_runner(db: &Connection, run: &str) -> Result<Uuid> {
     )
 }
 
-pub(super) fn authorize(db: &Connection, keys: &Keys, bearer: &str) -> Result<Uuid> {
+#[derive(Clone, Copy)]
+pub(super) struct Credential {
+    pub runner: Uuid,
+    pub generation: i64,
+    pub retired: bool,
+}
+
+pub(super) fn authenticate(db: &Connection, keys: &Keys, bearer: &str) -> Result<Credential> {
     let locator = keys.runner_locator(bearer);
     let row = db
         .query_row(
-            "SELECT id,verifier FROM runners WHERE locator=?",
+            "SELECT runner,generation,retired,verifier FROM runner_credentials WHERE locator=?",
             [locator.as_ref()],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            },
         )
         .optional()?;
-    let (id, verifier) = row.ok_or(Error::Unauthorized)?;
+    let (id, generation, retired, verifier) = row.ok_or(Error::Unauthorized)?;
     let id = parse_id(&id)?;
-    keys.valid_runner(id, bearer, &verifier)
-        .then_some(id)
+    keys.valid_runner(id, generation, bearer, &verifier)
+        .then_some(Credential {
+            runner: id,
+            generation,
+            retired,
+        })
         .ok_or(Error::Unauthorized)
+}
+
+pub(super) fn authorize(db: &Connection, keys: &Keys, bearer: &str) -> Result<Uuid> {
+    let credential = authenticate(db, keys, bearer)?;
+    if credential.retired {
+        return Err(Error::Unauthorized);
+    }
+    Ok(credential.runner)
 }
 
 pub(super) fn ensure_owned(db: &Connection, runner: Uuid, principal: &str) -> Result<()> {
@@ -63,15 +89,27 @@ fn insert(
     bearer: &str,
     owner: &str,
 ) -> Result<()> {
-    let locator = keys.runner_locator(bearer);
-    let verifier = keys.runner_verifier(id, bearer);
     db.execute(
-        "INSERT INTO runners(id,name,owner,seed_id,locator,verifier) VALUES(?,?,?,?,?,?)",
+        "INSERT INTO runners(id,name,owner,seed_id) VALUES(?,?,?,?)",
+        params![id.to_string(), name, owner, keys.fingerprint()],
+    )?;
+    insert_credential(db, keys, id, 1, bearer)
+}
+
+fn insert_credential(
+    db: &Connection,
+    keys: &Keys,
+    id: Uuid,
+    generation: i64,
+    bearer: &str,
+) -> Result<()> {
+    let locator = keys.runner_locator(bearer);
+    let verifier = keys.runner_verifier(id, generation, bearer);
+    db.execute(
+        "INSERT INTO runner_credentials(runner,generation,locator,verifier) VALUES(?,?,?,?)",
         params![
             id.to_string(),
-            name,
-            owner,
-            keys.fingerprint(),
+            generation,
             locator.as_ref(),
             verifier.as_ref()
         ],
@@ -133,6 +171,20 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         |row| row.get(0),
     )?;
     anyhow::ensure!(consistent, "inconsistent persisted runner ownership");
+    let valid_credentials: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM runners r WHERE NOT EXISTS(SELECT 1 FROM runner_credentials c WHERE c.runner=r.id)
+        ) AND NOT EXISTS(
+            SELECT 1 FROM runner_credentials c
+            WHERE (c.generation>1 AND NOT EXISTS(
+                SELECT 1 FROM runner_credentials p WHERE p.runner=c.runner AND p.generation=c.generation-1 AND p.retired=1
+            )) OR (c.retired=1 AND EXISTS(
+                SELECT 1 FROM runs r WHERE r.runner=c.runner AND r.runner_credential=c.generation
+                AND r.finish IS NULL AND r.recovery IS NULL
+            ))
+        )", [], |row| row.get(0),
+    )?;
+    anyhow::ensure!(valid_credentials, "inconsistent runner credential history");
     Ok(())
 }
 
@@ -152,6 +204,7 @@ pub(crate) struct RunnerInfo {
     name: String,
     paused: bool,
     revision: i64,
+    credential: KeyStatus,
 }
 
 impl Store {
@@ -159,25 +212,123 @@ impl Store {
         let owner = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let mut query = self
             .db
-            .prepare("SELECT id,name,paused,revision FROM runners WHERE owner=? ORDER BY name")?;
+            .prepare("SELECT id,name,paused,revision,c.generation,c.retired
+                FROM runners r JOIN runner_credentials c ON c.runner=r.id
+                WHERE r.owner=? AND c.generation=(SELECT max(generation) FROM runner_credentials WHERE runner=r.id)
+                ORDER BY name")?;
         let rows = query.query_map([owner.id()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, name, paused, revision) = row?;
+            let (id, name, paused, revision, generation, revoked) = row?;
             Ok(RunnerInfo {
                 id: parse_id(&id)?,
                 name,
                 paused,
                 revision,
+                credential: KeyStatus {
+                    generation,
+                    revoked,
+                },
             })
         })
         .collect()
+    }
+
+    pub(crate) fn change_runner_key(
+        &mut self,
+        key: &str,
+        runner: Uuid,
+        generation: i64,
+        replacement: Option<&str>,
+    ) -> Result<KeyStatus> {
+        if generation < 1 || replacement.is_some_and(|bearer| !valid_bearer(bearer)) {
+            return Err(Error::Invalid("invalid runner key or generation"));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let user = execution_access::direct_principal(&tx, &self.keys, key)?;
+        ensure_owned(&tx, runner, user.id())?;
+        let id = runner.to_string();
+        let (current, retired): (i64, bool) = tx.query_row(
+            "SELECT generation,retired FROM runner_credentials WHERE runner=? ORDER BY generation DESC LIMIT 1",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        let next = if let Some(bearer) = replacement {
+            let expected = generation
+                .checked_add(1)
+                .ok_or(Error::Conflict("runner key generation exhausted"))?;
+            let locator = self.keys.runner_locator(bearer);
+            let exists = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runner_credentials WHERE locator=?)",
+                [locator.as_ref()],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if exists
+                && current == expected
+                && !retired
+                && authenticate(&tx, &self.keys, bearer)
+                    .is_ok_and(|credential| credential.runner == runner)
+            {
+                return Ok(KeyStatus {
+                    generation: current,
+                    revoked: false,
+                });
+            }
+            if current != generation {
+                return Err(Error::Conflict("runner key generation changed"));
+            }
+            if exists {
+                return Err(Error::Conflict("runner key already registered"));
+            }
+            restore::allow_work(&tx)?;
+            Some((expected, bearer))
+        } else {
+            if current != generation {
+                return Err(Error::Conflict("runner key generation changed"));
+            }
+            if retired {
+                return Ok(KeyStatus {
+                    generation,
+                    revoked: true,
+                });
+            }
+            None
+        };
+
+        tx.execute(
+            "UPDATE runner_credentials SET retired=1 WHERE runner=? AND generation=?",
+            params![id, generation],
+        )?;
+        let runs = tx
+            .prepare(
+                "SELECT id FROM runs WHERE runner=? AND runner_credential=? AND issue_id IS NULL
+             AND finish IS NULL AND recovery IS NULL ORDER BY id",
+            )?
+            .query_map(params![id, generation], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for run in runs {
+            agent_controls::cancel_active_run(&tx, &run, user.id())?;
+        }
+        if let Some((generation, bearer)) = next {
+            insert_credential(&tx, &self.keys, runner, generation, bearer)?;
+        }
+        tx.commit()?;
+        Arc::make_mut(&mut self.connections).remove(&runner);
+        self.dispatch_changed = true;
+        Ok(KeyStatus {
+            generation: next.map_or(generation, |(next, _)| next),
+            revoked: next.is_none(),
+        })
     }
 
     pub(crate) fn register_runner(&mut self, key: &str, request: Register) -> Result<Registered> {
@@ -207,7 +358,7 @@ impl Store {
         }
         let locator = self.keys.runner_locator(&request.bearer);
         if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runners WHERE locator=?)",
+            "SELECT EXISTS(SELECT 1 FROM runner_credentials WHERE locator=?)",
             [locator.as_ref()],
             |row| row.get::<_, bool>(0),
         )? {

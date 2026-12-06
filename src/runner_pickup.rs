@@ -33,6 +33,25 @@ pub(crate) enum Command {
         #[arg(long)]
         key_file: std::path::PathBuf,
     },
+    /// Replace a runner key and cancel work using the old key.
+    RotateKey {
+        /// Runner ID.
+        runner: Uuid,
+        /// Current key generation from runner list.
+        #[arg(long)]
+        generation: i64,
+        /// New private key file; reuse that file to retry.
+        #[arg(long)]
+        key_file: std::path::PathBuf,
+    },
+    /// Revoke a runner key and cancel its work.
+    RevokeKey {
+        /// Runner ID.
+        runner: Uuid,
+        /// Current key generation from runner list.
+        #[arg(long)]
+        generation: i64,
+    },
     /// List registered runners.
     List,
     /// Show whether runner pickup is paused.
@@ -65,8 +84,28 @@ impl Command {
         }
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
+        if matches!(self, Self::RotateKey { .. } | Self::RevokeKey { .. }) {
+            anyhow::ensure!(
+                crate::api_key::Kind::of(&key) == Some(crate::api_key::Kind::Owner),
+                "runner key management requires a direct user key"
+            );
+        }
+        use crate::runner_registration::{RevokeKey, RotateKey, key_file, key_path};
         let request = match self {
             Self::Register { .. } => unreachable!(),
+            Self::RotateKey {
+                runner,
+                generation,
+                key_file: path,
+            } => api
+                .request(reqwest::Method::PUT, &key_path(runner), &key)
+                .json(&RotateKey {
+                    generation,
+                    bearer: key_file(&path, std::fs::File::sync_all)?,
+                }),
+            Self::RevokeKey { runner, generation } => api
+                .request(reqwest::Method::DELETE, &key_path(runner), &key)
+                .json(&RevokeKey { generation }),
             Self::List => api.get(crate::runner_registration::PATH, &key),
             Self::Show { runner } => api.get(&path(runner), &key),
             Self::Pause {

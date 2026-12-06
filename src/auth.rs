@@ -94,20 +94,27 @@ impl Keys {
         )
     }
 
-    fn runner_input(id: Uuid, bearer: &str) -> Vec<u8> {
+    fn runner_input(id: Uuid, generation: i64, bearer: &str) -> Vec<u8> {
         [
-            b"shunt/runner-verifier/v1\0".as_slice(),
+            b"shunt/runner-verifier/v2\0".as_slice(),
             id.as_bytes(),
+            &generation.to_be_bytes(),
             bearer.as_bytes(),
         ]
         .concat()
     }
 
-    pub(crate) fn runner_verifier(&self, id: Uuid, bearer: &str) -> hmac::Tag {
-        hmac::sign(&self.seed, &Self::runner_input(id, bearer))
+    pub(crate) fn runner_verifier(&self, id: Uuid, generation: i64, bearer: &str) -> hmac::Tag {
+        hmac::sign(&self.seed, &Self::runner_input(id, generation, bearer))
     }
 
-    pub(crate) fn valid_runner(&self, id: Uuid, bearer: &str, verifier: &[u8]) -> bool {
+    pub(crate) fn valid_runner(
+        &self,
+        id: Uuid,
+        generation: i64,
+        bearer: &str,
+        verifier: &[u8],
+    ) -> bool {
         if !crate::runner_registration::valid_bearer(bearer) {
             #[cfg(not(test))]
             return false;
@@ -116,7 +123,12 @@ impl Keys {
                 return false;
             }
         }
-        hmac::verify(&self.seed, &Self::runner_input(id, bearer), verifier).is_ok()
+        hmac::verify(
+            &self.seed,
+            &Self::runner_input(id, generation, bearer),
+            verifier,
+        )
+        .is_ok()
     }
 
     fn integration_input(integration: Uuid, credential: Uuid, bearer: &str) -> Vec<u8> {
