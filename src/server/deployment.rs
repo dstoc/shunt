@@ -42,6 +42,7 @@ pub(super) fn routes(
 ) -> Router {
     Router::new()
         .route("/readyz", get(ready))
+        .route(crate::deployment::INSTANCES_PATH, get(list_instances))
         .route(crate::member_enrollment::KEYS_PATH, get(member_keys::list))
         .route(
             crate::member_enrollment::KEY_PATH,
@@ -130,6 +131,17 @@ async fn register(
     let key = bearer(&headers)?;
     Ok(Json(
         app.registry(move |db, keys| db.register_runner(keys, &key, body))
+            .await?,
+    ))
+}
+
+async fn list_instances(
+    State(app): State<Deployment>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.registry(move |db, keys| db.accessible_instances(keys, &key))
             .await?,
     ))
 }

@@ -21,6 +21,8 @@ To give another user ownership of an instance, first enroll that identity throug
 
 Manage your own direct-user keys with `shunt member keys`; their names and generations belong to your deployment account, not a selected instance.
 
+Run `shunt instance list` with a direct-user key to see the named instances you own or have joined. The command sends one request to `GET /v1/instances` on the deployment and returns a JSON array of instance IDs in sorted order. It does not require or use an instance selector. A standalone server has no named instances and does not support this command.
+
 Use `--instance work` or set `SHUNT_INSTANCE=work` for human and integration work commands. The CLI sends the selection in the same request, for example `GET /instances/work/v1/projects/ops/issues/42`. Issue numbers, project IDs and workflow names are local to the selected instance. Shunt does not guess an instance, and run keys instead select their own run internally.
 
 ## Runners and activity

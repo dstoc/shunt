@@ -153,6 +153,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         .mut_subcommand("context", |context| context.mut_subcommands(context_help))
         .mut_subcommand("journal", |journal| journal.mut_subcommands(journal_help))
         .mut_subcommand("instance", |instance| instance.mut_subcommands(|sub| match sub.get_name() {
+            "list" => typed_help::<Vec<String>>(sub, "JSON Output", Some("InstanceIds")),
             "init" => typed_help::<crate::deployment::Initialized>(sub, "JSON Output", None),
             "create" => typed_help::<crate::deployment::Provisioned>(sub, "JSON Output", None),
             "backup" | "verify" | "restore" => typed_help::<crate::deployment::MaintenanceReport>(sub, "JSON Output", None),

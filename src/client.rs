@@ -68,6 +68,22 @@ impl Api {
         self.client.request(method, url).bearer_auth(key)
     }
 
+    pub(crate) fn list_instances(&self, key: &str) -> Result<Vec<u8>> {
+        let url = format!("{}{}", self.endpoint, crate::deployment::INSTANCES_PATH);
+        send(
+            self.client.get(url).bearer_auth(key),
+            Some(4),
+            None,
+            |response| {
+                if response.status() == StatusCode::NOT_FOUND {
+                    rejected(response).context("Instance listing requires a Shunt deployment.")
+                } else {
+                    rejected(response)
+                }
+            },
+        )
+    }
+
     pub fn get(&self, path: &str, key: &str) -> RequestBuilder {
         self.request(reqwest::Method::GET, path, key)
     }

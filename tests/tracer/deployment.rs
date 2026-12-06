@@ -201,6 +201,14 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         get(&format!("{url}/v1/member-keys"), owner).status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        get(&format!("{url}/v1/instances"), owner).status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        json_response(get(&format!("{url}/v1/instances"), replacement)),
+        json!(["alpha", "beta"])
+    );
     let owner = replacement;
     let scoped = |url: &str, id: &str| format!("{url}/instances/{id}");
     let registered = json_response(post(
@@ -364,6 +372,14 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     success(maintenance("restore").arg(&bundle).arg(&restored));
     assert_private(&restored);
     let (server, url) = serve(&restored);
+    let instances = format!("{url}/v1/instances");
+    assert_eq!(
+        json_response(get(&instances, owner)),
+        json!(["alpha", "beta"])
+    );
+    for key in [RUNNER, run_key] {
+        assert_eq!(get(&instances, key).status(), StatusCode::FORBIDDEN);
+    }
     assert_eq!(holds(&url), json!([run]));
     assert_eq!(
         post(
@@ -536,6 +552,7 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
     };
     let (alice, alice_proof) = key("alice");
     let (bob, bob_proof) = key("bob");
+    let (carol, carol_proof) = key("carol");
     let instance_command = |verb| {
         let mut cmd = command();
         cmd.env("SHUNT_SERVER_SEED", SEED)
@@ -553,11 +570,42 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
     )
     .error_for_status()
     .unwrap();
+    post(
+        &format!("{url}/instances/work/v1/members"),
+        &alice,
+        json!({"id":"carol","fingerprint":carol_proof}),
+    )
+    .error_for_status()
+    .unwrap();
     shutdown(server);
     success(instance_command("create").args(["lab", "--owner", "bob"]));
     let (_server, url) = serve(&source);
     assert_eq!(get(&format!("{url}/healthz"), "").status(), StatusCode::OK);
     wait_until(|| get(&format!("{url}/readyz"), "").status() == StatusCode::OK);
+    let instances_url = format!("{url}/v1/instances");
+    assert_eq!(json_response(get(&instances_url, &alice)), json!(["work"]));
+    assert_eq!(
+        json_response(get(&instances_url, &bob)),
+        json!(["lab", "work"])
+    );
+    assert_eq!(json_response(get(&instances_url, &carol)), json!(["work"]));
+    assert_eq!(
+        success(
+            command()
+                .env("SHUNT_SERVER", &url)
+                .env("SHUNT_API_KEY", &bob)
+                .args(["instance", "list"])
+        ),
+        json!(["lab", "work"])
+    );
+    post(
+        &format!("{url}/instances/work/v1/members/carol/revoke"),
+        &alice,
+        json!({}),
+    )
+    .error_for_status()
+    .unwrap();
+    assert_eq!(json_response(get(&instances_url, &carol)), json!([]));
     post(
         &format!("{url}/instances/work/v1/members/bob/revoke"),
         &alice,
@@ -566,6 +614,11 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
     .error_for_status()
     .unwrap();
 
+    assert_eq!(json_response(get(&instances_url, &bob)), json!(["lab"]));
+    assert_eq!(
+        get(&instances_url, "sk-shu-not-an-active-key").status(),
+        StatusCode::FORBIDDEN
+    );
     let a = new_issue(&url, &alice, "work");
     let b = new_issue(&url, &bob, "lab");
     assert_eq!(a["number"], b["number"]);
@@ -642,6 +695,7 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
         assert_eq!(json_response(append)["version"], 1);
     }
     for (own, other, bearer) in [("work", "lab", work_ci), ("lab", "work", lab_ci)] {
+        assert_eq!(get(&instances_url, &bearer).status(), StatusCode::FORBIDDEN);
         assert_eq!(
             json_response(get(&endpoint(own, &context), &bearer))["payload"]["body"],
             own
@@ -662,4 +716,21 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
             StatusCode::NOT_FOUND
         );
     }
+}
+
+#[test]
+fn instance_list_reports_standalone_is_unsupported() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let output = command()
+        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_API_KEY", USER)
+        .args(["instance", "list"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Instance listing requires a Shunt deployment."));
+    assert!(error.contains("HTTP 404"));
 }
