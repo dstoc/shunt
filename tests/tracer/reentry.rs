@@ -3487,3 +3487,262 @@ fn state_agents_check_review_and_merge_after_rework() {
         settle(&reviewer);
     }
 }
+
+#[test]
+fn direct_member_reopens_a_sibling_terminal_issue_with_exact_evidence() {
+    const WORKFLOW: &str = "00000000-0000-0000-0000-000000000061";
+    let mut fixture = Fixture::new();
+    let mut spec: Value = serde_json::from_str(DEFINITION).unwrap();
+    for index in [1, 2] {
+        spec["transitions"][index]["actors"] = json!([{"kind":"user"}]);
+    }
+    let definition = fixture.root.path().join("sibling-reopen.json");
+    fs::write(&definition, spec.to_string()).unwrap();
+    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    select_fixture_workflow(&url, "default", WORKFLOW);
+    let local = create(&url, &[]);
+    post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":"Operations","workflow_id":WORKFLOW,"workflow_revision":13}),
+    )
+    .error_for_status()
+    .unwrap();
+    let issue = issue_cli(&url, Some("ops"), &["create", "--title", "sibling work"]);
+    let issue_id = issue["issue_id"].as_str().unwrap();
+    let dependent = issue_cli(
+        &url,
+        Some("ops"),
+        &["create", "--title", "dependent", "--blocked-by", "ops/1"],
+    );
+    let dependent = dependent["issue_id"].as_str().unwrap();
+    let cli_show = |url: &str, id: &str| issue_cli(url, Some("ops"), &["show", id]);
+    let control = |url: &str, command, body: Value| {
+        http()
+            .put(format!("{url}/v1/projects/ops/{command}"))
+            .bearer_auth(USER)
+            .json(&body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let transition = |url: &str, action, key, body: Value| {
+        post(
+            &format!("{url}/v1/projects/ops/issues/1/transition/{action}"),
+            key,
+            body,
+        )
+    };
+
+    policy(
+        &url,
+        1,
+        "package shunt.routing\ndestination := {\"kind\":\"any_user\"}",
+    );
+    for action in ["send", "accept"] {
+        let observed = issue_cli(&url, Some("ops"), &["actions", "1"]);
+        assert_eq!(observed["available_actions"], json!([action]));
+        transition(
+            &url,
+            action,
+            USER,
+            json!({
+                "base_version":observed["version"],"workflow_revision":observed["workflow_revision"]
+            }),
+        )
+        .error_for_status()
+        .unwrap();
+    }
+    assert_eq!(cli_show(&url, "1")["workflow_state"], DONE);
+    assert_ne!(cli_show(&url, "2")["status"], "blocked");
+    // Even a policy choosing an integration does not gate a terminal action.
+    policy(&url, 2, ACTOR);
+    let path = fixture.root.path().join("reopening-member.key");
+    let proof = command()
+        .args(["member", "key", "--key-file"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(proof.status.success());
+    let member_proof: Value = serde_json::from_slice(&proof.stdout).unwrap();
+    let member = fs::read_to_string(&path).unwrap();
+    let member = member.trim();
+    post(
+        &format!("{url}/v1/members"),
+        USER,
+        json!({"id":"reopener","fingerprint":member_proof["fingerprint"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    let run_cli = |url: &str, args: &[&str]| {
+        let output = command()
+            .env("SHUNT_SERVER", url)
+            .env("SHUNT_API_KEY", member)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let read = |url: &str| run_cli(url, &["issue", "actions", "ops/1"]);
+    let terminal = read(&url);
+    assert_eq!(terminal["issue_id"], issue_id);
+    assert_eq!(terminal["available_actions"], json!(["reopen"]));
+    assert!(terminal["route_decision"].is_null());
+    let body = |view: &Value, evidence: Value| {
+        json!({
+            "base_version":view["version"], "workflow_revision":view["workflow_revision"], "evidence_versions":evidence
+        })
+    };
+    let missing = transition(&url, "reopen", member, body(&terminal, json!([])));
+    assert_eq!(missing.status(), 409);
+    assert_eq!(
+        missing.json::<Value>().unwrap()["artifact_gates"][0]["status"],
+        "missing"
+    );
+    assert_eq!(read(&url), terminal);
+    assert_eq!(
+        transition(&url, "reopen", EXTERNAL, body(&terminal, json!([]))).status(),
+        403
+    );
+    assert_eq!(
+        transition(&url, "reopen", RUNNER, body(&terminal, json!([]))).status(),
+        403
+    );
+    assert_eq!(
+        post(
+            &format!("{url}/v1/issues/{issue_id}/workflow/reopen"),
+            member,
+            body(&terminal, json!([]))
+        )
+        .status(),
+        404
+    );
+
+    let file = fixture.root.path().join("fresh-proof.txt");
+    fs::write(&file, "exact evidence to reopen").unwrap();
+    let evidence = run_cli(
+        &url,
+        &[
+            "artifact",
+            "attach",
+            "ops/1",
+            "proof",
+            "--file",
+            file.to_str().unwrap(),
+            "--base-version",
+            &terminal["version"].to_string(),
+        ],
+    );
+    let version = evidence["version_id"].as_str().unwrap();
+    let ready = read(&url);
+    assert_eq!(
+        transition(&url, "reopen", member, body(&terminal, json!([version]))).status(),
+        409
+    );
+    let mut stale_workflow = ready.clone();
+    stale_workflow["workflow_revision"] = json!(ready["workflow_revision"].as_i64().unwrap() - 1);
+    assert_eq!(
+        transition(
+            &url,
+            "reopen",
+            member,
+            body(&stale_workflow, json!([version]))
+        )
+        .status(),
+        409
+    );
+    for evidence in [json!([]), json!([Uuid::new_v4()])] {
+        assert_eq!(
+            transition(&url, "reopen", member, body(&ready, evidence)).status(),
+            409
+        );
+    }
+    assert_eq!(
+        transition(&url, "unconfigured", member, body(&ready, json!([version]))).status(),
+        409
+    );
+    assert_eq!(read(&url), ready);
+
+    control(&url, "pickup", json!({"base_revision":1,"paused":true}));
+    control(&url, "archive", json!({"base_revision":1,"archived":true}));
+    assert_eq!(read(&url)["available_actions"], json!([]));
+    let archived = transition(&url, "reopen", member, body(&ready, json!([version])));
+    assert_eq!(archived.status(), 409);
+    assert_eq!(archived.text().unwrap(), "project is archived");
+    assert_eq!(
+        control(&url, "archive", json!({"base_revision":2,"archived":false}))["paused"],
+        true
+    );
+    assert_eq!(read(&url)["available_actions"], json!(["reopen"]));
+
+    fixture.db = restore::restore_copy(&fixture, server).join("shunt.sqlite");
+    let (server, url) = fixture.server("");
+    let restore: Value = http()
+        .get(format!("{url}/v1/restore"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(read(&url)["available_actions"], json!([]));
+    let held = transition(&url, "reopen", member, body(&ready, json!([version])));
+    assert_eq!(held.status(), 409);
+    assert_eq!(held.text().unwrap(), "dispatch held after restore");
+    post(
+        &format!("{url}/v1/restore"),
+        USER,
+        json!({"restore_id":restore["restore_id"],"original_fenced":true}),
+    )
+    .error_for_status()
+    .unwrap();
+    let restored = read(&url);
+    assert_eq!(restored["available_actions"], json!(["reopen"]));
+    let result = run_cli(
+        &url,
+        &[
+            "issue",
+            "transition",
+            "ops/1",
+            "reopen",
+            "--base-version",
+            &restored["version"].to_string(),
+            "--workflow-revision",
+            &restored["workflow_revision"].to_string(),
+            "--evidence-version",
+            version,
+        ],
+    );
+    assert_eq!(result["workflow_state"], BUILD);
+    assert_eq!(
+        result["state_entry_version"],
+        restored["version"].as_i64().unwrap() + 1
+    );
+    let reopened = cli_show(&url, "1");
+    let audit = &reopened["transition_evidence"];
+    assert_eq!(audit["actor"], "reopener");
+    assert_eq!(audit["artifacts"][0]["version_id"], version);
+    assert_eq!(audit["from_entry_version"], restored["state_entry_version"]);
+    assert_eq!(cli_show(&url, "2")["status"], "blocked");
+    assert_eq!(show(&url, &local)["version"], 1);
+    shutdown(server);
+    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    let related: i64 = db
+        .query_row(
+            "SELECT count(*) FROM activity a JOIN activity_related r USING(sequence)
+         WHERE a.issue_id=?1 AND a.action='reopen' AND r.issue_id=?2 AND r.kind='blocker_reopened'",
+            [issue_id, dependent],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(related, 1);
+}
