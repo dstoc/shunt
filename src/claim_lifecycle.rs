@@ -6,7 +6,8 @@ use crate::workflow_graph::StateCategory;
 
 pub const STALL_LIMIT: NonZeroU32 = NonZeroU32::new(3).unwrap();
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
 pub enum IssueStatus {
     Quarantined,
     Terminal,

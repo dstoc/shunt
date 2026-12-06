@@ -2580,7 +2580,11 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
         store.move_issue(OWNER, Some(DEFAULT), id, valid()),
         Err(Error::Conflict("dispatch held after restore"))
     ));
-    assert_eq!(snapshot(&store)?, before);
+    let mut held = before.clone();
+    for issue in ["issue", "sibling"] {
+        held[issue]["pickup_hold_reason"] = json!("restore_hold");
+    }
+    assert_eq!(snapshot(&store)?, held);
     store.db.execute(
         "UPDATE restore_control SET restore_id=NULL WHERE singleton=1",
         [],

@@ -54,7 +54,8 @@ fn current(tx: &Transaction<'_>, issue: Uuid, project: &str) -> Result<Option<Ob
     .optional()
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Hold {
     MissingPolicy,
     Pending,
