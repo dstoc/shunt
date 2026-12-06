@@ -496,16 +496,9 @@ issue unblock "$p" "$d"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. An admitted execution can add or remove a blocker when both endpoints are in its run's project and one is covered by its live claim in the current state entry. Set `SHUNT_API_KEY` to a run key for `issue block` or `issue unblock`. Pass issue UUIDs and all three flags together.
+The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. With the run key and admitted execution's environment, use the same commands. Both endpoints must be in the run's project, and the run must have a live claim on at least one of them. The server finds that claim; the CLI does not need its ID.
 
-```bash
-SHUNT_SERVER="$url" "$bin" issue block "$p" "$d" \
-    --run-id "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
-SHUNT_SERVER="$url" "$bin" issue unblock "$p" "$d" \
-    --run-id "$run_id" --execution-id "$execution_id" --claim-id "$claim_id"
-```
-
-For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. Send `run_id`, `execution_id`, and `claim_id` in the query and the run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
+For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. A run sends `run_id` and `execution_id` in the query and its run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
 
 Owner issue detail lists each declared prerequisite in `blockers`, with its current canonical issue and effective completion, in prerequisite-ID order. The `blocks` field lists UUIDs of issues that directly name this issue as a prerequisite. These are declared links, so a link to a duplicate alias appears on that alias. The list contains at most 32 UUIDs in ascending order. If more direct dependents exist, `blocks_truncated` is true.
 

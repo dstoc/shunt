@@ -202,18 +202,9 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         let run_scoped = command()
             .env("SHUNT_API_KEY", "sk-shr-synthetic-run-credential")
             .env("SHUNT_SERVER", &url)
-            .args([
-                "issue",
-                "block",
-                &prerequisite,
-                reference,
-                "--run-id",
-                &Uuid::new_v4().to_string(),
-                "--execution-id",
-                &Uuid::new_v4().to_string(),
-                "--claim-id",
-                &Uuid::new_v4().to_string(),
-            ])
+            .env("SHUNT_AGENT_RUN", Uuid::new_v4().to_string())
+            .env("SHUNT_AGENT_EXECUTION", Uuid::new_v4().to_string())
+            .args(["issue", "block", &prerequisite, reference])
             .output()
             .unwrap();
         assert!(!run_scoped.status.success() && run_scoped.stdout.is_empty());
@@ -1336,7 +1327,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
     }
-    let claim = declarations::claim_fixture(&url, id, key, execution_id);
+    declarations::claim_fixture(&url, id, key, execution_id);
     let actions = value(&["issue", "actions", &qualified]);
     assert_eq!(actions["issue_id"], first);
     let denied_comment = run_cmd(&["issue", "comment", "ops/1", "--body", "denied", "--blind"]);
@@ -1356,18 +1347,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert_eq!(page["items"][0]["issue_version"], note_version);
 
     for (verb, blocker, blocked) in [("block", "1", "ops/2"), ("unblock", &qualified, "2")] {
-        let output = run_cmd(&[
-            "issue",
-            verb,
-            blocker,
-            blocked,
-            "--run-id",
-            id,
-            "--execution-id",
-            &execution,
-            "--claim-id",
-            &claim,
-        ]);
+        let output = run_cmd(&["issue", verb, blocker, blocked]);
         assert!(output.status.success(), "{verb}: {output:?}");
     }
 

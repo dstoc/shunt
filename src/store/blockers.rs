@@ -341,7 +341,7 @@ fn edit_blocker(
     if add {
         validate(tx, dependent)?;
     }
-    // The run-authorized path already sweeps deadlines in with_run.
+    // The run-authorized path already sweeps deadlines in agent_transaction.
     let expired = add && author.is_none() && recovery::expire(tx, now)?;
     let kind = if add { ADDED } else { REMOVED };
     let run = author.as_ref().map(|author| author.run);
@@ -524,31 +524,27 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn set_claim_blocker(
+    pub(crate) fn set_agent_blocker(
         &mut self,
-        authority: (Uuid, Uuid, Uuid),
+        (run, execution): (Uuid, Uuid),
         key: &str,
         endpoints: (Uuid, Uuid),
         add: bool,
     ) -> Result<()> {
-        let (run, execution, claim) = authority;
         let (dependent, prerequisite) = endpoints;
         let dependent = dependent.to_string();
         let prerequisite = prerequisite.to_string();
-        let claim = claim.to_string();
         let now = (self.clock)();
         self.agent_transaction(run, key, execution, |tx, run| {
-            let issue: String = tx
-                .query_row(
-                    "SELECT c.issue_id FROM claims c JOIN issues i ON i.id=c.issue_id
-                 WHERE c.id=?1 AND c.run_id=?2 AND c.outcome IS NULL
-                 AND c.state_entry=i.state_entry_version AND i.manually_parked=0
-                 AND c.issue_id IN (?3,?4)",
-                    params![claim, run, dependent, prerequisite],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(Error::Unauthorized)?;
+            // Prefer the dependent's claim so attribution is stable if both are live.
+            let (issue, claim) = match agents::live_claim_for_issue(tx, run, &dependent) {
+                Ok(claim) => (dependent.as_str(), claim),
+                Err(Error::Unauthorized) => (
+                    prerequisite.as_str(),
+                    agents::live_claim_for_issue(tx, run, &prerequisite)?,
+                ),
+                Err(error) => return Err(error),
+            };
             restore::allow_work(tx)?;
             let (project, _) = agents::agent_scope(tx, run)?;
             issues::require_project_issue(tx, &project, &dependent)?;
@@ -560,7 +556,7 @@ impl Store {
                 add,
                 Some(BlockerAuthor {
                     run,
-                    issue: &issue,
+                    issue,
                     claim: Some(&claim),
                 }),
                 now,
@@ -793,7 +789,7 @@ mod tests {
             },
             |_, _| Ok(None),
         )?;
-        let authority = (run, execution, claim);
+        let authority = (run, execution);
         let snapshot = |store: &Store| -> Result<String> {
             Ok(store.db.query_row(
                 "SELECT json_array(
@@ -873,8 +869,8 @@ mod tests {
         }
         for outside in [local_peer, Uuid::nil()] {
             for add in [true, false] {
-                missing(store.set_claim_blocker(authority, &key, (claimed, outside), add));
-                missing(store.set_claim_blocker(authority, &key, (outside, claimed), add));
+                missing(store.set_agent_blocker(authority, &key, (claimed, outside), add));
+                missing(store.set_agent_blocker(authority, &key, (outside, claimed), add));
             }
         }
         assert_eq!(snapshot(&store)?, before);
@@ -885,7 +881,7 @@ mod tests {
                 .issue_id,
             claimed
         );
-        store.set_claim_blocker(authority, &key, (sibling_peer, claimed), true)?;
+        store.set_agent_blocker(authority, &key, (sibling_peer, claimed), true)?;
         assert_eq!(
             direct(&store.db, &sibling_peer.to_string())?[0].issue_id,
             claimed.to_string()

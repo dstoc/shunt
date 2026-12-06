@@ -187,7 +187,6 @@ impl Agent {
         url: &str,
         method: Method,
         endpoints: (&str, &str),
-        claim: &str,
         run: &str,
         execution: Uuid,
     ) -> reqwest::StatusCode {
@@ -196,25 +195,15 @@ impl Agent {
                 method,
                 format!("{url}/v1/issues/{}/blockers/{}", endpoints.0, endpoints.1),
             )
-            .query(&[
-                ("run_id", run),
-                ("execution_id", &execution.to_string()),
-                ("claim_id", claim),
-            ])
+            .query(&[("run_id", run), ("execution_id", &execution.to_string())])
             .bearer_auth(self.key())
             .send()
             .unwrap()
             .status()
     }
 
-    fn edit(
-        &self,
-        url: &str,
-        method: Method,
-        endpoints: (&str, &str),
-        claim: &str,
-    ) -> reqwest::StatusCode {
-        self.relation(url, method, endpoints, claim, self.id(), self.execution)
+    fn edit(&self, url: &str, method: Method, endpoints: (&str, &str)) -> reqwest::StatusCode {
+        self.relation(url, method, endpoints, self.id(), self.execution)
     }
 }
 
@@ -844,17 +833,10 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
     let other = new_issue(&url, "other peer");
     let endpoints = (source.as_str(), peer.as_str());
     let edit = |method, dependent: &str, prerequisite: &str| {
-        agent.edit(&url, method, (dependent, prerequisite), &claim)
+        agent.edit(&url, method, (dependent, prerequisite))
     };
     assert_eq!(
-        agent.relation(
-            &url,
-            Method::DELETE,
-            endpoints,
-            &claim,
-            agent.id(),
-            Uuid::new_v4()
-        ),
+        agent.relation(&url, Method::DELETE, endpoints, agent.id(), Uuid::new_v4()),
         403
     );
     assert_eq!(
@@ -862,15 +844,24 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
             &url,
             Method::DELETE,
             endpoints,
-            &claim,
             &Uuid::new_v4().to_string(),
             agent.execution
         ),
         403
     );
     assert_eq!(
-        agent.edit(&url, Method::DELETE, endpoints, &Uuid::new_v4().to_string()),
-        403
+        http()
+            .delete(format!("{url}/v1/issues/{source}/blockers/{peer}"))
+            .bearer_auth(agent.key())
+            .query(&[
+                ("run_id", agent.id()),
+                ("execution_id", &agent.execution.to_string()),
+                ("claim_id", claim.as_str()),
+            ])
+            .send()
+            .unwrap()
+            .status(),
+        422
     );
     assert_eq!(edit(Method::DELETE, &peer, &other), 403);
     assert_eq!(set(&url, Method::PUT, &source, &peer, agent.key()), 403);
@@ -976,7 +967,7 @@ fn late_relation_projection_failure_rolls_back_claim_edit() {
     let source = new_issue(&url, "author");
     let peer = new_issue(&url, "adjacent");
     let agent = Agent::start(&url);
-    let claim = agent.claim(&url, &source);
+    agent.claim(&url, &source);
     agent.candidate(&url, &peer);
     let view = |url: &str, issue: &str| (cli(url, &["show", issue]), issue_activity(url, issue, 0));
     let source_before = view(&url, &source);
@@ -998,118 +989,139 @@ fn late_relation_projection_failure_rolls_back_claim_edit() {
     )
     .error_for_status()
     .unwrap();
-    assert_eq!(agent.edit(&url, Method::PUT, (&source, &peer), &claim), 500);
+    assert_eq!(agent.edit(&url, Method::PUT, (&source, &peer)), 500);
     assert_eq!(view(&url, &source), source_before);
     assert_eq!(view(&url, &peer), peer_before);
 }
 
 #[test]
-fn blocker_cli_scopes_each_edit_to_its_live_claim_and_replays_safely() {
+
+fn blocker_cli_derives_live_claims_in_both_directions_and_replays_safely() {
     let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let (server, url) = f.server("");
     routing(&url, &[]);
-    let issue = new_issue(&url, "first claim");
+    let issue = new_issue(&url, "primary claim");
     let sibling = new_issue(&url, "sibling claim");
-    let blocker = new_issue(&url, "blocker");
+    let blocker = new_issue(&url, "unclaimed blocker");
+    let outsider = new_issue(&url, "unclaimed outsider");
     let agent = Agent::start(&url);
     let claim = agent.claim(&url, &issue);
     let sibling_claim = agent.claim(&url, &sibling);
-    agent.candidate(&url, &blocker);
     let execution = agent.execution.to_string();
-    let auth = |claim| {
-        [
-            ("--run-id", agent.id()),
-            ("--execution-id", execution.as_str()),
-            ("--claim-id", claim),
-        ]
-    };
-    let invoke = |verb: &str, prerequisite: &str, dependent: &str, flags: &[(&str, &str)]| {
-        command()
-            .env(
-                "SHUNT_API_KEY",
-                if flags.is_empty() { USER } else { agent.key() },
-            )
+
+    let invoke = |key, verb, prerequisite, dependent, extra: &[&str]| {
+        let mut cmd = command();
+        cmd.env("SHUNT_API_KEY", key)
             .env("SHUNT_SERVER", &url)
             .args(["issue", verb, prerequisite, dependent])
-            .args(flags.iter().flat_map(|&(flag, value)| [flag, value]))
-            .output()
-            .unwrap()
+            .args(extra);
+        if key == agent.key() {
+            cmd.env("SHUNT_AGENT_RUN", agent.id())
+                .env("SHUNT_AGENT_EXECUTION", &execution);
+        }
+        cmd.output().unwrap()
     };
     let check_ok = |output: std::process::Output| {
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
         );
-        assert!(output.stdout.is_empty());
     };
-    let versions =
-        || [&issue, &sibling, &blocker].map(|id| cli(&url, &["show", id])["version"].clone());
-    let relation_history = || {
-        issue_activity(&url, &issue, 0)
-            .into_iter()
-            .filter(|row| {
-                matches!(
-                    row["kind"].as_str(),
-                    Some("blocking_relations_added" | "blocking_relations_removed")
-                )
-            })
-            .collect::<Vec<_>>()
+    let edit = |verb, prerequisite, dependent| {
+        check_ok(invoke(agent.key(), verb, prerequisite, dependent, &[]));
     };
-
-    let flags = auth(claim.as_str());
-    let before = versions();
-    for mask in 1..7 {
-        let partial: Vec<_> = flags
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, flag)| ((mask & (1 << index)) != 0).then_some(flag))
-            .collect();
-        let result = invoke("block", &blocker, &issue, &partial);
-        assert_eq!(result.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&result.stderr).contains("required arguments"));
+    let unauthorized = |output: std::process::Output| {
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("HTTP 403"),
+            "{output:?}"
+        );
+    };
+    for verb in ["block", "unblock"] {
+        for flag in ["--run-id", "--execution-id", "--claim-id"] {
+            let output = invoke(agent.key(), verb, "3", "1", &[flag, agent.id()]);
+            assert_eq!(output.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
+        }
+        unauthorized(invoke(agent.key(), verb, &blocker, &outsider, &[]));
     }
-    let unknown = invoke("block", "999", &issue, &flags);
-    assert!(!unknown.status.success());
-    assert!(String::from_utf8_lossy(&unknown.stderr).contains("HTTP 404"));
-    for (target, wrong_claim) in [(&issue, &sibling_claim), (&sibling, &claim)] {
-        let result = invoke("block", &blocker, target, &auth(wrong_claim.as_str()));
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 403"));
-    }
-    assert_eq!(versions(), before);
-    assert!(relation_history().is_empty());
 
-    check_ok(invoke("block", "3", &issue, &flags));
-    let linked = versions();
-    assert_ne!(linked, before);
+    // Only the dependent is claimed: equivalent UUID and number retries create no events.
+    edit("block", "3", "default/1");
+    edit("block", &blocker, &issue);
+    edit("unblock", "default/3", "1");
+    edit("unblock", &blocker, &issue);
+    assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
+
+    // Only the prerequisite is claimed.
+    edit("block", "1", "3");
+    edit("unblock", "default/1", "default/3");
+
+    // Both are claimed: the dependent's claim supplies stable attribution.
+    edit("block", &sibling, &issue);
+    edit("unblock", &sibling, &issue);
+    edit("block", &sibling, &issue);
+    let revoke = |issue, claim| {
+        check_ok(invoke(USER, "revoke", issue, "--claim", &[claim]));
+    };
+    revoke(&issue, &claim);
+    edit("unblock", &sibling, &issue);
+    revoke(&sibling, &sibling_claim);
+    let before = issue_activity(&url, &issue, 0);
+    for verb in ["block", "unblock"] {
+        unauthorized(invoke(agent.key(), verb, &sibling, &issue, &[]));
+    }
+    assert_eq!(issue_activity(&url, &issue, 0), before);
+    assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
+
+    // Owner edits still need no claim.
+    check_ok(invoke(USER, "block", "3", "1", &[]));
     assert_eq!(
         cli(&url, &["show", &issue])["blockers"][0]["issue_id"],
         blocker
     );
-    assert_eq!(cli(&url, &["show", &issue])["claim"]["id"], claim);
-    check_ok(invoke("block", &blocker, &issue, &flags));
-    assert_eq!(versions(), linked);
-    let history = relation_history();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0]["actor"], agent.id());
-
-    check_ok(invoke("unblock", &blocker, &issue, &flags));
-    let unlinked = versions();
-    assert_ne!(unlinked, linked);
-    check_ok(invoke("unblock", &blocker, &issue, &flags));
-    assert_eq!(versions(), unlinked);
-    assert_eq!(relation_history().len(), 2);
+    check_ok(invoke(USER, "unblock", "3", "1", &[]));
     assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
+    // Read final unredacted attribution after the server releases its exclusive DB lock.
+    super::activity::stop_activity_server(server);
+    let db =
+        Connection::open_with_flags(&f.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let attribution = |dependent: &str| -> Vec<(String, Option<String>)> {
+        db.prepare(
+            "SELECT kind,claim_id FROM activity WHERE issue_id=?1
+              AND kind IN ('blocking_relations_added','blocking_relations_removed') ORDER BY sequence",
+        )
+        .unwrap()
+        .query_map([dependent], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
 
-    check_ok(invoke("block", "3", "1", &[]));
+    let expected = |claim: &str| {
+        vec![
+            ("blocking_relations_added".into(), Some(claim.to_owned())),
+            ("blocking_relations_removed".into(), Some(claim.to_owned())),
+        ]
+    };
+
+    assert!(attribution(&outsider).is_empty());
+    assert_eq!(attribution(&blocker), expected(&claim));
     assert_eq!(
-        cli(&url, &["show", &issue])["blockers"][0]["issue_id"],
-        blocker
+        attribution(&issue),
+        [
+            expected(&claim),
+            expected(&claim),
+            vec![
+                ("blocking_relations_added".into(), Some(claim.clone())),
+                ("blocking_relations_removed".into(), Some(sibling_claim)),
+                ("blocking_relations_added".into(), None),
+                ("blocking_relations_removed".into(), None),
+            ],
+        ]
+        .concat()
     );
-    let history = relation_history();
-    assert_eq!(history.len(), 3);
-    assert_eq!(history[2]["actor"], "user");
-    check_ok(invoke("unblock", "3", "1", &[]));
-    assert_eq!(cli(&url, &["show", &issue])["blockers"], json!([]));
 }

@@ -400,15 +400,6 @@ struct BlockerArgs {
     blocker: IssueReference,
     /// Dependent issue reference (UUID, project/number, or number).
     blocked: IssueReference,
-    /// Use the key and project scope for this admitted run.
-    #[arg(long, requires_all = ["execution_id", "claim_id"])]
-    run_id: Option<Uuid>,
-    /// The ID presented at start admission.
-    #[arg(long, requires = "run_id")]
-    execution_id: Option<Uuid>,
-    /// The live claim for one of the two issues.
-    #[arg(long, requires = "run_id")]
-    claim_id: Option<Uuid>,
 }
 
 #[derive(Subcommand)]
@@ -927,17 +918,13 @@ fn main() -> Result<()> {
                     } else {
                         reqwest::Method::DELETE
                     };
-                    let scope = match (args.run_id, args.execution_id, args.claim_id) {
-                        (Some(run), Some(execution), Some(claim)) => Some((run, execution, claim)),
-                        (None, None, None) => None,
-                        _ => anyhow::bail!(
-                            "provide --run-id, --execution-id, and --claim-id together"
-                        ),
-                    };
-                    let (prerequisite, dependent) = if let Some((run, execution, _)) = scope {
+                    let agent = (api_key::Kind::of(&key) == Some(api_key::Kind::Run))
+                        .then(require_agent_work_credentials)
+                        .transpose()?;
+                    let (prerequisite, dependent) = if let Some((run, execution, key)) = &agent {
                         (
-                            resolve_agent_issue(&api, &key, (run, execution), &args.blocker)?,
-                            resolve_agent_issue(&api, &key, (run, execution), &args.blocked)?,
+                            resolve_agent_issue(&api, key, (*run, *execution), &args.blocker)?,
+                            resolve_agent_issue(&api, key, (*run, *execution), &args.blocked)?,
                         )
                     } else {
                         (
@@ -945,18 +932,12 @@ fn main() -> Result<()> {
                             project.resolve_blocker_relation("blocked", &args.blocked)?,
                         )
                     };
-                    let request = api.request(
-                        method,
-                        &format!("/v1/issues/{dependent}/blockers/{prerequisite}"),
-                        &key,
-                    );
-                    let request = match scope {
-                        Some((run, execution, claim)) => request.query(&[
-                            ("run_id", run),
-                            ("execution_id", execution),
-                            ("claim_id", claim),
-                        ]),
-                        None => request,
+                    let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
+                    let request = match agent {
+                        Some((run, execution, key)) => api
+                            .request(method, &path, &key)
+                            .query(&[("run_id", run), ("execution_id", execution)]),
+                        None => api.request(method, &path, &key),
                     };
                     client::request(request)?;
                     return Ok(());

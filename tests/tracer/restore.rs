@@ -225,11 +225,7 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
                     format!("{url}/v1/issues/{dependent}/blockers/{issue}")
                 )
                 .bearer_auth(key)
-                .query(&[
-                    ("run_id", run),
-                    ("execution_id", owner.as_str()),
-                    ("claim_id", claim.as_str())
-                ])
+                .query(&[("run_id", run), ("execution_id", owner.as_str())])
                 .send()
                 .unwrap()
                 .status(),
