@@ -230,7 +230,7 @@ fn policy_call<T>(operation: impl FnOnce() -> T) -> T {
 
 // Drive the production scheduler boundaries with the fixture's clock.
 fn assignment(s: &mut Store) -> Option<Assignment> {
-    if s.connection.revision().is_none() {
+    if s.fixture_connection().revision().is_none() {
         s.declare(
             RUNNER,
             None,
@@ -242,7 +242,10 @@ fn assignment(s: &mut Store) -> Option<Assignment> {
         let result = policy_call(|| work.evaluate());
         s.apply(work, result).unwrap();
     }
-    match s.delivery(s.connection.revision().unwrap().0).unwrap() {
+    match s
+        .delivery(s.fixture_connection().revision().unwrap().0)
+        .unwrap()
+    {
         dispatch::Delivery::Pending(assignment) => assignment,
         dispatch::Delivery::Superseded => panic!("current generation superseded"),
     }
@@ -673,7 +676,7 @@ fn revisions_capacity_and_terminal_entry_fence_a_paused_policy_result() {
 
     let snapshot = s.next_work().unwrap().unwrap();
     let choices = policy_call(|| snapshot.evaluate());
-    s.stream_closed(s.connection.revision().unwrap().0);
+    s.stream_closed(s.fixture_connection().revision().unwrap().0);
     assert!(matches!(
         s.apply(snapshot, choices).unwrap(),
         Applied::Stale

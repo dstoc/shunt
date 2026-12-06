@@ -37,7 +37,7 @@ pub(crate) mod runner_registry;
 mod transitions;
 pub(crate) mod usage_export;
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -100,7 +100,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 64;
+pub(crate) const SCHEMA_VERSION: u32 = 65;
 
 #[cfg(test)]
 enum RunAccess {
@@ -226,8 +226,7 @@ pub struct Store {
     db: Connection,
     clock: Box<dyn Fn() -> i64 + Send>,
     dispatch_changed: bool,
-    connection: RunnerConnection,
-    connected_runner: Option<Uuid>,
+    connections: Arc<BTreeMap<Uuid, RunnerConnection>>,
     keys: Keys,
     repository_lookup_failure: Option<(Uuid, Vec<shunt::context::ContextSource>)>,
     guidance: String,
@@ -377,8 +376,7 @@ impl Store {
         tx.commit()?;
         Ok(Self {
             dispatch_changed: false,
-            connection: RunnerConnection::default(),
-            connected_runner: None,
+            connections: Arc::default(),
             clock,
             db,
             keys,
@@ -560,7 +558,7 @@ impl Store {
 
     #[cfg(test)]
     pub fn start(&mut self, id: Uuid, key: &str, start: Start) -> Result<()> {
-        let connection = self.connection.clone();
+        let connection = self.fixture_connection();
         let access = RunAccess::Start(start.execution_id);
         self.with_run(id, key, access, |tx, run, now| {
             if run.finish.is_some() {
@@ -844,12 +842,17 @@ impl Store {
             [&issue],
             |r| r.get::<_, bool>(0),
         )?;
+        let runner = match run.as_ref() {
+            Some(run) => Some(runner_registry::run_runner(&self.db, &run.id)?),
+            None => runner_registry::only_id(&self.db)?,
+        }
+        .map(|id| id.to_string());
         let held_run = self.db.query_row(
-            "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
-             [runner_registry::id(&self.db)?.map(|id| id.to_string())], |r|r.get::<_,String>(0)).optional()?;
+            "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL) ORDER BY id LIMIT 1",
+             [runner.as_deref()], |r|r.get::<_,String>(0)).optional()?;
         let retry_after = self.db.query_row(
             "SELECT max(retry_after) FROM runs WHERE runner=?",
-            [runner_registry::id(&self.db)?.map(|id| id.to_string())],
+            [runner.as_deref()],
             |r| r.get::<_, Option<i64>>(0),
         )?;
         let mut hold = if run

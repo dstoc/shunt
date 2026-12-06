@@ -1,4 +1,4 @@
-//! One instance policy and one authenticated runner.
+//! One instance policy and authenticated runner connections.
 use super::*;
 use shunt::routing::ModelEffort;
 #[cfg(test)]
@@ -316,9 +316,6 @@ impl Store {
         d: Declaration,
     ) -> Result<(Uuid, Uuid)> {
         let runner = self.runner(key)?;
-        if self.connected_runner.is_some_and(|id| id != runner) {
-            return Err(Error::Unauthorized);
-        }
         if let Some(scopes) = d.enabled_agents() {
             let mut known = self
                 .db
@@ -331,9 +328,10 @@ impl Store {
         }
         let reservations = Reservation::read(&self.db, runner)?;
         let charges: Vec<_> = reservations.iter().map(Reservation::charge).collect();
+        let mut connection = self.connections.get(&runner).cloned().unwrap_or_default();
         let generation = match generation {
-            Some(g) => self.connection.replace(g, d, &charges).map(|()| g),
-            None => self.connection.open(d, &charges),
+            Some(g) => connection.replace(g, d, &charges).map(|()| g),
+            None => connection.open(d, &charges),
         }
         .map_err(|e| match e {
             Rejected::StaleGeneration | Rejected::InvalidSequence => {
@@ -344,28 +342,36 @@ impl Store {
             }
             _ => Error::Invalid("invalid runner declaration"),
         })?;
-        self.connected_runner = Some(runner);
+        Arc::make_mut(&mut self.connections).insert(runner, connection);
         Ok((runner, generation))
     }
 
     #[cfg(test)]
+    pub(super) fn fixture_connection(&self) -> RunnerConnection {
+        self.connections
+            .get(&parse_id(RUNNER_ID).expect("fixture runner ID"))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub fn stream_closed(&mut self, generation: Uuid) -> bool {
-        self.connected_runner
-            .is_some_and(|runner| self.close_runner_stream(runner, generation))
+        self.close_runner_stream(parse_id(RUNNER_ID).expect("fixture runner ID"), generation)
     }
 
     pub fn close_runner_stream(&mut self, runner: Uuid, generation: Uuid) -> bool {
-        if self.connected_runner != Some(runner) || !self.connection.close(generation) {
+        if !self.active_runner_generation(runner, generation) {
             return false;
         }
-        self.connected_runner = None;
+        Arc::make_mut(&mut self.connections).remove(&runner);
         true
     }
     #[cfg(test)]
     pub fn next_work(&mut self) -> Result<Option<Work>> {
         self.sweep_at((self.clock)())?;
+        let connection = self.fixture_connection();
         let tx = self.db.transaction()?;
-        next(&tx, &self.connection)
+        next(&tx, &connection)
     }
 
     #[cfg(test)]
@@ -375,8 +381,9 @@ impl Store {
         }
         let now = (self.clock)();
         self.sweep_at(now)?;
+        let connection = self.fixture_connection();
         let tx = self.db.transaction()?;
-        if next(&tx, &self.connection)?.as_ref() != Some(&work) {
+        if next(&tx, &connection)?.as_ref() != Some(&work) {
             return Ok(Applied::Stale);
         }
         let eligible = work.capacity.available_pairs();
@@ -401,8 +408,7 @@ impl Store {
             Selection::Waiting => "waiting",
             Selection::Candidate { runner_id, choice } => {
                 let id = Uuid::new_v4().to_string();
-                let group = self
-                    .connection
+                let group = connection
                     .claim_group(choice, &[])
                     .ok_or(Error::Conflict("runner capability changed"))?;
                 let state = &work.state;
@@ -464,7 +470,10 @@ impl Store {
               JOIN workflow_heads w ON w.id=i.workflow_id AND w.revision=h.workflow_revision
               JOIN routing_policy p ON p.revision=h.revision
               WHERE h.issue=? AND h.capacity=?",
-                params![issue, Capacity::read(&self.db, &self.connection)?.stamp()],
+                params![
+                    issue,
+                    Capacity::read(&self.db, &self.fixture_connection())?.stamp()
+                ],
                 |r| r.get(0),
             )
             .optional()?)
@@ -472,12 +481,11 @@ impl Store {
 
     #[cfg(test)]
     pub fn delivery(&mut self, generation: Uuid) -> Result<Delivery> {
-        let Some(runner) = self
-            .connected_runner
-            .filter(|runner| self.active_runner_generation(*runner, generation))
-        else {
+        let runner = parse_id(RUNNER_ID)?;
+        if !self.active_runner_generation(runner, generation) {
             return Ok(Delivery::Superseded);
-        };
+        }
+        let connection = self.fixture_connection();
         self.sweep_at((self.clock)())?;
         if restore::identity(&self.db)?.is_some() {
             return Ok(Delivery::Pending(None));
@@ -486,7 +494,7 @@ impl Store {
         let charges: Vec<_> = reservations.iter().map(Reservation::charge).collect();
         let Some(r) = reservations
             .iter()
-            .find(|r| self.connection.can_start_pending(r.charge(), &charges))
+            .find(|r| connection.can_start_pending(r.charge(), &charges))
         else {
             return Ok(Delivery::Pending(None));
         };

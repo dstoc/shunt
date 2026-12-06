@@ -78,6 +78,15 @@ impl Keys {
         self.fixture_runner.as_deref()
     }
 
+    // The lookup tag can be indexed without putting the bearer in SQLite.
+    // Authenticate the stable runner ID with the separate verifier as well.
+    pub(crate) fn runner_locator(&self, bearer: &str) -> hmac::Tag {
+        hmac::sign(
+            &self.seed,
+            &[b"shunt/runner-locator/v1\0".as_slice(), bearer.as_bytes()].concat(),
+        )
+    }
+
     fn runner_input(id: Uuid, bearer: &str) -> Vec<u8> {
         [
             b"shunt/runner-verifier/v1\0".as_slice(),

@@ -512,9 +512,13 @@ impl Store {
         key: &str,
         execution: Uuid,
     ) -> Result<Admission> {
-        let connection = self.connection.clone();
+        let connections = self.connections.clone();
         self.plan_agent_admission(run, key, execution, |db, id| {
-            agent_work::allow_declared_scope(db, &connection, id)
+            let runner = runner_registry::run_runner(db, id)?;
+            let connection = connections
+                .get(&runner)
+                .ok_or(Error::CapabilityUnavailable)?;
+            agent_work::allow_declared_scope(db, connection, id)
         })
     }
 

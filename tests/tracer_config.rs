@@ -2244,3 +2244,63 @@ async fn artifact_show_validates_every_manifest_and_caps_current_metadata() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds 8192 bytes"));
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_controls_use_the_given_id_in_one_request() {
+    const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let listener_task = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, payload: axum::body::Bytes| {
+                let tx = tx.clone();
+                async move {
+                    let body = (!payload.is_empty())
+                        .then(|| serde_json::from_slice::<Value>(&payload).unwrap());
+                    tx.send((method, uri.to_string(), body)).unwrap();
+                    Json(json!({}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let path = format!("/v1/runners/{ID}/pickup");
+    for (args, expected_method, expected_path, expected_body) in [
+        (vec!["list"], Method::GET, "/v1/runners", None),
+        (vec!["show", ID], Method::GET, path.as_str(), None),
+        (
+            vec!["pause", ID, "--base-revision", "1"],
+            Method::PUT,
+            path.as_str(),
+            Some(json!({"base_revision":1,"paused":true})),
+        ),
+        (
+            vec!["resume", ID, "--base-revision", "2"],
+            Method::PUT,
+            path.as_str(),
+            Some(json!({"base_revision":2,"paused":false})),
+        ),
+    ] {
+        let origin = origin.clone();
+        tokio::task::spawn_blocking(move || {
+            report(
+                cli()
+                    .env("SHUNT_API_KEY", "sk-shu-fixture")
+                    .env("SHUNT_SERVER", origin)
+                    .arg("runner")
+                    .args(args),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            seen.try_recv().unwrap(),
+            (expected_method, expected_path.to_owned(), expected_body)
+        );
+        assert!(seen.try_recv().is_err(), "unexpected runner lookup");
+    }
+    listener_task.abort();
+}
