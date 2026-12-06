@@ -190,6 +190,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .route("/v1/issues", get(issues::list_configured).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))
+        .route(
+            "/v1/projects/{project}/issues/{id}/move",
+            post(issues::move_issue),
+        )
         .route("/v1/issues/{id}/resume", post(issues::resume))
         .route("/v1/issues/{id}/runs/{run}/usage", get(run_usage))
         .merge(usage_export::routes())

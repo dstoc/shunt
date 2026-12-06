@@ -274,15 +274,15 @@ Workflow states use UUIDs. The fixture above uses the checked-in default workflo
 
 ## Move an issue directly
 
-The direct owner can move an issue in the configured project between two distinct active states of its current workflow. Read `version` and `workflow_revision` from `issue show`, and choose the destination UUID from the workflow definition.
+The direct owner can move an issue between two distinct active states of its current workflow. Use a project-qualified reference or select the project with `SHUNT_PROJECT` and pass a bare number. A bare number without that setting requires a sole accessible project. A bare UUID uses the configured-project endpoint. Read `version` and `workflow_revision` from `issue show`, and choose the destination UUID from the workflow definition.
 
 ```bash
-issue move "$id" --state "$destination" --base-version "$version" --workflow-revision "$revision"
+issue move "$reference" --state "$destination" --base-version "$version" --workflow-revision "$revision"
 ```
 
-The HTTP form is `POST /v1/issues/{id}/move` with `state`, `base_version`, and `workflow_revision`. A successful move starts a new state entry and records `issue_directly_moved` with the source, destination, and workflow revision. This action bypasses normal artifact gates. Earlier transition evidence remains historical. Any current claim on the moved issue ends without a strike. Other claims, blockers, strikes, and the runner's stop obligation remain in effect. Shunt reevaluates ordinary routing for the new entry.
+Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and `workflow_revision`. The configured-project form is `POST /v1/issues/{id}/move`. A successful move starts a new state entry and records `issue_directly_moved` with the source, destination, and workflow revision. This action bypasses normal artifact gates. Earlier transition evidence remains historical. Any current claim on the moved issue ends without a strike. The move does not revoke other claims, clear blockers or strikes, or release the runner's stop obligation. Shunt reevaluates ordinary routing for the new entry.
 
-On conflict, inspect the issue and destination definition again before retrying. A restore hold or an issue without an approved active entry prevents the move.
+On a stale qualified move, fetch the current issue from `GET /v1/projects/{project}/issues/{id}` and check the destination definition before retrying. A restore hold, an archived project, or an issue without an approved active entry prevents the move. Rejected qualified moves do not commit recovery changes. If the live claim has already passed its deadline, a successful move records its expiry before the move instead of revoking it.
 
 ## Create a shared workflow
 
@@ -599,9 +599,9 @@ shunt --project 'Ops / Night Shift' issue list
 
 Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name match. For owner issue list and create, context, usage export, and project settings, `--project` overrides the environment. Without either selector, the CLI chooses the sole accessible project. If the registry lists zero projects or shows more than one, choose explicitly after checking `shunt project list`.
 
-For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, move, block and unblock, and file artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
-Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including moves, resume, claim revoke, duplicate edits, and the `artifact folder` subcommands. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. Folder reaffirmation is limited to the configured project. UUID handling is unchanged.
+Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including resume, claim revoke, duplicate edits, and the `artifact folder` subcommands. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. Folder reaffirmation is limited to the configured project. UUID handling is unchanged.
 
 Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
 

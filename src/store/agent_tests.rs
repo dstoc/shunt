@@ -1302,6 +1302,7 @@ fn owner_revocation_during_grace(destination: Option<Uuid>) {
             store
                 .move_issue(
                     USER,
+                    None,
                     issues[0],
                     DirectMove {
                         state,
@@ -2096,7 +2097,7 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
     let reject_foreign_and_missing = |store: &mut Store| {
         for id in [moved, Uuid::nil()] {
             assert!(matches!(
-                store.move_issue(USER, id, movement()),
+                store.move_issue(USER, None, id, movement()),
                 Err(Error::Missing)
             ));
         }
@@ -2115,7 +2116,7 @@ fn direct_move_and_parked_resume_require_the_configured_project() -> anyhow::Res
     )?;
     reject_foreign_and_missing(&mut store);
     assert!(matches!(
-        store.move_issue(USER, local, movement()),
+        store.move_issue(USER, None, local, movement()),
         Err(Error::Conflict("dispatch held after restore"))
     ));
     assert!(matches!(
@@ -2174,7 +2175,7 @@ fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
         base_version: 1,
         workflow_revision: WORKFLOW_REVISION,
     };
-    assert!(store.move_issue("test-user", moved, body()).is_err());
+    assert!(store.move_issue("test-user", None, moved, body()).is_err());
     assert_eq!(store.show("test-user", moved).unwrap(), before);
     assert_eq!(
         count(
@@ -2192,8 +2193,8 @@ fn direct_move_rolls_back_revocation_and_preserves_pickup_holds() {
     );
 
     store.db.execute_batch("DROP TRIGGER fail_move").unwrap();
-    store.move_issue("test-user", moved, body()).unwrap();
-    store.move_issue("test-user", parked, body()).unwrap();
+    store.move_issue("test-user", None, moved, body()).unwrap();
+    store.move_issue("test-user", None, parked, body()).unwrap();
     let after = store.show("test-user", moved).unwrap();
     assert_eq!(after["status"], "blocked");
     assert_eq!(after["blockers"], before["blockers"]);
@@ -2240,6 +2241,7 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
     store
         .move_issue(
             "test-user",
+            None,
             id,
             DirectMove {
                 state: target,
@@ -2275,6 +2277,162 @@ fn direct_move_expires_an_elapsed_claim_before_recording_the_move() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(events, ["claim_expired", "issue_directly_moved"]);
+}
+
+#[test]
+fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() -> anyhow::Result<()>
+{
+    use crate::project_pause::SetPickup;
+
+    const OWNER: &str = "test-user";
+    const DEFAULT: &str = agent_work::PROJECT;
+    const SIBLING: &str = "sibling";
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    add_sibling_project(&store);
+    let id = issue(&mut store);
+    let sibling = store
+        .create_in_project(
+            SIBLING,
+            CreateIssue {
+                task: "sibling issue".into(),
+                request_id: Uuid::new_v4(),
+                workflow_revision: None,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
+                duplicate_of: None,
+            },
+        )?
+        .issue_id;
+    let (run, key, execution) = launch(&mut store);
+    let claim = store.claim_issue(run, &key, execution, request(id), |_, _| Ok(None))?;
+    let destination = Uuid::from_u128(0x1234);
+    store.db.execute(
+        "INSERT INTO workflow_states(revision,id,kind,name,position)
+         VALUES(?1,?2,'active','Move destination',2)",
+        params![WORKFLOW_REVISION, destination.to_string()],
+    )?;
+    store.set_project_pickup(
+        OWNER,
+        Some(SIBLING),
+        SetPickup {
+            paused: true,
+            base_revision: 1,
+        },
+    )?;
+    store.set_project_archived(OWNER, Some(SIBLING), 1, true)?;
+    store.tick()?;
+    fixture.at(recovery::GRACE + 1);
+
+    let snapshot = |store: &Store| -> anyhow::Result<Value> {
+        Ok(json!({
+            "issue": store.show_in_project(DEFAULT, id)?,
+            "sibling": store.show_in_project(SIBLING, sibling)?,
+            "run": store.agent_history(OWNER, run)?,
+            "activity": store.current_activity_sequence()?,
+            "recovery_clock": count(store, "SELECT observed FROM recovery_clock"),
+            "dispatch_changed": store.dispatch_changed,
+        }))
+    };
+    let body = |state, base_version, workflow_revision| DirectMove {
+        state,
+        base_version,
+        workflow_revision,
+    };
+    let valid = || body(destination, 1, WORKFLOW_REVISION);
+    let before = snapshot(&store)?;
+    assert_eq!(before["run"]["claims"][0]["id"], claim.to_string());
+    assert!(before["run"]["claims"][0]["outcome"].is_null());
+
+    assert!(matches!(
+        store.move_issue(OWNER, Some(SIBLING), id, valid()),
+        Err(Error::Missing)
+    ));
+    assert_eq!(snapshot(&store)?, before);
+
+    for (body, expected) in [
+        (
+            body(destination, 0, WORKFLOW_REVISION),
+            "stale base_version. GET the workflow again",
+        ),
+        (
+            body(destination, 1, WORKFLOW_REVISION + 1),
+            "stale workflow_revision. GET the workflow again",
+        ),
+        (
+            body(Uuid::nil(), 1, WORKFLOW_REVISION),
+            "direct move requires two distinct active states in the current workflow",
+        ),
+    ] {
+        assert!(matches!(
+            store.move_issue(OWNER, Some(DEFAULT), id, body),
+            Err(Error::Conflict(reason)) if reason == expected
+        ));
+        assert_eq!(snapshot(&store)?, before);
+    }
+
+    assert!(matches!(
+        store.move_issue(OWNER, Some(SIBLING), sibling, valid()),
+        Err(Error::Conflict("project is archived"))
+    ));
+    assert_eq!(snapshot(&store)?, before);
+
+    store.db.execute(
+        "UPDATE restore_control SET restore_id=? WHERE singleton=1",
+        [Uuid::new_v4().to_string()],
+    )?;
+    assert!(matches!(
+        store.move_issue(OWNER, Some(DEFAULT), id, valid()),
+        Err(Error::Conflict("dispatch held after restore"))
+    ));
+    assert_eq!(snapshot(&store)?, before);
+    store.db.execute(
+        "UPDATE restore_control SET restore_id=NULL WHERE singleton=1",
+        [],
+    )?;
+
+    store.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_move_after_expiry BEFORE UPDATE OF workflow_state ON issues
+         WHEN EXISTS(SELECT 1 FROM claims WHERE outcome='expired')
+         BEGIN SELECT raise(ABORT,'move refused after expiry'); END;",
+    )?;
+    assert!(matches!(
+        store.move_issue(OWNER, Some(DEFAULT), id, valid()),
+        Err(Error::Database(error)) if error.to_string().contains("move refused after expiry")
+    ));
+    assert_eq!(snapshot(&store)?, before);
+    store
+        .db
+        .execute_batch("DROP TRIGGER fail_move_after_expiry")?;
+
+    store.move_issue(OWNER, Some(DEFAULT), id, valid())?;
+    let after = snapshot(&store)?;
+    assert_eq!(after["issue"]["state_entry_version"], 2);
+    assert_eq!(after["issue"]["version"], 2);
+    assert_eq!(after["issue"]["workflow_state"], destination.to_string());
+    assert_eq!(after["issue"]["strikes"], 0);
+    assert!(after["issue"]["claim"].is_null());
+    for field in [
+        "version",
+        "state_entry_version",
+        "workflow_state",
+        "strikes",
+    ] {
+        assert_eq!(after["sibling"][field], before["sibling"][field]);
+    }
+    assert_eq!(after["run"]["recovery"], "interrupted");
+    assert_eq!(after["run"]["stop_pending"], true);
+    assert_eq!(after["run"]["claims"][0]["outcome"], "expired");
+    let events: Vec<String> = store
+        .db
+        .prepare(
+            "SELECT kind FROM activity WHERE issue_id=?
+             AND kind IN ('claim_expired','claim_revoked','issue_directly_moved') ORDER BY sequence",
+        )?
+        .query_map([id.to_string()], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(events, ["claim_expired", "issue_directly_moved"]);
+    Ok(())
 }
 
 #[test]

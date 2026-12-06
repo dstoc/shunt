@@ -200,18 +200,29 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn move_issue(&mut self, key: &str, id: Uuid, body: DirectMove) -> Result<()> {
+    pub(crate) fn move_issue(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        id: Uuid,
+        body: DirectMove,
+    ) -> Result<()> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        self.sweep_at((self.clock)())?;
+        let now = (self.clock)();
+        let qualified = project.is_some();
+        if !qualified {
+            self.sweep_at(now)?;
+        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let issue = id.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        let project = project.unwrap_or(agent_work::PROJECT);
+        issues::require_project_issue(&tx, project, &issue)?;
         restore::allow_work(&tx)?;
-        project_archive::allow_write(&tx, agent_work::PROJECT)?;
+        project_archive::allow_write(&tx, project)?;
         let current = workflow(&tx, &issue, Actor::User)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
         let entry = current
@@ -237,6 +248,9 @@ impl Store {
                 .checked_add(1)
                 .ok_or(Error::Conflict("issue version exhausted"))?,
         };
+        // Preserve the deadline-based outcome before looking for a live claim to revoke.
+        // Qualified requests commit recovery only if the move succeeds.
+        let recovered = qualified && recovery::expire(&tx, now)?;
         let claim: Option<String> = tx
             .query_row(
                 "SELECT id FROM claims WHERE issue_id=? AND state_entry=? AND outcome IS NULL",
@@ -269,6 +283,7 @@ impl Store {
             super::agent_controls::revoke(&tx, &claim)?;
         }
         tx.commit()?;
+        self.dispatch_changed |= recovered;
         Ok(())
     }
 
