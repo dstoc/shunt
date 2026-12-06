@@ -246,7 +246,9 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route(
             "/v1/projects/{project}/issues/{id}/folders",
-            get(folders::current),
+            get(folders::current)
+                .post(folders::upload)
+                .layer(DefaultBodyLimit::max(crate::artifacts::folder::MAX_PAYLOAD)),
         )
         .route("/v1/issues/{id}/folders/{version}", get(folders::manifest))
         .route(

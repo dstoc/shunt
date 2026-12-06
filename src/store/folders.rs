@@ -6,17 +6,16 @@ impl Store {
     pub fn publish_folder(
         &mut self,
         key: &str,
+        project: Option<&str>,
         issue: Uuid,
         publish: Publish,
         folder: CheckedFolder,
     ) -> Result<Receipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+        let project = self.owner_issue_project(key, project)?;
         let hash = folder.digest();
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
-        issues::require_project_issue(&tx, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&tx, project, &issue)?;
         let request_id = publish.request_id.to_string();
         let previous: Option<(String, String, i64, Vec<u8>)> = tx
             .query_row(
