@@ -60,22 +60,30 @@ pub(super) async fn reaffirm(
     ))
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct ArtifactMetadataPath {
+    project: Option<String>,
+    id: Uuid,
+}
+
 pub(super) async fn find_version(
     State(app): State<App>,
-    Path(issue): Path<Uuid>,
+    Path(ArtifactMetadataPath { project, id }): Path<ArtifactMetadataPath>,
     Query(query): Query<FindVersion>,
     headers: HeaderMap,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.find_artifact_version(&key, issue, &query.name, query.version))
-            .await?,
+        app.db(move |db| {
+            db.find_artifact_version(&key, project.as_deref(), id, &query.name, query.version)
+        })
+        .await?,
     ))
 }
 
 pub(super) async fn names(
     State(app): State<App>,
-    Path(issue): Path<Uuid>,
+    Path(ArtifactMetadataPath { project, id }): Path<ArtifactMetadataPath>,
     headers: HeaderMap,
     query: Result<Query<ListNames>, QueryRejection>,
 ) -> Result<Response, ApiError> {
@@ -84,14 +92,14 @@ pub(super) async fn names(
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid artifact list query"));
     let page = app
-        .db(move |db| db.artifact_names(&key, issue, query))
+        .db(move |db| db.artifact_names(&key, project.as_deref(), id, query))
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
 pub(super) async fn versions(
     State(app): State<App>,
-    Path(issue): Path<Uuid>,
+    Path(ArtifactMetadataPath { project, id }): Path<ArtifactMetadataPath>,
     headers: HeaderMap,
     query: Result<Query<ShowVersions>, QueryRejection>,
 ) -> Result<Response, ApiError> {
@@ -100,7 +108,7 @@ pub(super) async fn versions(
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid artifact history query"));
     let page = app
-        .db(move |db| db.artifact_versions(&key, issue, query))
+        .db(move |db| db.artifact_versions(&key, project.as_deref(), id, query))
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }

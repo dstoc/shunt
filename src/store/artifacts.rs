@@ -146,6 +146,7 @@ impl Store {
     pub fn find_artifact_version(
         &self,
         key: &str,
+        project: Option<&str>,
         issue: Uuid,
         name: &str,
         version: Option<Uuid>,
@@ -154,7 +155,7 @@ impl Store {
             return Err(Error::Unauthorized);
         }
         let issue = issue.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
         let Some(version) = version else {
             return self.latest_artifact(&issue, name);
         };
@@ -182,6 +183,7 @@ impl Store {
     pub(crate) fn artifact_names(
         &self,
         key: &str,
+        project: Option<&str>,
         issue: Uuid,
         query: Result<ListNames>,
     ) -> Result<NamePage> {
@@ -193,7 +195,7 @@ impl Store {
             check_name(after)?;
         }
         let issue = issue.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
 
         // Seek to each next name on (issue, name, base_version) without
         // walking the versions of the preceding name.
@@ -220,6 +222,7 @@ impl Store {
     pub(crate) fn artifact_versions(
         &self,
         key: &str,
+        project: Option<&str>,
         issue: Uuid,
         query: Result<ShowVersions>,
     ) -> Result<VersionPage> {
@@ -232,7 +235,7 @@ impl Store {
             return Err(Error::Invalid("before must be a positive issue version"));
         }
         let issue = issue.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
         let current = self.latest_artifact(&issue, &name)?;
         let before = before
             .unwrap_or(current.issue_version)
@@ -492,23 +495,25 @@ mod tests {
                 (
                     "file names",
                     store
-                        .artifact_names(USER, issue, Ok(ListNames { after: None }))
+                        .artifact_names(USER, None, issue, Ok(ListNames { after: None }))
                         .map(drop),
                 ),
                 (
                     "file versions",
-                    store.artifact_versions(USER, issue, versions()).map(drop),
+                    store
+                        .artifact_versions(USER, None, issue, versions())
+                        .map(drop),
                 ),
                 (
                     "current file",
                     store
-                        .find_artifact_version(USER, issue, NAME, None)
+                        .find_artifact_version(USER, None, issue, NAME, None)
                         .map(drop),
                 ),
                 (
                     "exact file",
                     store
-                        .find_artifact_version(USER, issue, NAME, Some(foreign_file))
+                        .find_artifact_version(USER, None, issue, NAME, Some(foreign_file))
                         .map(drop),
                 ),
                 (
@@ -540,7 +545,7 @@ mod tests {
         }
         for result in [
             store
-                .find_artifact_version(USER, local, NAME, Some(foreign_file))
+                .find_artifact_version(USER, None, local, NAME, Some(foreign_file))
                 .map(drop),
             store
                 .artifact_content(USER, None, local, foreign_file)

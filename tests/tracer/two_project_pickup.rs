@@ -1123,6 +1123,74 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(fs::read(&absent).unwrap(), replacement);
 
+    let sibling_names = owner(&url, &["artifact", "list", "Ops Team/1", "--json"]);
+    assert_eq!(
+        sibling_names,
+        json!({"items":[{"name":"proof","version_id":held["version_id"],"issue_version":held["issue_version"]}],"next_after":null})
+    );
+    assert_eq!(
+        owner(&url, &["artifact", "list", "1", "--json"]),
+        json!({"items":[{"name":"local-proof","version_id":configured["version_id"],"issue_version":configured["issue_version"]}],"next_after":null})
+    );
+    let versions = command()
+        .env("SHUNT_API_KEY", USER)
+        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_PROJECT", "Ops Team")
+        .args(["artifact", "show", "1", "proof", "--json"])
+        .output()
+        .unwrap();
+    assert!(versions.status.success(), "{versions:?}");
+    let history = json!({"name":"proof","current":held,"history":[receipt],"next_before":null});
+    assert_eq!(
+        serde_json::from_slice::<Value>(&versions.stdout).unwrap(),
+        history
+    );
+    assert_eq!(
+        owner(&url, &["artifact", "current", "ops/1", "proof"]),
+        held
+    );
+    assert_eq!(
+        owner(&url, &["artifact", "current", default_id, "local-proof"]),
+        configured
+    );
+
+    let exact_query = format!("?name=proof&version={pinned}");
+    let metadata = |project: &str, id: &str, suffix: &str, key: &str| {
+        http()
+            .get(format!(
+                "{url}/v1/projects/{project}/issues/{id}/artifacts{suffix}"
+            ))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+    };
+    for (suffix, expected, no_store) in [
+        ("/names", &sibling_names, true),
+        ("/versions?name=proof", &history, true),
+        ("?name=proof", &held, false),
+        (&exact_query, &receipt, false),
+    ] {
+        let response = metadata("ops", issue, suffix, USER)
+            .error_for_status()
+            .unwrap();
+        if no_store {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        assert_eq!(&response.json::<Value>().unwrap(), expected);
+        let wrong = metadata("default", issue, suffix, USER);
+        let missing = metadata("default", &unknown, suffix, USER);
+        assert_eq!(wrong.status(), 404);
+        assert_eq!(missing.status(), wrong.status());
+        assert_eq!(missing.bytes().unwrap(), wrong.bytes().unwrap());
+        for denied in [EXTERNAL, RUNNER, key] {
+            assert_eq!(metadata("ops", issue, suffix, denied).status(), 403);
+        }
+    }
+    assert_eq!(
+        metadata("ops", issue, "/versions?name=proof&before=0", USER).status(),
+        422
+    );
+
     stop_activity_server(restored);
     let db = Connection::open(&fixture.db).unwrap();
     let versions: Vec<i64> = db.prepare(
