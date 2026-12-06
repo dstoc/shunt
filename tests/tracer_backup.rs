@@ -407,10 +407,11 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 422"));
 
-    for selector in ["sibling", name.as_str()] {
-        let selected = owner(&["--project", selector, "issue", "list", "--json"])?;
-        assert!(selected.status.success(), "{selected:?}");
-    }
+    let selected = owner(&["--project", "sibling", "issue", "list", "--json"])?;
+    assert!(selected.status.success(), "{selected:?}");
+    let rejected = owner(&["--project", &name, "issue", "list", "--json"])?;
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid project ID"));
     let list = owner(&["project", "list"])?;
     assert!(list.status.success(), "{list:?}");
     let catalog: Value = serde_json::from_slice(&list.stdout)?;
