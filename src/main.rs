@@ -956,67 +956,79 @@ fn main() -> Result<()> {
                     let agent = (api_key::Kind::of(&key) == Some(api_key::Kind::Run))
                         .then(require_agent_work_credentials)
                         .transpose()?;
-                    let (prerequisite, dependent) = if let Some((run, execution, key)) = &agent {
-                        (
-                            resolve_agent_issue(&api, key, (*run, *execution), &args.blocker)?,
-                            resolve_agent_issue(&api, key, (*run, *execution), &args.blocked)?,
-                        )
-                    } else {
-                        (
-                            project.resolve_blocker_relation("blocker", &args.blocker)?,
-                            project.resolve_blocker_relation("blocked", &args.blocked)?,
-                        )
-                    };
-                    let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
                     let request = match agent {
-                        Some((run, execution, key)) => api
-                            .request(method, &path, &key)
-                            .query(&[("run_id", run), ("execution_id", execution)]),
-                        None => api.request(method, &path, &key),
+                        Some((run, execution, key)) => {
+                            let prerequisite =
+                                resolve_agent_issue(&api, &key, (run, execution), &args.blocker)?;
+                            let dependent =
+                                resolve_agent_issue(&api, &key, (run, execution), &args.blocked)?;
+                            let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
+                            api.request(method, &path, &key)
+                                .query(&[("run_id", run), ("execution_id", execution)])
+                        }
+                        None => {
+                            let (dependent, dependent_project) =
+                                project.owner_relation_operand(&args.blocked)?;
+                            let (prerequisite, prerequisite_project) =
+                                project.owner_relation_operand(&args.blocker)?;
+                            let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
+                            let query = [
+                                ("dependent_project", dependent_project.as_deref()),
+                                ("prerequisite_project", prerequisite_project.as_deref()),
+                            ];
+                            let query: Vec<_> = query
+                                .into_iter()
+                                .filter_map(|(name, value)| value.map(|value| (name, value)))
+                                .collect();
+                            api.request(method, &path, &key).query(&query)
+                        }
                     };
                     client::request(request)?;
                     return Ok(());
                 }
                 Issue::Duplicate { command } => {
-                    let agent = agent_issue_selected()
-                        .then(require_agent_work_credentials)
-                        .transpose()?;
-                    let mut collection = None;
-                    let mut resolve = |label, reference: &IssueReference| {
-                        if let Some((run, execution, key)) = agent.as_ref() {
-                            resolve_agent_issue(&api, key, (*run, *execution), reference)
-                        } else {
-                            project.resolve_duplicate_relation(label, reference, &mut collection)
+                    let (issue, edit) = match command {
+                        Duplicate::Add { issue, target } => {
+                            (issue, ChangeDuplicate::Add { target })
+                        }
+                        Duplicate::Move { issue, from, to } => {
+                            (issue, ChangeDuplicate::Move { from, to })
+                        }
+                        Duplicate::Remove { issue, target } => {
+                            (issue, ChangeDuplicate::Remove { target })
                         }
                     };
-                    let (issue, edit) = match command {
-                        Duplicate::Add { issue, target } => (
-                            resolve("alias", &issue)?,
-                            ChangeDuplicate::Add {
-                                target: resolve("target", &target)?,
-                            },
-                        ),
-                        Duplicate::Move { issue, from, to } => (
-                            resolve("alias", &issue)?,
-                            ChangeDuplicate::Move {
-                                from: resolve("from", &from)?,
-                                to: resolve("to", &to)?,
-                            },
-                        ),
-                        Duplicate::Remove { issue, target } => (
-                            resolve("alias", &issue)?,
-                            ChangeDuplicate::Remove {
-                                target: resolve("target", &target)?,
-                            },
-                        ),
-                    };
-                    let collection = collection.as_deref().unwrap_or("/v1/issues");
-                    let path = format!("{collection}/{issue}/duplicate");
-                    let request = match agent {
-                        Some((run, execution, key)) => api
-                            .post(&path, &key, &edit)
-                            .query(&[("run_id", run), ("execution_id", execution)]),
-                        None => api.post(&path, &key, &edit),
+                    let request = if agent_issue_selected() {
+                        let (run, execution, key) = require_agent_work_credentials()?;
+                        let resolve = |reference| {
+                            resolve_agent_issue(&api, &key, (run, execution), &reference)
+                        };
+                        let issue = resolve(issue)?;
+                        let edit = edit.try_map(resolve)?;
+                        api.post(&format!("/v1/issues/{issue}/duplicate"), &key, &edit)
+                            .query(&[("run_id", run), ("execution_id", execution)])
+                    } else {
+                        let mut selected = None;
+                        let mut resolve = |reference| {
+                            let (operand, scope) = project.owner_relation_operand(&reference)?;
+                            if let Some(scope) = scope {
+                                if let Some(selected) = &selected {
+                                    anyhow::ensure!(
+                                        selected == &scope,
+                                        "duplicate references must use the same project"
+                                    );
+                                }
+                                selected = Some(scope);
+                            }
+                            Ok(operand)
+                        };
+                        let issue = resolve(issue)?;
+                        let edit = edit.try_map(resolve)?;
+                        let collection = match selected {
+                            Some(project) => format!("/v1/projects/{project}/issues"),
+                            None => "/v1/issues".to_owned(),
+                        };
+                        api.post(&format!("{collection}/{issue}/duplicate"), &key, &edit)
                     };
                     client::request(request)?;
                     return Ok(());

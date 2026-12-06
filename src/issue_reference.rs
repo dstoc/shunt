@@ -171,15 +171,6 @@ impl ConfiguredProject<'_> {
         Ok((path, id))
     }
 
-    pub(crate) fn resolve_owner_issue(&self, reference: &IssueReference) -> Result<Uuid> {
-        match reference {
-            IssueReference::Id(id) => Ok(*id),
-            IssueReference::Number { project, number } => {
-                Ok(self.resolve_owner_number(project.as_deref(), *number)?.1)
-            }
-        }
-    }
-
     fn lookup_number(&self, path: &str, project: Option<&str>, number: i64) -> Result<Uuid> {
         let scope = match project {
             Some(project) => format!("project {project:?}"),
@@ -201,64 +192,17 @@ impl ConfiguredProject<'_> {
         }
     }
 
-    pub(crate) fn resolve_duplicate_relation(
+    /// Pair a numeric relation operand with an explicit project without a lookup.
+    pub(crate) fn owner_relation_operand(
         &self,
-        argument: &str,
         reference: &IssueReference,
-        selected_collection: &mut Option<String>,
-    ) -> Result<Uuid> {
-        let mut resolve = || -> Result<Uuid> {
-            let (project, number) = match reference {
-                IssueReference::Id(id) => return Ok(*id),
-                IssueReference::Number { project, number } => (project, number),
-            };
-            let project = self.resolve_owner_project(project.as_deref())?;
-            let collection = format!("/v1/projects/{project}/issues");
-            if let Some(previous) = selected_collection {
-                ensure!(
-                    *previous == collection,
-                    "duplicate references must use the same project"
-                );
-            }
-            let id = self.lookup_number(&collection, Some(&project), *number)?;
-            *selected_collection = Some(collection);
-            Ok(id)
-        };
-        let id = resolve().with_context(|| format!("resolve {argument}"))?;
-        log_relation(argument, reference, id);
-        Ok(id)
-    }
-
-    pub(crate) fn resolve_blocker_relation(
-        &self,
-        argument: &str,
-        reference: &IssueReference,
-    ) -> Result<Uuid> {
-        let id = self
-            .resolve_owner_issue(reference)
-            .with_context(|| format!("resolve {argument}"))?;
-        log_relation(argument, reference, id);
-        Ok(id)
-    }
-}
-
-fn log_relation(argument: &str, reference: &IssueReference, id: Uuid) {
-    match reference {
-        IssueReference::Number {
-            project: Some(project),
-            number,
-        } => {
-            eprintln!(
-                "Resolved {argument} issue reference {} to {id}",
-                IssueReference::format_number(project, *number).escape_debug()
-            );
+    ) -> Result<(String, Option<String>)> {
+        match reference {
+            IssueReference::Id(id) => Ok((id.to_string(), None)),
+            IssueReference::Number { project, number } => Ok((
+                number.to_string(),
+                Some(self.resolve_owner_project(project.as_deref())?),
+            )),
         }
-        IssueReference::Number {
-            project: None,
-            number,
-        } => {
-            eprintln!("Resolved {argument} issue number {number} to {id}");
-        }
-        IssueReference::Id(_) => {}
     }
 }

@@ -603,6 +603,23 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
             .status()
     };
     let before = view(&url, &other_alias);
+    for (path, target) in [
+        ("/v1/issues/5/duplicate".to_owned(), json!(unclaimed)),
+        (format!("/v1/issues/{other_alias}/duplicate"), json!("3")),
+        (
+            format!("/v1/projects/default/issues/{other_alias}/duplicate"),
+            json!("default/3"),
+        ),
+    ] {
+        let response = http()
+            .post(format!("{url}{path}"))
+            .bearer_auth(USER)
+            .json(&json!({"action":"add","target":target}))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 422);
+        assert_eq!(view(&url, &other_alias), before);
+    }
     assert_eq!(qualified("default"), 204);
     let after = view(&url, &other_alias);
     assert_eq!(after["duplicate_of"], unclaimed);

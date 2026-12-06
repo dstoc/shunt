@@ -462,7 +462,11 @@ fn read_agent_issue(db: &Connection, id: Uuid) -> Result<AgentIssueView> {
     )?)
 }
 
-fn resolve_project_path_issue(db: &Connection, project: &str, reference: &str) -> Result<Uuid> {
+pub(super) fn resolve_project_path_issue(
+    db: &Connection,
+    project: &str,
+    reference: &str,
+) -> Result<Uuid> {
     // The path already provides the project, so the operand cannot qualify it again.
     match reference.parse() {
         Ok(reference @ (IssueReference::Id(_) | IssueReference::Number { project: None, .. })) => {
