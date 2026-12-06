@@ -3,18 +3,19 @@ use crate::artifacts::Receipt;
 use crate::artifacts::folder::{CheckedFolder, Entry, MAX_FILES, Publish, manifest_digest};
 
 impl Store {
-    pub fn publish_folder(
+    pub fn publish_folder<'a>(
         &mut self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         publish: Publish,
         folder: CheckedFolder,
     ) -> Result<Receipt> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
+        let selected = project;
+        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
         let hash = folder.digest();
         let tx = self.db.transaction()?;
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&tx, selected)?;
         issues::require_project_issue(&tx, project, &issue)?;
         let request_id = publish.request_id.to_string();
         let previous = tx
@@ -101,15 +102,16 @@ impl Store {
         })
     }
 
-    pub fn folder_current(
+    pub fn folder_current<'a>(
         &self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         name: String,
     ) -> Result<Receipt> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
-        let issue = issue.to_string();
+        let selected = project;
+        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db
             .query_row(
@@ -128,30 +130,32 @@ impl Store {
             .ok_or(Error::MissingArtifact)
     }
 
-    pub fn folder_manifest(
+    pub fn folder_manifest<'a>(
         &self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         id: Uuid,
     ) -> Result<Vec<Entry>> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
-        let issue = issue.to_string();
+        let selected = project;
+        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         let version = id.to_string();
         manifest(&self.db, &issue, &version)
     }
 
-    pub fn folder_member(
+    pub fn folder_member<'a>(
         &self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         id: Uuid,
         path: String,
     ) -> Result<Vec<u8>> {
-        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
-        let issue = issue.to_string();
+        let selected = project;
+        let project = self.owner_registry_project(key, selected.unwrap_or(agent_work::PROJECT))?;
+        let issue = issue.into().resolve(&self.db, selected)?;
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db
             .query_row(

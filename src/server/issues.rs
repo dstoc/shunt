@@ -51,7 +51,29 @@ pub(super) async fn edit_with_scope(
     }
 }
 
-fn require_legacy_issue_uuid(project: Option<&str>, id: &str) -> Result<(), &'static str> {
+/// Validate syntax before dispatching to a transaction that can expire old work.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "String")]
+pub(super) struct BareIssuePath(pub(super) String);
+
+impl TryFrom<String> for BareIssuePath {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        use crate::issue_reference::IssueReference;
+        match value.parse() {
+            Ok(IssueReference::Id(_) | IssueReference::Number { project: None, .. }) => {
+                Ok(Self(value))
+            }
+            _ => Err("expected an issue UUID or positive number"),
+        }
+    }
+}
+
+pub(super) fn require_legacy_issue_uuid(
+    project: Option<&str>,
+    id: &str,
+) -> Result<(), &'static str> {
     if project.is_none() && Uuid::parse_str(id).is_err() {
         return Err("expected an issue UUID for an unscoped path");
     }

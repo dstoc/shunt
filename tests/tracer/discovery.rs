@@ -1469,7 +1469,42 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert!(!denied.status.success() && denied.stdout.is_empty());
     // Resolve an unclaimed issue for reading, but never for publishing evidence.
     assert_eq!(value(&["issue", "show", "2"])["issue_id"], second);
-    let base = value(&["issue", "show", "1"])["version"].to_string();
+    let base_view = value(&["issue", "show", "1"]);
+    let base = base_view["version"].to_string();
+    let cross_project = attach("default/1", &base, &request);
+    assert!(!cross_project.status.success() && cross_project.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&cross_project.stderr).contains("HTTP 404"));
+    let payload = b"https://example.invalid/proof";
+    let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, payload));
+    let raw_upload = |path: &str, credential: &str| {
+        http()
+            .post(format!("{url}{path}"))
+            .bearer_auth(credential)
+            .query(&[
+                ("name", "evidence"),
+                ("base_version", base.as_str()),
+                ("request_id", request.as_str()),
+                ("sha256", hash.as_str()),
+                ("kind", "link"),
+                ("project", "ops"),
+            ])
+            .body(payload.as_slice())
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        raw_upload(
+            &format!("/v1/agents/{id}/executions/{execution}/issues/invalid/artifacts"),
+            key,
+        )
+        .status(),
+        400
+    );
+    assert_eq!(
+        raw_upload(&format!("/v1/issues/{first}/artifacts"), USER).status(),
+        422
+    );
+    assert_eq!(value(&["issue", "show", "1"]), base_view);
     let written = attach("ops/1", &base, &request);
     assert!(written.status.success(), "{written:?}");
     let retry = attach(first, &base, &request);

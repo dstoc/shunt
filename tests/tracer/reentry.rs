@@ -1676,6 +1676,17 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
     assert_eq!(receipt["issue_version"], 4);
     args[1] = "1";
     assert_eq!(artifact(&url, "ops", &args), receipt);
+    assert_eq!(
+        quarantine::post(&path, USER, request.clone())
+            .json::<Value>()
+            .unwrap(),
+        receipt
+    );
+    let unscoped_number = format!("{url}/v1/issues/1/artifacts/reaffirm");
+    assert_eq!(
+        quarantine::post(&unscoped_number, USER, request.clone()).status(),
+        400
+    );
     let after = show(&url, reference);
     assert_eq!(after["state_entry_version"], before["state_entry_version"]);
     assert_eq!(after["workflow_state"], before["workflow_state"]);

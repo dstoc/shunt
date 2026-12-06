@@ -613,7 +613,10 @@ struct BlockerActor {
 
 async fn set_blocker(
     State(app): State<App>,
-    Path((dependent, prerequisite)): Path<(String, String)>,
+    Path((issues::BareIssuePath(dependent), issues::BareIssuePath(prerequisite))): Path<(
+        issues::BareIssuePath,
+        issues::BareIssuePath,
+    )>,
     method: axum::http::Method,
     headers: HeaderMap,
     actor: Result<Query<BlockerActor>, axum::extract::rejection::QueryRejection>,
@@ -701,7 +704,7 @@ async fn resolve_agent_issue(
 
 async fn confirm_handoff(
     State(app): State<App>,
-    Path((id, issue)): Path<(Uuid, String)>,
+    Path((id, issues::BareIssuePath(issue))): Path<(Uuid, issues::BareIssuePath)>,
     h: HeaderMap,
     Query(query): Query<AgentIssueProjectQuery>,
     Json(req): Json<ConfirmHandoff>,
@@ -770,10 +773,31 @@ async fn show(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(try_from = "IssueRunParams")]
 struct IssueRun {
     project: Option<String>,
-    id: Uuid,
+    id: String,
     run: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+struct IssueRunParams {
+    project: Option<String>,
+    id: String,
+    run: Uuid,
+}
+
+impl TryFrom<IssueRunParams> for IssueRun {
+    type Error = &'static str;
+
+    fn try_from(path: IssueRunParams) -> Result<Self, Self::Error> {
+        issues::require_legacy_issue_uuid(path.project.as_deref(), &path.id)?;
+        Ok(Self {
+            project: path.project,
+            id: path.id,
+            run: path.run,
+        })
+    }
 }
 
 async fn show_run(
@@ -788,7 +812,7 @@ async fn show_run(
             Ok(serde_json::to_value(db.show_run(
                 &key,
                 path.project.as_deref(),
-                path.id,
+                path.id.as_str(),
                 path.run,
             )?)?)
         })
@@ -1242,7 +1266,7 @@ struct AgentIssueProjectQuery {
 
 async fn agent_issue_workflow(
     State(app): State<App>,
-    Path((run, issue)): Path<(Uuid, String)>,
+    Path((run, issues::BareIssuePath(issue))): Path<(Uuid, issues::BareIssuePath)>,
     headers: HeaderMap,
     Query(query): Query<AgentIssueWorkflowQuery>,
 ) -> Result<Json<ClaimWorkflow>, ApiError> {
@@ -1262,7 +1286,7 @@ async fn agent_issue_workflow(
 
 async fn agent_issue_action(
     State(app): State<App>,
-    Path((run, issue)): Path<(Uuid, String)>,
+    Path((run, issues::BareIssuePath(issue))): Path<(Uuid, issues::BareIssuePath)>,
     headers: HeaderMap,
     Query(query): Query<AgentIssueProjectQuery>,
     Json(body): Json<Act>,

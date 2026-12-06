@@ -4,7 +4,7 @@ use crate::artifacts::folder::{CheckedFolder, Entry, Publish};
 
 pub(super) async fn upload(
     State(app): State<App>,
-    Path(path): Path<FolderIssue>,
+    Path(path): Path<issues::OwnerIssuePath>,
     Query(publish): Query<Publish>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
@@ -15,23 +15,16 @@ pub(super) async fn upload(
         .map_err(|_| ApiError::Domain(Error::Invalid("invalid folder manifest or content")))?;
     Ok(Json(
         app.change(move |db| {
-            db.publish_folder(&key, path.project.as_deref(), path.id, publish, folder)
+            db.publish_folder(
+                &key,
+                path.project.as_deref(),
+                path.id.as_str(),
+                publish,
+                folder,
+            )
         })
         .await?,
     ))
-}
-
-#[derive(serde::Deserialize)]
-pub(super) struct FolderIssue {
-    project: Option<String>,
-    id: Uuid,
-}
-
-#[derive(serde::Deserialize)]
-pub(super) struct FolderVersion {
-    project: Option<String>,
-    id: Uuid,
-    version: Uuid,
 }
 
 #[derive(serde::Deserialize)]
@@ -41,26 +34,35 @@ pub(super) struct Name {
 
 pub(super) async fn current(
     State(app): State<App>,
-    Path(path): Path<FolderIssue>,
+    Path(path): Path<issues::OwnerIssuePath>,
     Query(name): Query<Name>,
     headers: HeaderMap,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.folder_current(&key, path.project.as_deref(), path.id, name.name))
-            .await?,
+        app.db(move |db| {
+            db.folder_current(&key, path.project.as_deref(), path.id.as_str(), name.name)
+        })
+        .await?,
     ))
 }
 
 pub(super) async fn manifest(
     State(app): State<App>,
-    Path(path): Path<FolderVersion>,
+    Path(path): Path<artifacts::ArtifactPath>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Entry>>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.folder_manifest(&key, path.project.as_deref(), path.id, path.version))
-            .await?,
+        app.db(move |db| {
+            db.folder_manifest(
+                &key,
+                path.project.as_deref(),
+                path.id.as_str(),
+                path.version,
+            )
+        })
+        .await?,
     ))
 }
 
@@ -71,7 +73,7 @@ pub(super) struct Member {
 
 pub(super) async fn member(
     State(app): State<App>,
-    Path(path): Path<FolderVersion>,
+    Path(path): Path<artifacts::ArtifactPath>,
     Query(member): Query<Member>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -81,7 +83,7 @@ pub(super) async fn member(
             db.folder_member(
                 &key,
                 path.project.as_deref(),
-                path.id,
+                path.id.as_str(),
                 path.version,
                 member.path,
             )

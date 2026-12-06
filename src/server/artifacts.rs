@@ -10,6 +10,11 @@ pub(super) async fn upload(
     bytes: axum::body::Bytes,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
+    if meta.project.is_some() {
+        return Err(ApiError::Domain(Error::Invalid(
+            "owner upload selects the project in its path",
+        )));
+    }
     let checked = meta.check(bytes).map_err(ApiError::Domain)?;
     Ok(Json(
         app.change(move |db| db.publish_artifact(&key, issue, checked))
@@ -19,31 +24,47 @@ pub(super) async fn upload(
 
 pub(super) async fn upload_for_agent(
     State(app): State<App>,
-    Path((run, execution, issue)): Path<(Uuid, Uuid, Uuid)>,
-    Query(meta): Query<Upload>,
+    Path((run, execution, issues::BareIssuePath(issue))): Path<(Uuid, Uuid, issues::BareIssuePath)>,
+    Query(mut meta): Query<Upload>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
+    let selected = meta.project.take();
     let checked = meta.check(bytes).map_err(ApiError::Domain)?;
     Ok(Json(
-        app.change(move |db| db.publish_artifact_for_agent(run, &key, execution, issue, checked))
-            .await?,
+        app.change(move |db| {
+            db.publish_artifact_for_agent_reference(
+                run,
+                &key,
+                execution,
+                (&issue, selected.as_deref()),
+                checked,
+            )
+        })
+        .await?,
     ))
 }
 
 pub(super) async fn upload_selected(
     State(app): State<App>,
-    Path((project, issue)): Path<(String, Uuid)>,
+    Path((project, issue)): Path<(String, String)>,
     Query(meta): Query<Upload>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
+    if meta.project.is_some() {
+        return Err(ApiError::Domain(Error::Invalid(
+            "owner upload selects the project in its path",
+        )));
+    }
     let checked = meta.check(bytes).map_err(ApiError::Domain)?;
     Ok(Json(
-        app.change(move |db| db.publish_artifact_in_scope(&key, Some(&project), issue, checked))
-            .await?,
+        app.change(move |db| {
+            db.publish_artifact_in_scope(&key, Some(&project), issue.as_str(), checked)
+        })
+        .await?,
     ))
 }
 
@@ -62,33 +83,35 @@ pub(super) async fn reaffirm(
 
 pub(super) async fn reaffirm_selected(
     State(app): State<App>,
-    Path((project, issue)): Path<(String, Uuid)>,
+    Path((project, issue)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<Reaffirm>,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.change(move |db| db.reaffirm_artifact_in_scope(&key, Some(&project), issue, body))
-            .await?,
+        app.change(move |db| {
+            db.reaffirm_artifact_in_scope(&key, Some(&project), issue.as_str(), body)
+        })
+        .await?,
     ))
-}
-
-#[derive(serde::Deserialize)]
-pub(super) struct ArtifactMetadataPath {
-    project: Option<String>,
-    id: Uuid,
 }
 
 pub(super) async fn find_version(
     State(app): State<App>,
-    Path(ArtifactMetadataPath { project, id }): Path<ArtifactMetadataPath>,
+    Path(issues::OwnerIssuePath { project, id }): Path<issues::OwnerIssuePath>,
     Query(query): Query<FindVersion>,
     headers: HeaderMap,
 ) -> Result<Json<Version>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
         app.db(move |db| {
-            db.find_artifact_version(&key, project.as_deref(), id, &query.name, query.version)
+            db.find_artifact_version(
+                &key,
+                project.as_deref(),
+                id.as_str(),
+                &query.name,
+                query.version,
+            )
         })
         .await?,
     ))
@@ -96,7 +119,7 @@ pub(super) async fn find_version(
 
 pub(super) async fn names(
     State(app): State<App>,
-    Path(ArtifactMetadataPath { project, id }): Path<ArtifactMetadataPath>,
+    Path(issues::OwnerIssuePath { project, id }): Path<issues::OwnerIssuePath>,
     headers: HeaderMap,
     query: Result<Query<ListNames>, QueryRejection>,
 ) -> Result<Response, ApiError> {
@@ -105,14 +128,14 @@ pub(super) async fn names(
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid artifact list query"));
     let page = app
-        .db(move |db| db.artifact_names(&key, project.as_deref(), id, query))
+        .db(move |db| db.artifact_names(&key, project.as_deref(), id.as_str(), query))
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
 pub(super) async fn versions(
     State(app): State<App>,
-    Path(ArtifactMetadataPath { project, id }): Path<ArtifactMetadataPath>,
+    Path(issues::OwnerIssuePath { project, id }): Path<issues::OwnerIssuePath>,
     headers: HeaderMap,
     query: Result<Query<ShowVersions>, QueryRejection>,
 ) -> Result<Response, ApiError> {
@@ -121,16 +144,37 @@ pub(super) async fn versions(
         .map(|Query(query)| query)
         .map_err(|_| Error::Invalid("invalid artifact history query"));
     let page = app
-        .db(move |db| db.artifact_versions(&key, project.as_deref(), id, query))
+        .db(move |db| db.artifact_versions(&key, project.as_deref(), id.as_str(), query))
         .await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
 #[derive(serde::Deserialize)]
+#[serde(try_from = "ArtifactPathParams")]
 pub(super) struct ArtifactPath {
+    pub(super) project: Option<String>,
+    pub(super) id: String,
+    pub(super) version: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+struct ArtifactPathParams {
     project: Option<String>,
-    id: Uuid,
+    id: String,
     version: Uuid,
+}
+
+impl TryFrom<ArtifactPathParams> for ArtifactPath {
+    type Error = &'static str;
+
+    fn try_from(path: ArtifactPathParams) -> Result<Self, Self::Error> {
+        issues::require_legacy_issue_uuid(path.project.as_deref(), &path.id)?;
+        Ok(Self {
+            project: path.project,
+            id: path.id,
+            version: path.version,
+        })
+    }
 }
 
 pub(super) async fn download(
@@ -144,7 +188,7 @@ pub(super) async fn download(
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     let bytes = app
-        .db(move |db| db.artifact_content(&key, project.as_deref(), id, version))
+        .db(move |db| db.artifact_content(&key, project.as_deref(), id.as_str(), version))
         .await?;
     Ok(attachment(bytes))
 }

@@ -6,7 +6,7 @@ impl Store {
         &mut self,
         owner: &str,
         project: Option<&str>,
-        id: impl Into<issues::OwnerWriteIssue<'a>>,
+        id: impl Into<issues::OwnerIssueOperand<'a>>,
         base_version: Result<i64>,
     ) -> Result<()> {
         let selected = project;

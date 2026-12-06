@@ -5,7 +5,6 @@ use crate::artifacts::{
 };
 use crate::store::{Error, Result, Store, agent_work, folders, issues};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use uuid::Uuid;
 
 const PAGE_SIZE: usize = 32;
 
@@ -64,11 +63,11 @@ pub(in crate::store) fn ensure_new_upload_request(
 }
 
 impl Store {
-    pub fn find_artifact_version(
+    pub fn find_artifact_version<'a>(
         &self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         name: &str,
         version: Option<i64>,
     ) -> Result<Version> {
@@ -79,7 +78,7 @@ impl Store {
         if version.is_some_and(|version| version < 1) {
             return Err(Error::Invalid("expected a positive artifact version"));
         }
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&self.db, project)?;
         issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
         self.artifact_at_or_before(&issue, name, version.unwrap_or(i64::MAX))?
             .filter(|item| version.is_none_or(|version| item.version == version))
@@ -99,11 +98,11 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn artifact_names(
+    pub(crate) fn artifact_names<'a>(
         &self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         query: Result<ListNames>,
     ) -> Result<NamePage> {
         if !self.keys.user(key) {
@@ -113,7 +112,7 @@ impl Store {
         if let Some(after) = &query.after {
             check_name(after)?;
         }
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&self.db, project)?;
         issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
 
         // Seek to each next name without walking the preceding name's versions.
@@ -136,11 +135,11 @@ impl Store {
         Ok(NamePage { items, next_after })
     }
 
-    pub(crate) fn artifact_versions(
+    pub(crate) fn artifact_versions<'a>(
         &self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerIssueOperand<'a>>,
         query: Result<ShowVersions>,
     ) -> Result<VersionPage> {
         if !self.keys.user(key) {
@@ -151,7 +150,7 @@ impl Store {
         if before.is_some_and(|version| version < 1) {
             return Err(Error::Invalid("before must be a positive artifact version"));
         }
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&self.db, project)?;
         issues::require_project_issue(&self.db, project.unwrap_or(agent_work::PROJECT), &issue)?;
         let current = self
             .artifact_at_or_before(&issue, &name, i64::MAX)?

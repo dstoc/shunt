@@ -158,7 +158,7 @@ impl Store {
         &mut self,
         user: &str,
         project: Option<&str>,
-        child: impl Into<issues::OwnerWriteIssue<'a>>,
+        child: impl Into<issues::OwnerIssueOperand<'a>>,
         body: Review,
     ) -> Result<()> {
         let selected = project;

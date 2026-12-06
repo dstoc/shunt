@@ -1248,6 +1248,15 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             assert_eq!(response.headers()["cache-control"], "no-store");
         }
         assert_eq!(&response.json::<Value>().unwrap(), expected);
+        let numbered = metadata("ops", "1", suffix, USER)
+            .error_for_status()
+            .unwrap();
+        if no_store {
+            assert_eq!(numbered.headers()["cache-control"], "no-store");
+        }
+        assert_eq!(&numbered.json::<Value>().unwrap(), expected);
+        assert_eq!(metadata("auto", "1", suffix, USER).status(), 404);
+        assert_eq!(metadata("ops", "999", suffix, USER).status(), 404);
         let wrong = metadata("default", issue, suffix, USER);
         let missing = metadata("default", &unknown, suffix, USER);
         assert_eq!(wrong.status(), 404);

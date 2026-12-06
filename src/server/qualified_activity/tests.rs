@@ -447,6 +447,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             sha256: hex::encode(digest(&SHA256, bytes)),
             kind: shunt::workflow_graph::ArtifactKind::File,
             content_type: None,
+            project: None,
         };
         Ok(store.publish_artifact_in_scope(
             OWNER,

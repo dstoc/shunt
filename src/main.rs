@@ -1046,13 +1046,13 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Usage { id, run } => {
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     client::request(api.get(&format!("{path}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
                     let path = match run {
                         Some(run) => {
-                            let path = project.owner_issue_path(&id)?;
+                            let path = project.owner_show_path(&id, None)?;
                             format!("{path}/runs/{run}")
                         }
                         None => project.owner_show_path(&id, cli.project.as_deref())?,

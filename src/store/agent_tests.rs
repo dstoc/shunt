@@ -1239,6 +1239,7 @@ fn artifact_upload_replay_is_bound_to_the_original_live_claim() {
             sha256: hex::encode(digest(&SHA256, bytes)),
             kind: shunt::workflow_graph::ArtifactKind::File,
             content_type: None,
+            project: None,
         }
         .check(bytes.into())
         .unwrap()
