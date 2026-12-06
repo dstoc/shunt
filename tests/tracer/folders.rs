@@ -102,9 +102,11 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
         }
         Ok(output)
     };
-    let current = invoke(USER, &["current", "1", name])?;
-    assert!(current.status.success());
-    assert_eq!(serde_json::from_slice::<Value>(&current.stdout)?, recent);
+    for reference in ["default/1", id.as_str()] {
+        let current = invoke(USER, &["current", reference, name])?;
+        assert!(current.status.success(), "{current:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&current.stdout)?, recent);
+    }
     let first_id = first["version_id"].as_str().unwrap();
     let shown = invoke(USER, &["show", &id, first_id, "--json"])?;
     assert!(shown.status.success());
@@ -117,14 +119,14 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
     let help = String::from_utf8(help.stdout)?;
     assert!(help.contains("type FolderManifest = Array<Entry>;"));
     assert!(help.contains("bytes: number"));
-    let plain = invoke(USER, &["show", "1", first_id])?;
+    let plain = invoke(USER, &["show", "default/1", first_id])?;
     assert!(plain.status.success());
     let text = String::from_utf8(plain.stdout)?;
     assert!(text.starts_with("PATH\tBYTES\tSHA-256\nempty\t0\t"));
     assert!(text.contains("out/page.html\t19\t"));
     assert!(!text.contains("replacement"));
     let out = root.path().join("saved-proof");
-    let downloaded = download(&url, USER, "1", first_id, &out)?;
+    let downloaded = download(&url, USER, "default/1", first_id, &out)?;
     assert!(downloaded.status.success(), "{downloaded:?}");
     assert!(downloaded.stdout.is_empty());
     assert_eq!(fs::read(out.join("out/page.html"))?, b"original file bytes");
@@ -156,6 +158,28 @@ fn folder_cli_reads_exact_versions_in_the_folder_namespace() -> Result<()> {
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains(error));
         assert!(!unused.exists());
+    }
+    for (suffix, query) in [
+        (String::new(), ("name", name)),
+        (format!("/{first_id}"), ("name", name)),
+        (format!("/{first_id}/member"), ("path", "out/page.html")),
+    ] {
+        let get = |project: &str, key: &str| -> Result<_> {
+            Ok(web
+                .get(format!(
+                    "{url}/v1/projects/{project}/issues/{id}/folders{suffix}"
+                ))
+                .query(&[query])
+                .bearer_auth(key)
+                .send()?)
+        };
+        assert_eq!(get("unknown-project", USER)?.status(), 404);
+        assert_eq!(get("unknown-project", RUNNER)?.status(), 403);
+        assert_eq!(get("default", RUNNER)?.status(), 403);
+        let accepted = get("default", USER)?.error_for_status()?;
+        if suffix.ends_with("/member") {
+            assert_eq!(accepted.bytes()?.as_ref(), b"original file bytes");
+        }
     }
     let file_id = file_receipt["version_id"].as_str().unwrap();
     for (key, args, error) in [

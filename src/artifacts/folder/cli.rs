@@ -88,10 +88,10 @@ impl Command {
                 crate::print_json(&client::request_bounded(request, MAX_METADATA_BYTES)?)
             }
             Self::Current { issue, name } => {
-                let issue = project.resolve(&issue)?;
+                let path = project.owner_issue_path(&issue)?;
                 let request = project
                     .api
-                    .get(&format!("/v1/issues/{issue}/folders"), project.owner_key)
+                    .get(&format!("{path}/folders"), project.owner_key)
                     .query(&[("name", name)]);
                 let bytes = client::request_bounded(request, MAX_METADATA_BYTES)?;
                 let receipt: Receipt = serde_json::from_slice(&bytes)
@@ -108,9 +108,8 @@ impl Command {
                 version,
                 json,
             } => {
-                let issue = project.resolve(&issue)?;
-                let entries =
-                    read_manifest(project, &format!("/v1/issues/{issue}/folders/{version}"))?;
+                let path = project.owner_issue_path(&issue)?;
+                let entries = read_manifest(project, &format!("{path}/folders/{version}"))?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&entries)?);
                 } else {
@@ -126,12 +125,8 @@ impl Command {
                 version,
                 out,
             } => {
-                let issue = project.resolve(&issue)?;
-                download(
-                    project,
-                    &format!("/v1/issues/{issue}/folders/{version}"),
-                    &out,
-                )
+                let path = project.owner_issue_path(&issue)?;
+                download(project, &format!("{path}/folders/{version}"), &out)
             }
         }
     }

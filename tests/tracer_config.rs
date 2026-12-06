@@ -166,6 +166,17 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                         StatusCode::OK,
                         Json(json!({"items":[{"number":42,"issue_id":ISSUE}],"next_cursor":null})),
                     ),
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders") => (
+                        StatusCode::OK,
+                        Json(json!({"version_id":FOREIGN,"issue_version":2})),
+                    ),
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders/{FOREIGN}") => (
+                        StatusCode::OK,
+                        Json(json!([{"path":"one.txt","bytes":1,"sha256":"0".repeat(64)}])),
+                    ),
+                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders/{FOREIGN}/member") => (
+                        StatusCode::NOT_FOUND, Json(json!({})),
+                    ),
                     path if path == format!("/v1/projects/ops-7/issues/{ISSUE}")
                         && method == Method::PATCH => (StatusCode::NO_CONTENT, Json(json!(null))),
                     path if path == format!("/v1/projects/ops-7/issues/{FOREIGN}") => (
@@ -390,6 +401,46 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         Method::POST,
         &format!("/v1/issues/{ISSUE}/claims/{FOREIGN}/revoke"),
     )]);
+
+    let mut folder_current = owner();
+    folder_current
+        .env("SHUNT_PROJECT", NAME)
+        .args(["artifact", "folder", "current", "42", "proof"]);
+    assert!(bounded_output(folder_current).await.status.success());
+    let folders = format!("/v1/projects/ops-7/issues/{ISSUE}/folders");
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::GET, &format!("{folders}?name=proof")),
+    ]);
+
+    let version = format!("{folders}/{FOREIGN}");
+    let mut folder_show = owner();
+    folder_show
+        .env("SHUNT_PROJECT", "default")
+        .args(["artifact", "folder", "show", &reference, FOREIGN, "--json"]);
+    assert!(bounded_output(folder_show).await.status.success());
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::GET, &version),
+    ]);
+
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("proof");
+    let mut folder_download = owner();
+    folder_download
+        .env("SHUNT_PROJECT", NAME)
+        .args(["artifact", "folder", "download", "42", FOREIGN, "--out"])
+        .arg(&out);
+    let output = bounded_output(folder_download).await;
+    assert!(!output.status.success() && !out.exists(), "{output:?}");
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+        (Method::GET, &version),
+        (Method::GET, &format!("{version}/member?path=one.txt")),
+    ]);
 
     let mut edit = owner();
     edit.args([

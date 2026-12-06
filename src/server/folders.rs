@@ -20,31 +20,44 @@ pub(super) async fn upload(
 }
 
 #[derive(serde::Deserialize)]
+pub(super) struct FolderIssue {
+    project: Option<String>,
+    id: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct FolderVersion {
+    project: Option<String>,
+    id: Uuid,
+    version: Uuid,
+}
+
+#[derive(serde::Deserialize)]
 pub(super) struct Name {
     name: String,
 }
 
 pub(super) async fn current(
     State(app): State<App>,
-    Path(issue): Path<Uuid>,
+    Path(path): Path<FolderIssue>,
     Query(name): Query<Name>,
     headers: HeaderMap,
 ) -> Result<Json<Receipt>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.folder_current(&key, issue, name.name))
+        app.db(move |db| db.folder_current(&key, path.project.as_deref(), path.id, name.name))
             .await?,
     ))
 }
 
 pub(super) async fn manifest(
     State(app): State<App>,
-    Path((issue, version)): Path<(Uuid, Uuid)>,
+    Path(path): Path<FolderVersion>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Entry>>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.db(move |db| db.folder_manifest(&key, issue, version))
+        app.db(move |db| db.folder_manifest(&key, path.project.as_deref(), path.id, path.version))
             .await?,
     ))
 }
@@ -56,13 +69,21 @@ pub(super) struct Member {
 
 pub(super) async fn member(
     State(app): State<App>,
-    Path((issue, version)): Path<(Uuid, Uuid)>,
+    Path(path): Path<FolderVersion>,
     Query(member): Query<Member>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     let bytes = app
-        .db(move |db| db.folder_member(&key, issue, version, member.path))
+        .db(move |db| {
+            db.folder_member(
+                &key,
+                path.project.as_deref(),
+                path.id,
+                path.version,
+                member.path,
+            )
+        })
         .await?;
     Ok(artifacts::attachment(bytes))
 }
