@@ -101,6 +101,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
             .create_in_project(
                 project,
                 CreateIssue {
+                    workflow_id: None,
                     request_id: Uuid::new_v4(),
                     title: task.into(),
                     description: None,
@@ -2487,6 +2488,7 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
         .create_in_project(
             SIBLING,
             CreateIssue {
+                workflow_id: None,
                 title: "sibling issue".into(),
                 description: None,
                 request_id: Uuid::new_v4(),
@@ -2782,6 +2784,7 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
     )?;
     tx.commit()?;
     let create = || CreateIssue {
+        workflow_id: None,
         request_id: Uuid::new_v4(),
         title: "sibling task".into(),
         description: None,
@@ -3043,6 +3046,7 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         .create_in_project(
             "cold",
             CreateIssue {
+                workflow_id: None,
                 request_id: Uuid::new_v4(),
                 title: "retain this issue".into(),
                 description: None,

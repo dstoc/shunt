@@ -836,6 +836,7 @@ mod tests {
                     request_id: Uuid::new_v4(),
                     title: "Deployment human work".into(),
                     description: None,
+                    workflow_id: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,
@@ -955,6 +956,7 @@ mod tests {
                 &original,
                 None,
                 CreateIssue {
+                    workflow_id: None,
                     request_id: Uuid::new_v4(),
                     title: "watch authorization".into(),
                     description: None,
@@ -1030,6 +1032,7 @@ mod tests {
             &owner,
             None,
             CreateIssue {
+                workflow_id: None,
                 request_id: Uuid::new_v4(),
                 title: "shared ready work".into(),
                 description: None,

@@ -175,6 +175,7 @@ mod tests {
             .create_with_references(
                 agent_work::PROJECT,
                 CreateIssue {
+                    workflow_id: None,
                     request_id: Uuid::new_v4(),
                     title: "consent fixture".into(),
                     description: None,

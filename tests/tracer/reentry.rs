@@ -1816,10 +1816,7 @@ fn scoped_external_move_preserves_source_claim_and_authorization_through_restore
             latest["revision"].as_u64().unwrap() as u32,
             old_claim,
             super::integration_grant::grant_audit_id(&grant).into(),
-            observed["version"]["credential_id"]
-                .as_str()
-                .unwrap()
-                .into()
+            observed["credential_id"].as_str().unwrap().into()
         )
     );
 }

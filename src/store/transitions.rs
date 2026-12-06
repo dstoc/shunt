@@ -936,6 +936,7 @@ mod tests {
             .create_in_project(
                 "ops",
                 CreateIssue {
+                    workflow_id: None,
                     title: "parked sibling".into(),
                     description: None,
                     request_id: Uuid::new_v4(),

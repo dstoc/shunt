@@ -2334,6 +2334,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         store.create_in_project(
             SIBLING,
             CreateIssue {
+                workflow_id: None,
                 title: "Same issue and policy across restores".into(),
                 description: None,
                 request_id: Uuid::new_v4(),
@@ -2608,6 +2609,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store.create_in_project(
                 project,
                 CreateIssue {
+                    workflow_id: None,
                     title: "actor work".into(),
                     description: None,
                     request_id: Uuid::new_v4(),

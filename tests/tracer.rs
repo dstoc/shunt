@@ -352,8 +352,7 @@ impl Fixture {
         .unwrap();
         assert!(server.wait_for_exit().success());
         let integration = Uuid::parse_str(provisioned["integration_id"].as_str().unwrap()).unwrap();
-        let credential =
-            Uuid::parse_str(provisioned["version"]["credential_id"].as_str().unwrap()).unwrap();
+        let credential = Uuid::parse_str(provisioned["credential_id"].as_str().unwrap()).unwrap();
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &hex::decode(SEED).unwrap());
         let mut digest = ring::hmac::Context::with_key(&key);
         digest.update(b"shunt/integration-verifier/v1\0");
@@ -1492,6 +1491,10 @@ fn settled_history_reopens_when_declared_branch_repository_disappears() {
     assert!(held["claim"].is_null());
     assert!(agent_history(&url, pending_run)["admitted_at"].is_null());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "tracer/runner_restart_recovery.rs"]
+mod runner_restart_recovery;
 
 #[cfg(target_os = "linux")]
 #[path = "tracer/supervision.rs"]

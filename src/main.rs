@@ -376,6 +376,9 @@ enum Issue {
     },
     /// Create an issue in the selected project.
     Create {
+        /// Workflow UUID. Defaults to the project workflow.
+        #[arg(long)]
+        workflow_id: Option<Uuid>,
         /// Issue title.
         #[arg(long)]
         title: String,
@@ -994,6 +997,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Create {
+                    workflow_id,
                     title,
                     description,
                     request_id,
@@ -1001,6 +1005,11 @@ fn main() -> Result<()> {
                     blocks,
                     duplicate_of,
                 } => {
+                    anyhow::ensure!(
+                        workflow_id.is_none()
+                            || api_key::Kind::of(&key) == Some(api_key::Kind::Owner),
+                        "issue create does not accept --workflow-id in this context"
+                    );
                     let description = issue_create::description(description)?;
                     if agent_issue_selected() {
                         let (run, execution_id, key) = require_agent_work_credentials()?;
@@ -1031,6 +1040,7 @@ fn main() -> Result<()> {
                     }
                     let path = project.owner_collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
+                        workflow_id,
                         title,
                         description,
                         duplicate_of: duplicate_of.map(|issue| issue.wire_reference()),

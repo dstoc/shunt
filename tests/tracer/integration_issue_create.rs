@@ -122,6 +122,12 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     invalid["requested_state"] = json!(WorkflowStateId::DONE);
     assert_eq!(create(CREATE, EXTERNAL, invalid).status(), 422);
 
+    for selector in [json!(workflow), json!(Uuid::new_v4())] {
+        let mut invalid = original.clone();
+        invalid["workflow_id"] = selector;
+        assert_eq!(create(CREATE, EXTERNAL, invalid).status(), 403);
+    }
+
     let terminal = Uuid::new_v4();
     let invalid_graph = json!({
         "id":Uuid::new_v4(),"name":"Starts terminal","initial_state_id":terminal,
@@ -291,18 +297,8 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     super::restore::stop_server(restored_server);
     let database = Connection::open(&fixture.db).unwrap();
     for (id, key, grant, expected_consent) in [
-        (
-            issue,
-            &before_key["version"]["credential_id"],
-            &grant,
-            Some("user"),
-        ),
-        (
-            shared,
-            &rotated["version"]["credential_id"],
-            &moved_grant,
-            None,
-        ),
+        (issue, &before_key["credential_id"], &grant, Some("user")),
+        (shared, &rotated["credential_id"], &moved_grant, None),
     ] {
         let recorded: (String, String, String, Option<String>) = database
             .query_row(

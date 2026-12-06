@@ -648,6 +648,48 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
         assert!(!omitted.status.success() && omitted.stdout.is_empty());
     }
 
+    let workflow = Uuid::new_v4();
+    let state = Uuid::new_v4();
+    json_response(post(
+        &format!("{url}/instances/work/v1/workflows"),
+        &alice,
+        json!({
+            "id": workflow, "name": "Work-only workflow", "initial_state_id": state,
+            "states": [{"id":state,"name":"Work intake","category":"active","position":0}],
+            "transitions": [],
+        }),
+    ));
+    let create_with_workflow = |instance: &str, key: &str| {
+        post(
+            &format!("{url}/instances/{instance}/v1/projects/default/issues"),
+            key,
+            json!({"title":"Use the work graph","request_id":Uuid::new_v4(),"workflow_id":workflow}),
+        )
+    };
+    assert_eq!(
+        create_with_workflow("work", &bob).status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        create_with_workflow("lab", &bob).status(),
+        StatusCode::NOT_FOUND
+    );
+    let issue = json_response(create_with_workflow("work", &alice));
+    let view = json_response(get(
+        &format!("{url}/instances/work/v1/projects/default/issues/2"),
+        &alice,
+    ));
+    assert_eq!(view["issue_id"], issue["issue_id"]);
+    assert_eq!(view["workflow_state"], json!(state));
+    assert_eq!(
+        get(
+            &format!("{url}/instances/lab/v1/projects/default/issues/2"),
+            &bob,
+        )
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
     let register_actor = |instance: &str, owner: &str| {
         let base = format!("{url}/instances/{instance}/v1/integrations/ci");
         let registered = json_response(

@@ -934,6 +934,7 @@ mod tests {
                 USER,
                 None,
                 CreateIssue {
+                    workflow_id: None,
                     request_id: Uuid::new_v4(),
 
                     title: "check configured access".into(),
@@ -1116,6 +1117,7 @@ mod tests {
         store.create_in_project(
             "ops",
             CreateIssue {
+                workflow_id: None,
                 title: "Qualified actor work".into(),
                 description: None,
                 request_id: Uuid::new_v4(),
@@ -1298,6 +1300,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             store.create_in_project(
                 "ops",
                 CreateIssue {
+                    workflow_id: None,
                     title: title.into(),
                     description: None,
                     request_id: Uuid::new_v4(),

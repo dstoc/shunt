@@ -313,6 +313,7 @@ async fn scoped_move_uses_one_request_for_owner_and_integration() {
 #[tokio::test]
 async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     const NAME: &str = "Ops / Night Shift";
+    const WORKFLOW: &str = "5dfad185-68e4-4a37-9ded-f2996f309830";
     const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
     const FOREIGN: &str = "5dfad185-68e4-4a37-9ded-f2996f309839";
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -350,6 +351,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                             assert_eq!(body["blocked_by"], json!(["42"]));
                             assert_eq!(body["blocks"], json!(["ops-7/43"]));
                             assert_eq!(body["duplicate_of"], ISSUE);
+                            assert!(body.get("workflow_id").is_none());
+                            (StatusCode::OK, Json(json!({"issue_id": ISSUE})))
+                        } else if body["title"] == "alternate workflow" {
+                            assert_eq!(body["workflow_id"], WORKFLOW);
                             (StatusCode::OK, Json(json!({"issue_id": ISSUE})))
                         } else {
                             (StatusCode::OK, Json(json!({"items":[],"next_cursor":null})))
@@ -460,6 +465,23 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         ]);
     assert_eq!(
         parse_report(bounded_output(create).await)["issue_id"],
+        ISSUE
+    );
+    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
+
+    let mut selected = owner();
+    selected.args([
+        "--project",
+        "ops-7",
+        "issue",
+        "create",
+        "--title",
+        "alternate workflow",
+        "--workflow-id",
+        WORKFLOW,
+    ]);
+    assert_eq!(
+        parse_report(bounded_output(selected).await)["issue_id"],
         ISSUE
     );
     expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
@@ -1403,8 +1425,21 @@ fn nested_help_describes_operands_without_key_instructions() {
 #[test]
 fn create_help_respects_credential_modes_and_retires_old_verbs() {
     for (key, extra_visible, hidden_extra) in [
-        ("sk-shr-synthetic-run", &[][..], &["--duplicate-of"][..]),
-        ("sk-shu-synthetic-owner", &["--duplicate-of"][..], &[][..]),
+        (
+            "sk-shr-synthetic-run",
+            &[][..],
+            &["--duplicate-of", "--workflow-id"][..],
+        ),
+        (
+            "sk-she-synthetic-integration",
+            &["--duplicate-of"][..],
+            &["--workflow-id"][..],
+        ),
+        (
+            "sk-shu-synthetic-owner",
+            &["--duplicate-of", "--workflow-id"][..],
+            &[][..],
+        ),
     ] {
         let visible = ["--blocks", "--blocked-by"]
             .into_iter()
@@ -1898,6 +1933,18 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         ),
         (run, true, &["--blocks-parent"][..], "unexpected argument"),
         (run, true, &["--duplicate-of", id][..], "does not accept"),
+        (
+            run,
+            true,
+            &["--workflow-id", id][..],
+            "does not accept --workflow-id",
+        ),
+        (
+            integration,
+            false,
+            &["--workflow-id", id][..],
+            "does not accept --workflow-id",
+        ),
     ] {
         let mut args = vec!["issue", "create", "--title", "fixture"];
         args.extend_from_slice(flags);
@@ -2776,7 +2823,8 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
                     let reply = if path.ends_with("/key") {
                         let mut view = json!({
                             "integration_id":ID,
-                            "version":{"generation":2,"state_id":STATE,"credential_id":CREDENTIAL},
+                            "credential_id":CREDENTIAL,
+                            "version":format!("key-v1.{STATE}.2.{CREDENTIAL}"),
                         });
                         if body.as_ref().is_some_and(|b| matches!(b["operation"].as_str(), Some("register" | "rotate"))) {
                             view["bearer"] = json!(bearer);
@@ -2823,8 +2871,8 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
         "key",
         "register",
         ACTOR,
-        "--base-generation",
-        "1",
+        "--base-version",
+        "not-a-key-version",
         "--key-out",
         &rejected,
     ]))
@@ -2833,7 +2881,7 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
     assert!(!std::path::Path::new(&rejected).exists());
     assert!(
         seen.try_recv().is_err(),
-        "incomplete base version reached server"
+        "invalid base version reached server"
     );
 
     for group in ["key", "grant"] {
@@ -2856,20 +2904,16 @@ async fn named_integration_controls_use_one_actor_qualified_request() {
             args.extend(["--key-out", file]);
         }
         let expected = base.map(|(generation, credential)| {
-            args.extend([
-                "--base-generation",
-                generation,
-                "--base-state-id",
-                STATE,
-                "--base-credential-id",
-                credential,
-            ]);
-            json!({
-                "generation":generation.parse::<i64>().unwrap(),
-                "state_id":STATE,
-                "credential_id":(credential != "none").then_some(credential),
-            })
+            let credential = if credential == "none" {
+                "-"
+            } else {
+                credential
+            };
+            format!("key-v1.{STATE}.{generation}.{credential}")
         });
+        if let Some(version) = &expected {
+            args.extend(["--base-version", version]);
+        }
         let view = parse_report(bounded_output(run(&args)).await);
         assert!(view.get("bearer").is_none());
         assert_eq!(

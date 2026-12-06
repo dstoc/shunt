@@ -327,6 +327,7 @@ mod tests {
                 "user",
                 None,
                 CreateIssue {
+                    workflow_id: None,
                     request_id: Uuid::new_v4(),
                     title: "fixture".into(),
                     description: None,
