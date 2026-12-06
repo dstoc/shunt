@@ -643,14 +643,31 @@ impl Store {
         })
     }
 
-    pub(crate) fn run_usage(&self, user: &str, issue: Uuid, id: Uuid) -> Result<IssueUsage> {
-        self.require_issue_agent_run(user, issue, id)?;
-        let (settled, admitted, usage): (bool, bool, Option<String>) = self.db.query_row(
-            "SELECT finish IS NOT NULL OR recovery IS NOT NULL, execution_id IS NOT NULL,
-                    json_extract(receipt,'$.usage') FROM runs WHERE id=?",
-            [id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
+    pub(crate) fn run_usage(
+        &self,
+        user: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        id: Uuid,
+    ) -> Result<IssueUsage> {
+        if !self.keys.user(user) {
+            return Err(Error::Unauthorized);
+        }
+        let (settled, admitted, usage): (bool, bool, Option<String>) = self
+            .db
+            .query_row(
+                "SELECT r.finish IS NOT NULL OR r.recovery IS NOT NULL,
+                        r.execution_id IS NOT NULL, json_extract(r.receipt,'$.usage')
+                   FROM runs r
+                  WHERE r.id=?2 AND r.issue_id IS NULL
+                    AND EXISTS(SELECT 1 FROM claims c JOIN issues i ON i.id=c.issue_id
+                                WHERE c.issue_id=?1 AND c.run_id=r.id
+                                  AND (?3 IS NULL OR (i.project_id=?3 AND r.agent_project=?3)))",
+                params![issue.to_string(), id.to_string(), project],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::Missing)?;
         let usage = usage_export::decode_usage(usage.as_deref())?;
         Ok(IssueUsage {
             issue_id: issue,

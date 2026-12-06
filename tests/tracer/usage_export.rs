@@ -411,9 +411,28 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     };
     assert_eq!(inspect(&url, &third, USER).status(), 404);
     assert_eq!(inspect(&url, &first, key).status(), 403);
+    let inspect_qualified = |project: &str, issue: &str, key| {
+        http()
+            .get(format!(
+                "{url}/v1/projects/{project}/issues/{issue}/runs/{run}/usage"
+            ))
+            .bearer_auth(key)
+            .send()
+            .unwrap()
+    };
+    for project in ["default", "unknown-project"] {
+        assert_eq!(inspect_qualified(project, &first, key).status(), 403);
+    }
+    assert_eq!(inspect_qualified("default", &third, USER).status(), 404);
+    let pending_usage = inspect(&url, &second, USER).json::<Value>().unwrap();
+    assert_eq!(pending_usage["usage"], Value::Null);
     assert_eq!(
-        inspect(&url, &second, USER).json::<Value>().unwrap()["usage"],
-        Value::Null
+        inspect_qualified("default", &second, USER)
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap(),
+        pending_usage
     );
     let window = |url| export(url, "0", "9223372036854775807", None);
     assert_eq!(window(&url)["items"], json!([]));
