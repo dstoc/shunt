@@ -348,7 +348,13 @@ Initialize schema 55 at a fresh database path. Keep the binary that created any 
 
 ## Cancel an agent or revoke a claim
 
-Use the direct user key. Get the run ID from an issue's `recent_claims` or from a run ID reported by the runner. Use `agent history` to check the run before canceling it.
+Use the direct user key. List runs that still occupy the configured runner's slot, then inspect the run before canceling it.
+
+```sh
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent list
+```
+
+`agent list` calls `GET /v1/agents`. Its JSON array shows the run ID, project, workflow, state, runner, model, effort, and status: `assigned`, `running`, or `stop_pending`. A run awaiting verified stop stays in the list until its runner acknowledges stop. Completed runs without a stop hold are omitted. Use `agent history RUN` to inspect a run after it leaves the list.
 
 ```sh
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent cancel "$run"

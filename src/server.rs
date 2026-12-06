@@ -41,6 +41,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
+use crate::store::agent_controls::ActiveAgentRun;
 use crate::store::agent_work::{Act, Claim, Register};
 use crate::store::agents::{ActionReceipt, Admission, INVALID_REPOSITORY_DECLARATION};
 use crate::store::restore::RestoreStatus;
@@ -290,6 +291,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             post(work_availability).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/v1/agent-launches", post(register_agent))
+        .route("/v1/agents", get(list_active_agents))
         .route("/v1/agents/{id}/queue", get(agent_queue))
         .route("/v1/agents/{id}/claims", post(agent_claim))
         .route("/v1/agents/{id}/claims/{claim}/action", post(agent_action))
@@ -1167,6 +1169,14 @@ async fn agent_issue_action(
         })
         .await?,
     ))
+}
+
+async fn list_active_agents(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ActiveAgentRun>>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(app.db(move |db| db.list_active_agents(&key)).await?))
 }
 
 async fn cancel_agent(

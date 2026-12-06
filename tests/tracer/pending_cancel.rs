@@ -46,6 +46,73 @@ fn owner_command(url: &str, args: &[&str]) {
 }
 
 #[test]
+fn owner_agent_inventory_tracks_occupied_slots() {
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let route = format!("{url}/v1/agents");
+    let list = || -> Value {
+        http()
+            .get(&route)
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    assert_eq!(list(), json!([]));
+
+    install_agent_policy(&url);
+    new_issue(&url, "track the owned runner slot");
+    let (_stream, registration) = launch_fixture(&url);
+    let run = registration["run_id"].as_str().unwrap();
+    let key = registration["run_key"].as_str().unwrap();
+    let history = agent_history(&url, run);
+    let expected = |status| {
+        json!([{
+            "run_id":run,
+            "project_id":history["project_id"],
+            "workflow":history["workflow"],
+            "state":history["state"],
+            "runner":history["runner"],
+            "model":history["model"],
+            "effort":history["effort"],
+            "status":status
+        }])
+    };
+    assert_eq!(list(), expected("assigned"));
+
+    let execution = Uuid::new_v4().to_string();
+    assert_eq!(start(&url, &registration, &execution).status(), 204);
+    assert_eq!(list(), expected("running"));
+
+    assert_eq!(http().get(&route).send().unwrap().status(), 403);
+    for forbidden in [RUNNER, EXTERNAL, key, "sk-shu-unrecognized"] {
+        let response = http().get(&route).bearer_auth(forbidden).send().unwrap();
+        assert_eq!(response.status(), 403);
+        assert!(!response.text().unwrap().contains(run));
+    }
+    let out = command()
+        .env("SHUNT_API_KEY", USER)
+        .env("SHUNT_SERVER", &url)
+        .args(["agent", "list"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        expected("running")
+    );
+
+    owner_command(&url, &["agent", "cancel", run]);
+    assert_eq!(list(), expected("stop_pending"));
+    stop(&url, run, &execution);
+    assert_eq!(list(), json!([]));
+    assert_eq!(agent_history(&url, run)["phase"], "settled");
+}
+
+#[test]
 fn exact_revocation_keeps_the_agent_and_other_claim_live() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
