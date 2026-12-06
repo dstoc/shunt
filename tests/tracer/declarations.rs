@@ -452,7 +452,7 @@ fn restored_executor_permission_runs_the_original_assignment_once() {
     let (_server, url) = f.server("");
     install_agent_policy(&url);
     let project: Value = http()
-        .get(format!("{url}/v1/project/pickup"))
+        .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(USER)
         .send()
         .unwrap()

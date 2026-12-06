@@ -209,9 +209,19 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
         .json(&json!({"base_revision":1,"paused":true}))
         .send()
         .unwrap();
-    assert_eq!(retired.status(), 405);
+    assert_eq!(retired.status(), 404);
+    assert_eq!(
+        http()
+            .get(&configured_path)
+            .bearer_auth(USER)
+            .send()
+            .unwrap()
+            .status(),
+        404
+    );
+    let qualified_path = format!("{url}/v1/projects/default/pickup");
     let configured: Value = http()
-        .get(&configured_path)
+        .get(&qualified_path)
         .bearer_auth(USER)
         .send()
         .unwrap()
@@ -224,7 +234,7 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
         assert_eq!(set(&url, denied, 1, true).status(), 403);
         assert_eq!(
             http()
-                .get(format!("{url}/v1/project/pickup"))
+                .get(&qualified_path)
                 .bearer_auth(denied)
                 .send()
                 .unwrap()

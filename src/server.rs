@@ -165,7 +165,6 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             get(journals::history),
         )
         .route("/v1/journals/{revision}/{state}", get(guidance::owner))
-        .route(crate::project_pause::PATH, get(project_pickup))
         .route(
             "/v1/projects/{project}/states/{state}/agent-pairs",
             get(agent_pairs)
@@ -805,13 +804,12 @@ async fn set_agent_pairs(
 
 async fn project_pickup(
     State(app): State<App>,
-    project: Option<Path<String>>,
+    Path(project): Path<String>,
     h: HeaderMap,
 ) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
     let key = bearer(&h)?;
-    let project = project.map(|Path(project)| project);
     Ok(Json(
-        app.db(move |db| db.project_pickup(&key, project.as_deref()))
+        app.db(move |db| db.project_pickup(&key, Some(&project)))
             .await?,
     ))
 }
