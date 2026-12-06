@@ -579,7 +579,7 @@ mod tests {
             [],
         )?;
         let grant = store
-            .set_external_project_grant(
+            .fixture_set_external_project_grant(
                 "test-user",
                 0,
                 GrantRequest::Selected(&["ops".into(), "peer".into(), "default".into()]),
@@ -713,7 +713,7 @@ mod tests {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let grant = store
-            .set_external_project_grant("test-user", 0, GrantRequest::All)?
+            .fixture_set_external_project_grant("test-user", 0, GrantRequest::All)?
             .unwrap();
         for project in ["ops", "peer"] {
             snapshot_project(&mut store, project)?;
@@ -940,7 +940,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             },
         )?;
         let prior = store
-            .set_external_project_grant("test-user", 0, GrantRequest::All)?
+            .fixture_set_external_project_grant("test-user", 0, GrantRequest::All)?
             .unwrap();
         let route = store.next_destination("ops")?.unwrap().evaluate().unwrap();
         store.publish_destination("ops", route)?;
@@ -962,7 +962,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         backup::backup(&fixture.path(), &bundle, &reference)?;
         let mut store = fixture.open();
         assert!(open_resume(&mut store)? == *old);
-        store.set_external_project_grant("test-user", 1, GrantRequest::Selected(&[]))?;
+        store.fixture_set_external_project_grant("test-user", 1, GrantRequest::Selected(&[]))?;
         assert!(matches!(
             store.qualified_actor_snapshot("sk-she-test", "tracer", "ops"),
             Err(Error::Unauthorized)
@@ -985,7 +985,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             Err(Error::Unauthorized)
         ));
         let current = store
-            .set_external_project_grant("test-user", 2, GrantRequest::All)?
+            .fixture_set_external_project_grant("test-user", 2, GrantRequest::All)?
             .unwrap();
         assert_ne!(current.grant_id, prior.grant_id);
         assert!(matches!(replay(&mut store), Err(Error::Unauthorized)));

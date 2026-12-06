@@ -7,6 +7,7 @@ mod cli_config;
 mod cli_help;
 mod client;
 mod executor;
+mod integration_grant;
 mod issue_comments;
 mod issue_edit;
 mod issue_list;
@@ -97,6 +98,11 @@ enum Command {
     Usage {
         #[command(subcommand)]
         command: usage_export::Command,
+    },
+    /// Manage access for the configured integration.
+    Integration {
+        #[command(subcommand)]
+        command: integration_grant::Command,
     },
     /// Manage projects and control pickup in the configured project.
     Project {
@@ -572,6 +578,7 @@ fn main() -> Result<()> {
         }
         Command::Agent { command } => command.run(server()?),
         Command::Usage { command } => command.run(server()?, cli.project.as_deref()),
+        Command::Integration { command } => command.run(server()?),
         Command::Project { command } => command.run(server()?, cli.project.as_deref()),
         Command::Runner(config) => client::runner(server()?, config),
         Command::Execute(config) => executor::execute(server()?, config),

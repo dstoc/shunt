@@ -24,6 +24,8 @@ mod guidance;
 mod health;
 #[path = "tracer/installed_acceptance.rs"]
 mod installed_acceptance;
+#[path = "tracer/integration_grant.rs"]
+mod integration_grant;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
 #[path = "tracer/lifecycle_actions.rs"]

@@ -213,7 +213,7 @@ mod tests {
                 },
             )?;
         }
-        store.set_external_project_grant("test-user", 0, GrantRequest::All)?;
+        store.fixture_set_external_project_grant("test-user", 0, GrantRequest::All)?;
         let position = store
             .qualified_actor_snapshot("sk-she-test", "tracer", "ops")?
             .position;

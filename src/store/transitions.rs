@@ -668,7 +668,11 @@ mod tests {
                 },
             )?
             .issue_id;
-        store.set_external_project_grant(USER, 0, external_project_grants::GrantRequest::All)?;
+        store.fixture_set_external_project_grant(
+            USER,
+            0,
+            external_project_grants::GrantRequest::All,
+        )?;
         store.install_destination(
             USER,
             ReplacePolicy {

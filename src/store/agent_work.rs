@@ -1729,7 +1729,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
 
         assert_eq!(store.dispatch_projects(), [PROJECT]);
         let original = store
-            .set_external_project_grant(USER, 0, GrantRequest::Selected(&["ops".into()]))?
+            .fixture_set_external_project_grant(USER, 0, GrantRequest::Selected(&["ops".into()]))?
             .unwrap();
         let mut scan = ActorRouteScan::default();
         let ActorRouteTurn::Evaluate(_, stale) = store.next_actor_destination(&mut scan)? else {
@@ -1797,7 +1797,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
                 .is_empty()
         );
 
-        store.set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
+        store.fixture_set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
         assert!(route(&store, issue)?.is_none());
         assert!(capture(&store, issue)?.is_none());
         assert!(project_event(&store, issue)?.1.is_none());
@@ -1808,7 +1808,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "wildcard"
         );
         tx.commit()?;
         let regrant = store
-            .set_external_project_grant(USER, 2, GrantRequest::All)?
+            .fixture_set_external_project_grant(USER, 2, GrantRequest::All)?
             .unwrap();
         store.publish_destination("ops", stale)?;
         assert!(route(&store, issue)?.is_none());
@@ -1926,7 +1926,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 .into(),
             },
         )?;
-        store.set_external_project_grant(USER, 0, GrantRequest::All)?;
+        store.fixture_set_external_project_grant(USER, 0, GrantRequest::All)?;
         let before = store
             .next_destination(SIBLING)?
             .unwrap()
@@ -1937,9 +1937,9 @@ destination := {"kind":"external_actor","actor":"tracer"}
         backup::backup(&fixture.path(), &bundle, &reference)?;
 
         let mut source = fixture.open();
-        source.set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
+        source.fixture_set_external_project_grant(USER, 1, GrantRequest::Selected(&[]))?;
         let source_grant = source
-            .set_external_project_grant(USER, 2, GrantRequest::All)?
+            .fixture_set_external_project_grant(USER, 2, GrantRequest::All)?
             .unwrap();
         let stale = source
             .next_destination(SIBLING)?
@@ -1965,7 +1965,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let mut store = fixture.open_path(&database);
         store.activate_restored(USER, report.restore.unwrap().restore_id, true)?;
         let grant = store
-            .set_external_project_grant(USER, 2, GrantRequest::All)?
+            .fixture_set_external_project_grant(USER, 2, GrantRequest::All)?
             .unwrap();
         assert_eq!(grant.generation, source_grant.generation);
         assert_eq!(grant.key_audit_id, source_grant.key_audit_id);
@@ -2014,7 +2014,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 },
             )?;
         }
-        store.set_external_project_grant(
+        store.fixture_set_external_project_grant(
             USER,
             0,
             GrantRequest::Selected(&["a-sparse".into(), "z-ready".into()]),
@@ -2100,7 +2100,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
                 },
             )
         };
-        store.set_external_project_grant(USER, 0, GrantRequest::All)?;
+        store.fixture_set_external_project_grant(USER, 0, GrantRequest::All)?;
         project(&mut store, "a-first")?;
         issue(&mut store, "a-first")?;
         store.install_destination(
