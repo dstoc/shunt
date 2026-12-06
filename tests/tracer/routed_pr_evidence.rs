@@ -280,7 +280,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
         .json()
         .unwrap();
     http().put(format!("{url}/v1/integrations/tracer/grant")).bearer_auth(USER)
-        .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["ops"]}}))
+        .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default","ops"]}}))
         .send().unwrap().error_for_status().unwrap();
     allow_fixed_pair(&url, "ops", &implement.to_string());
     let policy = |target: &str| {
@@ -449,11 +449,46 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let checks = &ready["artifact_gates"]["accept"][0]["version_id"];
     assert_eq!(checks, &ci["version_id"]);
     let issue_id = accepted["issue_id"].as_str().unwrap();
-    let terminal: Value = post(
-        &format!("{url}/v1/integration/projects/ops/issues/{issue_id}/transition/accept"),
+    let wrong_scope = post(
+        &format!("{url}/v1/integration/projects/default/issues/{issue_id}/transition/accept"),
         EXTERNAL,
         json!({"base_version":ready["version"],"workflow_revision":ready["workflow_revision"],"evidence_versions":[checks]}),
-    ).error_for_status().unwrap().json().unwrap();
+    );
+    assert_eq!(wrong_scope.status(), 403);
+    assert_eq!(inspect(&accepted)["version"], ready["version"]);
+
+    let transition = |reference: &str, base: &Value| {
+        command()
+            .env("SHUNT_API_KEY", EXTERNAL)
+            .env("SHUNT_SERVER", &url)
+            .args([
+                "issue",
+                "transition",
+                reference,
+                "accept",
+                "--base-version",
+                &base.to_string(),
+                "--workflow-revision",
+                &ready["workflow_revision"].to_string(),
+                "--evidence-version",
+                checks.as_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let detail: Value = get(&issue_path(&accepted), USER)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let reference = format!("ops/{}", detail["number"].as_i64().unwrap());
+    let stale = transition(&reference, &before_ci["version"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("HTTP 409"));
+    assert_eq!(inspect(&accepted)["version"], ready["version"]);
+    let completed = transition(&reference, &ready["version"]);
+    assert!(completed.status.success(), "{completed:?}");
+    let terminal: Value = serde_json::from_slice(&completed.stdout).unwrap();
     assert_eq!(terminal["workflow_state"], done.to_string());
     assert_eq!(get(&preflight_path(&accepted), EXTERNAL).status(), 403);
 }

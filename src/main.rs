@@ -523,6 +523,30 @@ fn require_agent_work_credentials() -> Result<(Uuid, Uuid, String)> {
     Ok((run, execution, key))
 }
 
+fn integration_issue_path(
+    issue: &IssueReference,
+    selected: Option<&str>,
+) -> Result<Option<String>> {
+    let (reference, qualified) = issue.relation_path_operand();
+    anyhow::ensure!(
+        qualified
+            .zip(selected)
+            .is_none_or(|(given, flag)| given == flag),
+        "--project does not match the issue reference"
+    );
+    if let Some(project) = qualified.or(selected) {
+        let project = issue_reference::explicit_project_id(project)?;
+        return Ok(Some(format!(
+            "/v1/integration/projects/{project}/issues/{reference}"
+        )));
+    }
+    anyhow::ensure!(
+        matches!(issue, IssueReference::Id(_)),
+        "provide an issue UUID or an explicit project"
+    );
+    Ok(None)
+}
+
 fn agent_comment_path(reference: &IssueReference) -> String {
     let (id, project) = reference.relation_path_operand();
     match reference {
@@ -722,20 +746,14 @@ fn main() -> Result<()> {
                             owner_key: &key,
                         }
                         .owner_show_path(&issue, cli.project.as_deref())?
+                    } else if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
+                        integration_issue_path(&issue, cli.project.as_deref())?
+                            .unwrap_or_else(|| format!("/v1/issues/{}", issue.wire_reference()))
                     } else {
-                        let (reference, qualified) = issue.relation_path_operand();
-                        match qualified.or(cli.project.as_deref()) {
-                            Some(selected)
-                                if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) =>
-                            {
-                                let project = issue_reference::explicit_project_id(selected)?;
-                                format!("/v1/integration/projects/{project}/issues/{reference}")
-                            }
-                            _ if matches!(issue, IssueReference::Id(_)) => {
-                                format!("/v1/issues/{reference}")
-                            }
-                            _ => anyhow::bail!("provide an issue UUID or an explicit project"),
-                        }
+                        let IssueReference::Id(id) = issue else {
+                            anyhow::bail!("provide an issue UUID or an explicit project");
+                        };
+                        format!("/v1/issues/{id}")
                     };
                     return print_json(&client::request(
                         api.get(&format!("{path}/workflow"), &key),
@@ -750,9 +768,11 @@ fn main() -> Result<()> {
                 } => {
                     anyhow::ensure!(
                         cli.project.is_none()
-                            || api_key::Kind::from_env() == Some(api_key::Kind::Owner)
-                                && !agent_issue_selected(),
-                        "--project is only supported for direct-user issue transitions"
+                            || matches!(
+                                api_key::Kind::from_env(),
+                                Some(api_key::Kind::Owner | api_key::Kind::Integration)
+                            ) && !agent_issue_selected(),
+                        "--project is not supported for these issue transitions"
                     );
                     if api_key::Kind::from_env() == Some(api_key::Kind::Owner) {
                         anyhow::ensure!(
@@ -796,12 +816,13 @@ fn main() -> Result<()> {
                             shunt::workflow::valid_id(&action),
                             "invalid workflow action ID"
                         );
-                        let IssueReference::Id(issue) = issue else {
-                            anyhow::bail!("integration transitions require an issue UUID");
-                        };
+                        let path = integration_issue_path(&issue, cli.project.as_deref())?
+                            .unwrap_or_else(|| {
+                                format!("/v1/integration/issues/{}", issue.wire_reference())
+                            });
                         let key = api_key::read()?;
                         let result = client::request_action(api.post(
-                            &format!("/v1/integration/issues/{issue}/transition/{action}"),
+                            &format!("{path}/transition/{action}"),
                             &key,
                             &body,
                         ))

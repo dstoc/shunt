@@ -507,7 +507,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             json_types::<ActionReceipt>(None),
         )),
         ("transition", Integration) => command
-            .mut_arg("issue", |arg| arg.help("Issue UUID."))
+            .mut_arg("issue", |arg| arg.help("Issue UUID, project/number, or number with --project."))
             .after_long_help(format!(
                 "JSON Output\nThe transition response omits route_decision. Read it with issue actions.\n\n{}",
                 json_types::<WorkflowView>(None),

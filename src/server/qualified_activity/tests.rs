@@ -471,7 +471,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()?;
-    let post = |url: &str, project, id, key: &str, body: Value| {
+    let post = |url: &str, project, id: &str, key: &str, body: Value| {
         client
             .post(format!(
                 "{url}/v1/integration/projects/{project}/issues/{id}/transition/complete"
@@ -520,20 +520,52 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             409,
         ),
     ] {
-        let reply = post(&url, project, id, key, body.clone()).send().await?;
+        let reply = post(&url, project, &id.to_string(), key, body.clone())
+            .send()
+            .await?;
         assert_eq!(reply.status(), expected);
         if body.get("evidence_versions").is_some() {
             assert!(reply.json::<Value>().await?["artifact_gates"].is_array());
         }
         assert_eq!(current(app.clone(), first, "ops").await?, before);
     }
-    for (id, status) in [(Uuid::new_v4(), 404), (outside, 404), (unrouted, 409)] {
+    let hidden = current(app.clone(), unrouted, "ops").await?;
+    let foreign = current(app.clone(), outside, "outside").await?;
+    let unrouted_number = hidden["number"].as_i64().expect("issue number").to_string();
+    let denied_by_uuid = [
+        Uuid::new_v4().to_string(),
+        outside.to_string(),
+        unrouted.to_string(),
+    ];
+    let mut opaque = None;
+    for id in denied_by_uuid
+        .iter()
+        .map(String::as_str)
+        .chain([unrouted_number.as_str(), "9999"])
+    {
         for body in [ready(1), json!({"base_version":99,"workflow_revision":99})] {
             let reply = post(&url, "ops", id, INTEGRATION, body).send().await?;
-            assert_eq!(reply.status(), status);
+            assert_eq!(reply.status(), 403);
+            let body = reply.text().await?;
+            assert_eq!(body.as_str(), opaque.get_or_insert_with(|| body.clone()));
         }
     }
+    // Stale observations remain actionable only when the current route permits the actor.
+    let first_number = before["number"].as_i64().expect("issue number").to_string();
+    let stale = post(
+        &url,
+        "ops",
+        &first_number,
+        INTEGRATION,
+        ready(first_version - 1),
+    )
+    .send()
+    .await?;
+    assert_eq!(stale.status(), 409);
+    assert!(stale.text().await?.contains("stale base_version"));
     assert_eq!(current(app.clone(), first, "ops").await?, before);
+    assert_eq!(current(app.clone(), unrouted, "ops").await?, hidden);
+    assert_eq!(current(app.clone(), outside, "outside").await?, foreign);
     let mut feed = Feed::new(
         client
             .get(format!("{url}/v1/projects/ops/activity"))
@@ -546,7 +578,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
     let updated: Value = post(
         &url,
         "ops",
-        first,
+        &first.to_string(),
         INTEGRATION,
         json!({
             "base_version":first_version,"workflow_revision":observed_revision,
@@ -588,7 +620,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             .is_ok()
     );
     assert_eq!(
-        post(&url, "ops", next, INTEGRATION, ready(2))
+        post(&url, "ops", &next.to_string(), INTEGRATION, ready(2))
             .send()
             .await?
             .status(),
@@ -600,11 +632,11 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             .is_ok()
     );
     assert_eq!(
-        post(&url, "ops", next, INTEGRATION, ready(2))
+        post(&url, "ops", &next.to_string(), INTEGRATION, ready(2))
             .send()
             .await?
             .status(),
-        409
+        403
     );
     assert_eq!(
         current(app.clone(), next, "ops").await?["version"],
@@ -615,13 +647,13 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
             .await
             .is_ok()
     );
-    assert_eq!(
-        post(&url, "ops", next, INTEGRATION, ready(2))
-            .send()
-            .await?
-            .status(),
-        409
-    );
+    // A policy result is independent of credentials. After publication the
+    // new grant can act on the current route, but still needs current proof.
+    let missing_proof = post(&url, "ops", &next.to_string(), INTEGRATION, ready(2))
+        .send()
+        .await?;
+    assert_eq!(missing_proof.status(), 409);
+    assert!(missing_proof.json::<Value>().await?["artifact_gates"].is_array());
     assert_eq!(
         current(app.clone(), next, "ops").await?["version"],
         untouched["version"]
@@ -673,10 +705,16 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
     let (restored_app, restored_url, restored_server, _shutdown) =
         start(open(&restored.join("shunt.sqlite"))?).await?;
     assert_eq!(
-        post(&restored_url, "ops", next, INTEGRATION, ready(2))
-            .send()
-            .await?
-            .status(),
+        post(
+            &restored_url,
+            "ops",
+            &next.to_string(),
+            INTEGRATION,
+            ready(2)
+        )
+        .send()
+        .await?
+        .status(),
         403
     );
     assert_eq!(

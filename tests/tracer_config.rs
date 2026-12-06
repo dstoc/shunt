@@ -1686,8 +1686,9 @@ fn issue_output_help_uses_the_selected_key_kind() {
         assert!(render(key, verb).contains("project/number, or bare number in scope"));
     }
     assert!(render(integration, "actions").contains("project/number, or number with --project."));
-    assert!(render(integration, "transition").contains("Issue UUID."));
-    assert!(!render(integration, "transition").contains("bare number"));
+    assert!(
+        render(integration, "transition").contains("project/number, or number with --project.")
+    );
     for key in [owner, run, integration] {
         assert!(render(key, "transition").contains("<ISSUE> <ACTION>"));
     }
@@ -3708,5 +3709,125 @@ async fn qualified_integration_preflight_makes_one_project_bound_request() {
         .args(["--project", "auto", "issue", "actions", ISSUE]);
     assert!(!bounded_output(invalid).await.status.success());
     assert!(received.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn integration_transition_uses_one_request_without_project_fallback() {
+    const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const FIRST: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const SECOND: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    let rejected = uri.path().contains("/projects/missing/");
+                    sent.send((method, uri, headers["authorization"].clone(), body))
+                        .unwrap();
+                    let status = if rejected {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::OK
+                    };
+                    (status, Json(json!({"issue_id":ISSUE})))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let transition = |project: Option<&str>, issue: &str| {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_INSTANCE", "lab")
+            .env("SHUNT_PROJECT", "not-selected-for-an-integration")
+            .env("SHUNT_API_KEY", "sk-she-test");
+        if let Some(project) = project {
+            command.args(["--project", project]);
+        }
+        command.args([
+            "issue",
+            "transition",
+            issue,
+            "accept",
+            "--base-version",
+            "7",
+            "--workflow-revision",
+            "3",
+            "--evidence-version",
+            FIRST,
+            "--evidence-version",
+            SECOND,
+        ]);
+        command
+    };
+    for (project, reference, path, success) in [
+        (
+            Some("ops"),
+            ISSUE,
+            format!("/v1/integration/projects/ops/issues/{ISSUE}/transition/accept"),
+            true,
+        ),
+        (
+            Some("ops"),
+            "42",
+            "/v1/integration/projects/ops/issues/42/transition/accept".into(),
+            true,
+        ),
+        (
+            None,
+            "ops/42",
+            "/v1/integration/projects/ops/issues/42/transition/accept".into(),
+            true,
+        ),
+        (
+            None,
+            ISSUE,
+            format!("/v1/integration/issues/{ISSUE}/transition/accept"),
+            true,
+        ),
+        (
+            Some("missing"),
+            ISSUE,
+            format!("/v1/integration/projects/missing/issues/{ISSUE}/transition/accept"),
+            false,
+        ),
+    ] {
+        let result = bounded_output(transition(project, reference)).await;
+        if success {
+            assert_eq!(parse_report(result), json!({"issue_id": ISSUE}));
+        } else {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
+        }
+        let (method, uri, bearer, body) = received.try_recv().unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(uri.to_string(), format!("/instances/lab{path}"));
+        assert_eq!(bearer, "Bearer sk-she-test");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"base_version":7,"workflow_revision":3,"evidence_versions":[FIRST,SECOND]})
+        );
+        assert!(received.try_recv().is_err());
+    }
+    for (project, issue) in [
+        (None, "42"),
+        (Some("auto"), ISSUE),
+        (Some("other"), "ops/42"),
+    ] {
+        assert!(
+            !bounded_output(transition(project, issue))
+                .await
+                .status
+                .success()
+        );
+        assert!(received.try_recv().is_err());
+    }
     server.abort();
 }
