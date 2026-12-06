@@ -821,7 +821,7 @@ fn create_help_respects_credential_modes_and_retires_old_verbs() {
         ("run", &["inspect", "take", "propose"][..]),
         ("workflow", &["inspect", "take"][..]),
         ("agent", &["queue", "claim", "inspect", "take"][..]),
-        ("issue", &["workflow"][..]),
+        ("issue", &["activate", "workflow"][..]),
     ] {
         for verb in verbs {
             let output = cli().args([group, verb, "--help"]).output().unwrap();
@@ -844,7 +844,7 @@ fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
         (
             "actions",
             "Show available workflow actions.",
-            ["issue activate", "--evidence-version once per gate"],
+            ["issue transition", "--evidence-version once per gate"],
         ),
     ] {
         assert!(
@@ -995,7 +995,7 @@ fn issue_output_help_uses_the_selected_key_kind() {
         (integration, "actions", "ExternalWorkflow", true),
         (run, "actions", "ClaimWorkflow", false),
         (integration, "transition", "WorkflowView", false),
-        (owner, "activate", "WorkflowView", false),
+        (owner, "transition", "WorkflowView", false),
     ] {
         let page = render(key, verb);
         assert_workflow_declarations(&page, root, &[]);
@@ -1015,7 +1015,7 @@ fn issue_output_help_uses_the_selected_key_kind() {
             "{page}"
         );
     }
-    assert!(render(owner, "actions").contains("with issue activate for a backlog issue"));
+    assert!(render(owner, "actions").contains("with issue transition"));
     for (key, verb) in [(owner, "actions"), (run, "actions"), (run, "transition")] {
         assert!(render(key, verb).contains("project/number, or bare number in scope"));
     }
@@ -1023,11 +1023,8 @@ fn issue_output_help_uses_the_selected_key_kind() {
         assert!(render(integration, verb).contains("Issue UUID."));
         assert!(!render(integration, verb).contains("bare number"));
     }
-    for key in [run, integration] {
+    for key in [owner, run, integration] {
         assert!(render(key, "transition").contains("<ISSUE> <ACTION>"));
-    }
-    for key in [None, run, integration] {
-        assert!(!render(key, "activate").contains("type WorkflowView ="));
     }
     assert!(!render(owner, "show").contains("type AgentIssueView"));
     assert_eq!(
@@ -1097,7 +1094,8 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         };
         assert!(entry("actions"));
         assert!(!entry("workflow"));
-        assert_eq!(entry("activate"), key == owner);
+        assert!(!entry("activate"));
+        assert!(entry("transition"));
     }
     for (key, diagnostic) in [
         (integration, "this key requires an issue UUID"),
@@ -1207,7 +1205,8 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
                     .any(|line| line.split_whitespace().next() == Some(verb)),
                 match verb {
                     "actions" => key == run || key == owner || key == integration || key.is_none(),
-                    "transition" => key == run || key == integration,
+                    "transition" =>
+                        key == run || key == owner || key == integration || key.is_none(),
                     _ => key == run,
                 },
                 "{page}"
