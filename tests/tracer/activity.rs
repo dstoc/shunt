@@ -878,13 +878,14 @@ destination := {{"kind":"any_actor"}} if input.state.id == "{QUEUE_INITIAL}"
         ),
     );
     create(&url, "ordinary work outside the queue");
+    select_fixture_definition(&url, &definition);
     let api = http();
     let mut expected: std::collections::BTreeSet<String> = (0..130)
         .map(|_| {
             let issue: Value = api
                 .post(format!("{url}/v1/issues"))
                 .bearer_auth(USER)
-                .json(&json!({"task":"queue fixture","request_id":Uuid::new_v4(),"workflow_revision":13}))
+                .json(&json!({"task":"queue fixture","request_id":Uuid::new_v4()}))
                 .send()
                 .unwrap()
                 .error_for_status()
@@ -964,16 +965,8 @@ fn actor_queue_bounds_snapshot_and_checkpoints_after_large_fanout() {
     let f = Fixture::new();
     let definition = queue_workflow(&f);
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
-    let issue = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "shared activity fixture",
-            "--workflow-revision",
-            "13",
-        ],
-    )["issue_id"]
+    select_fixture_definition(&url, &definition);
+    let issue = cli(&url, &["create", "--task", "shared activity fixture"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1075,16 +1068,8 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task !=
     let related = create(&url, "canonical peer");
     let foreign = create(&url, "foreign actor");
     let terminal = create(&url, "terminal fixture");
-    let backlog = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "backlog fixture",
-            "--workflow-revision",
-            "31",
-        ],
-    )["issue_id"]
+    select_fixture_definition(&url, &definition);
+    let backlog = cli(&url, &["create", "--task", "backlog fixture"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();

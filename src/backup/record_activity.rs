@@ -77,12 +77,12 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
         ) AND NOT EXISTS (
             SELECT 1 FROM activity a LEFT JOIN claims c ON c.id=a.claim_id
             WHERE (a.kind IN ('issue_claimed','claim_revoked','claim_expired','claim_stalled',
-                              'claim_handoff_confirmed','issue_proposed') AND a.claim_id IS NULL)
+                              'claim_handoff_confirmed') AND a.claim_id IS NULL)
                OR (a.kind='duplicate_changed' AND a.actor<>'user' AND a.claim_id IS NULL)
                OR (a.claim_id IS NOT NULL AND (
                       c.id IS NULL OR a.run_id IS NOT c.run_id
                       OR (a.issue_id IS NOT c.issue_id AND a.kind NOT IN
-                          ('blocking_relations_added','blocking_relations_removed','issue_proposed','duplicate_changed'))
+                          ('blocking_relations_added','blocking_relations_removed','duplicate_changed'))
                       OR (a.kind='duplicate_changed' AND (
                           a.actor IS NOT c.run_id
                           OR (a.issue_id IS NOT c.issue_id AND NOT EXISTS (
@@ -92,9 +92,6 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
                               WHERE ar.sequence=a.sequence AND ar.issue_id=c.issue_id
                                 AND ar.kind='duplicate_changed' AND ar.run_id=c.run_id
                                 AND alias.project_id=target.project_id))))
-                      OR (a.kind='issue_proposed' AND (a.actor IS NOT c.run_id OR NOT EXISTS (
-                          SELECT 1 FROM proposals p WHERE p.child=a.issue_id
-                          AND p.creator_run=a.run_id AND p.creator_claim=a.claim_id)))
                       OR (a.kind='claim_revoked' AND c.outcome IS NOT 'revoked')
                       OR (a.kind='claim_expired' AND c.outcome IS NOT 'expired')
                       OR (a.kind='claim_stalled' AND c.outcome IS NOT 'stalled')
@@ -111,26 +108,53 @@ pub(super) fn verify_claims(db: &Connection) -> Result<()> {
             WHERE (c.outcome IS 'handed_off') IS NOT (h.claim_id IS NOT NULL)
                OR (h.claim_id IS NOT NULL AND a.n IS NOT 1)
         ) AND NOT EXISTS (
+            SELECT 1 FROM activity a
+            LEFT JOIN runs r ON r.id=a.run_id
+            WHERE a.kind='issue_proposed' AND (
+                a.claim_id IS NOT NULL OR a.issue_version IS NOT 1 OR a.workflow_state IS NOT NULL
+                OR a.actor IS NOT a.run_id OR NOT EXISTS (
+                    SELECT 1 FROM proposals p WHERE p.child=a.issue_id AND p.creator_run=a.run_id)
+                OR NOT EXISTS (
+                    SELECT 1 FROM activity started
+                    WHERE started.run_id=a.run_id AND started.kind='agent_started'
+                      AND started.actor=a.run_id AND started.issue_id IS NULL
+                      AND started.claim_id IS NULL AND started.sequence<a.sequence)
+                OR (r.settlement_sequence IS NOT NULL AND a.sequence>=r.settlement_sequence))
+        ) AND NOT EXISTS (
             SELECT 1 FROM proposals p
-            LEFT JOIN claims c ON c.id=p.creator_claim
             JOIN issues child ON child.id=p.child
-            LEFT JOIN issues parent ON parent.id=c.issue_id
-            LEFT JOIN (
-                SELECT issue_id,count(*) AS n,min(sequence) AS sequence FROM activity
-                WHERE kind='issue_proposed' GROUP BY issue_id
-            ) a ON a.issue_id=p.child
-            LEFT JOIN activity_related ar ON ar.sequence=a.sequence AND ar.issue_id=parent.id
-            WHERE c.run_id IS NOT p.creator_run OR child.workflow_id IS NOT parent.workflow_id
-               OR child.project_id IS NOT parent.project_id
-               OR p.child IS c.issue_id OR a.n IS NOT 1
-               OR p.parent_base_version<=0 OR p.parent_base_version<c.observed_version
-               OR p.parent_base_version>parent.version
-               OR (ar.issue_id IS NOT NULL) IS NOT p.blocks_parent
-               OR (ar.issue_id IS NOT NULL AND (
-                    p.parent_base_version>=parent.version
-                    OR ar.kind<>'blocking_relations_added'
-                    OR ar.run_id IS NOT p.creator_run
-                    OR ar.issue_version<>p.parent_base_version+1))
+            LEFT JOIN runs r ON r.id=p.creator_run
+            WHERE r.id IS NULL OR r.issue_id IS NOT NULL OR r.execution_id IS NULL
+               OR child.workflow_id IS NOT r.agent_workflow
+               OR child.project_id IS NOT r.agent_project
+               OR (SELECT count(*) FROM activity a
+                   WHERE a.kind='issue_proposed' AND a.issue_id=p.child)<>1
+               OR json_array_length(p.initial_links)<>2
+               OR json_type(p.initial_links,'$[0]') IS NOT 'array'
+               OR json_type(p.initial_links,'$[1]') IS NOT 'array'
+               OR EXISTS (
+                    SELECT 1 FROM json_each(p.initial_links) direction
+                    JOIN json_each(direction.value) peer
+                    GROUP BY peer.value HAVING count(*)>1)
+               OR EXISTS (
+                    SELECT 1 FROM json_each(p.initial_links) direction
+                    JOIN json_each(direction.value) peer
+                    LEFT JOIN issues i ON i.id=peer.value
+                    WHERE peer.type<>'text' OR peer.value=p.child
+                       OR i.project_id IS NOT child.project_id
+                       OR NOT EXISTS (
+                            SELECT 1 FROM activity origin
+                            JOIN activity_related ar ON ar.sequence=origin.sequence
+                            WHERE origin.issue_id=p.child AND origin.kind='issue_proposed'
+                              AND ar.issue_id=peer.value AND ar.kind='blocking_relations_added'
+                              AND ar.run_id IS NULL
+                              AND ar.issue_version BETWEEN 2 AND i.version))
+               OR EXISTS (
+                    SELECT 1 FROM activity origin JOIN activity_related ar ON ar.sequence=origin.sequence
+                    WHERE origin.issue_id=p.child AND origin.kind='issue_proposed'
+                      AND (ar.kind<>'blocking_relations_added' OR NOT EXISTS (
+                          SELECT 1 FROM json_each(p.initial_links) direction
+                          JOIN json_each(direction.value) peer WHERE peer.value=ar.issue_id)))
         )",
         [],
         |row| row.get(0),

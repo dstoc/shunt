@@ -132,16 +132,8 @@ fn installed_command_acceptance() {
         "#,
         ),
     );
-    let issue = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "Verify installed workflow",
-            "--workflow-revision",
-            "13",
-        ],
-    );
+    select_fixture_definition(&url, &definition);
+    let issue = cli(&url, &["create", "--task", "Verify installed workflow"]);
     let id = issue["issue_id"].as_str().unwrap();
     let dependent = cli(
         &url,

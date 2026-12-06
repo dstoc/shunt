@@ -1386,7 +1386,6 @@ mod tests {
                 "user",
                 None,
                 CreateIssue {
-                    workflow_revision: None,
                     request_id: Uuid::new_v4(),
                     task: "cutoff test".into(),
                     blocked_by: Default::default(),

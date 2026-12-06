@@ -231,28 +231,34 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
          VALUES(10,'agent_started','agent','agent');
          INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id)
          VALUES('claim','agent','parent',1,1,'request');
-         INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,parent_base_version,blocks_parent)
-         SELECT 'child','agent','claim','request','proposal',workflow_state,1,0 FROM issues WHERE id='parent';
+         INSERT INTO proposals(child,creator_run,request_id,initial_task,initial_links)
+         VALUES('child','agent','request','proposal','[[],[]]');
          INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
          SELECT 'issue_claimed','agent',id,'agent','claim',workflow_state,1 FROM issues WHERE id='parent';
          INSERT INTO activity(kind,actor,issue_id,run_id,claim_id,issue_version)
-         VALUES('issue_proposed','agent','child','agent','claim',1);",
+         VALUES('issue_proposed','agent','child','agent',NULL,1);",
     )?;
     record_activity::verify_claims(&db)?;
 
-    let tx = db.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE proposals SET parent_base_version=2 WHERE child='child'",
-        [],
-    )?;
-    assert_eq!(
-        record_activity::verify_claims(&tx).unwrap_err().to_string(),
-        "inconsistent claim activity"
-    );
-    tx.rollback()?;
+    for mutation in [
+        "UPDATE activity SET issue_version=2 WHERE kind='issue_proposed' AND issue_id='child'",
+        "DELETE FROM activity WHERE kind='issue_proposed' AND issue_id='child';
+         INSERT INTO activity(sequence,kind,actor,issue_id,run_id,issue_version)
+         SELECT 0,'issue_proposed','agent','child','agent',1",
+        "INSERT INTO activity(timestamp,kind,actor,run_id) VALUES(30,'agent_cancelled','user','agent');
+         UPDATE runs SET recovery='cancelled',settlement_sequence=last_insert_rowid(),settlement_timestamp=30
+         WHERE id='agent';
+         UPDATE claims SET outcome='revoked' WHERE run_id='agent';
+         UPDATE activity SET sequence=(SELECT max(sequence)+1 FROM activity)
+         WHERE kind='issue_proposed' AND issue_id='child'",
+    ] {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(mutation)?;
+        assert_eq!(record_activity::verify_claims(&tx).unwrap_err().to_string(), "inconsistent claim activity");
+        tx.rollback()?;
+    }
 
-    // Keep the proposal's parent and child internally consistent so the
-    // failed check is the claim issue's ownership by the authenticated run.
+    // Both issues must stay in the authenticated run's project.
     db.execute_batch(
         "UPDATE issues SET number=2,project_id='sibling' WHERE id='parent';
          UPDATE issues SET number=3,project_id='sibling' WHERE id='child';",

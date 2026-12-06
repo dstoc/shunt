@@ -422,7 +422,6 @@ mod tests {
                 .create_in_project(
                     project.unwrap_or(agent_work::PROJECT),
                     CreateIssue {
-                        workflow_revision: None,
                         request_id: Uuid::new_v4(),
                         task: "Evidence fixture".into(),
                         blocked_by: Default::default(),

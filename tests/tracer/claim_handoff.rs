@@ -12,9 +12,8 @@ fn approve_or_reject(url: &str, child: &str, decision: &str) {
 }
 
 fn propose_blocker(url: &str, key: &str, run: &str, parent: &str, execution: &str) -> Value {
-    let version = cli(url, &["show", parent])["version"].to_string();
-    let output = proposal_command(url, key, run, execution, parent, &version)
-        .args(["--task", "proposed prerequisite", "--blocks-parent"])
+    let output = proposal_command(url, key, run, execution)
+        .args(["--task", "proposed prerequisite", "--blocks", parent])
         .output()
         .unwrap();
     assert!(

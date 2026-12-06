@@ -153,7 +153,9 @@ fn abandoned_response_replays_original_comment_after_later_write_and_restart() {
     let f = Fixture::new();
     let definition = queue_workflow(&f);
     let (server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    select_fixture_definition(&url, &definition);
     let issue = imported(&url, "commented issue");
+    select_fixture_workflow(&url, "default", "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
     let other = new_issue(&url, "unrelated issue");
     super::activity::install_policy(
         &url,
@@ -981,12 +983,11 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
     expected["claimed"] = json!(true);
     assert_eq!(claimed, expected);
     let proposal: Value = post(
-        &format!("{url}/v1/agents/{run}/issues/{issue}/proposals"),
+        &format!("{url}/v1/agents/{run}/issues"),
         key,
         json!({
             "execution_id": execution,
             "request_id": Uuid::new_v4(),
-            "parent_base_version": claimed["version"],
             "task": "pending observation",
         }),
     )

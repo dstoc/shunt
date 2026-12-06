@@ -654,7 +654,7 @@ mod tests {
                 None,
                 CreateIssue {
                     request_id: Uuid::new_v4(),
-                    workflow_revision: None,
+
                     task: "check configured access".into(),
                     blocked_by: Default::default(),
                     blocks: Default::default(),
@@ -820,7 +820,7 @@ mod tests {
             CreateIssue {
                 task: "Qualified actor work".into(),
                 request_id: Uuid::new_v4(),
-                workflow_revision: None,
+
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,

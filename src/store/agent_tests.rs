@@ -101,7 +101,6 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
             .create_in_project(
                 project,
                 CreateIssue {
-                    workflow_revision: None,
                     request_id: Uuid::new_v4(),
                     task: task.into(),
                     blocked_by: Default::default(),
@@ -529,21 +528,20 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
         .claim_issue(run, &key, execution, request(parent), |_, _| Ok(None))
         .unwrap();
     let propose = |store: &mut Store, blocks_parent| {
-        let version = store.show("test-user", parent).unwrap()["version"]
-            .as_i64()
-            .unwrap();
         store
             .propose(
                 run,
                 &key,
-                parent,
-                ProposeChild {
-                    parent_base_version: version,
+                ProposeIssue {
                     execution_id: execution,
                     request_id: Uuid::new_v4(),
                     task: "review fixture".into(),
-                    requested_state: None,
-                    blocks_parent,
+                    blocked_by: Default::default(),
+                    blocks: if blocks_parent {
+                        [parent.to_string()].into()
+                    } else {
+                        Default::default()
+                    },
                 },
             )
             .unwrap()
@@ -1871,17 +1869,21 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
     let sibling_claim = store
         .claim_issue(run, &key, execution, request(sibling), |_, _| Ok(None))
         .unwrap();
-    let requests = [false, true].map(|blocks_parent| ProposeChild {
+    let requests = [false, true].map(|blocks_parent| ProposeIssue {
         execution_id: execution,
         request_id: Uuid::new_v4(),
-        parent_base_version: 1,
+
         task: "review after restore".into(),
-        requested_state: None,
-        blocks_parent,
+        blocked_by: Default::default(),
+        blocks: if blocks_parent {
+            [id.to_string()].into()
+        } else {
+            Default::default()
+        },
     });
     let children = requests
         .clone()
-        .map(|request| store.propose(run, &key, id, request).unwrap().issue_id);
+        .map(|request| store.propose(run, &key, request).unwrap().issue_id);
     let cutoff = store
         .with_agent_launch(run, &key, execution, |_, _, cutoff| Ok(cutoff))
         .unwrap();
@@ -1916,23 +1918,19 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         Err(Error::Conflict(_))
     ));
     for (request, child) in requests.into_iter().zip(children) {
-        assert_eq!(
-            store.propose(run, &key, id, request).unwrap().issue_id,
-            child
-        );
+        assert_eq!(store.propose(run, &key, request).unwrap().issue_id, child);
     }
     assert!(matches!(
         store.propose(
             run,
             &key,
-            sibling,
-            ProposeChild {
+            ProposeIssue {
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
-                parent_base_version: 1,
+
                 task: "held proposal".into(),
-                requested_state: None,
-                blocks_parent: false,
+                blocked_by: Default::default(),
+                blocks: Default::default(),
             }
         ),
         Err(Error::Conflict("dispatch held after restore"))
@@ -2398,7 +2396,7 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
             CreateIssue {
                 task: "sibling issue".into(),
                 request_id: Uuid::new_v4(),
-                workflow_revision: None,
+
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,
@@ -2689,7 +2687,6 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
     )?;
     tx.commit()?;
     let create = || CreateIssue {
-        workflow_revision: None,
         request_id: Uuid::new_v4(),
         task: "sibling task".into(),
         blocked_by: Default::default(),
@@ -2950,7 +2947,6 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         .create_in_project(
             "cold",
             CreateIssue {
-                workflow_revision: None,
                 request_id: Uuid::new_v4(),
                 task: "retain this issue".into(),
                 blocked_by: Default::default(),

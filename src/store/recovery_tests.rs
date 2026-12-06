@@ -131,7 +131,6 @@ pub(super) fn issue(s: &mut Store) -> Uuid {
         USER,
         None,
         CreateIssue {
-            workflow_revision: None,
             request_id: Uuid::new_v4(),
             task: "verify recovery".into(),
             blocked_by: Default::default(),
@@ -165,7 +164,6 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
         .create_in_project(
             "ops",
             CreateIssue {
-                workflow_revision: None,
                 request_id: Uuid::new_v4(),
                 task: "check operations".into(),
                 blocked_by: Default::default(),
@@ -856,7 +854,6 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     let dependent = issue(&mut s);
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
-        workflow_revision: None,
         request_id,
         task: "alias".into(),
         duplicate_of: Some(target),
@@ -928,14 +925,12 @@ fn handoff_remains_progress_through_unstarted_timeout_and_later_claim_stall() {
         .propose(
             run,
             &key,
-            parent,
-            ProposeChild {
-                parent_base_version: 1,
+            ProposeIssue {
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
                 task: "child".into(),
-                requested_state: None,
-                blocks_parent: true,
+                blocked_by: Default::default(),
+                blocks: [parent.to_string()].into(),
             },
         )
         .unwrap()
@@ -1032,22 +1027,21 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     let parent = issue(&mut s);
     let (run, key) = register_proposal_agent(&mut s);
     let request = Uuid::new_v4();
-    let body = |execution_id| ProposeChild {
-        parent_base_version: 1,
+    let body = |execution_id| ProposeIssue {
         execution_id,
         request_id: request,
         task: "propose".into(),
-        requested_state: None,
-        blocks_parent: true,
+        blocked_by: Default::default(),
+        blocks: [parent.to_string()].into(),
     };
     let wrong = Uuid::new_v4();
-    assert!(s.propose(run, &key, Uuid::new_v4(), body(wrong)).is_err());
+    assert!(s.propose(run, &key, body(wrong)).is_err());
     let (owner, _) = admit_and_claim(&mut s, parent, run, &key);
-    assert!(s.propose(run, &key, parent, body(wrong)).is_err());
+    assert!(s.propose(run, &key, body(wrong)).is_err());
     for other_key in [USER, RUNNER, "sk-she-test"] {
-        assert!(s.propose(run, other_key, parent, body(owner)).is_err());
+        assert!(s.propose(run, other_key, body(owner)).is_err());
     }
-    let child = s.propose(run, &key, parent, body(owner)).unwrap().issue_id;
+    let child = s.propose(run, &key, body(owner)).unwrap().issue_id;
     let observed = s.show(USER, parent).unwrap()["version"].as_i64().unwrap();
     let confirm = |execution_id, base_version| ConfirmHandoff {
         execution_id,
@@ -1064,19 +1058,10 @@ fn proposal_and_handoff_recheck_admission_ownership_and_deadline_before_replay()
     s.confirm_handoff(run, &key, parent, confirm(owner, observed))
         .unwrap();
     let released = s.show(USER, parent).unwrap();
-    assert_eq!(
-        s.propose(run, &key, parent, body(owner)).unwrap().issue_id,
-        child
-    );
-    let mut fresh = body(owner);
-    fresh.request_id = Uuid::new_v4();
-    assert!(matches!(
-        s.propose(run, &key, parent, fresh),
-        Err(Error::Unauthorized)
-    ));
+    assert_eq!(s.propose(run, &key, body(owner)).unwrap().issue_id, child);
     assert_eq!(s.show(USER, parent).unwrap(), released);
     f.at(300);
-    assert!(s.propose(run, &key, parent, body(owner)).is_err());
+    assert!(s.propose(run, &key, body(owner)).is_err());
     assert!(
         s.confirm_handoff(run, &key, parent, confirm(owner, observed))
             .is_err()
@@ -1117,22 +1102,14 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
     let (run, key) = register_proposal_agent(&mut store);
     let (execution_id, _) = admit_and_claim(&mut store, parent, run, &key);
     let request_id = Uuid::new_v4();
-    let request = || ProposeChild {
-        parent_base_version: 1,
+    let request = || ProposeIssue {
         execution_id,
         request_id,
         task: "exact original proposal".into(),
-        requested_state: None,
-        blocks_parent: false,
+        blocked_by: Default::default(),
+        blocks: Default::default(),
     };
-    let child = store
-        .propose(run, &key, parent, request())
-        .unwrap()
-        .issue_id;
-    assert_eq!(
-        store.show(USER, child).unwrap()["proposal"]["requested_state"],
-        WorkflowStateId::IMPLEMENT.as_str()
-    );
+    let child = store.propose(run, &key, request()).unwrap().issue_id;
     let proposal_actor = |store: &Store, actor: &str| {
         store
             .db
@@ -1144,46 +1121,41 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
     };
     assert_eq!(proposal_actor(&store, USER), 1);
     assert!(matches!(
-        store.propose(run, &key, parent, request()),
+        store.propose(run, &key, request()),
         Err(Error::Conflict(
             "request ID already used for a different proposal"
         ))
     ));
     assert_eq!(proposal_actor(&store, &run.to_string()), 1);
     let mut explicit = request();
-    explicit.requested_state = Some(WorkflowStateId::IMPLEMENT);
+    explicit.task = "different proposal".into();
     assert!(matches!(
-        store.propose(run, &key, parent, explicit),
+        store.propose(run, &key, explicit),
         Err(Error::Conflict(_))
     ));
 
     let mut changed_version = request();
-    changed_version.parent_base_version += 1;
+    changed_version.blocks.insert(parent.to_string());
     assert!(matches!(
-        store.propose(run, &key, parent, changed_version),
+        store.propose(run, &key, changed_version),
         Err(Error::Conflict(_))
     ));
 
     // Publish a fixture definition through the existing head model. The claim's
     // issue and state entry stay intact until the real transition below.
     advance_starter_head(&mut store, Some(INTAKE));
-    assert_eq!(
-        store
-            .propose(run, &key, parent, request())
-            .unwrap()
-            .issue_id,
-        child
-    );
-    let mut fresh = request();
-    fresh.request_id = Uuid::new_v4();
-    fresh.parent_base_version = store.show(USER, parent).unwrap()["version"]
-        .as_i64()
+    assert_eq!(store.propose(run, &key, request()).unwrap().issue_id, child);
+    store
+        .review(
+            USER,
+            child,
+            Review {
+                base_version: 1,
+                decision: ReviewDecision::Approve,
+            },
+        )
         .unwrap();
-    let current = store.propose(run, &key, parent, fresh).unwrap().issue_id;
-    assert_eq!(
-        store.show(USER, current).unwrap()["proposal"]["requested_state"],
-        INTAKE
-    );
+    assert_eq!(store.show(USER, child).unwrap()["workflow_state"], INTAKE);
 
     let version = store.show(USER, parent).unwrap()["version"]
         .as_i64()
@@ -1204,28 +1176,15 @@ fn proposal_replay_retains_original_intent_after_default_change_and_revocation()
         "revoked"
     );
     let parent_view = store.show(USER, parent).unwrap();
-    assert_eq!(
-        store
-            .propose(run, &key, parent, request())
-            .unwrap()
-            .issue_id,
-        child
-    );
+    assert_eq!(store.propose(run, &key, request()).unwrap().issue_id, child);
     let mut fresh = request();
     fresh.request_id = Uuid::new_v4();
-    assert!(matches!(
-        store.propose(run, &key, parent, fresh),
-        Err(Error::Unauthorized)
-    ));
-    assert!(store.propose(run, &key, Uuid::new_v4(), request()).is_err());
-    assert!(
-        store
-            .propose(run, "wrong-run-key", parent, request())
-            .is_err()
-    );
+    assert!(store.propose(run, &key, fresh).is_ok());
+
+    assert!(store.propose(run, "wrong-run-key", request()).is_err());
     let mut wrong_execution = request();
     wrong_execution.execution_id = Uuid::new_v4();
-    assert!(store.propose(run, &key, parent, wrong_execution).is_err());
+    assert!(store.propose(run, &key, wrong_execution).is_err());
     assert_eq!(store.show(USER, parent).unwrap(), parent_view);
     assert_eq!(events(&store, "issue_proposed"), 2);
 }
@@ -1238,13 +1197,12 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     let (run, key) = register_proposal_agent(&mut s);
     let (owner, _) = admit_and_claim(&mut s, parent, run, &key);
     let request_id = Uuid::new_v4();
-    let body = || ProposeChild {
-        parent_base_version: 1,
+    let body = || ProposeIssue {
         execution_id: owner,
         request_id,
-        requested_state: None,
+        blocked_by: Default::default(),
         task: "atomic".into(),
-        blocks_parent: true,
+        blocks: [parent.to_string()].into(),
     };
     let inject = |s: &Store| {
         s.db.execute_batch(
@@ -1255,7 +1213,7 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     };
     let parent_before = s.show(USER, parent).unwrap();
     inject(&s);
-    assert!(s.propose(run, &key, parent, body()).is_err());
+    assert!(s.propose(run, &key, body()).is_err());
     assert_eq!(s.show(USER, parent).unwrap(), parent_before);
     for table in ["proposals", "issue_blockers"] {
         assert_eq!(
@@ -1272,7 +1230,7 @@ fn failed_proposal_or_review_projection_rolls_back_the_receipt_and_blocker_chang
     );
     assert_eq!(events(&s, "issue_proposed"), 0);
     s.db.execute_batch("DROP TRIGGER fail_related").unwrap();
-    let child = s.propose(run, &key, parent, body()).unwrap().issue_id;
+    let child = s.propose(run, &key, body()).unwrap().issue_id;
     let parent_before = s.show(USER, parent).unwrap();
     inject(&s);
     assert!(
@@ -1299,7 +1257,6 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
     let dependent = issue(&mut s);
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
-        workflow_revision: None,
         request_id,
         task: "prerequisite".into(),
         duplicate_of: None,
@@ -1475,27 +1432,25 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
     definition.revision = 13;
     assert!(install(&mut store, &definition).is_err());
     let request = Uuid::new_v4();
-    let create = |revision| CreateIssue {
-        workflow_revision: revision,
+    store
+        .set_project_default_workflow(
+            USER,
+            None,
+            crate::project_pause::SetDefaultWorkflow {
+                base_revision: 1,
+                workflow_id: definition.id,
+            },
+        )
+        .unwrap();
+    let create = || CreateIssue {
         request_id: request,
         task: "held".into(),
         blocks: Default::default(),
         blocked_by: Default::default(),
         duplicate_of: None,
     };
-    assert!(matches!(
-        store.create(USER, None, create(Some(13))),
-        Err(Error::Invalid(_))
-    ));
-    let id = store.create(USER, None, create(Some(12))).unwrap().issue_id;
-    assert!(matches!(
-        store.create(USER, None, create(None)),
-        Err(Error::Conflict(_))
-    ));
-    assert_eq!(
-        store.create(USER, None, create(Some(12))).unwrap().issue_id,
-        id
-    );
+    let id = store.create(USER, None, create()).unwrap().issue_id;
+    assert_eq!(store.create(USER, None, create()).unwrap().issue_id, id);
     store.db.execute_batch("CREATE TEMP TRIGGER fail_event BEFORE INSERT ON activity WHEN NEW.action='activate' BEGIN SELECT RAISE(ABORT,'fixture failure');END;").unwrap();
     assert!(matches!(
         store.external_action(
@@ -1807,14 +1762,12 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
         .propose(
             run,
             &key,
-            parent,
-            ProposeChild {
-                parent_base_version: 1,
+            ProposeIssue {
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
                 task: "fixture blocker".into(),
-                requested_state: None,
-                blocks_parent: true,
+                blocked_by: Default::default(),
+                blocks: [parent.to_string()].into(),
             },
         )
         .unwrap();

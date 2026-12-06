@@ -593,10 +593,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
             .mut_subcommand("create", |sub| {
                 sub.mut_args(|arg| {
                     let hidden = match arg.get_id().as_str() {
-                        "parent" | "base_version" | "requested_state" | "blocks_parent" => {
-                            kind != Run
-                        }
-                        "workflow_revision" | "blocked_by" | "blocks" | "duplicate_of" => {
+                        "duplicate_of" => {
                             kind == Run
                         }
                         _ => false,

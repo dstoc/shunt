@@ -615,7 +615,6 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     install_agent_policy(&url);
     let initial = project(&url, &["show"]);
     let starter = initial["default_workflow_id"].as_str().unwrap();
-    let starter_revision = shunt::workflow::WORKFLOW_REVISION.to_string();
     let request = Uuid::new_v4().to_string();
     let create = [
         "create",
@@ -685,21 +684,14 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
 
     let new = new_issue(&url, "use the new default");
     assert_eq!(cli(&url, &["show", &new])["workflow_state"], INTAKE);
-    let explicit = cli(
-        &url,
-        &[
-            "create",
-            "--task",
-            "choose the old workflow",
-            "--workflow-revision",
-            &starter_revision,
-        ],
+    let retired_selector = post(
+        &format!("{url}/v1/issues"),
+        USER,
+        json!({"task":"choose the old workflow","request_id":Uuid::new_v4(),"workflow_revision":2}),
     );
-    let explicit_issue = explicit["issue_id"].as_str().unwrap();
-    assert_eq!(
-        cli(&url, &["show", explicit_issue])["workflow_state"],
-        shunt::workflow::WorkflowStateId::IMPLEMENT.as_str()
-    );
+    assert_eq!(retired_selector.status(), 422);
+    let third = new_issue(&url, "also uses the new default");
+    assert_eq!(cli(&url, &["show", &third])["workflow_state"], INTAKE);
 
     // The old claim can still use its previously observed action and entry.
     post(&format!("{url}/v1/agents/{}/claims/{claim}/action", agent.id()), agent.key(), json!({
@@ -735,11 +727,6 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
         for (field, value) in [
             ("task", json!("different task")),
             ("blocked_by", json!([new])),
-            (
-                "workflow_revision",
-                json!(shunt::workflow::WORKFLOW_REVISION),
-            ),
-            ("workflow_revision", json!(13)),
         ] {
             let mut changed_request = body.clone();
             changed_request[field] = value;

@@ -31,7 +31,6 @@ pub struct ReplacePolicy {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateIssue {
-    pub workflow_revision: Option<u32>,
     pub request_id: Uuid,
     pub task: String,
     #[serde(default)]
@@ -56,14 +55,14 @@ pub struct Created {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProposeChild {
+pub struct ProposeIssue {
     pub execution_id: Uuid,
-    pub parent_base_version: i64,
     pub request_id: Uuid,
     pub task: String,
-    pub requested_state: Option<WorkflowStateId>,
     #[serde(default)]
-    pub blocks_parent: bool,
+    pub blocked_by: BTreeSet<String>,
+    #[serde(default)]
+    pub blocks: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

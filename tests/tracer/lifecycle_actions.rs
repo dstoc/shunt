@@ -40,13 +40,11 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     fs::write(&definition, graph.to_string()).unwrap();
 
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    select_fixture_definition(&url, &definition);
     allow_fixed_pair(&url, "default", &active.to_string());
     install_agent_policy(&url);
     let create = |task| {
-        cli(
-            &url,
-            &["create", "--task", task, "--workflow-revision", "80"],
-        )["issue_id"]
+        cli(&url, &["create", "--task", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -562,8 +560,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     let fixture = Fixture::new();
     let root = fixture.root.path();
     let definition = root.join("proposal-lifecycle.json");
-    let (mut graph, backlog, active, terminal) = lifecycle_definition("activate-open");
-    graph["initial_state_id"] = json!(active);
+    let (graph, backlog, active, terminal) = lifecycle_definition("activate-open");
     fs::write(&definition, graph.to_string()).unwrap();
     let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     let workflow = graph["id"].as_str().unwrap();
@@ -592,6 +589,18 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     .json()
     .unwrap();
     let parent = parent["issue_id"].as_str().unwrap();
+    cli(
+        &url,
+        &[
+            "activate",
+            "Ops Team/1",
+            "activate-open",
+            "--base-version",
+            "1",
+            "--workflow-revision",
+            "80",
+        ],
+    );
     let declaration =
         serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
             format!("ops/{workflow}/{active}").parse().unwrap(),
@@ -625,9 +634,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
             agent transition "$1" complete --base-version "$base" --workflow-revision "$revision" >/dev/null
         }
         agent claim --candidate "$(candidate "$2")" >/dev/null
-        version=$(agent actions "$2" | jq -er .version)
-        child=$(agent create --parent "$2" --base-version "$version" --requested-state "$3" \
-            --task 'child needs evidence' | jq -er .issue_id)
+        child=$(agent create --task 'child needs evidence' | jq -er .issue_id)
         complete "$2"
         printf '%s\n' "$child" > "$1/proposed.tmp"
         mv "$1/proposed.tmp" "$1/proposed"
@@ -648,7 +655,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
         done
         exit 98
         "#,
-        &[root, Path::new(parent), Path::new(&backlog.to_string())],
+        &[root, Path::new(parent)],
     );
     let execution = executor.execution_id();
     wait_until_named("sibling proposal", || root.join("proposed").exists());
@@ -674,7 +681,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     assert_eq!(
         proposed["proposal"],
         json!({
-            "creator_run":run,"requested_state":backlog,"decision":"pending","reviewer":null
+            "creator_run":run,"decision":"pending","reviewer":null
         })
     );
     assert!(proposed.get("transition_evidence").is_none());

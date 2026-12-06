@@ -789,38 +789,24 @@ fn help_names_the_server_setting_without_displaying_its_value() {
 
 #[test]
 fn create_help_respects_credential_modes_and_retires_old_verbs() {
-    for (key, visible, hidden) in [
-        (
-            "sk-shr-synthetic-run",
-            [
-                "--parent",
-                "--base-version",
-                "--requested-state",
-                "--blocks-parent",
-            ],
-            [
-                "--workflow-revision",
-                "--blocked-by",
-                "--blocks <",
-                "--duplicate-of",
-            ],
-        ),
-        (
-            "sk-shu-synthetic-owner",
-            [
-                "--workflow-revision",
-                "--blocked-by",
-                "--blocks ",
-                "--duplicate-of",
-            ],
-            [
-                "--parent",
-                "--base-version",
-                "--requested-state",
-                "--blocks-parent",
-            ],
-        ),
+    for (key, extra_visible, hidden_extra) in [
+        ("sk-shr-synthetic-run", &[][..], &["--duplicate-of"][..]),
+        ("sk-shu-synthetic-owner", &["--duplicate-of"][..], &[][..]),
     ] {
+        let visible = ["--blocks", "--blocked-by"]
+            .into_iter()
+            .chain(extra_visible.iter().copied())
+            .collect::<Vec<_>>();
+        let hidden = [
+            "--parent",
+            "--blocks-parent",
+            "--base-version",
+            "--workflow-revision",
+            "--requested-state",
+        ]
+        .into_iter()
+        .chain(hidden_extra.iter().copied())
+        .collect::<Vec<_>>();
         let output = cli()
             .env("SHUNT_API_KEY", key)
             .args(["issue", "create", "--help"])
@@ -1266,42 +1252,23 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("without agent execution context"));
     for (key, context, flags, expected) in [
-        (
-            owner,
-            false,
-            &["--parent", id, "--base-version", "1"][..],
-            "require an admitted run",
-        ),
+        (owner, false, &["--parent", id][..], "unexpected argument"),
+        (run, false, &[][..], "configure SHUNT_AGENT_RUN"),
+        (owner, true, &[][..], "requires a run key"),
         (
             run,
-            false,
-            &["--parent", id, "--base-version", "1"],
-            "configure SHUNT_AGENT_RUN",
-        ),
-        (
-            owner,
             true,
-            &["--parent", id, "--base-version", "1"],
-            "requires a run key",
+            &["--base-version", "1"][..],
+            "unexpected argument",
         ),
         (
             run,
             true,
-            &["--parent", id],
-            "requires --parent and --base-version",
+            &["--requested-state", id][..],
+            "unexpected argument",
         ),
-        (
-            run,
-            true,
-            &["--parent", id, "--base-version", "1", "--blocks", id],
-            "does not accept owner",
-        ),
-        (
-            run,
-            true,
-            &["--parent", id, "--base-version", "1", "--blocked-by", id],
-            "does not accept owner",
-        ),
+        (run, true, &["--blocks-parent"][..], "unexpected argument"),
+        (run, true, &["--duplicate-of", id][..], "does not accept"),
     ] {
         let mut args = vec!["issue", "create", "--task", "fixture"];
         args.extend_from_slice(flags);
@@ -1327,10 +1294,6 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             "create",
             "--task",
             "fixture",
-            "--parent",
-            id,
-            "--base-version",
-            "1",
         ],
     );
     project_override
@@ -1339,7 +1302,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     let output = bounded_output(project_override).await;
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("does not accept owner"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not accept --project"));
     for args in [&["issue", "list", "--json"][..], &["issue", "comments", id]] {
         for (key, execution, expected) in [
             (owner, None, "configure SHUNT_AGENT_EXECUTION"),

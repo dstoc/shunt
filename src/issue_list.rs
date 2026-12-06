@@ -32,7 +32,7 @@ pub(crate) struct IssueList {
     /// Filter by exact workflow state ID.
     #[arg(long)]
     pub state: Option<String>,
-    /// Filter by the issue's pinned workflow revision.
+    /// Filter by the issue workflow's current revision.
     #[arg(long)]
     pub workflow_revision: Option<u32>,
     /// Maximum issues returned, from 1 to 32 (default 32).

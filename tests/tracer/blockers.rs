@@ -894,9 +894,9 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
     );
 
     let child: Value = quarantine::post(
-        &quarantine::proposal_path(&url, agent.id(), &source),
+        &quarantine::proposal_path(&url, agent.id()),
         agent.key(),
-        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"child","parent_base_version":cli(&url, &["show", &source])["version"]}),
+        json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),"task":"child"}),
     )
     .error_for_status()
     .unwrap()
