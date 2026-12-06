@@ -3345,6 +3345,166 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
 }
 
 #[test]
+fn reaffirming_a_pr_reference_pins_a_new_version_after_reentry() {
+    const PR: &str = "https://example.invalid/pulls/42";
+
+    let mut fixture = Fixture::new();
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    let gate = json!([{"kind":"pull_request","name":"review"}]);
+    graph["transitions"][2]["requirements"] = gate.clone();
+    graph["transitions"][3]["requirements"] = gate;
+    let definition = fixture.root.path().join("pr-reaffirmation.json");
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    install_routing_policy(&url, ACTOR);
+    select_fixture_workflow(&url, "default", graph["id"].as_str().unwrap());
+    let issue = create(&url, &[]);
+    let enter_check = || {
+        issue_action(
+            &url,
+            &issue,
+            "send",
+            json!({"base_version":version(&url, &issue)}),
+        )
+        .error_for_status()
+        .unwrap();
+    };
+    enter_check();
+    let first_visit = observed(&url, &issue);
+    assert_eq!(first_visit["workflow_state"], CHECK);
+
+    let artifact = |url: &str, args: &[&str]| {
+        let output = command()
+            .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", url)
+            .arg("artifact")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let original: Value = serde_json::from_slice(&artifact(
+        &url,
+        &[
+            "attach",
+            &issue,
+            "review",
+            "--pull-request",
+            PR,
+            "--base-version",
+            &first_visit["version"].to_string(),
+            "--request-id",
+            &Uuid::new_v4().to_string(),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(original["version"], 1);
+    let original_id = original["version_id"].as_str().unwrap();
+    let reworked = take(&url, &issue, "rework", version(&url, &issue), original_id);
+    assert_eq!(reworked["workflow_state"], BUILD);
+    enter_check();
+
+    let current = observed(&url, &issue);
+    assert_eq!(current["workflow_state"], CHECK);
+    assert_ne!(
+        current["state_entry_version"],
+        first_visit["state_entry_version"]
+    );
+    let stale = &current["artifact_gates"]["accept"][0];
+    assert_eq!(stale["status"], "stale");
+    assert_eq!(stale["current_kind"], "pull_request");
+    let refused = issue_action(
+        &url,
+        &issue,
+        "accept",
+        json!({"base_version":current["version"],"evidence_versions":[original_id]}),
+    );
+    assert_eq!(refused.status(), 409);
+    assert_eq!(show(&url, &issue)["version"], current["version"]);
+
+    let base = current["version"].to_string();
+    let request = Uuid::new_v4().to_string();
+    let reaffirm = [
+        "reaffirm",
+        &issue,
+        "review",
+        original_id,
+        "--base-version",
+        &base,
+        "--request-id",
+        &request,
+    ];
+    let fresh: Value = serde_json::from_slice(&artifact(&url, &reaffirm)).unwrap();
+    assert_eq!(fresh["version"], 2);
+    assert_eq!(
+        fresh["issue_version"],
+        current["version"].as_i64().unwrap() + 1
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&artifact(&url, &reaffirm)).unwrap(),
+        fresh
+    );
+    let fresh_id = fresh["version_id"].as_str().unwrap();
+    assert_ne!(fresh_id, original_id);
+    let ready = observed(&url, &issue);
+    assert_eq!(ready["workflow_state"], CHECK);
+    assert_eq!(ready["state_entry_version"], current["state_entry_version"]);
+    assert_eq!(ready["version"], fresh["issue_version"]);
+    let checked = &ready["artifact_gates"]["accept"][0];
+    assert_eq!(checked["status"], "satisfied");
+    assert_eq!(checked["version_id"], fresh_id);
+    let accepted = take(&url, &issue, "accept", version(&url, &issue), fresh_id);
+    assert_eq!(accepted["workflow_state"], DONE);
+    let pinned = show(&url, &issue)["transition_evidence"]["artifacts"].clone();
+    assert_eq!(pinned.as_array().unwrap().len(), 1);
+    assert_eq!(pinned[0]["version_id"], fresh_id);
+    assert_eq!(pinned[0]["kind"], "pull_request");
+
+    fixture.db = super::restore::restore_copy(&fixture, server).join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    let held: Value = http()
+        .get(format!("{url}/v1/restore"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(held["restore_id"].is_string());
+    assert_eq!(
+        show(&url, &issue)["transition_evidence"]["artifacts"],
+        pinned
+    );
+    let history: Value =
+        serde_json::from_slice(&artifact(&url, &["show", &issue, "review", "--json"])).unwrap();
+    assert_eq!(history["history"].as_array().unwrap().len(), 1);
+    for (saved, receipt) in [
+        (&history["current"], &fresh),
+        (&history["history"][0], &original),
+    ] {
+        assert_eq!(saved["kind"], "pull_request");
+        assert_eq!(saved["version"], receipt["version"]);
+        assert_eq!(saved["version_id"], receipt["version_id"]);
+        let path = fixture.root.path().join(receipt["version"].to_string());
+        artifact(
+            &url,
+            &[
+                "get",
+                &issue,
+                "review",
+                "--version",
+                &receipt["version"].to_string(),
+                "--out",
+                path.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(fs::read(&path).unwrap(), PR.as_bytes());
+    }
+}
+
+#[test]
 fn state_agents_check_review_and_merge_after_rework() {
     const REVIEW: &str = "00000000-0000-0000-0000-000000000067";
     let f = Fixture::new();
