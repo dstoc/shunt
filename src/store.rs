@@ -83,6 +83,8 @@ pub enum Error {
     CapabilityUnavailable,
     #[error("invalid stored activity")]
     InvalidActivity,
+    #[error("could not generate a claim list cursor")]
+    ClaimCursorUnavailable,
     #[error("invalid stored folder manifest")]
     InvalidFolderManifest,
     #[error("database operation failed")]

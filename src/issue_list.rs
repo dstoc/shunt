@@ -19,6 +19,10 @@ pub(crate) struct Options {
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct IssueList {
+    /// List only your active claims (run key).
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claimed: bool,
     /// Find an exact issue number in the selected project.
     #[arg(long)]
     pub number: Option<i64>,
@@ -57,6 +61,7 @@ pub(crate) struct IssueSummary {
 
 impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
+        anyhow::ensure!(!self.query.claimed, "--claimed requires a run key");
         let (path, selected) = project.owner_collection(selector)?;
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
         self.display(&bytes, Some(display_project(&selected)))

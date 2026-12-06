@@ -1,3 +1,5 @@
+mod claim_cursor;
+
 use super::*;
 use crate::issue_edit::EditIssue;
 use crate::issue_list::{IssueList, IssuePage, IssueSummary};
@@ -8,9 +10,23 @@ const SCAN_LIMIT: usize = 128;
 const ISSUE_LIST_SQL: &str = "SELECT number,i.id,task,version,h.revision,workflow_state,
             (?3 IS NULL OR instr(lower(task),lower(?3))>0)
             AND (?4 IS NULL OR workflow_state IS ?4)
-            AND (?5 IS NULL OR h.revision=?5)
+            AND (?5 IS NULL OR h.revision=?5),number
      FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.project_id=?7 AND number BETWEEN ?1 AND ?2
      ORDER BY number LIMIT ?6";
+
+// The live-claim index seeks both the authenticated run and the rowid window.
+// Keep claims outermost so unrelated issues never enter the scan.
+const CLAIM_LIST_SQL: &str = "SELECT c.rowid,i.id,i.task,i.version,h.revision,i.workflow_state,
+            (?3 IS NULL OR instr(lower(i.task),lower(?3))>0)
+            AND (?4 IS NULL OR i.workflow_state IS ?4)
+            AND (?5 IS NULL OR h.revision=?5)
+            AND (?9 IS NULL OR i.number=?9)
+            AND i.project_id=?7 AND c.state_entry IS i.state_entry_version,i.number
+     FROM claims c INDEXED BY run_live_claims
+     CROSS JOIN issues i ON i.id=c.issue_id
+     CROSS JOIN workflow_heads h ON h.id=i.workflow_id
+     WHERE c.run_id=?8 AND c.outcome IS NULL AND c.rowid>?1 AND c.rowid<=?2
+     ORDER BY c.rowid LIMIT ?6";
 
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct AgentIssueView {
@@ -180,17 +196,32 @@ impl Store {
         (run, execution): (Uuid, Uuid),
         query: Result<IssueList>,
     ) -> Result<IssuePage> {
+        let cursor_seed = query
+            .as_ref()
+            .is_ok_and(|query| query.claimed)
+            .then(|| self.keys.claim_list_cursor_seed());
         self.agent_transaction(run, key, execution, |tx, run| {
             let (project, _) = agents::agent_scope(tx, run)?;
-            Self::list_issues_in(tx, &project, query?)
+            let claim_scope = cursor_seed.as_ref().map(|seed| (run, execution, seed));
+            Self::list_issues_in(tx, &project, query?, claim_scope)
         })
     }
 
     pub(crate) fn list_project_issues(&self, project: &str, query: IssueList) -> Result<IssuePage> {
-        Self::list_issues_in(&self.db, project, query)
+        Self::list_issues_in(&self.db, project, query, None)
     }
 
-    fn list_issues_in(db: &Connection, project: &str, query: IssueList) -> Result<IssuePage> {
+    fn list_issues_in(
+        db: &Connection,
+        project: &str,
+        query: IssueList,
+        agent: Option<(&str, Uuid, &ring::hmac::Key)>,
+    ) -> Result<IssuePage> {
+        let claim_scope = if query.claimed {
+            Some(agent.ok_or(Error::Invalid("claimed issue listing requires a run key"))?)
+        } else {
+            None
+        };
         let limit = query.limit.unwrap_or(PAGE_LIMIT);
         if !(1..=PAGE_LIMIT).contains(&limit) {
             return Err(Error::Invalid("issue list limit must be 1 to 32"));
@@ -219,6 +250,38 @@ impl Store {
             ));
         }
 
+        if let Some((run, execution, cursor_seed)) = claim_scope {
+            let claim_cursor = claim_cursor::ClaimCursor::new(project, run, execution, &query)?;
+            let (after, through) = if let Some(cursor) = query.cursor.as_deref() {
+                claim_cursor.open(cursor_seed, cursor)?
+            } else {
+                // Later claims are excluded from subsequent pages. Claims
+                // released since the first page must no longer appear.
+                let through = db.query_row(
+                    "SELECT coalesce(max(rowid),0) FROM claims INDEXED BY run_live_claims
+                     WHERE run_id=?1 AND outcome IS NULL",
+                    [run],
+                    |row| row.get(0),
+                )?;
+                (0, through)
+            };
+            let mut statement = db.prepare(CLAIM_LIST_SQL)?;
+            let rows = statement.query(params![
+                after,
+                through,
+                query.search,
+                query.state,
+                query.workflow_revision,
+                SCAN_LIMIT + 1,
+                project,
+                run,
+                query.number
+            ])?;
+            return Self::read_issue_page(rows, limit, after, |last| {
+                claim_cursor.seal(cursor_seed, last, through)
+            });
+        }
+
         let (after, through) = Self::issue_list_window(db, project, query.cursor.as_deref())?;
         // Intersect the cursor and number filter before SQLite chooses its seek bounds.
         let start = after + 1;
@@ -227,7 +290,7 @@ impl Store {
         let mut statement = db.prepare(ISSUE_LIST_SQL)?;
         // Apply matches inside the bounded number window. A page that scans the
         // entire window may need to return a cursor even if nothing matched.
-        let mut rows = statement.query(params![
+        let rows = statement.query(params![
             lower,
             upper,
             query.search,
@@ -236,6 +299,17 @@ impl Store {
             SCAN_LIMIT + 1,
             project
         ])?;
+        Self::read_issue_page(rows, limit, after, |last| {
+            Ok(format!("{project}.{last}.{through}"))
+        })
+    }
+
+    fn read_issue_page(
+        mut rows: rusqlite::Rows<'_>,
+        limit: usize,
+        after: i64,
+        cursor: impl FnOnce(i64) -> Result<String>,
+    ) -> Result<IssuePage> {
         let mut page = IssuePage {
             items: Vec::with_capacity(limit),
             next_cursor: None,
@@ -246,14 +320,14 @@ impl Store {
                 break;
             };
             if examined == SCAN_LIMIT || page.items.len() == limit {
-                page.next_cursor = Some(format!("{project}.{last}.{through}"));
+                page.next_cursor = Some(cursor(last)?);
                 break;
             }
             last = row.get(0)?;
             if row.get(6)? {
                 page.items.push(IssueSummary {
                     issue_id: row.get(1)?,
-                    number: last,
+                    number: row.get(7)?,
                     task: row.get(2)?,
                     version: row.get(3)?,
                     workflow_revision: row.get(4)?,
@@ -277,18 +351,7 @@ impl Store {
             .strip_prefix(project)
             .and_then(|cursor| cursor.strip_prefix('.'))
             .ok_or(Error::Invalid("issue list cursor outside this project"))?;
-        let (after, through) = bounds
-            .split_once('.')
-            .filter(|(after, through)| {
-                [after, through].iter().all(|part| {
-                    !part.is_empty() && part.len() <= 19 && part.bytes().all(|b| b.is_ascii_digit())
-                })
-            })
-            .and_then(|(after, through)| {
-                Some((after.parse::<i64>().ok()?, through.parse::<i64>().ok()?))
-            })
-            .filter(|&(after, through)| after > 0 && after < through)
-            .ok_or(Error::Invalid("invalid issue list cursor"))?;
+        let (after, through) = Self::cursor_bounds(bounds)?;
         let valid: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?1)
                  AND EXISTS(SELECT 1 FROM issues WHERE project_id=?3 AND number=?2)",
@@ -299,6 +362,21 @@ impl Store {
             return Err(Error::Invalid("issue list cursor outside this project"));
         }
         Ok((after, through))
+    }
+
+    fn cursor_bounds(bounds: &str) -> Result<(i64, i64)> {
+        bounds
+            .split_once('.')
+            .filter(|(after, through)| {
+                [after, through].iter().all(|part| {
+                    !part.is_empty() && part.len() <= 19 && part.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .and_then(|(after, through)| {
+                Some((after.parse::<i64>().ok()?, through.parse::<i64>().ok()?))
+            })
+            .filter(|&(after, through)| after > 0 && after < through)
+            .ok_or(Error::Invalid("invalid issue list cursor"))
     }
 }
 
@@ -587,6 +665,44 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].body, "fixture comment");
         assert_eq!(page.items[0].receipt.sequence, local.sequence);
+    }
+
+    #[test]
+    fn claimed_list_examines_live_claims_in_the_run_window() {
+        let db = schema_reference().unwrap();
+        let mut query = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_LIST_SQL}"))
+            .unwrap();
+        let steps = query
+            .query_map(
+                params![
+                    100,
+                    200,
+                    None::<String>,
+                    None::<String>,
+                    None::<u32>,
+                    SCAN_LIMIT + 1,
+                    agent_work::PROJECT,
+                    "fixture-run",
+                    None::<i64>
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            steps[0].contains(
+                "SEARCH c USING INDEX run_live_claims (run_id=? AND rowid>? AND rowid<?)"
+            ),
+            "{steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|step| !step.contains("SCAN") && !step.contains("TEMP B-TREE")),
+            "{steps:?}"
+        );
     }
 
     #[test]
