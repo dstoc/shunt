@@ -20,6 +20,7 @@ pub(crate) mod folders;
 pub(crate) mod gates;
 mod guidance;
 pub(crate) mod integration_keys;
+pub(crate) mod issue_labels;
 pub(crate) mod issue_parking;
 pub(crate) mod issues;
 pub(crate) mod journals;
@@ -104,7 +105,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 75;
+pub(crate) const SCHEMA_VERSION: u32 = 76;
 
 #[cfg(test)]
 enum RunAccess {
@@ -444,6 +445,7 @@ impl Store {
         definitions::verify(&tx)?;
         definitions::verify_project_references(&tx)?;
         agents::verify_startup_project_scope(&tx)?;
+        issue_labels::verify(&tx)?;
         issue_parking::verify(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;

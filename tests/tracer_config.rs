@@ -3286,3 +3286,97 @@ async fn integration_context_and_journal_use_one_instance_project_request() {
     assert!(seen.try_recv().is_err());
     server.abort();
 }
+
+#[tokio::test]
+async fn issue_labels_make_one_qualified_request() {
+    const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    sent.send((method, uri, headers["authorization"].clone(), body))
+                        .unwrap();
+                    Json(json!({"version":5,"labels":["Manual check"]}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (args, method, path, edit) in [
+        (
+            vec!["issue", "label", "list", "ops/42"],
+            Method::GET,
+            "/instances/lab/v1/projects/ops/issues/42/labels".to_owned(),
+            Value::Null,
+        ),
+        (
+            vec![
+                "--project",
+                "ops",
+                "issue",
+                "label",
+                "add",
+                ISSUE,
+                "Manual check",
+                "--base-version",
+                "4",
+            ],
+            Method::PATCH,
+            format!("/instances/lab/v1/projects/ops/issues/{ISSUE}/labels"),
+            json!({"operation":"add","label":"Manual check","base_version":4}),
+        ),
+        (
+            vec![
+                "issue",
+                "label",
+                "remove",
+                "42",
+                "Manual check",
+                "--base-version",
+                "5",
+            ],
+            Method::PATCH,
+            "/instances/lab/v1/projects/fallback/issues/42/labels".to_owned(),
+            json!({"operation":"remove","label":"Manual check","base_version":5}),
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_INSTANCE", "lab")
+            .env("SHUNT_PROJECT", "fallback")
+            .env("SHUNT_API_KEY", "sk-shu-label-fixture")
+            .args(args);
+        assert_eq!(
+            parse_report(bounded_output(command).await),
+            json!({"version":5,"labels":["Manual check"]})
+        );
+        let (actual_method, uri, bearer, body) = received.try_recv().unwrap();
+        assert_eq!(actual_method, method);
+        assert_eq!(uri.path(), path);
+        assert!(uri.query().is_none());
+        assert_eq!(bearer, "Bearer sk-shu-label-fixture");
+        if edit.is_null() {
+            assert!(body.is_empty());
+        } else {
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), edit);
+        }
+        assert!(received.try_recv().is_err(), "unexpected label request");
+    }
+    for credential in ["sk-she-actor", "sk-shr-run", "sk-shn-runner"] {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", credential)
+            .args(["issue", "label", "list", "ops/42"]);
+        assert!(!bounded_output(command).await.status.success());
+        assert!(received.try_recv().is_err());
+    }
+    server.abort();
+}

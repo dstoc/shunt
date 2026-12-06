@@ -603,7 +603,7 @@ impl Store {
             issue,
             project,
             IssueStatus::Ready,
-            &[],
+            &issue_labels::read(tx, &issue.to_string())?,
             &json!({}),
         )?)
     }

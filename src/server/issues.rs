@@ -306,3 +306,38 @@ pub(super) async fn list(
             .await?,
     ))
 }
+
+pub(super) async fn labels(
+    State(app): State<App>,
+    Path((project, BareIssuePath(issue))): Path<(String, BareIssuePath)>,
+    headers: HeaderMap,
+) -> Result<Json<crate::issue_labels::Labels>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.issue_labels(&key, &project, &issue))
+            .await?,
+    ))
+}
+
+pub(super) async fn change_label(
+    State(app): State<App>,
+    Path((project, BareIssuePath(issue))): Path<(String, BareIssuePath)>,
+    headers: HeaderMap,
+    body: Result<Json<crate::issue_labels::Change>, JsonRejection>,
+) -> Result<Json<crate::issue_labels::Labels>, ApiError> {
+    let key = bearer(&headers)?;
+    let change = body
+        .map(|Json(change)| change)
+        .map_err(|_| Error::Invalid("invalid issue label change"));
+    let wake = app.wake.clone();
+    Ok(Json(
+        app.db(move |db| {
+            let (labels, changed) = db.change_issue_label(&key, &project, &issue, change)?;
+            if changed {
+                wake.send_replace(());
+            }
+            Ok(labels)
+        })
+        .await?,
+    ))
+}

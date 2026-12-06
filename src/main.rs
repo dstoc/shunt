@@ -14,6 +14,7 @@ mod issue_comments;
 mod issue_consent;
 mod issue_create;
 mod issue_edit;
+mod issue_labels;
 mod issue_list;
 mod issue_reference;
 mod member_enrollment;
@@ -305,6 +306,11 @@ enum Issue {
         #[command(flatten)]
         page: issue_comments::ListComments,
     },
+    /// Manage issue labels.
+    Label {
+        #[command(subcommand)]
+        command: issue_labels::Command,
+    },
     /// Change an issue title.
     Edit {
         /// Issue UUID, project/number, or number in scope.
@@ -531,6 +537,7 @@ fn main() -> Result<()> {
                     | Command::Usage { .. }
                     | Command::Issue {
                         command: Issue::List(_)
+                            | Issue::Label { .. }
                             | Issue::Create { .. }
                             | Issue::Move { .. }
                             | Issue::Approve { .. }
@@ -550,7 +557,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, journal, usage export, issue list/create/show/actions/transition/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, journal, usage export, issue list/label/create/show/actions/transition/move/approve/reject, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     client::select_instance(cli.instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
@@ -865,6 +872,7 @@ fn main() -> Result<()> {
                     let path = project.owner_show_path(&id, None)?;
                     client::request(api.get(&format!("{path}/comments"), &key).query(&page))?
                 }
+                Issue::Label { command } => return command.run(&project, cli.project.as_deref()),
                 Issue::Edit { id, edit } => {
                     let path = project.owner_show_path(&id, None)?;
                     client::request(api.request(reqwest::Method::PATCH, &path, &key).json(&edit))

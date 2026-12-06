@@ -33,6 +33,17 @@ For a server you start in the foreground, set `SHUNT_SERVER` to its printed URL 
 
 If your database uses an older schema, start the new binary with a fresh database. Keep the matching earlier binary for older databases and backups. Before 1.0, Shunt does not provide schema migrations.
 
+## Label an issue
+
+As a direct member, list the current labels and issue version with `shunt issue label list ops/42`. Add or remove a label with the version you observed:
+
+```sh
+shunt issue label add ops/42 manual-check --base-version 1
+shunt issue label remove ops/42 manual-check --base-version 2
+```
+
+Label names are case-sensitive, up to 64 UTF-8 bytes, with no control characters or surrounding whitespace. An issue can have up to 32 labels. Repeating a change with the current version keeps the issue unchanged if the label already has the requested state. A real edit advances the issue version and refreshes routing without ending a live claim. Routing rules read the label set as `input.issue.labels`.
+
 ## Inspect client settings
 
 Set `SHUNT_SERVER` to override the default API origin, `http://127.0.0.1:3000`. The server bind address is set separately with `shunt serve --listen`.
