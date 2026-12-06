@@ -32,6 +32,7 @@ pub(super) fn routes() -> Router<App> {
             get(detail).patch(edit),
         )
         .route("/v1/projects/{project}/issues/{id}/review", post(review))
+        .route("/v1/projects/{project}/issues/{id}/workflow", get(workflow))
         .route(
             "/v1/projects/{project}/issues/{id}/comments",
             get(comments::list_selected)
@@ -107,6 +108,18 @@ async fn detail(
             db.show_in_project(project, id)
         })
         .await?,
+    ))
+}
+
+async fn workflow(
+    State(app): State<App>,
+    Path((project, id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+) -> Result<Json<ExternalWorkflow>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| db.owner_actions(id, &key, Some(&project)))
+            .await?,
     ))
 }
 

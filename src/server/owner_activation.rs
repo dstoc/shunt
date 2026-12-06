@@ -2,34 +2,11 @@ use super::*;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
-        .route("/v1/issues/{id}/activation", get(inspect))
         .route("/v1/issues/{id}/activation/{action}", post(take))
-        .route(
-            "/v1/projects/{project}/issues/{id}/activation",
-            get(inspect),
-        )
         .route(
             "/v1/projects/{project}/issues/{id}/activation/{action}",
             post(take),
         )
-}
-
-#[derive(serde::Deserialize)]
-struct IssuePath {
-    project: Option<String>,
-    id: Uuid,
-}
-
-async fn inspect(
-    State(app): State<App>,
-    Path(IssuePath { project, id }): Path<IssuePath>,
-    headers: HeaderMap,
-) -> Result<Json<WorkflowView>, ApiError> {
-    let key = bearer(&headers)?;
-    Ok(Json(
-        app.db(move |db| db.activation_workflow(id, &key, project.as_deref()))
-            .await?,
-    ))
 }
 
 #[derive(serde::Deserialize)]

@@ -281,6 +281,27 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         .args(["issue", "show", ISSUE]);
     parse_report(bounded_output(show).await);
     expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}"))]);
+    for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
+        let mut actions = owner();
+        actions
+            .env("SHUNT_PROJECT", ambient)
+            .args(["issue", "actions", issue]);
+        parse_report(bounded_output(actions).await);
+        expect(&[
+            (Method::GET, &catalog(NAME)),
+            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+            (
+                Method::GET,
+                &format!("/v1/projects/ops-7/issues/{ISSUE}/workflow"),
+            ),
+        ]);
+    }
+    let mut actions = owner();
+    actions
+        .env("SHUNT_PROJECT", "missing")
+        .args(["issue", "actions", ISSUE]);
+    parse_report(bounded_output(actions).await);
+    expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}/workflow"))]);
 
     for (verb, suffix) in [("show", ""), ("usage", "/usage")] {
         for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
@@ -814,6 +835,7 @@ fn create_help_respects_credential_modes_and_retires_old_verbs() {
         ("run", &["inspect", "take", "propose"][..]),
         ("workflow", &["inspect", "take"][..]),
         ("agent", &["queue", "claim", "inspect", "take"][..]),
+        ("issue", &["workflow"][..]),
     ] {
         for verb in verbs {
             let output = cli().args([group, verb, "--help"]).output().unwrap();
@@ -834,12 +856,9 @@ fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
             ["--run", "including its ordered log chunks"],
         ),
         (
-            "workflow",
-            "Show how to activate a backlog issue.",
-            [
-                "issue activate",
-                "--evidence-version once per required gate",
-            ],
+            "actions",
+            "Show available workflow actions.",
+            ["issue activate", "--evidence-version once per gate"],
         ),
     ] {
         assert!(
@@ -852,7 +871,11 @@ fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
             }),
             "{listing}"
         );
-        let output = cli().args(["issue", verb, "--help"]).output().unwrap();
+        let mut command = cli();
+        if verb == "actions" {
+            command.env("SHUNT_API_KEY", "sk-shu-synthetic-owner");
+        }
+        let output = command.args(["issue", verb, "--help"]).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
         assert_eq!(help.lines().next(), Some(summary));
@@ -981,7 +1004,6 @@ fn issue_output_help_uses_the_selected_key_kind() {
         (integration, "actions", "ExternalWorkflow", true),
         (run, "actions", "ClaimWorkflow", false),
         (integration, "transition", "WorkflowView", false),
-        (owner, "workflow", "WorkflowView", false),
         (owner, "activate", "WorkflowView", false),
     ] {
         let page = render(key, verb);
@@ -1002,11 +1024,14 @@ fn issue_output_help_uses_the_selected_key_kind() {
             "{page}"
         );
     }
-    assert!(render(owner, "workflow").contains("Copy the action ID"));
-    for verb in ["workflow", "activate"] {
-        for key in [None, run, integration] {
-            assert!(!render(key, verb).contains("type WorkflowView ="));
-        }
+    assert!(render(owner, "actions").contains("with issue activate for a backlog issue"));
+    assert!(render(owner, "actions").contains("bare number with an owner key"));
+    for key in [run, integration] {
+        assert!(render(key, "actions").contains("Issue UUID."));
+        assert!(!render(key, "actions").contains("bare number"));
+    }
+    for key in [None, run, integration] {
+        assert!(!render(key, "activate").contains("type WorkflowView ="));
     }
     assert!(!render(owner, "show").contains("type AgentIssueView"));
     assert_eq!(
@@ -1064,6 +1089,30 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
 
     let run = Some("sk-shr-synthetic-run");
     let integration = Some("sk-she-synthetic-integration");
+    let owner = Some("sk-shu-synthetic-owner");
+    for key in [owner, integration, run] {
+        let page = help(bounded_output(render(key, &["issue", "--help"])).await);
+        let entry = |name| {
+            page.lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(entry("actions"));
+        assert!(!entry("workflow"));
+        assert_eq!(entry("activate"), key == owner);
+    }
+    for key in [integration, run] {
+        let mut action = render(key, &["issue", "actions", "default/1"]);
+        if key == run {
+            let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+            action
+                .env("SHUNT_AGENT_RUN", id)
+                .env("SHUNT_AGENT_EXECUTION", id);
+        }
+        let result = bounded_output(action).await;
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_no_marker(&result);
+    }
     for mode in ["--help", "-h"] {
         for (key, owner) in [(run, false), (Some("sk-shu-synthetic-owner"), true)] {
             let page = help(bounded_output(render(key, &["artifact", mode])).await);
@@ -1093,7 +1142,6 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         let show = help(bounded_output(render(run, args)).await);
         assert!(!show.contains("--run"));
     }
-    let owner = Some("sk-shu-synthetic-owner");
     for (key, visible, hidden) in [
         (
             owner,

@@ -34,26 +34,27 @@ impl<'a> OwnerLifecycle<'a> {
         if matches!(self, Self::Configured) {
             return Ok(true);
         }
-        let Some(entry) = view.entry.as_ref() else {
-            return Ok(false);
-        };
-        Ok(db.query_row(
-            "SELECT EXISTS(
-               SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind='backlog'
-             )",
-            params![view.workflow_revision, entry.state.as_str()],
-            |row| row.get(0),
-        )?)
+        is_backlog(db, view)
     }
+}
+
+fn is_backlog(db: &Connection, view: &WorkflowView) -> Result<bool> {
+    let Some(entry) = view.entry.as_ref() else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM workflow_states WHERE revision=? AND id=? AND kind='backlog'
+         )",
+        params![view.workflow_revision, entry.state.as_str()],
+        |row| row.get(0),
+    )?)
 }
 
 impl Store {
     pub(crate) fn actor_workflow(&mut self, id: Uuid, key: &str) -> Result<ExternalWorkflow> {
         if self.keys.user(key) {
-            return Ok(ExternalWorkflow {
-                view: self.owner_workflow_view(id, key, OwnerLifecycle::Configured)?,
-                route_decision: None,
-            });
+            return self.owner_actions(id, key, None);
         }
         if !self.keys.external(key) {
             return Err(Error::Unauthorized);
@@ -75,36 +76,32 @@ impl Store {
         })
     }
 
-    pub(crate) fn activation_workflow(
+    pub(crate) fn owner_actions(
         &mut self,
         id: Uuid,
         key: &str,
         project: Option<&str>,
-    ) -> Result<WorkflowView> {
-        self.owner_workflow_view(id, key, OwnerLifecycle::Backlog(project))
-    }
-
-    fn owner_workflow_view(
-        &mut self,
-        id: Uuid,
-        key: &str,
-        scope: OwnerLifecycle<'_>,
-    ) -> Result<WorkflowView> {
-        let project = scope.project(self, key)?;
+    ) -> Result<ExternalWorkflow> {
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         let tx = self.db.transaction()?;
         let issue = id.to_string();
         issues::require_project_issue(&tx, project, &issue)?;
         let mut view = workflow(&tx, &issue, Actor::User)?;
-        if project_archive::archived(&tx, project)?
-            || !scope.permits_entry(&tx, &view)?
-            || (matches!(scope, OwnerLifecycle::Backlog(_)) && restore::identity(&tx)?.is_some())
+        // The existing non-backlog owner lifecycle endpoint is configured-project-only.
+        let permitted = project == agent_work::PROJECT || is_backlog(&tx, &view)?;
+        if !permitted
+            || project_archive::archived(&tx, project)?
+            || restore::identity(&tx)?.is_some()
         {
             view.available_actions.clear();
         } else {
             gates::preflight(&tx, &issue, &mut view)?;
         }
         tx.commit()?;
-        Ok(view)
+        Ok(ExternalWorkflow {
+            view,
+            route_decision: None,
+        })
     }
 
     pub(crate) fn actor_action(
