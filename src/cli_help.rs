@@ -642,7 +642,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     "handoff" | "queue" | "claim" => kind == Run,
                     "actions" => matches!(kind, Owner | Run | Integration),
                     "transition" => matches!(kind, Owner | Run | Integration),
-                    "move" => matches!(kind, Owner | Integration),
+                    "move" | "approve" | "reject" => matches!(kind, Owner | Integration),
                     _ => kind == Owner,
                 };
                 verb.hide(!visible)

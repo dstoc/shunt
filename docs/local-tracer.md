@@ -585,15 +585,15 @@ SHUNT_SERVER="$url" "$bin" issue create --request-id "$request_id" \
 
 Save the returned issue ID. Use `--blocked-by` for an existing prerequisite, or omit both flags for a standalone issue. Both flags accept an issue UUID, a bare number in the run’s project, or `PROJECT/NUMBER` in that same project. Neither requires a claim. Retry with the same request ID and fields to recover the original issue while the run remains authorized.
 
-Each child starts in quarantine. Its first workflow entry starts on approval in the workflow’s current initial state. The direct owner reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
+Each child starts in quarantine. A member or an explicitly authorized integration reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
 
 ```bash
 issue "$decision" "$child" --base-version "$child_version"
 ```
 
-For a selected project, use `PROJECT/NUMBER` as the child reference. The HTTP forms are `POST /v1/issues/{id}/review` for the configured project and `POST /v1/projects/{project}/issues/{id}/review` for an explicit project ID. Both take `decision` and `base_version` in the body and require the direct owner key.
+Use `PROJECT/NUMBER` or select a project for a UUID. The configured-project HTTP form `POST /v1/issues/{id}/review` remains direct-user only. `POST /v1/projects/{project}/issues/{id}/review` also accepts an integration with `review_proposals` in that project. Both take `decision` and `base_version`.
 
-Approval enters the requested state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field continues to describe the canonical workflow. Review records the local direct owner as `user`. The tracer operates in one never-shared instance. Review does not change execution consent.
+Approval starts the proposal’s first workflow entry in the current initial state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field still describes the canonical issue’s workflow. Review records the direct user or named integration and does not change execution consent. A second decision returns HTTP 409.
 
 To hand work off, inspect the current parent version through `issue actions "$issue_uuid"`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish. A bare issue number uses the run’s project; a qualified number must name that same project. Numbered handoff sends one request.
 
@@ -722,7 +722,11 @@ Restore withdraws every grant.
 
 `GET /v1/integrations/{actor}/grant` returns the current scope, sorted project
 IDs, and version. Use that version as `expected` in the matching `PUT`. Supply
-scope `selected` with project IDs, or scope `all` or `revoked` without project IDs. For an active scope, both `direct_move` and `create_issue` default to false.
+scope `selected` with project IDs, or scope `all` or `revoked` without project IDs. For an active scope, `direct_move`, `create_issue`, and `review_proposals` default to false.
+
+### Review proposals with an integration
+
+Add `--review-proposals` to `integration grant set ACTOR PROJECT` with the observed grant version to permit approvals and rejections in the selected scope. The grant and the actor’s name alone do not enable review. This grants decision authority, not a supervisor inbox. The caller must obtain the issue reference and version through an authorized source. Replacing the grant without the flag removes review authority. The flag does not allow issue creation, direct moves, ordinary workflow transitions, or changes to runner consent.
 
 ### Create issues with an integration
 

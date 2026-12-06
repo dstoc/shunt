@@ -424,6 +424,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
     );
 
     verify_external_creation(db)?;
+    super::proposals::verify_external_reviews(db)?;
     member_keys::verify(db)?;
     let valid = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id='user' AND active=1)
@@ -460,6 +461,7 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
             SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
             LEFT JOIN proposals p ON p.child=a.issue_id
             WHERE a.kind IN ('proposal_approved','proposal_rejected')
+              AND p.review_integration IS NULL
               AND (u.id IS NULL OR p.reviewer IS NOT a.actor
                    OR p.decision IS NOT CASE a.kind WHEN 'proposal_approved' THEN 'approved' ELSE 'rejected' END
                    OR (u.id<>'user' AND (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence)))
