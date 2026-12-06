@@ -426,3 +426,217 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     assert_eq!(holds(&url), json!([run]));
     assert_eq!(agent_history(&url, &run), original);
 }
+
+#[test]
+fn two_local_profiles_share_capacity_but_not_stop_confirmation() {
+    two_local_profiles(Failure::None);
+}
+
+#[test]
+fn lost_supervisor_reaps_adopted_work_without_stopping_its_sibling() {
+    two_local_profiles(Failure::Supervisor);
+}
+
+#[test]
+fn surviving_supervisors_reconcile_their_runs_when_the_parent_dies() {
+    two_local_profiles(Failure::Parent);
+}
+
+enum Failure {
+    None,
+    Supervisor,
+    Parent,
+}
+
+fn two_local_profiles(failure: Failure) {
+    use std::os::unix::process::CommandExt;
+
+    // An assertion failure must not leave the two disposable harnesses running.
+    struct Group(Process);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            let _ = rustix::process::kill_process_group(Pid::from_child(&self.0.0), Signal::KILL);
+        }
+    }
+
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    install_agent_policy(&url);
+    let a = json!({"model":"fixture-a","effort":"high"});
+    let b = json!({"model":"fixture-b","effort":"low"});
+    let set_pairs = |revision, pairs| {
+        http()
+            .put(format!(
+                "{url}/v1/projects/default/states/{}/agent-pairs",
+                WorkflowStateId::IMPLEMENT.as_str()
+            ))
+            .bearer_auth(USER)
+            .json(&json!({"base_revision":revision,"pairs":pairs}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    set_pairs(1, vec![a.clone(), b.clone()]);
+    let declaration = f.root.path().join("parallel.json");
+    fs::write(
+        &declaration,
+        serde_json::to_vec(&json!({
+            "version":1, "sequence":1, "total_slots":2,
+            "groups":[{"id":"a","slots":1,"pairs":[a]},{"id":"b","slots":1,"pairs":[b.clone()]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let issues: Vec<_> = (1..=3)
+        .map(|n| blockers::new_issue(&url, &format!("parallel issue {n}")))
+        .collect();
+    let root = f.root.path();
+    let claim_one = r#"
+        model=$(jq -er .launch.model)
+        # The siblings may observe the same initial queue. A lost claim race
+        # only discards that candidate, not the process or its slot.
+        while :; do
+            for candidate in $("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[]'); do
+                if "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null 2>&1; then
+                    break 2
+                fi
+            done
+            sleep 0.02
+        done
+        issue=$(printf '%s' "$candidate" | jq -er .issue)
+        version=$(printf '%s' "$candidate" | jq -er .version)
+        marker="$1/$model-$SHUNT_AGENT_RUN"
+        printf '%s %s %s %s\n' "$SHUNT_AGENT_RUN" "$SHUNT_AGENT_EXECUTION" "$issue" "$$" > "$marker.tmp"
+        mv "$marker.tmp" "$marker.ready"
+        while test ! -e "$1/release-$model"; do sleep 0.02; done
+        "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
+    "#;
+    let runner = Group(Process(
+        runner_command(&url)
+            .process_group(0)
+            .arg("--declaration")
+            .arg(&declaration)
+            .args(["--", "/bin/sh", "-ec", claim_one, "fixture"])
+            .arg(root)
+            .spawn()
+            .unwrap(),
+    ));
+    let marks = |profile: &str| -> Vec<Vec<String>> {
+        fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(profile) && n.ends_with(".ready"))
+            })
+            .map(|e| {
+                fs::read_to_string(e.path())
+                    .unwrap()
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect()
+    };
+    wait_until_named("both profiles claimed separate issues", || {
+        marks("fixture-a-").len() == 1 && marks("fixture-b-").len() == 1
+    });
+    let first = marks("fixture-a-").remove(0);
+    let second = marks("fixture-b-").remove(0);
+    assert_ne!(first[2], second[2]);
+    let waiting = issues
+        .iter()
+        .find(|id| **id != first[2] && **id != second[2])
+        .unwrap();
+    assert!(cli(&url, &["show", waiting])["claim"].is_null());
+    match failure {
+        Failure::Supervisor => {
+            let parent = |pid: &str| -> String {
+                fs::read_to_string(format!("/proc/{pid}/status"))
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PPid:"))
+                    .unwrap()
+                    .trim()
+                    .into()
+            };
+            let executor = parent(&first[3]);
+            let supervisor = Pid::from_raw(parent(&executor).parse().unwrap()).unwrap();
+            pidfd_send_signal(
+                pidfd_open(supervisor, PidfdFlags::empty()).unwrap(),
+                Signal::KILL,
+            )
+            .unwrap();
+            wait_until_named("lost supervisor's adopted tree is reaped", || {
+                [&first[3], &executor]
+                    .into_iter()
+                    .all(|pid| !PathBuf::from(format!("/proc/{pid}")).exists())
+            });
+            assert_eq!(agent_history(&url, &first[0])["stop_pending"], true);
+            assert_eq!(agent_history(&url, &second[0])["stop_pending"], true);
+            assert!(PathBuf::from(format!("/proc/{}", second[3])).exists());
+            fs::write(root.join("release-fixture-b"), "").unwrap();
+            wait_until_named("unaffected sibling finished", || settled(&url, &second[0]));
+            assert_eq!(
+                agent_history(&url, &second[0])["claims"][0]["outcome"],
+                "transitioned"
+            );
+            assert_eq!(holds(&url), json!([first[0]]));
+            assert!(cli(&url, &["show", waiting])["claim"].is_null());
+            return;
+        }
+        Failure::Parent => {
+            let daemon = pidfd_open(Pid::from_child(&runner.0.0), PidfdFlags::empty()).unwrap();
+            pidfd_send_signal(daemon, Signal::KILL).unwrap();
+            wait_until_named("each surviving supervisor verified its own stop", || {
+                holds(&url) == json!([])
+            });
+            assert!(
+                [&first[3], &second[3]]
+                    .into_iter()
+                    .all(|pid| !PathBuf::from(format!("/proc/{pid}")).exists())
+            );
+            assert_eq!(agent_history(&url, &first[0])["recovery"], "interrupted");
+            assert_eq!(agent_history(&url, &second[0])["recovery"], "interrupted");
+            return;
+        }
+        Failure::None => (),
+    }
+
+    let wrong_stop = http()
+        .post(format!("{url}/v1/runs/{}/ownership", second[0]))
+        .bearer_auth(RUNNER)
+        .json(&json!({"execution_id":first[1],"observation":"stopped"}))
+        .send()
+        .unwrap();
+    wrong_stop.error_for_status().unwrap();
+    assert_eq!(agent_history(&url, &second[0])["stop_pending"], true);
+
+    set_pairs(2, vec![b]);
+    fs::write(root.join("release-fixture-a"), "").unwrap();
+    wait_until_named("withdrawn profile finished its old claim", || {
+        settled(&url, &first[0])
+    });
+    let finished = agent_history(&url, &first[0]);
+    assert_eq!(finished["claims"][0]["outcome"], "transitioned");
+    assert_eq!(agent_history(&url, &second[0])["stop_pending"], true);
+    assert!(PathBuf::from(format!("/proc/{}", second[3])).exists());
+    assert!(cli(&url, &["show", waiting])["claim"].is_null());
+    assert_eq!(marks("fixture-a-").len(), 1);
+
+    fs::write(root.join("release-fixture-b"), "").unwrap();
+    wait_until_named("remaining profile reused its verified slot", || {
+        marks("fixture-b-").len() == 2
+    });
+    let next = marks("fixture-b-")
+        .into_iter()
+        .find(|run| run[0] != second[0])
+        .unwrap();
+    assert_eq!(&next[2], waiting);
+    wait_until_named("all three launches settled and stopped", || {
+        settled(&url, &next[0]) && settled(&url, &second[0])
+    });
+    assert_eq!(holds(&url), json!([]));
+}

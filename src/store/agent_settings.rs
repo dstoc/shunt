@@ -15,13 +15,35 @@ pub(super) fn allows_sql(project: &str, state: &str) -> String {
     )
 }
 
-pub(super) fn allows_fixed(db: &Connection, project: &str, state: &str) -> Result<bool> {
+pub(super) fn allows_pair(
+    db: &Connection,
+    project: &str,
+    state: &str,
+    pair: ModelEffort<'_>,
+) -> Result<bool> {
     Ok(db
         .prepare_cached(&format!("SELECT {}", allows_sql("?1", "?4")))?
-        .query_row(
-            params![project, FIXED_CHOICE.model, FIXED_CHOICE.effort, state],
-            |row| row.get(0),
-        )?)
+        .query_row(params![project, pair.model, pair.effort, state], |row| {
+            row.get(0)
+        })?)
+}
+
+#[cfg(test)]
+fn allows_fixed(db: &Connection, project: &str, state: &str) -> Result<bool> {
+    allows_pair(db, project, state, FIXED_CHOICE)
+}
+
+pub(super) fn accepts_any(
+    db: &Connection,
+    project: &str,
+    state: &str,
+    available: &[ModelEffort<'_>],
+) -> Result<bool> {
+    Ok(read(db, project, state)?.pairs.is_some_and(|allowed| {
+        allowed
+            .iter()
+            .any(|pair| available.contains(&pair.borrowed()))
+    }))
 }
 
 const MAX_PAIRS: usize = 16;
@@ -173,12 +195,17 @@ fn read(db: &Connection, project: &str, state: &str) -> Result<Setting> {
     }
 }
 
-pub(super) fn hold(db: &Connection, project: &str, state: &str) -> Result<Option<&'static str>> {
+pub(super) fn hold(
+    db: &Connection,
+    project: &str,
+    state: &str,
+    declared: &[ModelEffort<'_>],
+) -> Result<Option<&'static str>> {
     let setting = read(db, project, state)?;
     Ok(match setting.pairs {
         None => Some("agent_pairs_unconfigured"),
         Some(pairs) if pairs.is_empty() => Some("agent_pickup_disabled"),
-        Some(pairs) if !pairs.iter().any(|pair| pair.borrowed() == FIXED_CHOICE) => {
+        Some(pairs) if !pairs.iter().any(|pair| declared.contains(&pair.borrowed())) => {
             Some("agent_pair_unavailable")
         }
         Some(_) => None,
@@ -425,7 +452,7 @@ mod tests {
         )?;
         let local = [FIXED_CHOICE];
         assert_eq!(
-            hold(&store.db, "ops", state)?,
+            hold(&store.db, "ops", state, &[FIXED_CHOICE])?,
             Some("agent_pairs_unconfigured")
         );
         store.db.execute_batch(
@@ -437,7 +464,7 @@ mod tests {
             Err(Error::Database(_))
         ));
         assert_eq!(
-            hold(&store.db, "ops", state)?,
+            hold(&store.db, "ops", state, &[FIXED_CHOICE])?,
             Some("agent_pairs_unconfigured")
         );
         store
@@ -445,7 +472,7 @@ mod tests {
             .execute_batch("DROP TRIGGER reject_agent_setting_event")?;
         assert_eq!(replace(&mut store, "ops", state, None, &[])?, 1);
         assert_eq!(
-            hold(&store.db, "ops", state)?,
+            hold(&store.db, "ops", state, &[FIXED_CHOICE])?,
             Some("agent_pickup_disabled")
         );
         assert!(matches!(
@@ -539,7 +566,7 @@ mod tests {
         }];
         replace(&mut store, "ops", state, Some(2), &other)?;
         assert_eq!(
-            hold(&store.db, "ops", state)?,
+            hold(&store.db, "ops", state, &[FIXED_CHOICE])?,
             Some("agent_pair_unavailable")
         );
         assert!(store.availability(generation)?.is_none());

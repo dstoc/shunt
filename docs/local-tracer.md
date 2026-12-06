@@ -386,7 +386,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 63 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 64 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Pause runner pickup
 
@@ -456,7 +456,7 @@ Resume clears that issue's strikes, advances its version once, and records `issu
 
 ## Configure project agent pairs
 
-A fresh database enables `local-command` with effort `fixed` for the default project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. The local command runner only supports the fixed pair.
+A fresh database enables `local-command` with effort `fixed` for the default project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. Without a declaration file, the local command runner offers only the fixed pair.
 
 Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt workflow definition show "$workflow_id"`. Select a project by ID. If you omit `--project`, set `SHUNT_PROJECT`. This example starts with an unconfigured state.
 
@@ -474,7 +474,18 @@ A stale revision returns HTTP 409. Read the setting again before retrying a chan
 
 ## Declare capacity and launch an agent
 
-The daemon uses its runner key to open `POST /v1/work-availability` with a full declaration.
+The daemon uses its runner key to open `POST /v1/work-availability` with its declaration. To run more than one local command at once, use `shunt runner --declaration PATH -- COMMAND`. The JSON file supplies a runner-wide slot limit and group limits. Each group lists the model and effort pairs that the trusted command can handle. For example:
+
+```json
+{"version":1,"sequence":1,"total_slots":2,"groups":[
+  {"id":"a","slots":1,"pairs":[{"model":"fixture-a","effort":"high"}]},
+  {"id":"b","slots":1,"pairs":[{"model":"fixture-b","effort":"low"}]}
+]}
+```
+
+Configure the same pairs for the project state. Shunt passes the selected pair to the command in the launch JSON; it does not install or discover a model for the command. To scope a file-based declaration to selected states, put the `enabled_agents` list in the file rather than also passing `--enable-agent`.
+
+Without a file, the daemon sends this declaration:
 
 ```json
 {"version":1,"sequence":1,"total_slots":1,"groups":[{"id":"local","slots":1,"pairs":[{"model":"local-command","effort":"fixed"}]}]}
@@ -482,14 +493,16 @@ The daemon uses its runner key to open `POST /v1/work-availability` with a full 
 
 The response header `Shunt-Runner-Generation` identifies the active connection. A new connection supersedes it. Use the runner key and `PUT /v1/runner/declarations/{generation}` to replace the declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. A group with a reservation must retain its ID even if its pairs are withdrawn.
 
-Use `shunt runner --enable-agent PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND` to limit this daemon to an exact tuple. Repeat the flag to enable more tuples within the 4 KiB declaration limit. The local runner still has one slot. Use canonical IDs. Without this flag, the runner accepts eligible work only in the configured project. With explicit tuples, the next offer starts after the last project that reserved the slot and skips projects without eligible work. Offer and queue selection use issue-number order within a project. A previously offered tuple can still register if it remains eligible and the project still has the next turn. The flag sends an `enabled_agents` list of objects with `project_id`, `workflow`, and `state`. A declaration replacement with an empty list withdraws all tuples. Withdrawing a tuple holds new launches and claims for it. Existing claims can finish, and the runner slot remains reserved until the existing recovery or verified-stop path releases it.
+Use `shunt runner --enable-agent PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND` to limit this daemon to an exact tuple. Repeat the flag to enable more tuples within the 4 KiB declaration limit. The default declaration has one slot. Use canonical IDs. Without an explicit tuple list, the runner accepts eligible work only in the configured project. With explicit tuples, the next offer starts after the last project that reserved the slot and skips projects without eligible work. Offer and queue selection use issue-number order within a project. A previously offered tuple can still register if it remains eligible and the project still has the next turn. The flag sends an `enabled_agents` list of objects with `project_id`, `workflow`, and `state`. A declaration replacement with an empty list withdraws all tuples. Withdrawing a tuple holds new launches and claims for it. Existing claims can finish, and the runner slot remains reserved until the existing recovery or verified-stop path releases it.
 
 1. Each availability frame contains `generation`, `project_id`, `workflow`, and `state`. Explicit tuples can offer work in sibling projects. With an omitted tuple list, offers remain in the configured project. An offer reserves no issue.
-2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration reserves the single runner slot and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
+2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration uses a permitted model and effort pair with room in both its group and the runner, reserves one slot, and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
 3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
-4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim --candidate`. A candidate contains the issue UUID, issue number, and version. The server checks the observed version and current route and eligibility when committing the claim. It records the state entry itself. A route change alone leaves the candidate usable if the issue becomes eligible for that agent again at the same version. Re-entry advances the issue version, so an earlier candidate is stale. Use the same request ID and candidate to retry a claim after a lost response. An agent can hold multiple claims on the one runner slot.
+4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim --candidate`. A candidate contains the issue UUID, issue number, and version. The server checks the observed version and current route and eligibility when committing the claim. It records the state entry itself. A route change alone leaves the candidate usable if the issue becomes eligible for that agent again at the same version. Re-entry advances the issue version, so an earlier candidate is stale. Use the same request ID and candidate to retry a claim after a lost response. An agent can hold multiple claims on its slot.
 
 Use `issue list --claimed` with a run key to list your outstanding claims in acquisition order. The usual filters and JSON output still apply. Continue with `--claimed --cursor` and the same filters. Later pages stay within the first page's claim horizon: new claims do not appear, released claims disappear, and visible issue details reflect their current values. The server rejects a cursor for another execution, another filter, or an ordinary issue list.
+
+When the local daemon runs several agents, each has a separate supervisor. One does not acknowledge a stop for another. If a supervisor disappears, the daemon stops accepting work and reaps its adopted children without stopping healthy siblings. The missing supervisor’s reservation stays held. If the daemon disappears but a supervisor survives, that supervisor stops and reaps its own executor before reporting the exact stop. A replacement daemon cannot certify the former process tree.
 
 The trusted command receives the launch JSON on stdin and a run-scoped credential in its environment. Keep that credential out of logs and any untrusted subprocess.
 

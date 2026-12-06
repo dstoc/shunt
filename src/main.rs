@@ -491,6 +491,14 @@ fn path() -> OsString {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == client::SUPERVISE_RUN)
+    {
+        return client::supervise_local_run(executor::CommandConfig {
+            command: std::env::args_os().skip(2).collect(),
+        });
+    }
     let mut matches = cli_help::matches(Cli::command());
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
     anyhow::ensure!(

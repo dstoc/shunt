@@ -137,9 +137,6 @@ fn replacement_stream_fences_old_close_and_replays_only_the_frozen_capability() 
     let mut oversized = full.clone();
     oversized["groups"][0]["id"] = json!("x".repeat(4096));
     assert_eq!(connect_work(&url, RUNNER, &oversized, WAIT).status(), 413);
-    let mut parallel = full.clone();
-    parallel["total_slots"] = json!(2);
-    assert_eq!(connect_work(&url, RUNNER, &parallel, WAIT).status(), 422);
     install_agent_policy(&url);
     let created = cli(&url, &["create", "--title", "frozen group"]);
     let mut first = BufReader::new(
