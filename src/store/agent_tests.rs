@@ -612,6 +612,69 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
 }
 
 #[test]
+fn qualified_owner_revoke_only_releases_the_selected_claim() -> anyhow::Result<()> {
+    const OWNER: &str = "test-user";
+    let fixture = Fixture::new();
+    let mut store = fixture.open();
+    add_sibling_project(&store);
+    let workflow = definitions::STARTER_WORKFLOW.to_string();
+    let run = recovery_tests::register_fixture_sibling(&fixture, &mut store, "sibling", &workflow)?;
+    let key = store.keys.issue(run);
+    let execution = Uuid::new_v4();
+    store.admit_agent(run, &key, execution, |_| Ok(()))?;
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    for (number, id) in [(1, first), (2, second)] {
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,project_id) VALUES(?,?,'fixture issue','sibling')",
+            params![number, id.to_string()],
+        )?;
+    }
+    let first_claim = store.claim_issue(run, &key, execution, request(first), |_, _| Ok(None))?;
+    let second_claim = store.claim_issue(run, &key, execution, request(second), |_, _| Ok(None))?;
+    let version = store.show_in_project("sibling", first)?["version"]
+        .as_i64()
+        .unwrap();
+    let before = activity::high_water(&store.db)?;
+    for project in [None, Some("default"), Some("unknown")] {
+        assert!(matches!(
+            store.revoke_claim(OWNER, project, first, first_claim),
+            Err(Error::Missing)
+        ));
+    }
+    assert!(matches!(
+        store.revoke_claim(OWNER, Some("sibling"), second, first_claim),
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        store.revoke_claim(&key, Some("sibling"), first, first_claim),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(activity::high_water(&store.db)?, before);
+    store.revoke_claim(OWNER, Some("sibling"), first, first_claim)?;
+    let revoked = activity::high_water(&store.db)?;
+    assert_eq!(revoked, before + 1);
+    store.revoke_claim(OWNER, Some("sibling"), first, first_claim)?;
+    assert!(matches!(
+        store.revoke_claim(OWNER, Some("default"), first, first_claim),
+        Err(Error::Missing)
+    ));
+    assert_eq!(activity::high_water(&store.db)?, revoked);
+    let after = store.show_in_project("sibling", first)?;
+    assert_eq!(after["version"], version + 1);
+    assert!(after["claim"].is_null());
+    assert_eq!(
+        store.show_in_project("sibling", second)?["claim"]["id"],
+        second_claim.to_string()
+    );
+    assert_eq!(
+        json!(store.agent_history(OWNER, run)?)["stop_pending"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
 fn standalone_revoke_checks_the_issue_and_run_project_before_replay() {
     let fixture = Fixture::new();
     let mut store = fixture.open();
@@ -624,7 +687,9 @@ fn standalone_revoke_checks_the_issue_and_run_project_before_replay() {
     let prior_claim = store
         .claim_issue(run, &key, execution, request(prior), |_, _| Ok(None))
         .unwrap();
-    store.revoke_claim("test-user", prior, prior_claim).unwrap();
+    store
+        .revoke_claim("test-user", None, prior, prior_claim)
+        .unwrap();
     add_sibling_project(&store);
     let before = activity::high_water(&store.db).unwrap();
     store
@@ -636,7 +701,7 @@ fn standalone_revoke_checks_the_issue_and_run_project_before_replay() {
         .unwrap();
     for id in [live, Uuid::nil()] {
         assert!(matches!(
-            store.revoke_claim("test-user", id, live_claim),
+            store.revoke_claim("test-user", None, id, live_claim),
             Err(Error::Missing)
         ));
     }
@@ -657,7 +722,7 @@ fn standalone_revoke_checks_the_issue_and_run_project_before_replay() {
         .unwrap();
     for (issue, claim) in [(live, live_claim), (prior, prior_claim)] {
         assert!(matches!(
-            store.revoke_claim("test-user", issue, claim),
+            store.revoke_claim("test-user", None, issue, claim),
             Err(Error::Missing)
         ));
     }
@@ -791,7 +856,7 @@ fn issue_claim_action_fences_reacquisition_and_replays_exactly() -> anyhow::Resu
         Err(Error::Unauthorized)
     ));
 
-    store.revoke_claim(OWNER, target, old_claim)?;
+    store.revoke_claim(OWNER, None, target, old_claim)?;
     assert!(matches!(
         store.issue_claim_workflow(run, &key, execution, target),
         Err(Error::Unauthorized)
@@ -1219,7 +1284,7 @@ fn artifact_upload_replay_is_bound_to_the_original_live_claim() {
         .execute("UPDATE restore_control SET restore_id=NULL", [])
         .unwrap();
 
-    store.revoke_claim(key_owner, issue, claim).unwrap();
+    store.revoke_claim(key_owner, None, issue, claim).unwrap();
     let revoked = state(&store);
     assert!(matches!(
         store.publish_artifact_for_agent(run, &key, execution, issue, original()),
@@ -1318,7 +1383,9 @@ fn owner_revocation_during_grace(destination: Option<Uuid>) {
             assert_eq!(moved["recent_claims"][0]["id"], claims[0].to_string());
             assert_eq!(moved["recent_claims"][0]["outcome"], "revoked");
         } else {
-            store.revoke_claim(USER, issues[0], claims[0]).unwrap();
+            store
+                .revoke_claim(USER, None, issues[0], claims[0])
+                .unwrap();
         }
         fixture.at(recovery::GRACE - 1);
         store.tick().unwrap();
@@ -1879,8 +1946,8 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         1
     );
     let before_revoke = store.show("test-user", id).unwrap();
-    store.revoke_claim("test-user", id, claim).unwrap();
-    store.revoke_claim("test-user", id, claim).unwrap();
+    store.revoke_claim("test-user", None, id, claim).unwrap();
+    store.revoke_claim("test-user", None, id, claim).unwrap();
     let after_revoke = store.show("test-user", id).unwrap();
     assert_eq!(
         after_revoke["version"],
@@ -2492,7 +2559,7 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
     let claim = store.claim_issue(run, &key, execution, request(first), |_, _| Ok(None))?;
     store.set_project_pickup(owner, None, pause(true, 3))?;
     checkpoint(&mut store, "project has a live claim")?;
-    store.revoke_claim(owner, first, claim)?;
+    store.revoke_claim(owner, None, first, claim)?;
     checkpoint(&mut store, "project has a running agent")?;
     assert!(
         store

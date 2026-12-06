@@ -216,6 +216,10 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             post(issues::revoke_claim),
         )
         .route(
+            "/v1/projects/{project}/issues/{id}/claims/{claim}/revoke",
+            post(issues::revoke_claim),
+        )
+        .route(
             "/v1/issues/{id}/artifacts",
             get(artifacts::find_version)
                 .post(artifacts::upload)

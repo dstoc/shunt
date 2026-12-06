@@ -68,7 +68,24 @@ fn exact_revocation_keeps_the_agent_and_other_claim_live() {
         assert_eq!(revoke(&url, &first, &first_claim, key), 403);
     }
     assert_eq!(revoke(&url, &second, &first_claim, USER), 404);
-    owner_command(&url, &["issue", "revoke", "1", "--claim", &first_claim]);
+    let qualified = |project, key| {
+        post(
+            &format!("{url}/v1/projects/{project}/issues/{first}/claims/{first_claim}/revoke"),
+            key,
+            Value::Null,
+        )
+        .status()
+    };
+    assert_eq!(qualified("unknown", USER), 404);
+    for key in [RUNNER, EXTERNAL, key] {
+        assert_eq!(qualified("default", key), 403);
+    }
+    owner_command(
+        &url,
+        &["issue", "revoke", "default/1", "--claim", &first_claim],
+    );
+    assert_eq!(qualified("default", USER), 204);
+    assert_eq!(qualified("unknown", USER), 404);
     assert_eq!(revoke(&url, &first, &first_claim, USER), 204);
     let current = cli(&url, &["show", &first]);
     let old_version = before["version"].as_i64().unwrap();

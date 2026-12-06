@@ -42,7 +42,13 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn revoke_claim(&mut self, key: &str, issue: Uuid, claim: Uuid) -> Result<()> {
+    pub(crate) fn revoke_claim(
+        &mut self,
+        key: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        claim: Uuid,
+    ) -> Result<()> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
@@ -60,7 +66,7 @@ impl Store {
                  FROM claims c JOIN issues i ON i.id=c.issue_id
                  JOIN runs r ON r.id=c.run_id AND r.agent_project=i.project_id
                  WHERE c.id=? AND i.id=? AND i.project_id=?",
-                params![id, issue, agent_work::PROJECT],
+                params![id, issue, project.unwrap_or(agent_work::PROJECT)],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?

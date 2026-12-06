@@ -352,7 +352,7 @@ Use the claim ID from `issue show` to release only one claim on a running agent.
 issue revoke "$id" --claim "$claim"
 ```
 
-The issue keeps its workflow entry, and the agent keeps its other claims. The API operations are `POST /v1/agents/{id}/cancel` and `POST /v1/issues/{id}/claims/{claim}/revoke`. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
+The issue keeps its workflow entry, and the agent keeps its other claims. Cancel uses `POST /v1/agents/{id}/cancel`. With a selected project, revoke uses `POST /v1/projects/{project}/issues/{id}/claims/{claim}/revoke`; the issue and owning run must belong to that project. A bare issue UUID still uses the configured-project revoke path. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
 
 ## Resume a parked issue
 
