@@ -1568,8 +1568,8 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     for (key, visible, hidden) in [
         (
             owner,
-            &["definition"][..],
-            &["inspect", "take", "watch"][..],
+            &["definition", "watch"][..],
+            &["inspect", "take"][..],
         ),
         (integration, &["watch"], &["definition", "inspect", "take"]),
     ] {
@@ -1582,6 +1582,9 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(visible.iter().copied().all(entry));
         assert!(!hidden.iter().copied().any(entry));
     }
+    let owner_watch = help(bounded_output(render(owner, &["workflow", "watch", "--help"])).await);
+    assert!(owner_watch.contains("ISSUE emits IssueActivity"));
+    assert!(!owner_watch.contains("--queue"));
     for args in [
         &["workflow", "watch", "--help"][..],
         &["workflow", "watch", "--queue", "--help"][..],

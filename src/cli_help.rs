@@ -606,6 +606,10 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 let verb = verb.hide(!visible);
                 if verb.get_name()=="watch" && kind==Owner {
                     verb.mut_arg("queue", |arg| arg.hide(true))
+                        .after_long_help(format!(
+                            "NDJSON Output\nEach stdout line is one frame.\nISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\nSave the checkpoint's through value for --after.\n\n{}",
+                            json_types::<WatchFrame<'static>>(None),
+                        ))
                 } else {
                     verb
                 }
