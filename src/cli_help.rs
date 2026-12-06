@@ -557,6 +557,12 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     verb, "JSON Output", None,
                 ),
                 (_, "register" | "list" | "rotate-key" | "revoke-key") => verb.hide(true),
+                (Owner, "activity") => typed_help::<crate::store::runner_activity::Page>(
+                    verb,
+                    "JSON Output\nUse next_cursor as --after to continue reading.",
+                    None,
+                ),
+                (_, "activity") => verb.hide(true),
                 (Owner, "show" | "pause" | "resume") => typed_help::<Pickup>(
                     verb,
                     "JSON Output\nRevision changes only when pickup changes.",

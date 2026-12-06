@@ -338,6 +338,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .layer(DefaultBodyLimit::max(1024)),
         )
         .route("/v1/runner/holds", get(holds))
+        .route(crate::store::runner_activity::PATH, get(runner_activity))
         .route(
             crate::runner_pickup::PATH,
             get(runner_pickup)
@@ -417,10 +418,14 @@ impl App {
         loop {
             interval.tick().await;
             match self.db(Store::tick).await {
-                Ok(true) => {
-                    self.wake.send_replace(());
+                Ok(tick) => {
+                    if tick.dispatch_changed {
+                        self.wake.send_replace(());
+                    }
+                    if let Some(error) = tick.runner_activity_error {
+                        eprintln!("runner activity disconnect retry failed: {error}");
+                    }
                 }
-                Ok(false) => (),
                 Err(_) => eprintln!("recovery sweep failed; retrying"),
             }
         }
@@ -1078,10 +1083,17 @@ async fn replace_policy(
 struct RunnerStream(App, Uuid, Uuid);
 impl Drop for RunnerStream {
     fn drop(&mut self) {
-        if let Ok(mut db) = self.0.store.lock()
-            && db.close_runner_stream(self.2, self.1)
-        {
-            self.0.wake.send_replace(());
+        if let Ok(mut db) = self.0.store.lock() {
+            match db.close_runner_stream(self.2, self.1) {
+                Ok(false) => (),
+                Ok(true) => {
+                    self.0.wake.send_replace(());
+                }
+                Err(error) => {
+                    eprintln!("could not record runner disconnect: {error}");
+                    self.0.wake.send_replace(());
+                }
+            }
         }
     }
 }
@@ -1254,6 +1266,24 @@ async fn revoke_runner_key(
         app.change(move |db| db.change_runner_key(&key, runner, body.generation, None))
             .await?,
     ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerActivityQuery {
+    after: Option<String>,
+}
+
+async fn runner_activity(
+    State(app): State<App>,
+    Query(query): Query<RunnerActivityQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let key = bearer(&headers)?;
+    let page = app
+        .db(move |db| db.runner_activity(&key, query.after.as_deref()))
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response())
 }
 
 async fn runner_pickup(

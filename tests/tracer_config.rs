@@ -2181,6 +2181,12 @@ fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
     assert!(daemon.contains("Trusted local command"), "{daemon}");
     assert!(!daemon.contains("Pause new work"), "{daemon}");
     assert!(!daemon.contains("Register the runner"), "{daemon}");
+    assert!(!daemon.contains("Read private activity"), "{daemon}");
+    let activity = help(owner, &["runner", "activity", "--help"]);
+    assert!(
+        activity.contains("next_cursor") && activity.contains("--after"),
+        "{activity}"
+    );
     for verb in ["show", "pause", "resume"] {
         let command = help(owner, &["runner", verb, "--help"]);
         assert!(command.contains("type Pickup ="), "{command}");
@@ -2384,6 +2390,13 @@ async fn runner_controls_use_the_given_id_in_one_request() {
             Some(json!({"generation":2})),
         ),
         (vec!["list"], Method::GET, "/v1/runners", None),
+        (vec!["activity"], Method::GET, "/v1/runners/activity", None),
+        (
+            vec!["activity", "--after", "saved-cursor"],
+            Method::GET,
+            "/v1/runners/activity?after=saved-cursor",
+            None,
+        ),
         (vec!["show", ID], Method::GET, path.as_str(), None),
         (
             vec!["pause", ID, "--base-revision", "1"],

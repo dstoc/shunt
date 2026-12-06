@@ -96,6 +96,10 @@ strike. Membership revocation stops all new work for that member and releases
 their claims. Any already admitted process still owes its runner's verified
 stop report.
 
+### Read private runner activity
+
+Use [`shunt runner activity`](runner-activity.md) to read connection, pickup, and capability changes for runners you own.
+
 ### Replace or revoke a runner key
 
 Use `shunt runner list` to find the runner ID and current credential

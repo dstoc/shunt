@@ -329,7 +329,8 @@ impl Store {
         }
         let reservations = Reservation::read(&self.db, runner)?;
         let charges: Vec<_> = reservations.iter().map(Reservation::charge).collect();
-        let mut connection = self.connections.get(&runner).cloned().unwrap_or_default();
+        let prior = self.connections.get(&runner);
+        let mut connection = prior.cloned().unwrap_or_default();
         let generation = match generation {
             Some(g) => connection.replace(g, d, &charges).map(|()| g),
             None => connection.open(d, &charges),
@@ -343,6 +344,30 @@ impl Store {
             }
             _ => Error::Invalid("invalid runner declaration"),
         })?;
+        let now = (self.clock)();
+        let prior_declaration = prior.and_then(RunnerConnection::declaration);
+        let current_declaration = connection.declaration().expect("accepted declaration");
+        let event = match prior_declaration {
+            None => Some(runner_activity::Kind::Connected),
+            Some(previous) if !current_declaration.same_advertised_capabilities(previous) => {
+                Some(runner_activity::Kind::CapabilitiesChanged)
+            }
+            Some(_) => None,
+        };
+        if let Some(event) = event {
+            let tx = self.db.transaction()?;
+            if prior_declaration.is_none() {
+                // A failed previous disconnect write must not suppress a real reopen.
+                let closed_at = self
+                    .pending_runner_disconnects
+                    .get(&runner)
+                    .map_or(now, |&(_, closed_at)| closed_at);
+                runner_activity::disconnect(&tx, runner, closed_at)?;
+            }
+            runner_activity::record(&tx, runner, now, event)?;
+            tx.commit()?;
+        }
+        self.pending_runner_disconnects.remove(&runner);
         Arc::make_mut(&mut self.connections).insert(runner, connection);
         Ok((runner, generation))
     }
@@ -358,14 +383,23 @@ impl Store {
     #[cfg(test)]
     pub fn stream_closed(&mut self, generation: Uuid) -> bool {
         self.close_runner_stream(parse_id(RUNNER_ID).expect("fixture runner ID"), generation)
+            .expect("close fixture stream")
     }
 
-    pub fn close_runner_stream(&mut self, runner: Uuid, generation: Uuid) -> bool {
+    pub fn close_runner_stream(&mut self, runner: Uuid, generation: Uuid) -> Result<bool> {
         if !self.active_runner_generation(runner, generation) {
-            return false;
+            return Ok(false);
         }
+        // Stop dispatching through a dead stream even if the disk write fails.
         Arc::make_mut(&mut self.connections).remove(&runner);
-        true
+        let now = (self.clock)();
+        self.pending_runner_disconnects
+            .insert(runner, (generation, now));
+        let tx = self.db.transaction()?;
+        runner_activity::disconnect(&tx, runner, now)?;
+        tx.commit()?;
+        self.pending_runner_disconnects.remove(&runner);
+        Ok(true)
     }
     #[cfg(test)]
     pub fn next_work(&mut self) -> Result<Option<Work>> {

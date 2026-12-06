@@ -1,0 +1,206 @@
+use super::declarations::{connect_work, generation, replace};
+use super::transitions::post;
+use super::*;
+use std::io::Read as _;
+
+#[test]
+fn private_runner_activity_follows_each_owner_through_restart_and_restore() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let key_path = f.root.path().join("member.key");
+    let key_args = ["member", "key", "--key-file", key_path.to_str().unwrap()];
+    let result = command().args(key_args).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let proof: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let member = fs::read_to_string(key_path).unwrap().trim().to_owned();
+    post(
+        &format!("{url}/v1/members"),
+        USER,
+        json!({"id":"team-member","fingerprint":proof["fingerprint"]}),
+    )
+    .error_for_status()
+    .unwrap();
+    let get =
+        |url: &str, path: &str, key: &str| http().get(format!("{url}{path}")).bearer_auth(key);
+    let member_runner = format!("sk-shn-{}", "ab".repeat(32));
+    let registered: Value = post(
+        &format!("{url}/v1/runners"),
+        &member,
+        json!({"name":"member fixture runner","bearer":member_runner}),
+    )
+    .error_for_status()
+    .unwrap()
+    .json()
+    .unwrap();
+    let runner_list: Value = get(&url, "/v1/runners", USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let owner_id = runner_list[0]["id"].as_str().unwrap();
+    let member_id = registered["id"].as_str().unwrap();
+    let path = "/v1/runners/activity";
+    let list = |url: &str, key: &str, after: Option<&str>| {
+        let mut request = get(url, path, key);
+        if let Some(cursor) = after {
+            request = request.query(&[("after", cursor)]);
+        }
+        request.send().unwrap()
+    };
+    let page = |url: &str, key: &str, after| {
+        let result = list(url, key, after).error_for_status().unwrap();
+        assert_eq!(result.headers()["cache-control"], "no-store");
+        result.json::<Value>().unwrap()
+    };
+    let kinds = |page: &Value, runner: &str, start: i64| {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, event)| {
+                assert_eq!(event["sequence"], start + i as i64);
+                assert!(event["timestamp"].as_i64().is_some_and(|at| at > 0));
+                assert_eq!(event["runner_id"], runner);
+                assert_eq!(event.as_object().unwrap().len(), 4);
+                event["kind"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    for key in [RUNNER, EXTERNAL, "sk-shr-invalid"] {
+        assert_eq!(list(&url, key, None).status(), 403);
+    }
+    assert_eq!(page(&url, USER, None)["events"], json!([]));
+
+    let initial = declarations::declaration(
+        1,
+        "local",
+        &[("local-command", "fixed"), ("fixture", "high")],
+    );
+    let owner = connect_work(&url, RUNNER, &initial, WAIT)
+        .error_for_status()
+        .unwrap();
+    let owner_generation = generation(&owner);
+    let member_stream = connect_work(&url, &member_runner, &initial, WAIT)
+        .error_for_status()
+        .unwrap();
+
+    let owner_open = page(&url, USER, None);
+    let member_open = page(&url, &member, None);
+    assert_eq!(kinds(&owner_open, owner_id, 1), ["connected"]);
+    assert_eq!(kinds(&member_open, member_id, 1), ["connected"]);
+    let owner_cursor = owner_open["next_cursor"].as_str().unwrap();
+    let member_cursor = member_open["next_cursor"].as_str().unwrap();
+    assert_ne!(owner_cursor, member_cursor);
+    assert_eq!(list(&url, USER, Some(member_cursor)).status(), 422);
+    assert_eq!(list(&url, &member, Some(owner_cursor)).status(), 422);
+
+    let pickup = |url: &str, base, paused| {
+        http()
+            .put(format!("{url}/v1/runners/{owner_id}/pickup"))
+            .bearer_auth(USER)
+            .json(&json!({"base_revision":base,"paused":paused}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    assert_eq!(pickup(&url, 1, true), json!({"paused":true,"revision":2}));
+    assert_eq!(pickup(&url, 1, true), json!({"paused":true,"revision":2}));
+    assert_eq!(pickup(&url, 2, false), json!({"paused":false,"revision":3}));
+
+    let equivalent = declarations::declaration(
+        2,
+        "local",
+        &[("fixture", "high"), ("local-command", "fixed")],
+    );
+    assert_eq!(replace(&url, RUNNER, owner_generation, &equivalent), 204);
+    let changed = declarations::declaration(3, "local", &[("local-command", "fixed")]);
+    assert_eq!(replace(&url, RUNNER, owner_generation, &changed), 204);
+    assert_eq!(replace(&url, RUNNER, owner_generation, &changed), 409);
+    let replacement = connect_work(&url, RUNNER, &changed, WAIT)
+        .error_for_status()
+        .unwrap();
+    assert_ne!(generation(&replacement), owner_generation);
+    let mut superseded = String::new();
+    BufReader::new(owner)
+        .read_to_string(&mut superseded)
+        .unwrap();
+    assert!(superseded.contains("superseded"));
+    let changes = page(&url, USER, Some(owner_cursor));
+    assert_eq!(
+        kinds(&changes, owner_id, 2),
+        ["pickup_paused", "pickup_resumed", "capabilities_changed"]
+    );
+    assert_eq!(changes["more"], false);
+    assert_eq!(
+        page(&url, &member, Some(member_cursor))["events"],
+        json!([])
+    );
+
+    drop(replacement);
+    let last = changes["next_cursor"].as_str().unwrap();
+    wait_until_named("runner disconnect is recorded", || {
+        kinds(&page(&url, USER, Some(last)), owner_id, 5) == ["disconnected"]
+    });
+    let disconnect = page(&url, USER, Some(last));
+    let owner_cursor = disconnect["next_cursor"].as_str().unwrap();
+
+    // Abrupt process shutdown with a live member runner must be accounted for
+    // once, while preserving the same database and original resume positions.
+    drop(server);
+    drop(member_stream);
+    let (server, url) = f.server("");
+    let recovered = page(&url, &member, Some(member_cursor));
+    assert_eq!(kinds(&recovered, member_id, 2), ["disconnected"]);
+    assert_eq!(page(&url, USER, Some(owner_cursor))["events"], json!([]));
+    let owner_via_cli = command()
+        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_API_KEY", USER)
+        .args(["runner", "activity", "--after", last])
+        .output()
+        .unwrap();
+    assert!(owner_via_cli.status.success(), "{owner_via_cli:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&owner_via_cli.stdout).unwrap(),
+        disconnect
+    );
+    let restored = restore::restore_copy(&f, server);
+
+    let source = Connection::open(&f.db).unwrap();
+    let leaked: i64 = source
+        .query_row(
+            "SELECT count(*) FROM activity WHERE kind IN
+         ('connected','disconnected','pickup_paused','pickup_resumed','capabilities_changed')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked, 0);
+    drop(source);
+    f.db = restored.join("shunt.sqlite");
+    let (_server, url) = f.server("");
+    assert_eq!(list(&url, USER, Some(owner_cursor)).status(), 422);
+    let stale_cli = command()
+        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_API_KEY", USER)
+        .args(["runner", "activity", "--after", owner_cursor])
+        .output()
+        .unwrap();
+    assert!(!stale_cli.status.success() && stale_cli.stdout.is_empty());
+    let message = String::from_utf8_lossy(&stale_cli.stderr);
+    assert!(message.contains("Omit --after") && !message.contains(owner_cursor));
+    assert_eq!(list(&url, &member, Some(member_cursor)).status(), 422);
+    assert_eq!(
+        page(&url, USER, None)["events"].as_array().unwrap().len(),
+        5
+    );
+    assert_eq!(
+        kinds(&page(&url, &member, None), member_id, 1),
+        ["connected", "disconnected"]
+    );
+}

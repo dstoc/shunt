@@ -96,6 +96,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::definitions::verify_project_references(db)?;
     crate::store::restore::identity(db)?;
     crate::store::runner_registry::verify(db)?;
+    crate::store::runner_activity::verify(db)?;
     verify_artifact_blobs(db)?;
     crate::store::artifacts::verify_types(db)?;
     crate::store::artifacts::verify_history(db)?;
@@ -598,8 +599,8 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
         )?;
         ensure!(
             tx.execute(
-                "UPDATE restore_control SET restore_id=?1,routing_epoch=?1 WHERE singleton=1",
-                [restore_id.to_string()]
+                "UPDATE restore_control SET restore_id=?1,routing_epoch=?1,runner_activity_epoch=?2 WHERE singleton=1",
+                [restore_id.to_string(), restore_id.simple().to_string()]
             )? == 1,
             "missing restore control"
         );

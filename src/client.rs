@@ -109,6 +109,18 @@ fn reject_action(response: Response) -> anyhow::Error {
     anyhow::anyhow!("Shunt request rejected (HTTP 409)")
 }
 
+pub(crate) fn request_runner_activity(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, Some(4), Some(32 * 1024), |response| {
+        if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            anyhow::anyhow!(
+                "Shunt request rejected (HTTP 422). Omit --after to start runner activity again."
+            )
+        } else {
+            rejected(response)
+        }
+    })
+}
+
 pub(crate) fn request_issue_move(request: RequestBuilder) -> Result<Vec<u8>> {
     send(request, Some(4), None, |response| {
         reject_conflict_detail(response, 128, |reason| {

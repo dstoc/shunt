@@ -368,9 +368,17 @@ impl Store {
         for run in runs {
             agent_controls::cancel_active_run(&tx, &run, "user")?;
         }
+        let runners = runners
+            .iter()
+            .map(|id| parse_id(id))
+            .collect::<Result<Vec<_>>>()?;
+        let now = (self.clock)();
+        for runner in &runners {
+            runner_activity::disconnect(&tx, *runner, now)?;
+        }
         tx.commit()?;
         for runner in runners {
-            Arc::make_mut(&mut self.connections).remove(&parse_id(&runner)?);
+            Arc::make_mut(&mut self.connections).remove(&runner);
         }
         self.dispatch_changed = true;
         Ok(Member { id, active: false })

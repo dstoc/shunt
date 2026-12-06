@@ -211,6 +211,11 @@ impl Keys {
         .is_ok()
     }
 
+    pub(crate) fn runner_activity_cursor_key(&self) -> hmac::Key {
+        let tag = hmac::sign(&self.seed, b"shunt/private-runner-activity/v1");
+        hmac::Key::new(hmac::HMAC_SHA256, tag.as_ref())
+    }
+
     pub(crate) fn qualified_resume_key(&self, salt: &[u8]) -> ring::aead::LessSafeKey {
         let mut derivation = hmac::Context::with_key(&self.seed);
         derivation.update(b"shunt/qualified-actor-resume/aead/v1\0");
