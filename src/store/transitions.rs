@@ -220,11 +220,11 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn move_issue(
+    pub(crate) fn move_issue<'a>(
         &mut self,
         key: &str,
         project: Option<&str>,
-        id: Uuid,
+        id: impl Into<issues::OwnerWriteIssue<'a>>,
         body: DirectMove,
     ) -> Result<()> {
         if !self.keys.user(key) {
@@ -238,7 +238,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let issue = id.to_string();
+        let issue = id.into().resolve(&tx, project)?;
         let project = project.unwrap_or(agent_work::PROJECT);
         issues::require_project_issue(&tx, project, &issue)?;
         restore::allow_work(&tx)?;

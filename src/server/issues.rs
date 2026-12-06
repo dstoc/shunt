@@ -10,13 +10,13 @@ pub(super) async fn edit(
     body: Result<Json<EditIssue>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    edit_with_scope(app, key, id, None, body).await
+    edit_with_scope(app, key, id.to_string(), None, body).await
 }
 
 pub(super) async fn edit_with_scope(
     app: App,
     key: String,
-    id: Uuid,
+    id: String,
     scope: Option<String>,
     body: Result<Json<EditIssue>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -31,9 +31,13 @@ pub(super) async fn edit_with_scope(
         .change(move |db| match scope {
             Some(project) => {
                 let project = db.owner_registry_project(&key, &project)?;
-                db.edit_issue_in_project(project, id, edit)
+                db.edit_issue_in_project(project, id.as_str(), edit)
             }
-            None => db.edit_issue(&key, id, edit),
+            None => {
+                let id =
+                    Uuid::parse_str(&id).map_err(|_| Error::Invalid("expected an issue UUID"))?;
+                db.edit_issue(&key, id, edit)
+            }
         })
         .await
     {
@@ -47,10 +51,36 @@ pub(super) async fn edit_with_scope(
     }
 }
 
+fn require_legacy_issue_uuid(project: Option<&str>, id: &str) -> Result<(), &'static str> {
+    if project.is_none() && Uuid::parse_str(id).is_err() {
+        return Err("expected an issue UUID for an unscoped path");
+    }
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
+#[serde(try_from = "OwnerIssuePathParams")]
 pub(super) struct OwnerIssuePath {
     pub(super) project: Option<String>,
-    pub(super) id: Uuid,
+    pub(super) id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct OwnerIssuePathParams {
+    project: Option<String>,
+    id: String,
+}
+
+impl TryFrom<OwnerIssuePathParams> for OwnerIssuePath {
+    type Error = &'static str;
+
+    fn try_from(path: OwnerIssuePathParams) -> Result<Self, Self::Error> {
+        require_legacy_issue_uuid(path.project.as_deref(), &path.id)?;
+        Ok(Self {
+            project: path.project,
+            id: path.id,
+        })
+    }
 }
 
 pub(super) async fn move_issue(
@@ -67,7 +97,7 @@ pub(super) async fn move_issue(
         .as_ref()
         .map(|project| format!("/v1/projects/{project}/issues/{id}"));
     let result = app
-        .change(move |db| db.move_issue(&key, project.as_deref(), id, body?))
+        .change(move |db| db.move_issue(&key, project.as_deref(), id.as_str(), body?))
         .await;
     if let (Some(path), Err(ApiError::Domain(Error::Conflict(reason)))) = (path, &result)
         && let Some(reason) = reason.strip_suffix(" GET the workflow again")
@@ -85,10 +115,31 @@ pub(super) async fn move_issue(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(try_from = "RevokeClaimPathParams")]
 pub(super) struct RevokeClaimPath {
     project: Option<String>,
-    id: Uuid,
+    id: String,
     claim: Uuid,
+}
+
+#[derive(serde::Deserialize)]
+struct RevokeClaimPathParams {
+    project: Option<String>,
+    id: String,
+    claim: Uuid,
+}
+
+impl TryFrom<RevokeClaimPathParams> for RevokeClaimPath {
+    type Error = &'static str;
+
+    fn try_from(path: RevokeClaimPathParams) -> Result<Self, Self::Error> {
+        require_legacy_issue_uuid(path.project.as_deref(), &path.id)?;
+        Ok(Self {
+            project: path.project,
+            id: path.id,
+            claim: path.claim,
+        })
+    }
 }
 
 pub(super) async fn revoke_claim(
@@ -97,8 +148,10 @@ pub(super) async fn revoke_claim(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
-    app.change(move |db| db.revoke_claim(&key, path.project.as_deref(), path.id, path.claim))
-        .await?;
+    app.change(move |db| {
+        db.revoke_claim(&key, path.project.as_deref(), path.id.as_str(), path.claim)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -113,7 +166,7 @@ pub(super) async fn park(
         db.park_issue(
             &key,
             project.as_deref(),
-            id,
+            id.as_str(),
             body.map(|Json(body)| body.base_version)
                 .map_err(|_| Error::Invalid("invalid issue park")),
         )
@@ -140,7 +193,9 @@ pub(super) async fn resume(
         .as_ref()
         .map(|project| format!("/v1/projects/{project}/issues/{id}"));
     let result = app
-        .change(move |db| db.resume_issue(&key, project.as_deref(), id, body?.base_version))
+        .change(move |db| {
+            db.resume_issue(&key, project.as_deref(), id.as_str(), body?.base_version)
+        })
         .await;
     if let (Some(path), Err(ApiError::Domain(Error::Conflict("stale issue version")))) =
         (path, &result)

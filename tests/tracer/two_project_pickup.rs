@@ -1628,6 +1628,11 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     assert_eq!(post(&wrong, USER, move_body(base, revision)).status(), 404);
     let legacy = format!("{url}/v1/issues/{issue}/move");
     assert_eq!(post(&legacy, USER, move_body(base, revision)).status(), 404);
+    let unscoped_number = format!("{url}/v1/issues/1/move");
+    assert_eq!(
+        post(&unscoped_number, USER, move_body(base, revision)).status(),
+        400
+    );
     for (base, revision, stale_field) in [
         (base - 1, revision, "base_version"),
         (base, revision - 1, "workflow_revision"),
@@ -1663,7 +1668,7 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     for (reference, hint) in [
         (
             "ops/1",
-            format!("Fetch the current issue with GET {issue_path}"),
+            "Fetch the current issue with GET /v1/projects/ops/issues/1".to_owned(),
         ),
         (issue, format!("Inspect with `shunt issue show {issue}`")),
     ] {

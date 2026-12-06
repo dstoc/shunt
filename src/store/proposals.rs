@@ -154,19 +154,20 @@ impl Store {
         self.review_in_scope(user, None, child, body)
     }
 
-    pub(crate) fn review_in_scope(
+    pub(crate) fn review_in_scope<'a>(
         &mut self,
         user: &str,
         project: Option<&str>,
-        child: Uuid,
+        child: impl Into<issues::OwnerWriteIssue<'a>>,
         body: Review,
     ) -> Result<()> {
-        let project = match project {
+        let selected = project;
+        let project = match selected {
             Some(project) => self.owner_registry_project(user, project)?,
             None => self.owner_issue_project(user, None)?,
         };
         let tx = self.db.transaction()?;
-        let child = child.to_string();
+        let child = child.into().resolve(&tx, selected)?;
         let (version, proposed, prior): (i64, bool, Option<String>) = tx.query_row(
             "SELECT i.version,p.child IS NOT NULL,p.decision FROM issues i LEFT JOIN proposals p ON i.id=p.child
              WHERE i.id=? AND i.project_id=?",

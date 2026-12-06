@@ -226,7 +226,7 @@ Read the current issue version with `issue show`. Use the direct user key to rep
 SHUNT_SERVER="$url" "$bin" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
 ```
 
-The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
+The HTTP equivalent is `PATCH /v1/issues/{id}`, or `PATCH /v1/projects/{project}/issues/{issue}` with a project ID and issue UUID or number. Both take JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
 
 ## Add and read issue comments
 
@@ -651,7 +651,7 @@ Set `SHUNT_PROJECT` to a project ID. Project names are labels, not selectors. Fo
 
 Run commands that take an issue reference accept a UUID, a project ID followed by `/NUMBER`, or a bare number in the run's project. `SHUNT_PROJECT` does not change that project. A numbered `issue show` uses the supplied project ID or the reserved `auto` path. The server accepts `auto` only for an authenticated live run and checks that any explicit ID matches the run's project. All command permissions still apply. Integration actions and transitions, and the existing workflow activity stream, still take issue UUIDs.
 
-For owner issue show, edit, comment, comments, actions, transition, approve, reject, move, block and unblock, and artifact attach, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell's `SHUNT_PROJECT`. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue operations and the artifact commands that take an issue, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Owner edit, move, park, resume, revoke, approve, and reject send numbered references with the write, without a lookup request. Bare numbers use the shell's `SHUNT_PROJECT`. UUIDs skip project lookup. Blocker operands can name separate projects.
 
 Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits, and folder operations follow the same project rules. Duplicate edits remain limited to the configured project. UUID handling is unchanged.
 
