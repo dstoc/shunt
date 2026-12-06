@@ -420,7 +420,7 @@ fn withdrawing_an_enabled_agent_fences_new_work_and_preserves_replay() {
         post(
             &format!("runs/{run}/finish"),
             json!({"execution_id":execution,
-        "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+        "report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
         )
     };
     let settlement: Value = finish().error_for_status().unwrap().json().unwrap();

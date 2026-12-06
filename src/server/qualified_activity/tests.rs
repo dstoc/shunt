@@ -12,7 +12,6 @@ fn open(path: &Path) -> anyhow::Result<Store> {
     Store::open(
         path,
         Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some(INTEGRATION))?,
-        Err("no runner in this fixture".into()),
         String::new(),
         None,
     )

@@ -264,7 +264,7 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
         false
     );
     post(&format!("{url}/v1/runs/{run}/finish"),key,
-        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"},"usage":null}}))
+        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}}))
         .error_for_status().unwrap();
     stop(&url, run, &execution.to_string());
     drop(stream);
@@ -366,7 +366,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
         .unwrap();
     agent.finish(
         &url,
-        &json!({"process":{"status":"exited","code":0,"revision":fixture.revision}}),
+        &json!({"process":{"status":"exited","code":0,"checkouts":[]}}),
     );
     agent.stop(&url, agent.execution);
     drop(stream);
@@ -615,7 +615,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
         &assignment,
         r#"
         jq -e '.context.project_id == "ops"' >/dev/null
-        test "$(cat fixture)" = "committed fixture"
+        test "$(cat ops/fixture)" = "committed fixture"
         agent() { "$SHUNT_AGENT_CLI" issue "$@"; }
         candidate() { agent queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)'; }
         complete() {

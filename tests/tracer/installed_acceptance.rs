@@ -121,6 +121,7 @@ fn installed_command_acceptance() {
     .unwrap();
 
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    declare_fixture_repository(&url, &fixture.repo, &fixture.revision, "source");
     allow_fixed_pair(&url, "default", WORK);
     install_routing_policy(
         &url,
@@ -174,7 +175,7 @@ fn installed_command_acceptance() {
         &offer,
         r#"
         cat >/dev/null
-        test "$(cat fixture)" = "$4"
+        test "$(cat source/fixture)" = "$4"
         printf ready > "$1"
         for i in $(seq 1 300); do
             if test -e "$2"; then
@@ -347,7 +348,7 @@ fn installed_command_acceptance() {
     assert_eq!(parent["settlement"]["outcome"], "progress");
     assert_eq!(parent["settlement"]["process"]["code"], 0);
     assert_eq!(
-        parent["settlement"]["process"]["revision"],
+        parent["settlement"]["process"]["checkouts"][0]["commit"],
         fixture.revision
     );
     assert_eq!(parent["logs"][0]["text"], "installed-checkout-ok\n");
@@ -520,7 +521,7 @@ fn installed_command_acceptance() {
         &restored_offer,
         r#"
         cat >/dev/null
-        test "$(cat fixture)" = "$2"
+        test "$(cat source/fixture)" = "$2"
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
         "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
@@ -539,7 +540,7 @@ fn installed_command_acceptance() {
     assert_eq!(completed["settlement"]["outcome"], "progress");
     assert_eq!(completed["settlement"]["process"]["code"], 0);
     assert_eq!(
-        completed["settlement"]["process"]["revision"],
+        completed["settlement"]["process"]["checkouts"][0]["commit"],
         fixture.revision
     );
     assert_eq!(completed["logs"][0]["text"], "restored-checkout-ok\n");

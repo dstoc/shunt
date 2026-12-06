@@ -31,7 +31,7 @@ fn history_after_stop(url: &str, marker: &Path, index: &str) -> Value {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct AdmittedLaunch {
-    repository: shunt::protocol::Repository,
+    repositories: Vec<Value>,
     model: String,
     effort: String,
     guidance: String,
@@ -118,17 +118,9 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
 
 #[test]
 fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
-    let mut fixture = Fixture::new();
-    // JSON escapes these bytes. A deep, valid repository path and bounded
-    // guidance make the state-agent launch exceed a 64 KiB pipe.
-    let segment = "\u{1b}".repeat(200);
-    let mut repository = fixture.root.path().to_path_buf();
-    for _ in 0..15 {
-        repository.push(&segment);
-    }
-    fs::create_dir_all(repository.parent().unwrap()).unwrap();
-    fs::rename(&fixture.repo, &repository).unwrap();
-    fixture.repo = repository;
+    let fixture = Fixture::new();
+    // The escaped guidance in both launch and resolved context exceeds
+    // a 64 KiB pipe without requiring a repository checkout.
     let text = "prompt".to_owned() + &"\u{1b}".repeat(8192 - 6);
     let (server, url) = fixture.server(&text);
     install_agent_policy(&url);

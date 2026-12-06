@@ -1,5 +1,6 @@
-//! Resolve the tracer's local repository configuration and materialize a fresh checkout.
+//! Resolve local repository declarations and prepare a fresh agent workspace.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,13 +9,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::TempDir;
 
-use crate::protocol::Repository;
+use crate::protocol::{CheckoutRevision, Repository};
 
 impl Repository {
     /// Freeze a named ref when loading local configuration. Exact IDs need only
     /// be reachable on the executor. Shunt does not create refs to retain them.
     pub fn local(path: PathBuf, requested: String) -> Result<Self> {
-        Self::local_until(path, requested, Instant::now() + LOOKUP_BUDGET)
+        Self::local_until(path, requested, Instant::now() + GIT_LOOKUP_TIMEOUT)
     }
 
     fn local_until(path: PathBuf, requested: String, deadline: Instant) -> Result<Self> {
@@ -61,7 +62,15 @@ impl Repository {
 
     /// Resolve a repository declaration on the local filesystem.
     pub fn local_context(path: PathBuf, requested: String) -> Result<Self> {
-        let deadline = Instant::now() + LOOKUP_BUDGET;
+        Self::local_context_until(path, requested, Instant::now() + GIT_LOOKUP_TIMEOUT)
+    }
+
+    /// Share one lookup budget across all declarations in a launch.
+    pub fn local_context_until(
+        path: PathBuf,
+        requested: String,
+        deadline: Instant,
+    ) -> Result<Self> {
         ensure!(
             path.is_absolute(),
             "expected an absolute local repository path"
@@ -117,73 +126,89 @@ fn display_revision(value: &str) -> &str {
     }
 }
 
-pub struct Checkout {
-    _directory: TempDir,
-    checkout: PathBuf,
-    pub revision: String,
+pub struct Workspace {
+    directory: TempDir,
+    pub checkouts: Vec<CheckoutRevision>,
 }
 
-impl Checkout {
-    /// The configured commit must be available from a normal, fresh clone.
-    pub fn create(repository: &Repository) -> Result<Self> {
-        Self::at(repository, None)
-    }
-
-    pub fn at(repository: &Repository, checkout_dir: Option<&str>) -> Result<Self> {
-        ensure!(
-            repository.path.is_absolute(),
-            "expected an absolute local repository path"
-        );
-        ensure!(is_object_id(&repository.commit), "invalid frozen commit ID");
-        ensure!(
-            repository.path.is_dir(),
-            "configured local repository is unavailable"
-        );
-        let directory = tempfile::tempdir().context("create executor workspace")?;
-        let checkout_path = match checkout_dir {
-            Some(relative) => {
-                crate::context::validate_workspace_path(relative).map_err(anyhow::Error::msg)?;
-                let path = directory.path().join(relative);
-                std::fs::create_dir_all(&path).context("create declared checkout directory")?;
-                path
-            }
-            None => directory.path().to_path_buf(),
-        };
-        let clone = git()
-            .args(["clone", "--no-local", "--no-checkout", "--quiet", "--"])
-            .arg(&repository.path)
-            .arg(&checkout_path)
-            .status()?;
-        ensure!(
-            clone.success(),
-            "cannot clone configured local Git repository"
-        );
-        let checkout = git()
-            .current_dir(&checkout_path)
-            .args(["checkout", "--quiet", "--detach", &repository.commit, "--"])
-            .status()?;
-        if !checkout.success() {
-            bail!(
-                "frozen commit {} for {} is unavailable in a fresh checkout",
-                repository.commit,
-                display_revision(&repository.revision)
+impl Workspace {
+    /// Prepare every checkout before the harness starts. The harness always uses
+    /// the workspace root. Dropping the temporary directory also drops any partial setup.
+    pub fn prepare(repositories: &[(&Repository, &str)]) -> Result<Self> {
+        let mut destinations = BTreeSet::new();
+        for (repository, relative) in repositories {
+            crate::context::validate_workspace_path(relative).map_err(anyhow::Error::msg)?;
+            ensure!(
+                destinations.insert(*relative),
+                "duplicate checkout destination"
+            );
+            ensure!(
+                repository.path.is_absolute(),
+                "expected an absolute local repository path"
+            );
+            ensure!(is_object_id(&repository.commit), "invalid frozen commit ID");
+        }
+        for relative in &destinations {
+            ensure!(
+                !relative
+                    .match_indices('/')
+                    .any(|(offset, _)| destinations.contains(&relative[..offset])),
+                "nested checkout destination"
             );
         }
-        let revision = git_text(&checkout_path, ["rev-parse", "--verify", "HEAD"])?;
-        ensure!(
-            revision == repository.commit,
-            "Git checkout differs from frozen commit"
-        );
+        let directory = tempfile::tempdir().context("create executor workspace")?;
+        let mut checkouts = Vec::with_capacity(repositories.len());
+        for (repository, relative) in repositories {
+            let path = directory.path().join(relative);
+            checkout(repository, &path)?;
+            checkouts.push(CheckoutRevision {
+                checkout_dir: (*relative).to_owned(),
+                commit: repository.commit.clone(),
+            });
+        }
         Ok(Self {
-            _directory: directory,
-            checkout: checkout_path,
-            revision,
+            directory,
+            checkouts,
         })
     }
 
     pub fn path(&self) -> &Path {
-        &self.checkout
+        self.directory.path()
     }
+}
+
+fn checkout(repository: &Repository, path: &Path) -> Result<()> {
+    ensure!(
+        repository.path.is_dir(),
+        "configured local repository is unavailable"
+    );
+    std::fs::create_dir_all(path).context("create declared checkout directory")?;
+    let clone = git()
+        .args(["clone", "--no-local", "--no-checkout", "--quiet", "--"])
+        .arg(&repository.path)
+        .arg(path)
+        .status()?;
+    ensure!(
+        clone.success(),
+        "cannot clone configured local Git repository"
+    );
+    let checkout = git()
+        .current_dir(path)
+        .args(["checkout", "--quiet", "--detach", &repository.commit, "--"])
+        .status()?;
+    if !checkout.success() {
+        bail!(
+            "frozen commit {} for {} is unavailable in a fresh checkout",
+            repository.commit,
+            display_revision(&repository.revision)
+        );
+    }
+    let revision = git_text(path, ["rev-parse", "--verify", "HEAD"])?;
+    ensure!(
+        revision == repository.commit,
+        "Git checkout differs from frozen commit"
+    );
+    Ok(())
 }
 
 fn git() -> Command {
@@ -204,7 +229,7 @@ fn git() -> Command {
     cmd
 }
 
-const LOOKUP_BUDGET: Duration = Duration::from_secs(8);
+pub const GIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 const GIT_COMMAND_BUDGET: Duration = Duration::from_secs(2);
 
 fn git_text<const N: usize>(dir: &Path, args: [&str; N]) -> Result<String> {

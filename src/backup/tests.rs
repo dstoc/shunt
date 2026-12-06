@@ -189,8 +189,7 @@ fn project_registry_fixture_restores_under_hold_and_validates_before_publication
         if change == creation_after_pickup {
             let before_start = fs::read(&image)?;
             let keys = crate::auth::Keys::new(&"ab".repeat(32), "test-user", "test-runner", None)?;
-            let start =
-                store::Store::open(&image, keys, Err("fixture".into()), String::new(), None);
+            let start = store::Store::open(&image, keys, String::new(), None);
             assert_eq!(
                 start
                     .err()
@@ -220,12 +219,16 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
                           runner,seed_id,launch,assignment_deadline,execution_id,owner_deadline,
                           agent_activity_cutoff)
          SELECT 'agent','request',p.id,d.workflow_id,d.initial,'runner','fixture',
-                json_object('repository',json_object('path','/fixture','revision','HEAD','commit','fixture'),
+                json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
                             'workflow_revision',d.revision,'admitted_at',10),
                 15,'execution',20,1
          FROM projects p JOIN workflow_heads h ON h.id=p.default_workflow_id
          JOIN workflow_definitions d ON d.revision=h.revision WHERE p.id='default';
+         UPDATE runs SET agent_activity_cutoff=(SELECT coalesce(max(sequence),0) FROM activity)
+         WHERE id='agent';
+         INSERT INTO activity(timestamp,kind,actor,run_id)
+         VALUES(10,'agent_started','agent','agent');
          INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id)
          VALUES('claim','agent','parent',1,1,'request');
          INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,parent_base_version,blocks_parent)

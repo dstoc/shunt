@@ -92,7 +92,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 54;
+pub(crate) const SCHEMA_VERSION: u32 = 55;
 
 #[cfg(test)]
 enum RunAccess {
@@ -217,8 +217,7 @@ pub struct Store {
     dispatch_changed: bool,
     connection: RunnerConnection,
     keys: Keys,
-    repository: std::result::Result<Repository, String>,
-    repository_lookup_failure: Option<(Uuid, shunt::context::ContextSource)>,
+    repository_lookup_failure: Option<(Uuid, Vec<shunt::context::ContextSource>)>,
     guidance: String,
 }
 
@@ -276,7 +275,6 @@ impl Store {
     pub fn open(
         path: &Path,
         keys: Keys,
-        repository: std::result::Result<Repository, String>,
         guidance: String,
         definition: Option<&WorkflowDefinition>,
     ) -> anyhow::Result<Self> {
@@ -285,7 +283,6 @@ impl Store {
         Self::open_at(
             path,
             keys,
-            repository,
             guidance,
             definition,
             Box::new(move || epoch + origin.elapsed().as_secs() as i64),
@@ -295,7 +292,6 @@ impl Store {
     fn open_at(
         path: &Path,
         keys: Keys,
-        repository: std::result::Result<Repository, String>,
         guidance: String,
         definition: Option<&WorkflowDefinition>,
         clock: Box<dyn Fn() -> i64 + Send>,
@@ -361,7 +357,6 @@ impl Store {
             clock,
             db,
             keys,
-            repository,
             repository_lookup_failure: None,
             guidance,
         })
@@ -810,12 +805,6 @@ impl Store {
             [&issue],
             |r| r.get::<_, bool>(0),
         )?;
-        let repository_hold = self
-            .repository
-            .as_ref()
-            .err()
-            .filter(|_| project == agent_work::PROJECT && work && (run.is_none() || retryable))
-            .cloned();
         let held_run = self.db.query_row(
             "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL)",
             [RUNNER_ID], |r|r.get::<_,String>(0)).optional()?;
@@ -831,7 +820,6 @@ impl Store {
             held_run
                 .map(|id| format!("awaiting verified local stop for run {id}"))
                 .or_else(|| retry_after.map(|end| format!("runner backoff until {end}")))
-                .or_else(|| repository_hold.clone())
         } else {
             None
         };
@@ -840,8 +828,6 @@ impl Store {
             "idle"
         } else if !work {
             "backlog"
-        } else if repository_hold.is_some() {
-            "repository_unavailable"
         } else {
             "waiting"
         };
@@ -872,9 +858,6 @@ impl Store {
             }
             status = match run.phase() {
                 "settled" if kind.as_deref() == Some("backlog") => "backlog",
-                "settled" if !done && retryable && repository_hold.is_some() => {
-                    "repository_unavailable"
-                }
                 "settled" if !done && retryable => "waiting",
                 "settled" => "idle",
                 phase => phase,
@@ -890,7 +873,7 @@ impl Store {
             )?
         {
             status = match reason {
-                "repository_declaration_required" | "repository_unavailable" => {
+                "repository_declaration_invalid" | "repository_unavailable" => {
                     "repository_unavailable"
                 }
                 _ => "ready",

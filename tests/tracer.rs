@@ -221,9 +221,7 @@ impl Fixture {
                 .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
                 .args(["--listen", listen, "--database"])
                 .arg(&self.db)
-                .arg("--repository")
-                .arg(&self.repo)
-                .args(["--revision", "main", "--guidance", guidance])
+                .args(["--guidance", guidance])
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -341,6 +339,21 @@ fn sse_stream(
     )
 }
 
+fn declare_fixture_repository(url: &str, repo: &Path, reference: &str, checkout_dir: &str) {
+    http()
+        .put(format!("{url}/v1/projects/default/context/items/{}", Uuid::new_v4()))
+        .bearer_auth(USER)
+        .json(&json!({
+            "base_revision":0,
+            "item":{"name":"fixture-repository","position":0,"scope":{"scope":"project","project_id":"default"},
+                "payload":{"kind":"repository","source":repo,"reference":reference,"checkout_dir":checkout_dir}}
+        }))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
 fn frame(input: &mut impl BufRead) -> Value {
     for line in input.lines() {
         if let Some(data) = line.unwrap().strip_prefix("data:") {
@@ -356,6 +369,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
 
     let fixture = Fixture::new();
     let (server, url) = fixture.server("verify the fixture");
+    declare_fixture_repository(&url, &fixture.repo, "main", "source");
     install_agent_policy(&url);
     let proxy = proxy::Proxy::start(url.clone());
     let fixture_usage = json!({"input_tokens":13, "cache_write_tokens":-3, "model":"synthetic",
@@ -366,7 +380,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let runner = run_runner(
         &proxy.url,
         r#"
-        test "$(cat fixture)" = "committed fixture"
+        test "$(cat source/fixture)" = "committed fixture"
         test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}"
         if test -r "/proc/$PPID/environ"; then
             ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|API_KEY)=' || exit 90
@@ -453,7 +467,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     assert_eq!(run["logs"][0]["text"], "tracer-log-marker\n");
     assert_eq!(
         run["settlement"]["process"],
-        json!({"status":"exited","code":7,"revision":fixture.revision})
+        json!({"status":"exited","code":7,"checkouts":[{"checkout_dir":"source","commit":fixture.revision}]})
     );
     assert_eq!(run["settlement"]["outcome"], "stalled");
     assert_eq!(view["workflow_state"], WorkflowStateId::IMPLEMENT.as_str());
@@ -708,7 +722,7 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
         ("logs", chunk.clone()),
         (
             "finish",
-            json!({"process":{"status":"exited","code":0,"revision":fixture.revision},"usage":null}),
+            json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}),
         ),
     ] {
         let post = |value: &Value| {
@@ -884,7 +898,7 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
     drop(server);
     fail_activity(&fixture.db, "run_finished");
     let (server, url) = fixture.server("");
-    let report = json!({"process":{"status":"exited","code":7,"revision":fixture.revision},
+    let report = json!({"process":{"status":"exited","code":7,"checkouts":[]},
         "usage":{"input_tokens":11,"output_tokens":0,"scope":"per_attempt"}});
     let finish = |url: &str, key: &str, body: &Value| {
         api.post(format!("{url}{route}/finish"))
@@ -953,6 +967,7 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
 
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
+    declare_fixture_repository(&url, &fixture.repo, &fixture.revision, "source");
     install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "keep the frozen commit"]);
     let issue = created["issue_id"].as_str().unwrap();
@@ -1084,8 +1099,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     line.clear();
     ack.read_line(&mut line).unwrap();
     assert_eq!(line, "\r\n");
-    let report =
-        json!({"process":{"status":"exited","code":0,"revision":fixture.revision},"usage":null});
+    let report = json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null});
     api.post(format!("{route}/finish"))
         .bearer_auth(key)
         .json(&json!({"execution_id":execution,"report":report}))
@@ -1276,11 +1290,12 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
 }
 
 #[test]
-fn settled_history_reopens_when_configured_branch_repository_disappears() {
+fn settled_history_reopens_when_declared_branch_repository_disappears() {
     use declarations::{agent_history, install_agent_policy, launch_fixture};
 
     let f = Fixture::new();
     let (server, url) = f.server("");
+    declare_fixture_repository(&url, &f.repo, "main", "source");
     install_agent_policy(&url);
     let created = cli(&url, &["create", "--task", "retain history"]);
     let id = created["issue_id"].as_str().unwrap();
@@ -1316,9 +1331,19 @@ fn settled_history_reopens_when_configured_branch_repository_disappears() {
     assert_eq!(agent_history(&url, run), history);
     let waiting = cli(&url, &["create", "--task", "hold unresolved repository"]);
     let waiting_id = waiting["issue_id"].as_str().unwrap();
-    let _runner = run_runner(&url, "echo unexpected", &[]);
-    wait_until(|| cli(&url, &["show", waiting_id])["status"] == "repository_unavailable");
-    assert!(cli(&url, &["show", waiting_id])["claim"].is_null());
+    let (_stream, pending) = launch_fixture(&url);
+    let pending_run = pending["run_id"].as_str().unwrap();
+    let start = http()
+        .post(format!("{url}/v1/runs/{pending_run}/start"))
+        .bearer_auth(pending["run_key"].as_str().unwrap())
+        .json(&json!({"execution_id":Uuid::new_v4()}))
+        .send()
+        .unwrap();
+    assert_eq!(start.status(), 409);
+    let held = cli(&url, &["show", waiting_id]);
+    assert_eq!(held["status"], "repository_unavailable");
+    assert!(held["claim"].is_null());
+    assert!(agent_history(&url, pending_run)["admitted_at"].is_null());
 }
 
 #[cfg(target_os = "linux")]
@@ -1482,9 +1507,6 @@ fn server_rejects_untyped_or_wrong_kind_provisioning_without_echoing_keys() {
                     .env(name, value)
                     .args(["serve", "--listen", "127.0.0.1:0", "--database"])
                     .arg(&fixture.db)
-                    .arg("--repository")
-                    .arg(&fixture.repo)
-                    .args(["--revision", "main"])
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()

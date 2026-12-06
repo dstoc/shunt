@@ -31,7 +31,7 @@ fn probes_report_api_availability_with_no_runner_or_resolvable_source() {
     let id = issue["issue_id"].as_str().unwrap();
     let held = cli(&url, &["show", id]);
     assert_eq!(held["status"], "ready");
-    assert!(held["hold_reason"].as_str().unwrap().contains("repository"));
+    assert_eq!(held["hold_reason"], "missing_policy");
     assert!(held["claim"].is_null());
     kill_process(Pid::from_child(&server.0), Signal::TERM).unwrap();
     assert!(server.wait_for_exit().success());
@@ -68,9 +68,6 @@ fn unusable_database_fails_before_publishing_the_listener() {
             .env("SHUNT_SERVER_SEED", SEED)
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])
             .arg(f.root.path()) // Directory in place of a database file.
-            .arg("--repository")
-            .arg(&f.repo)
-            .args(["--revision", "main"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

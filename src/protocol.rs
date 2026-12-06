@@ -301,19 +301,26 @@ pub struct LogChunk {
     pub truncated: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutRevision {
+    pub checkout_dir: String,
+    pub commit: String,
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcessResult {
     Exited {
         code: i32,
-        revision: String,
+        checkouts: Vec<CheckoutRevision>,
     },
     Interrupted {
-        revision: String,
+        checkouts: Vec<CheckoutRevision>,
     },
     LaunchFailed {
         error: String,
-        revision: Option<String>,
+        checkouts: Vec<CheckoutRevision>,
     },
 }
 

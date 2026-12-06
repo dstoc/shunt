@@ -275,7 +275,6 @@ fn next_project_offer(
     generation: Uuid,
     mut projects: Vec<String>,
     scopes: Option<&[EnabledAgent]>,
-    configured_repository_available: bool,
 ) -> Result<Option<Availability>> {
     if projects.len() > 1 {
         // A reservation consumes the slot even if it never starts. The newest
@@ -296,33 +295,46 @@ fn next_project_offer(
         }
     }
     for project in projects {
-        if (project == PROJECT && !configured_repository_available)
-            || project_pause::paused(db, &project)?
-        {
+        if project_pause::paused(db, &project)? {
             continue;
         }
+        let cutoff = activity::high_water(db)?;
         let mut eligible = Vec::new();
-        let eligible_scopes = if let Some(scopes) = scopes {
-            let cutoff = activity::high_water(db)?;
+        if let Some(scopes) = scopes {
             for scope in scopes.iter().filter(|scope| scope.project_id == project) {
                 if agent_settings::allows_fixed(db, &project, &scope.state)?
-                    && (project == PROJECT
-                        || agents::sibling_repository_declaration(
-                            db,
-                            &project,
-                            &scope.state,
-                            cutoff,
-                        )?
-                        .is_some())
+                    && agents::repository_selection_valid(db, &project, &scope.state, cutoff)?
                 {
                     eligible.push(scope.clone());
                 }
             }
-            Some(eligible.as_slice())
         } else {
-            None
-        };
-        if let Some(offer) = first_availability(db, generation, &project, eligible_scopes)? {
+            let Some(first) = first_availability(db, generation, &project, None)? else {
+                continue;
+            };
+            if agents::repository_selection_valid(db, &project, &first.state, cutoff)? {
+                return Ok(Some(first));
+            }
+            // An invalid declaration must not hide work in another state.
+            let mut states = db.prepare_cached(
+                "SELECT workflow_id,id FROM current_workflow_states WHERE kind='active'",
+            )?;
+            for scope in states.query_map([], |row| {
+                Ok(EnabledAgent {
+                    project_id: project.clone(),
+                    workflow: row.get(0)?,
+                    state: row.get(1)?,
+                })
+            })? {
+                let scope = scope?;
+                if agent_settings::allows_fixed(db, &project, &scope.state)?
+                    && agents::repository_selection_valid(db, &project, &scope.state, cutoff)?
+                {
+                    eligible.push(scope);
+                }
+            }
+        }
+        if let Some(offer) = first_availability(db, generation, &project, Some(&eligible))? {
             return Ok(Some(offer));
         }
     }
@@ -674,18 +686,17 @@ impl Store {
             if agent && let Some(hold) = agent_settings::hold(&tx, project, state)? {
                 return Ok(Some(hold));
             }
-            if project != PROJECT {
-                if self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
+            if project != PROJECT
+                && (self.connection.claim_group(FIXED_CHOICE, &[]).is_none()
                     || !self
                         .connection
                         .declaration()
-                        .is_some_and(|d| permits_agent(d, project, workflow, state))
-                {
-                    return Ok(Some("runner_unavailable"));
-                }
-                if agent {
-                    return self.sibling_repository_hold(&tx, project, state);
-                }
+                        .is_some_and(|d| permits_agent(d, project, workflow, state)))
+            {
+                return Ok(Some("runner_unavailable"));
+            }
+            if agent {
+                return self.repository_hold(&tx, project, state);
             }
         }
         Ok(match route {
@@ -722,13 +733,7 @@ impl Store {
             .connection
             .declaration()
             .and_then(|d| d.enabled_agents());
-        next_project_offer(
-            &tx,
-            generation,
-            self.dispatch_projects(),
-            scopes,
-            self.repository.is_ok(),
-        )
+        next_project_offer(&tx, generation, self.dispatch_projects(), scopes)
     }
 
     pub(crate) fn register_available(&mut self, key: &str, body: Register) -> Result<Assignment> {
@@ -749,7 +754,6 @@ impl Store {
             .to_owned();
         let connection = self.connection.clone();
         let projects = self.dispatch_projects();
-        let configured_repository_available = self.repository.is_ok();
         let run = self.register_agent(
             key,
             body.request,
@@ -765,16 +769,13 @@ impl Store {
                 if !agent_settings::allows_fixed(tx, project, &state)? {
                     return Err(Error::OfferPairWithdrawn);
                 }
-                if project != PROJECT
-                    && agents::sibling_repository_declaration(
-                        tx,
-                        project,
-                        &state,
-                        activity::high_water(tx)?,
-                    )?
-                    .is_none()
-                {
-                    return Err(Error::Conflict(agents::REPOSITORY_DECLARATION_REQUIRED));
+                if !agents::repository_selection_valid(
+                    tx,
+                    project,
+                    &state,
+                    activity::high_water(tx)?,
+                )? {
+                    return Err(Error::Conflict(agents::INVALID_REPOSITORY_DECLARATION));
                 }
                 if projects.len() > 1
                     && next_project_offer(
@@ -782,7 +783,6 @@ impl Store {
                         generation,
                         projects,
                         connection.declaration().and_then(|d| d.enabled_agents()),
-                        configured_repository_available,
                     )?
                     .is_some_and(|offer| offer.project_id != project)
                 {
@@ -807,11 +807,11 @@ impl Store {
         &mut self,
         plan: agents::AdmissionPlan,
         key: &str,
-        repository: Result<Option<Repository>>,
+        repositories: Result<Vec<agents::FrozenRepository>>,
     ) -> Result<()> {
         let connection = self.connection.clone();
         let id = plan.run.to_string();
-        self.finish_agent_admission(plan, key, repository, |tx| {
+        self.finish_agent_admission(plan, key, repositories, |tx| {
             let (project, workflow, state): (String, String, String) = registered_scope(tx, &id)?;
             project_pause::allow_pickup(tx, &project)?;
             if !agent_settings::allows_fixed(tx, &project, &state)?
@@ -836,7 +836,7 @@ impl Store {
         if let agents::Admission::Pending(plan) =
             self.plan_registered_admission(id, key, execution)?
         {
-            let repository = plan.resolve_repository();
+            let repository = plan.resolve_repositories();
             self.finish_registered_admission(*plan, key, repository)?;
         }
         Ok(())
@@ -1207,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn sibling_offers_skip_an_earlier_tuple_without_repository_metadata() -> anyhow::Result<()> {
+    fn sibling_offers_allow_no_repository_and_skip_invalid_declarations() -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let workflow = definitions::STARTER_WORKFLOW.to_string();
@@ -1259,7 +1259,22 @@ mod tests {
         ]));
         let generation = store.declare("test-runner", None, declaration)?;
         let offer = store.availability(generation)?.unwrap();
-        assert_eq!(offer.state, later_state.to_string());
+        assert_eq!(offer.state, first_state);
+
+        let mut invalid = recovery_tests::repository_fixture_item(
+            "ops",
+            Path::new("/synthetic-repository"),
+            None,
+        );
+        invalid.scope = shunt::context::ContextScope::ProjectState {
+            project_id: "ops".into(),
+            state_id: Uuid::parse_str(first_state)?,
+        };
+        store.owner_context_put("test-user", Some("ops"), invalid)?;
+        assert_eq!(
+            store.availability(generation)?.unwrap().state,
+            later_state.to_string()
+        );
         Ok(())
     }
 
@@ -1321,10 +1336,9 @@ mod tests {
         assert!(replay.run_key == assignment.run_key);
 
         // Keep the original request identity, with the sibling pending launch shape.
-        store.db.execute(
-            "UPDATE runs SET agent_project='sibling',launch=json_remove(launch,'$.repository') WHERE id=?",
-            [&run],
-        )?;
+        store
+            .db
+            .execute("UPDATE runs SET agent_project='sibling' WHERE id=?", [&run])?;
         let before = |store: &Store| -> rusqlite::Result<(i64, i64, String, Option<String>)> {
             store.db.query_row(
                 "SELECT (SELECT count(*) FROM runs), (SELECT count(*) FROM activity),
@@ -1348,7 +1362,7 @@ mod tests {
             Err(Error::CapabilityUnavailable)
         ));
         assert!(matches!(
-            store.finish_registered_admission(*before_change, &assignment.run_key, Ok(None)),
+            store.finish_registered_admission(*before_change, &assignment.run_key, Ok(vec![])),
             Err(Error::CapabilityUnavailable)
         ));
         assert_eq!(before(&store)?, registered);
@@ -1386,7 +1400,7 @@ mod tests {
             public_plan(&mut store)?,
             agents::Admission::Replay(_)
         ));
-        store.finish_registered_admission(*losing_start, &assignment.run_key, Ok(None))?;
+        store.finish_registered_admission(*losing_start, &assignment.run_key, Ok(vec![]))?;
         assert_eq!(before(&store)?, admitted);
         let set_pause = |store: &mut Store, project, base_revision, paused| {
             store.set_project_pickup(

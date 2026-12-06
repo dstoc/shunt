@@ -54,8 +54,7 @@ external_key=sk-she-$(openssl rand -hex 32)
 start_server() {
     SHUNT_USER_KEY="$user_key" SHUNT_RUNNER_KEY="$runner_key" SHUNT_SERVER_SEED="$seed" \
         SHUNT_EXTERNAL_KEY="$external_key" \
-        "$bin" serve --listen "$1" --database "$work/shunt.db" \
-        --repository "$work/repo" --revision main > "$work/address" &
+        "$bin" serve --listen "$1" --database "$work/shunt.db" > "$work/address" &
     server_pid=$!
     for ((i=0; i<100; i++)); do
         if read -r url < "$work/address" && [[ $url == http://* ]]; then return 0; fi
@@ -83,11 +82,22 @@ jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination :
 
 issue() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue "$@"; }
 history_for() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent history "$1"; }
+repo_item=$(cat /proc/sys/kernel/random/uuid)
+jq -n --arg source "$work/repo" '{
+    base_revision: 0, item: {
+        name: "fixture", position: 0,
+        scope: {scope: "project", project_id: "default"},
+        payload: {kind: "repository", source: $source, reference: "main", checkout_dir: "source"}
+    }
+}' | curl --silent --show-error --fail-with-body \
+    --header @<(printf 'Authorization: Bearer %s\n' "$user_key") \
+    --request PUT --header 'Content-Type: application/json' --data-binary @- \
+    "$url/v1/projects/default/context/items/$repo_item" > /dev/null
 id=$(issue create --task 'Verify the fixture checkout' | jq -er .issue_id)
 
 SHUNT_API_KEY="$runner_key" SHUNT_SERVER="$url" "$bin" runner -- /bin/sh -ec '
     cat >/dev/null
-    test "$(cat fixture.txt)" = shunt-fixture
+    test "$(cat source/fixture.txt)" = shunt-fixture
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
     "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
     observation=$("$SHUNT_AGENT_CLI" issue actions "$1")
@@ -112,7 +122,7 @@ jq -e --arg id "$id" --arg rev "$(git -C "$work/repo" rev-parse HEAD)" '
     .phase == "settled" and .stop_pending == false and
     .claims[0].issue_id == $id and .claims[0].outcome == "transitioned" and
     .settlement.outcome == "progress" and .settlement.process.code == 0 and
-    .settlement.process.revision == $rev and .logs[0].text == "checkout-ok\n"
+    .settlement.process.checkouts == [{checkout_dir: "source", commit: $rev}] and .logs[0].text == "checkout-ok\n"
 ' "$work/result.json"
 issue usage "$id" --run "$run" | jq -e '.usage_scope == "agent_run" and .usage.raw == {scope: "fixture"}'
 ```
@@ -138,7 +148,7 @@ wait "$server_pid" 2>/dev/null || true
 server_pid=
 ```
 
-A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and database for inspection. If the named-ref source is missing at startup, the server still serves settled history. A new issue shows `repository_unavailable` with a hold reason. Restore the source and restart the server to resolve the branch again.
+A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and database for inspection. A missing repository source does not prevent startup or settled history reads. If an agent tries to start with that declaration, admission fails and issue detail shows the repository hold. Restore the source or update the declaration before attempting a fresh launch.
 
 ## Find issues
 
@@ -334,7 +344,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 54 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 55 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -638,7 +648,7 @@ Read or update pickup at `/v1/projects/{project_id}/pickup`. PUT accepts `base_r
 
 `agent_pickup_supported` is true for the configured project and for sibling projects named by the connected runner. The saved `paused` setting is separate. Issue detail shows `runner_unavailable` for a sibling issue without a matching tuple and `project_pickup_paused` when the project is paused.
 
-Sibling agent work needs a project-scoped local repository declaration with an explicit ref. A missing or invalid declaration keeps the tuple out of offers and fresh registration. Issue detail shows `repository_declaration_required`. If the launch lookup fails, it shows `repository_unavailable` while that reservation and declaration remain current on the server. Correct the declaration and cancel an abandoned pending run as the owner, or let it expire. A failed lookup does not release the slot by itself.
+Both the configured project and sibling projects use repository declarations resolved from launch context. With no declaration, work can run in an empty workspace. Invalid declarations keep the tuple out of offers and fresh registration; issue detail shows `repository_declaration_invalid`. If a Git lookup fails during admission, issue detail shows `repository_unavailable` while that reservation and declaration remain current. Correct the declaration and cancel an abandoned pending run as the owner, or let it expire. A failed lookup does not release the slot by itself.
 
 A pause holds new agent work. Existing claims can finish, and authorized actor actions remain available while the project is unarchived. Resume rechecks the current route and capacity. A restore hold still requires separate fenced activation.
 

@@ -35,11 +35,6 @@ impl Fixture {
         let store = Store::open_at(
             path,
             Keys::new(&"ab".repeat(32), USER, RUNNER, Some("sk-she-test")).unwrap(),
-            Ok(Repository {
-                path: "/fixture".into(),
-                revision: "main".into(),
-                commit: "test".into(),
-            }),
             String::new(),
             None,
             Box::new(move || clock.load(Ordering::SeqCst)),
@@ -277,7 +272,7 @@ fn finish() -> Finish {
     Finish {
         process: ProcessResult::Exited {
             code: 0,
-            revision: "test".into(),
+            checkouts: vec![],
         },
         usage: Some(json!({"input_tokens":11})),
     }
@@ -1873,7 +1868,6 @@ fn issue_handoff_refuses_ambiguous_history_without_appending_evidence() {
     let startup = Store::open(
         &fixture.path(),
         Keys::new(&"ab".repeat(32), USER, RUNNER, Some("sk-she-test")).unwrap(),
-        Err("fixture has no checkout".into()),
         String::new(),
         None,
     );

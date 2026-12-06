@@ -305,7 +305,7 @@ fn cancelled_agent_requires_exact_stop_after_restart_and_held_restore() {
             &format!("{url}/v1/runs/{run}/finish"),
             key,
             json!({"execution_id":execution,"report":{
-                "process":{"status":"exited","code":7,"revision":"fixture"},
+                "process":{"status":"exited","code":7,"checkouts":[]},
                 "usage":{"input_tokens":99}
             }}),
         )
@@ -419,7 +419,7 @@ fn failed_cancellation_event_rolls_back_claim_and_run_state() {
         .unwrap();
     let (_server, url) = f.server("");
     let report = json!({"execution_id":execution,"report":{
-        "process":{"status":"exited","code":0,"revision":"fixture"},"usage":null
+        "process":{"status":"exited","code":0,"checkouts":[]},"usage":null
     }});
     let route = format!("{url}/v1/runs/{run}/finish");
     let finished: Value = post(&route, key, report.clone())

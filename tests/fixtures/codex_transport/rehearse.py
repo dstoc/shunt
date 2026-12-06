@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 
 
 BIN = Path(sys.argv[1]).resolve()
@@ -110,7 +111,7 @@ def attempt(case, code, root, revision, url, policy_revision):
     assert attempt["claims"][0]["issue_id"] == issue and attempt["claims"][0]["outcome"] == "stalled"
     receipt = attempt["settlement"]
     logs = "".join(chunk["text"] for chunk in attempt["logs"])
-    assert receipt["process"] == {"status": "exited", "code": code, "revision": revision}, logs
+    assert receipt["process"] == {"status": "exited", "code": code, "checkouts": [{"checkout_dir": "source", "commit": revision}]}, logs
     assert receipt["outcome"] == "stalled"
     marker = {
         "unsupported": "unsupported model/effort", "stale": "completed",
@@ -151,7 +152,7 @@ def main(root, early_failure=False):
     revision = run(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip()
     sentinel.write_text("uncommitted source\n")
     args = ["serve", "--database", root / "db", "--listen", "127.0.0.1:0",
-            "--repository", repo, "--revision", "main", "--guidance", "Synthetic guidance"]
+            "--guidance", "Synthetic guidance"]
     with child(args, {"SHUNT_USER_KEY": USER, "SHUNT_RUNNER_KEY": RUNNER, "SHUNT_SERVER_SEED": "ab" * 32}, stdout=subprocess.PIPE) as server:
         with selectors.DefaultSelector() as ready:
             ready.register(server.stdout, selectors.EVENT_READ)
@@ -164,6 +165,20 @@ def main(root, early_failure=False):
                 address.extend(chunk)
         url = address.decode().strip()
         assert url.startswith("http://127.0.0.1:")
+        context = urllib.request.Request(
+            f"{url}/v1/projects/default/context/items/{uuid.uuid4()}",
+            data=json.dumps({"base_revision": 0, "item": {
+                "scope": {"scope": "project", "project_id": "default"},
+                "name": "fixture", "position": 0, "payload": {
+                    "kind": "repository", "source": str(repo), "reference": revision,
+                    "checkout_dir": "source",
+                },
+            }}).encode(),
+            method="PUT",
+            headers={"Authorization": "Bearer " + USER, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(context, timeout=5) as response:
+            assert 200 <= response.status < 300
         if early_failure:
             attempt("early-assertion", 70, root, revision, url, 1)
             raise AssertionError("missed the live peer")

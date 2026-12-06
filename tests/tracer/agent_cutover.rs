@@ -5,6 +5,7 @@ use shunt::workflow::WorkflowStateId;
 fn real_runner_selects_second_issue_and_releases_exact_claim() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("state agent fixture");
+    declare_fixture_repository(&url, &fixture.repo, "main", "source");
     let first = cli(&url, &["create", "--task", "first candidate"])["issue_id"]
         .as_str()
         .unwrap()
@@ -48,7 +49,7 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
     let harness = r#"
 import json, os, pathlib, subprocess, sys, time, uuid
 root = pathlib.Path(sys.argv[1])
-assert pathlib.Path("fixture").read_text() == "committed fixture\n"
+assert pathlib.Path("source/fixture").read_text() == "committed fixture\n"
 launch = json.load(sys.stdin)
 assert launch["launch"]["guidance"] == "state agent fixture"
 assert launch["launch"]["workflow_revision"] == 2
@@ -784,10 +785,7 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id ==
         .status(),
         204
     );
-    assert_eq!(
-        next.finish(&url, &fixture.revision, 0)["outcome"],
-        "completed"
-    );
+    assert_eq!(next.finish(&url, 0)["outcome"], "completed");
     next.stop(&url);
     assert_eq!(show(&first)["strikes"], 0);
     assert_eq!(

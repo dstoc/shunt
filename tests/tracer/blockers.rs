@@ -160,9 +160,9 @@ impl Agent {
         declarations::agent_history(url, self.id())
     }
 
-    pub(super) fn finish(&self, url: &str, revision: &str, code: i32) -> Value {
+    pub(super) fn finish(&self, url: &str, code: i32) -> Value {
         quarantine::post(&format!("{url}/v1/runs/{}/finish", self.id()), self.key(),
-            json!({"execution_id":self.execution,"report":{"process":{"status":"exited","code":code,"revision":revision}}}))
+            json!({"execution_id":self.execution,"report":{"process":{"status":"exited","code":code,"checkouts":[]}}}))
             .error_for_status().unwrap().json().unwrap()
     }
 
@@ -353,7 +353,7 @@ fn owner_issue_detail_keeps_issue_bound_attempts_and_raw_usage() {
     let raw = json!({"input_tokens":0,"fixture":{"shape":[null,true,42]}});
     let process = || ProcessResult::Exited {
         code: 7,
-        revision: "fixture".into(),
+        checkouts: vec![],
     };
     let finish = Finish {
         process: process(),
@@ -546,8 +546,8 @@ fn admitted_blocked_run_keeps_its_result_and_slot_until_its_exact_stop() {
         json!([{"issue_id":prerequisite,"canonical_issue_id":prerequisite,"complete":false}])
     );
 
-    let receipt = agent.finish(&url, &fixture.revision, 7);
-    assert_eq!(agent.finish(&url, &fixture.revision, 7), receipt);
+    let receipt = agent.finish(&url, 7);
+    assert_eq!(agent.finish(&url, 7), receipt);
     assert_eq!(receipt["outcome"], "stalled");
     assert_eq!(receipt["process"]["code"], 7);
     let settled = agent.history(&url);
@@ -956,7 +956,7 @@ fn live_claim_edits_declared_endpoints_and_keeps_activity_scoped() {
     agent.action(&url, &claim, "complete", &base);
     assert_eq!(edit(Method::PUT, &peer, &source), 403);
     assert_eq!(cli(&url, &["show", &peer])["blockers"][0]["complete"], true);
-    assert_eq!(agent.finish(&url, &f.revision, 0)["outcome"], "progress");
+    assert_eq!(agent.finish(&url, 0)["outcome"], "progress");
     assert_eq!(edit(Method::DELETE, &peer, &source), 403);
     quarantine::stop(&url, agent.id(), &Uuid::new_v4().to_string());
     assert_eq!(agent.history(&url)["stop_pending"], true);

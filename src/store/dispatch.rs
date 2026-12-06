@@ -329,9 +329,6 @@ impl Store {
     }
     #[cfg(test)]
     pub fn next_work(&mut self) -> Result<Option<Work>> {
-        if self.repository.is_err() {
-            return Ok(None);
-        }
         self.sweep_at((self.clock)())?;
         let tx = self.db.transaction()?;
         next(&tx, &self.connection)
@@ -369,9 +366,6 @@ impl Store {
             Selection::InvalidPolicy => "routing_error",
             Selection::Waiting => "waiting",
             Selection::Candidate { runner_id, choice } => {
-                let Ok(repository) = &self.repository else {
-                    return Ok(Applied::Stale);
-                };
                 let id = Uuid::new_v4().to_string();
                 let group = self
                     .connection
@@ -389,7 +383,11 @@ impl Store {
                     journal_revision: Some(guidance::journal_head(&tx, &work.workflow_id, state)?),
                     issue_id: parse_id(&work.issue)?,
                     task: work.task,
-                    repository: repository.clone(),
+                    repository: Repository {
+                        path: "/fixture".into(),
+                        revision: "main".into(),
+                        commit: "test".into(),
+                    },
                     workflow_state: work.state,
                     state_entry_version: work.entry,
                     workflow_revision: work.workflow_revision,

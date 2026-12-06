@@ -598,7 +598,6 @@ mod tests {
         Store::open(
             Path::new(":memory:"),
             Keys::new(&"ab".repeat(32), "user", "runner", Some("sk-she-actor")).unwrap(),
-            Err("no repository needed".into()),
             String::new(),
             None,
         )
@@ -921,7 +920,6 @@ mod tests {
             let store = Store::open(
                 &db_path,
                 Keys::new(&"ab".repeat(32), "user", "runner", Some("sk-she-actor")).unwrap(),
-                Err("no repository needed".into()),
                 String::new(),
                 None,
             )

@@ -323,7 +323,7 @@ sequenceDiagram
     A->>S: Transition issue or hand off to blocker
 ```
 
-Prepare the configured repository checkout when the agent starts and record the checked-out revision. The agent can reuse that workspace across claims. Guidance can direct the agent’s use of worktrees, branches, pull requests, or subagents. The workflow governs the artifacts and transitions required for each issue.
+Always start the agent at the root of a fresh workspace. Check out every resolved repository at its declared subdirectory and record the exact commits. With no repositories, start in an empty workspace. Do not start the agent if any declared checkout is invalid or cannot be prepared. The agent can reuse that workspace across claims. Guidance can direct the agent’s use of worktrees, branches, pull requests, or subagents. The workflow governs the artifacts and transitions required for each issue.
 
 ### Pause and cancel controls
 
@@ -474,7 +474,7 @@ Start with one instance, project, one active workflow state, a Rego policy that 
 
 2. Launch the agent and inspect its persisted identity. Have the process fetch its launch inputs and claim the issue through the ordinary API.
 
-3. Verify a repository fixture in the configured checkout, emit a known log marker, and transition the issue. Retrieve the marker, claim outcome, and agent result through the CLI.
+3. Verify a repository fixture in its declared checkout, emit a known log marker, and transition the issue. Retrieve the marker, claim outcome, and agent result through the CLI.
 
 4. Replay the claim request, a log chunk, and the finish request after reconnecting. Verify one claim, one transition, and one terminal agent result. Restart the server and retrieve the same records.
 
@@ -486,7 +486,7 @@ Rehearse the complete path in the configured project from an installed Shunt bin
 
 | Gate | Observable acceptance |
 | --- | --- |
-| Workflow and execution | Run a supported harness using an allowed pair and the configured checkout. One agent claims two issues, advances one and hands the other off to an effective blocker. Verify that an agent can read and comment on an unclaimed issue and that an issue it creates begins quarantined. Inspect the launch inputs, repository revision, agent attribution, claim outcomes, logs, and any supplied usage. |
+| Workflow and execution | Run a supported harness using an allowed pair and declared repository context. One agent claims two issues, advances one and hands the other off to an effective blocker. Verify that an agent can read and comment on an unclaimed issue and that an issue it creates begins quarantined. Inspect the launch inputs, repository revision, agent attribution, claim outcomes, logs, and any supplied usage. |
 | Destination routing | Verify that ready issues enter no pickup queue before a program is installed. Install a Rego policy that routes two issues in the same active state to an agent and to an actor. Change a routing input and verify queue exit and entry, stale action rejection, and preservation of live claims. Exercise missing or invalid results and verify blocked and parked issues enter neither queue. |
 | Scoped actor and evidence | An authorized actor follows its issue or queue, reconnects from a cursor, and takes a configured action at the version it inspected. Reject stale writes, actor-name mismatches, and actions outside the granted scope. Verify that a runner key cannot edit issues. Show missing and stale gates in preflight, then reaffirm evidence and advance. Verify that the transition records the matching versions and those bytes stay retrievable after replacement or deletion. |
 | Owner direct move | Use `shunt issue move` between two distinct active states of the current workflow. Check the observed issue version and workflow revision. Verify the audited move and revocation of the exact live claim in the same transaction. Confirm that the claim loses write authority without a strike and that an external actor cannot take this action. |

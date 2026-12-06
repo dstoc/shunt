@@ -338,7 +338,7 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
             &format!("{url}/v1/runs/{run}/finish"),
             key,
             json!({"execution_id":execution,
-        "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+        "report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
         )
     };
     let receipt: Value = finish().error_for_status().unwrap().json().unwrap();
@@ -396,7 +396,7 @@ fn pickup_pause_and_restore_hold_release_independently() {
     install_agent_policy(&url);
     let issue = new_issue(&url, "eligible after both holds clear");
     let agent = blockers::Agent::start(&url);
-    agent.finish(&url, &fixture.revision, 0);
+    agent.finish(&url, 0);
     let paused = project(&url, &["pause", "--base-revision", "1"]);
     let run = agent.id().to_owned();
     let execution = agent.execution.to_string();
@@ -706,10 +706,7 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
         "execution_id":agent.execution,"action":"complete",
         "body":{"base_version":claimed["version"], "workflow_revision":claimed["workflow_revision"]},
     })).error_for_status().unwrap();
-    assert_eq!(
-        agent.finish(&url, &fixture.revision, 0)["outcome"],
-        "progress"
-    );
+    assert_eq!(agent.finish(&url, 0)["outcome"], "progress");
     agent.stop(&url);
     drop(agent);
 
@@ -836,7 +833,7 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
         &format!("{url}/v1/runs/{run}/finish"),
         key,
         json!({"execution_id":execution,
-            "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+            "report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
     )
     .error_for_status()
     .unwrap();

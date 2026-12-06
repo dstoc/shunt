@@ -813,7 +813,7 @@ fn failed_claim_transition_cannot_earn_progress_at_finish() {
     assert_eq!(view["claim"]["id"], claim);
     let receipt = agent.finish(
         &url,
-        &json!({"process":{"status":"exited","code":0,"revision":f.revision},"usage":null}),
+        &json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}),
     );
     assert_eq!(receipt["outcome"], "stalled");
     assert_eq!(cli(&url, &["show", &issue])["strikes"], 1);

@@ -42,7 +42,7 @@ use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::store::agent_work::{Act, Claim, Register};
-use crate::store::agents::{ActionReceipt, Admission, REPOSITORY_DECLARATION_REQUIRED};
+use crate::store::agents::{ActionReceipt, Admission, INVALID_REPOSITORY_DECLARATION};
 use crate::store::restore::RestoreStatus;
 use crate::{
     api_key::Kind,
@@ -59,13 +59,6 @@ pub struct Options {
     workflow_definition: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:3000")]
     listen: SocketAddr,
-    /// Absolute path available to the local executor.
-    #[arg(long)]
-    repository: PathBuf,
-    /// Branch, HEAD, or full commit ID. Named refs resolve on this host at startup.
-    /// The frozen commit must remain reachable in a fresh executor clone.
-    #[arg(long)]
-    revision: String,
     #[arg(long, default_value = "")]
     guidance: String,
 }
@@ -75,14 +68,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         o.listen.ip().is_loopback(),
         "the tracer requires a loopback listen address"
     );
-    ensure!(
-        o.repository.is_absolute(),
-        "repository path must be absolute"
-    );
-    ensure!(
-        !o.revision.is_empty() && o.revision.len() <= 1024 && o.guidance.len() <= 8192,
-        "invalid launch configuration"
-    );
+    ensure!(o.guidance.len() <= 8192, "invalid launch configuration");
     let external = match std::env::var("SHUNT_EXTERNAL_KEY") {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
@@ -107,12 +93,6 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         &runner,
         external.as_deref(),
     )?;
-    // An unavailable configured ref holds new work. Existing assignments and
-    // history use the snapshots already stored in SQLite.
-    let repository = Repository::local(o.repository, o.revision).map_err(|e| e.to_string());
-    if let Err(reason) = &repository {
-        eprintln!("new assignments held: {reason}");
-    }
     // Install handlers before opening SQLite or publishing the listening address.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -131,13 +111,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         .await
         .context("bind Shunt server")?;
     let address = listener.local_addr()?;
-    let store = Store::open(
-        &o.database,
-        keys,
-        repository,
-        o.guidance,
-        definition.as_ref(),
-    )?;
+    let store = Store::open(&o.database, keys, o.guidance, definition.as_ref())?;
     let app = App {
         store: Arc::new(Mutex::new(store)),
         // Retries can overlap while a pending run is resolving its checkout.
@@ -1103,7 +1077,7 @@ async fn register_agent(
                 result,
                 Err(Error::OfferProjectChanged
                     | Error::OfferPairWithdrawn
-                    | Error::Conflict(REPOSITORY_DECLARATION_REQUIRED))
+                    | Error::Conflict(INVALID_REPOSITORY_DECLARATION))
             ) {
                 // The runner may have buffered the previous offer while its
                 // slot was busy. Republish the current choice.
@@ -1234,7 +1208,7 @@ async fn start(
             match app.repository_lookups.clone().try_acquire_owned() {
                 Ok(permit) => tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let repository = plan.resolve_repository();
+                    let repository = plan.resolve_repositories();
                     (plan, repository)
                 })
                 .await
@@ -1242,7 +1216,7 @@ async fn start(
                 Err(_) => (plan, Err(Error::CapabilityUnavailable)),
             }
         } else {
-            (plan, Ok(None))
+            (plan, Ok(Vec::new()))
         };
         app.db(move |db| db.finish_registered_admission(*plan, &key, repository))
             .await?;
@@ -1378,7 +1352,6 @@ mod tests {
         let mut store = Store::open(
             &db,
             crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("sk-she-test"))?,
-            Err("fixture has no runner repository".into()),
             String::new(),
             None,
         )?;
@@ -1454,7 +1427,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
         let mut store = Store::open(
             std::path::Path::new(":memory:"),
             crate::auth::Keys::new(&"ab".repeat(32), OWNER, "test-runner", Some("sk-she-test"))?,
-            Err("fixture has no runner repository".into()),
             String::new(),
             None,
         )?;
@@ -1553,11 +1525,6 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
         let mut store = Store::open(
             std::path::Path::new(":memory:"),
             crate::auth::Keys::new(&"ab".repeat(32), OWNER, RUNNER, None).unwrap(),
-            Ok(Repository {
-                path: "/synthetic-default".into(),
-                revision: "main".into(),
-                commit: "fixture".into(),
-            }),
             String::new(),
             None,
         )

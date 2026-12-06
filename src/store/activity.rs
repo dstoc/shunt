@@ -210,7 +210,6 @@ mod tests {
         let mut store = Store::open(
             Path::new(":memory:"),
             Keys::new(&"ab".repeat(32), "user", "runner", Some(actor))?,
-            Err("no repository needed".into()),
             String::new(),
             None,
         )?;

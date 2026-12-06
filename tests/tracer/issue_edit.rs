@@ -185,7 +185,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     let queued = new_issue(&url, "wait for the previous stop");
     post(
         &format!("{route}/finish"), key,
-        json!({"execution_id":owner,"report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+        json!({"execution_id":owner,"report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
     )
     .error_for_status()
     .unwrap();
