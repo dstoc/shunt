@@ -39,14 +39,14 @@ fn view_from_row(
 fn view_from_parts(
     (id, generation, state_id, credential): (String, i64, String, Option<String>),
 ) -> Result<KeyView> {
-    Ok(KeyView {
-        integration_id: canonical_uuid(&id)?,
-        version: KeyVersion {
+    Ok(KeyView::new(
+        canonical_uuid(&id)?,
+        KeyVersion {
             generation,
             state_id: canonical_uuid(&state_id)?,
             credential_id: credential.as_deref().map(canonical_uuid).transpose()?,
         },
-    })
+    ))
 }
 
 pub(super) fn valid_actor(actor: &str) -> bool {
@@ -111,14 +111,14 @@ fn create(tx: &Transaction<'_>, actor: &str) -> Result<KeyView> {
         "INSERT INTO integration_key(id,actor,generation,state_id) VALUES(?,?,0,?)",
         params![integration_id.to_string(), actor, state_id.to_string()],
     )?;
-    Ok(KeyView {
+    Ok(KeyView::new(
         integration_id,
-        version: KeyVersion {
+        KeyVersion {
             generation: 0,
             state_id,
             credential_id: None,
         },
-    })
+    ))
 }
 
 pub(super) fn active(db: &Connection, actor: &str) -> Result<Option<Principal>> {
@@ -299,7 +299,7 @@ fn persist(
 
 fn persist_version(
     tx: &Transaction<'_>,
-    mut view: KeyView,
+    view: KeyView,
     credential: Option<CredentialData>,
     kind: &'static str,
     actor: &'static str,
@@ -322,12 +322,14 @@ fn persist_version(
             credential.as_ref().map(|c| c.locator.as_ref()), credential.as_ref().map(|c| c.verifier.as_ref()),
             view.integration_id.to_string()],
     )?;
-    view.version = KeyVersion {
-        generation,
-        state_id,
-        credential_id: credential.map(|c| c.id),
-    };
-    Ok(view)
+    Ok(KeyView::new(
+        view.integration_id,
+        KeyVersion {
+            generation,
+            state_id,
+            credential_id: credential.map(|c| c.id),
+        },
+    ))
 }
 
 pub(crate) fn retire_for_restore(tx: &Transaction<'_>) -> Result<()> {

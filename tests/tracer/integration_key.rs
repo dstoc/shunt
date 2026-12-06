@@ -45,13 +45,9 @@ pub(super) fn register_actor(url: &str, actor: &str, path: &Path) -> (Value, Str
         .arg(path);
     if observed.status() != reqwest::StatusCode::NOT_FOUND {
         let observed: Value = observed.error_for_status().unwrap().json().unwrap();
-        let current = &observed["version"];
-        assert!(current["credential_id"].is_null());
-        cmd.arg("--base-generation")
-            .arg(current["generation"].to_string())
-            .arg("--base-state-id")
-            .arg(current["state_id"].as_str().unwrap())
-            .args(["--base-credential-id", "none"]);
+        assert!(observed["credential_id"].is_null());
+        cmd.arg("--base-version")
+            .arg(observed["version"].as_str().unwrap());
     }
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "register CLI failed");
@@ -164,7 +160,7 @@ fn rotation_preserves_grant_but_cuts_off_every_open_external_feed() {
     assert_eq!(get(&url, "/v1/activity", EXTERNAL).status(), 403);
     let (a, old) = register(&url, &f.root.path().join("integration-a"));
     assert_eq!(version(&url), a);
-    assert_eq!(a["version"]["generation"], 1);
+    assert!(a["version"].is_string());
 
     let project = cli_post_project(&url);
     assert_eq!(get(&url, "/v1/activity", &old).status(), 403);
@@ -237,11 +233,8 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     }
     let next = next.expect("exactly one key rotation");
     let replacement = next["bearer"].as_str().unwrap();
-    assert_eq!(next["version"]["generation"], 2);
-    assert_ne!(
-        next["version"]["credential_id"],
-        a["version"]["credential_id"]
-    );
+    assert_ne!(next["version"], a["version"]);
+    assert_ne!(next["credential_id"], a["credential_id"]);
     assert_eq!(next["integration_id"], a["integration_id"]);
     assert_eq!(update(&url, USER, "rotate", &a["version"]).status(), 409);
     let current: Value = get(&url, GRANT_PATH, USER).json().unwrap();
@@ -346,16 +339,10 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     assert_eq!(
         issued,
         [
-            (
-                before,
-                a["version"]["credential_id"].as_str().unwrap().to_owned()
-            ),
+            (before, a["credential_id"].as_str().unwrap().to_owned()),
             (
                 qualified_issue,
-                next["version"]["credential_id"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
+                next["credential_id"].as_str().unwrap().to_owned()
             ),
         ]
     );
@@ -430,11 +417,8 @@ fn restoring_a_pre_rotation_backup_never_reactivates_either_bearer() {
     f.db = restored.join("shunt.sqlite");
     let (server, url) = unprovisioned(&f);
     let restored_version = version(&url);
-    assert_eq!(restored_version["version"]["credential_id"], Value::Null);
-    assert_ne!(
-        restored_version["version"]["state_id"],
-        b["version"]["state_id"]
-    );
+    assert_eq!(restored_version["credential_id"], Value::Null);
+    assert_ne!(restored_version["version"], b["version"]);
     let status: Value = get(&url, "/v1/restore", USER)
         .error_for_status()
         .unwrap()
@@ -477,7 +461,7 @@ fn restore_invalidates_even_an_inactive_source_observation_and_refuses_env_fallb
         .json()
         .unwrap();
     let inactive = revoked["version"].clone();
-    assert!(inactive["credential_id"].is_null());
+    assert!(revoked["credential_id"].is_null());
     stop(server);
     let bundle = f.root.path().join("inactive-backup");
     backup("create", &[&f.db, &bundle]);
@@ -494,11 +478,18 @@ fn restore_invalidates_even_an_inactive_source_observation_and_refuses_env_fallb
     .error_for_status()
     .unwrap();
     let renewed = version(&url)["version"].clone();
-    assert_ne!(inactive["state_id"], renewed["state_id"]);
+    assert_ne!(inactive, renewed);
     assert_eq!(update(&url, USER, "register", &inactive).status(), 409);
-    let stale_branch = json!({"generation":renewed["generation"],"state_id":inactive["state_id"],"credential_id":null});
+    let inactive_state = inactive.as_str().unwrap().split('.').nth(1).unwrap();
+    let mut parts: Vec<_> = renewed.as_str().unwrap().split('.').collect();
+    parts[1] = inactive_state;
+    let stale_branch = json!(parts.join("."));
     assert_eq!(update(&url, USER, "register", &stale_branch).status(), 409);
-    assert!(version(&url)["version"]["credential_id"].is_null());
+    assert!(version(&url)["credential_id"].is_null());
+    assert_eq!(update(&url, USER, "register", &Value::Null).status(), 409);
+    let (registered, _) = register(&url, &f.root.path().join("integration-after-restore"));
+    assert!(registered["credential_id"].is_string());
+    assert_ne!(registered["version"], renewed);
     stop(server);
 
     let mut denied = Process(
@@ -659,10 +650,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
         event,
         (
             "external:review".into(),
-            review_key["version"]["credential_id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+            review_key["credential_id"].as_str().unwrap().to_owned()
         )
     );
 }
