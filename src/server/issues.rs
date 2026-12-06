@@ -58,14 +58,30 @@ pub(super) async fn move_issue(
     Path(MovePath { project, id }): Path<MovePath>,
     headers: HeaderMap,
     body: Result<Json<DirectMove>, JsonRejection>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
     let body = body
         .map(|Json(body)| body)
         .map_err(|_| Error::Invalid("invalid issue move"));
-    app.change(move |db| db.move_issue(&key, project.as_deref(), id, body?))
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let path = project
+        .as_ref()
+        .map(|project| format!("/v1/projects/{project}/issues/{id}"));
+    let result = app
+        .change(move |db| db.move_issue(&key, project.as_deref(), id, body?))
+        .await;
+    if let (Some(path), Err(ApiError::Domain(Error::Conflict(reason)))) = (path, &result)
+        && let Some(reason) = reason.strip_suffix(" GET the workflow again")
+    {
+        return Ok((
+            StatusCode::CONFLICT,
+            format!(
+                "{}. Fetch the current issue with GET {path}",
+                reason.trim_end_matches(['.', ';'])
+            ),
+        )
+            .into_response());
+    }
+    result.map(|()| StatusCode::NO_CONTENT.into_response())
 }
 
 pub(super) async fn revoke_claim(

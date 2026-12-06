@@ -800,7 +800,10 @@ fn main() -> Result<()> {
                             workflow_revision,
                         },
                     ))
-                    .context("move failed. Inspect with `shunt issue show` using the same issue reference")?;
+                    .with_context(|| match path.strip_prefix("/v1/issues/") {
+                        Some(id) => format!("move failed. Inspect with `shunt issue show {id}`"),
+                        None => format!("move failed. Fetch the current issue with GET {path}"),
+                    })?;
                     return Ok(());
                 }
                 Issue::Resume { id, base_version } => {

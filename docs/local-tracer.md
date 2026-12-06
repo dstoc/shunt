@@ -280,9 +280,9 @@ The direct owner can move an issue between two distinct active states of its cur
 issue move "$reference" --state "$destination" --base-version "$version" --workflow-revision "$revision"
 ```
 
-Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and `workflow_revision`. The configured-project form is `POST /v1/issues/{id}/move`. A successful move starts a new state entry and records `issue_directly_moved` with the source, destination, and workflow revision. This action bypasses normal artifact gates. Earlier transition evidence remains historical. Any current claim on the moved issue ends without a strike. Other claims, blockers, strikes, and the runner's stop obligation remain in effect. Shunt reevaluates ordinary routing for the new entry.
+Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and `workflow_revision`. The configured-project form is `POST /v1/issues/{id}/move`. A successful move starts a new state entry and records `issue_directly_moved` with the source, destination, and workflow revision. This action bypasses normal artifact gates. Earlier transition evidence remains historical. Any current claim on the moved issue ends without a strike. The move does not revoke other claims, clear blockers or strikes, or release the runner's stop obligation. Shunt reevaluates ordinary routing for the new entry.
 
-On conflict, inspect the issue and destination definition again before retrying. A restore hold, an archived project, or an issue without an approved active entry prevents the move.
+On a stale qualified move, fetch the current issue from `GET /v1/projects/{project}/issues/{id}` and check the destination definition before retrying. A restore hold, an archived project, or an issue without an approved active entry prevents the move. Rejected qualified moves do not commit recovery changes. If the live claim has already passed its deadline, a successful move records its expiry before the move instead of revoking it.
 
 ## Create a shared workflow
 

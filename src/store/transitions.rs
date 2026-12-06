@@ -210,7 +210,11 @@ impl Store {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
-        self.sweep_at((self.clock)())?;
+        let now = (self.clock)();
+        let qualified = project.is_some();
+        if !qualified {
+            self.sweep_at(now)?;
+        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -244,6 +248,9 @@ impl Store {
                 .checked_add(1)
                 .ok_or(Error::Conflict("issue version exhausted"))?,
         };
+        // Preserve the deadline-based outcome before looking for a live claim to revoke.
+        // Qualified requests commit recovery only if the move succeeds.
+        let recovered = qualified && recovery::expire(&tx, now)?;
         let claim: Option<String> = tx
             .query_row(
                 "SELECT id FROM claims WHERE issue_id=? AND state_entry=? AND outcome IS NULL",
@@ -276,6 +283,7 @@ impl Store {
             super::agent_controls::revoke(&tx, &claim)?;
         }
         tx.commit()?;
+        self.dispatch_changed |= recovered;
         Ok(())
     }
 
