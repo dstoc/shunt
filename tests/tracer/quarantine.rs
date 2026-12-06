@@ -853,7 +853,7 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
         "duplicate_of":canonical["issue_id"]
     }));
     let foreign = alias["issue_id"].as_str().unwrap();
-    let local = new_issue(&url, "local prerequisite");
+    let local = blockers::new_default_issue(&url, "local prerequisite");
     let inspect = |claim: &str| -> Value {
         http()
             .get(format!("{claim}/workflow"))

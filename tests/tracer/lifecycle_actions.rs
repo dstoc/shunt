@@ -305,7 +305,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     .unwrap();
     let issue = sibling["issue_id"].as_str().unwrap();
     let reference = "Ops / Night/1";
-    assert_eq!(cli(&url, &["show", "1"])["issue_id"], prerequisite);
+    assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], prerequisite);
     assert_eq!(cli(&url, &["show", reference])["issue_id"], issue);
     assert_eq!(
         super::blockers::set(&url, reqwest::Method::PUT, issue, &prerequisite, USER),
@@ -319,7 +319,9 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     let agent = super::transitions::Agent::registered(&assignment);
     assert_eq!(agent.start(&url).status(), 204);
     let claim = claim_fixture(&url, &agent.id, &agent.key, agent.execution);
-    let base = cli(&url, &["show", "1"])["version"].as_i64().unwrap();
+    let base = cli(&url, &["show", "default/1"])["version"]
+        .as_i64()
+        .unwrap();
     agent
         .action(
             &url,
@@ -483,7 +485,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     );
     assert_eq!(inspect(&url), response);
     assert_eq!(
-        cli(&url, &["show", "1"])["workflow_state"],
+        cli(&url, &["show", "default/1"])["workflow_state"],
         shunt::workflow::WorkflowStateId::DONE.as_str()
     );
     super::activity::stop_activity_server(server);

@@ -1187,7 +1187,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     assert_eq!(sibling["id"], "ops");
     allow_fixed_pair(&url, "ops", &target);
     declarations::install_agent_policy(&url);
-    let parent = blockers::new_issue(&url, "Parent");
+    let parent = blockers::new_default_issue(&url, "Parent");
     let agent = blockers::Agent::start(&url);
     agent.claim(&url, &parent);
     let issue: Value = quarantine::post(

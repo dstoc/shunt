@@ -8,6 +8,13 @@ pub(super) fn new_issue(url: &str, task: &str) -> String {
         .into()
 }
 
+pub(super) fn new_default_issue(url: &str, task: &str) -> String {
+    default_issue_cli(url, &["create", "--task", task])["issue_id"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
 pub(super) fn set(
     url: &str,
     method: Method,

@@ -136,6 +136,28 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                     {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
+                    METADATA if headers.get("authorization").is_some_and(|value| value == "Bearer sk-shu-empty") => (
+                        StatusCode::OK,
+                        Json(json!({"items":[],"next_after":null})),
+                    ),
+                    METADATA if headers.get("authorization").is_some_and(|value| value == "Bearer sk-shu-many") => (
+                        StatusCode::OK,
+                        Json(json!({"items":[{"id":"default","name":"default","default_workflow_id":ISSUE},
+                            {"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
+                    ),
+                    METADATA if headers.get("authorization").is_some_and(|value| value == "Bearer sk-shu-more") => (
+                        StatusCode::OK,
+                        Json(json!({"items":[{"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":"ops-7"})),
+                    ),
+                    METADATA if uri.query() == Some("selector=ops-7") => (
+                        StatusCode::OK,
+                        Json(json!({"items":[{"id":"ambiguous","name":"ops-7","default_workflow_id":ISSUE},
+                            {"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
+                    ),
+                    "/v1/project/pickup" => (
+                        StatusCode::OK,
+                        Json(json!({"project_id":"default","name":"default"})),
+                    ),
                     METADATA if uri.query() == Some("selector=default") => (
                         StatusCode::OK,
                         Json(json!({"items":[{"id":"default","name":"default","default_workflow_id":ISSUE}],"next_after":null})),
@@ -183,41 +205,137 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         .unwrap();
         format!("{METADATA}?{}", url.query().unwrap())
     };
-    for (selector, target) in [
-        (None, "/v1/issues"),
-        (Some("ops-7"), "/v1/projects/ops-7/issues"),
-        (Some(NAME), "/v1/projects/ops-7/issues"),
+    for (explicit, environment, selected) in [
+        (None, None, None),
+        (None, Some(NAME), Some(NAME)),
+        (Some("ops-7"), Some("default"), Some("ops-7")),
+        (Some(NAME), Some("missing"), Some(NAME)),
     ] {
         for (operation, method) in [
             (&["issue", "list", "--json"][..], Method::GET),
             (&["issue", "create", "--task", "fixture"][..], Method::POST),
         ] {
             let mut request = owner();
-            if let Some(selector) = selector {
+            if let Some(selector) = explicit {
                 request.args(["--project", selector]);
+            }
+            if let Some(value) = environment {
+                request.env("SHUNT_PROJECT", value);
             }
             request.args(operation);
             assert_eq!(
                 parse_report(bounded_output(request).await),
                 json!({"items":[],"next_cursor":null})
             );
-            if let Some(selector) = selector {
-                expect(&[(Method::GET, &catalog(selector)), (method, target)]);
-            } else {
-                expect(&[(method, target)]);
-            }
+            let lookup = selected.map_or_else(|| METADATA.into(), catalog);
+            expect(&[
+                (Method::GET, &lookup),
+                (method, "/v1/projects/ops-7/issues"),
+            ]);
         }
     }
 
     let reference = format!("{NAME}/42");
     let mut show = owner();
-    show.args(["issue", "show", &reference]);
+    show.env("SHUNT_PROJECT", "default")
+        .args(["issue", "show", &reference]);
     parse_report(bounded_output(show).await);
     expect(&[
         (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
     ]);
+
+    for (setting, lookup) in [(None, METADATA.to_owned()), (Some(NAME), catalog(NAME))] {
+        let mut show = owner();
+        if let Some(setting) = setting {
+            show.env("SHUNT_PROJECT", setting);
+        }
+        show.args(["issue", "show", "42"]);
+        parse_report(bounded_output(show).await);
+        expect(&[
+            (Method::GET, &lookup),
+            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+            (Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
+        ]);
+    }
+
+    let mut invalid = owner();
+    invalid
+        .env("SHUNT_PROJECT", "")
+        .args(["issue", "show", "42"]);
+    let output = bounded_output(invalid).await;
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SHUNT_PROJECT must be a nonempty"));
+    expect(&[]);
+
+    let mut show = owner();
+    show.env("SHUNT_PROJECT", "missing")
+        .args(["issue", "show", ISSUE]);
+    parse_report(bounded_output(show).await);
+    expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}"))]);
+
+    for (key, problem) in [
+        ("sk-shu-empty", "no accessible projects"),
+        ("sk-shu-many", "multiple accessible projects"),
+        ("sk-shu-more", "multiple accessible projects"),
+    ] {
+        let mut show = owner();
+        show.env("SHUNT_API_KEY", key).args(["issue", "show", "42"]);
+        let output = bounded_output(show).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(problem));
+        expect(&[(Method::GET, METADATA)]);
+    }
+
+    for (args, path) in [
+        (&["project", "show"][..], "/v1/projects/ops-7/pickup"),
+        (&["context", "list"], "/v1/projects/ops-7/context/items"),
+        (
+            &["usage", "export", "--since", "1", "--until", "2"],
+            "/v1/projects/ops-7/runs/usage?since=1&until=2",
+        ),
+    ] {
+        let mut command = owner();
+        command.env("SHUNT_PROJECT", NAME).args(args);
+        parse_report(bounded_output(command).await);
+        expect(&[(Method::GET, &catalog(NAME)), (Method::GET, path)]);
+    }
+
+    let mut legacy = owner();
+    legacy
+        .env("SHUNT_PROJECT", NAME)
+        .args(["issue", "comments", "42"]);
+    let output = bounded_output(legacy).await;
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("only supports the configured project")
+    );
+    expect(&[
+        (Method::GET, &catalog(NAME)),
+        (Method::GET, "/v1/project/pickup"),
+    ]);
+    let mut legacy = owner();
+    legacy
+        .env("SHUNT_API_KEY", "sk-shu-many")
+        .args(["issue", "comments", "42"]);
+    let output = bounded_output(legacy).await;
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("multiple accessible projects"));
+    expect(&[(Method::GET, METADATA)]);
+
+    let mut agent = owner();
+    agent
+        .env("SHUNT_PROJECT", "missing")
+        .env("SHUNT_API_KEY", "sk-shr-synthetic-project-fixture")
+        .env("SHUNT_AGENT_RUN", ISSUE)
+        .env("SHUNT_AGENT_EXECUTION", FOREIGN)
+        .args(["issue", "list", "--json"]);
+    parse_report(bounded_output(agent).await);
+    expect(&[(
+        Method::GET,
+        &format!("/v1/issues?run_id={ISSUE}&execution_id={FOREIGN}"),
+    )]);
 
     let mut edit = owner();
     edit.args([
@@ -300,12 +418,14 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     expect(&[(Method::GET, &catalog(NAME))]);
 
     let mut list_projects = owner();
-    list_projects.args(["project", "list", "--after", "default"]);
+    list_projects
+        .env("SHUNT_PROJECT", "missing")
+        .args(["project", "list", "--after", "default"]);
     assert!(parse_report(bounded_output(list_projects).await)["items"].is_array());
     expect(&[(Method::GET, "/v1/projects?after=default")]);
 
     let mut create_project = owner();
-    create_project.args([
+    create_project.env("SHUNT_PROJECT", "missing").args([
         "project",
         "create",
         "ops-7",
@@ -372,6 +492,7 @@ async fn config_reports_key_presence_without_contacting_the_api() {
         command
             .env("SHUNT_SERVER_SEED", "synthetic-seed-marker")
             .env("SHUNT_SERVER", &endpoint)
+            .env("SHUNT_PROJECT", "")
             .args(["config", "--json"]);
         let output = bounded_output(command).await;
         assert_no_marker(&output);
@@ -467,6 +588,7 @@ fn help_names_the_server_setting_without_displaying_its_value() {
         if args == ["--help"] {
             for label in [
                 "client commands",
+                "SHUNT_PROJECT",
                 "runner and execute",
                 "serve --listen",
                 "Backups work offline",

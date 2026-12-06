@@ -21,6 +21,7 @@ fn project(url: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", url)
+        .env("SHUNT_PROJECT", "default")
         .args(["project"])
         .args(args)
         .output()
@@ -192,9 +193,9 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
     let metadata = project(&url, &["show"]);
     assert_eq!(metadata["project_id"], "default");
     assert_eq!(metadata["name"], metadata["project_id"]);
-    let first = new_issue(&url, "first agent issue");
-    let second = new_issue(&url, "second agent issue");
-    let actor = new_issue(&url, "external work");
+    let first = blockers::new_default_issue(&url, "first agent issue");
+    let second = blockers::new_default_issue(&url, "second agent issue");
+    let actor = blockers::new_default_issue(&url, "external work");
     let second_before = cli(&url, &["show", &second]);
     let actor_before = actor_observation(&url, &actor);
     let control = project(&url, &["show"]);
@@ -530,7 +531,7 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
     );
     let second = cli(&url, &["show", "ops-7/2"]);
     assert_eq!(second["workflow_state"], activity::QUEUE_INITIAL);
-    let other = new_issue(&url, "new configured issue");
+    let other = blockers::new_default_issue(&url, "new configured issue");
     let other = cli(&url, &["show", &other]);
     assert_eq!(other["workflow_state"], first["workflow_state"]);
 
@@ -973,7 +974,7 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
     assert_eq!(opened["revision"], 4);
     // A delayed successful archive retry reports the current project and leaves it open.
     assert_eq!(archive(USER, 1, true).json::<Value>().unwrap(), opened);
-    new_issue(&url, "writes after unarchive");
+    blockers::new_default_issue(&url, "writes after unarchive");
     assert_no_available_work(&url);
     project(&url, &["resume", "--base-revision", "4"]);
     assert_eq!(
@@ -1005,7 +1006,10 @@ fn project_agent_pairs_cli_reads_replaces_and_clears_an_exact_project_setting() 
     );
     let invoke = |key: &str, selector: Option<&str>, args: &[&str]| {
         let mut command = command();
-        command.env("SHUNT_API_KEY", key).env("SHUNT_SERVER", &url);
+        command
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_PROJECT", "default");
         if let Some(selector) = selector {
             command.args(["--project", selector]);
         }

@@ -59,15 +59,15 @@ impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
         let (path, selected) = project.owner_collection(selector)?;
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
-        self.display(&bytes, selected.as_ref().and_then(display_project), false)
+        self.display(&bytes, Some(display_project(&selected)))
     }
 
     pub(crate) fn run_for_agent(self, request: reqwest::blocking::RequestBuilder) -> Result<()> {
         let bytes = client::request(request.query(&self.query))?;
-        self.display(&bytes, None, true)
+        self.display(&bytes, None)
     }
 
-    fn display(&self, bytes: &[u8], qualifier: Option<&str>, agent: bool) -> Result<()> {
+    fn display(&self, bytes: &[u8], project: Option<&str>) -> Result<()> {
         if self.json {
             return crate::print_json(bytes);
         }
@@ -76,21 +76,16 @@ impl Options {
         if items.is_empty() {
             println!("No issues on this page.");
         } else {
-            let heading = if agent {
-                "ISSUE UUID"
-            } else if qualifier.is_some() {
+            let heading = if project.is_some() {
                 "REFERENCE"
             } else {
-                "NUMBER"
+                "ISSUE UUID"
             };
             let references: Vec<_> = items
                 .iter()
-                .map(|item| {
-                    if agent {
-                        item.issue_id.clone()
-                    } else {
-                        IssueReference::format_number(qualifier, item.number)
-                    }
+                .map(|item| match project {
+                    Some(project) => IssueReference::format_number(project, item.number),
+                    None => item.issue_id.clone(),
                 })
                 .collect();
             let reference_width = references
@@ -130,10 +125,7 @@ impl Options {
     }
 }
 
-fn display_project(project: &ProjectRecord) -> Option<&str> {
-    if project.id == crate::store::agent_work::PROJECT {
-        return None;
-    }
+fn display_project(project: &ProjectRecord) -> &str {
     let name = &project.name;
     // Escaping an unprintable name would produce a different selector. Use
     // the stable ID when the terminal cannot show the name as entered.
@@ -142,7 +134,7 @@ fn display_project(project: &ProjectRecord) -> Option<&str> {
         && name
             .chars()
             .all(|ch| matches!(ch, '\'' | '"' | '\\') || ch.escape_debug().count() == 1);
-    Some(if literal { name } else { &project.id })
+    if literal { name } else { &project.id }
 }
 
 fn task_summary(task: &str) -> String {
@@ -171,7 +163,7 @@ mod tests {
                 name: name.into(),
                 default_workflow_id: uuid::Uuid::nil(),
             };
-            assert_eq!(display_project(&project), Some(expected));
+            assert_eq!(display_project(&project), expected);
         }
     }
 }

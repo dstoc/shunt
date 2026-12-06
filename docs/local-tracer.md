@@ -142,9 +142,9 @@ A silent, successful `cmp` confirms the new server returned the same record. The
 
 ## Find issues
 
-Use the direct user key to list issues. The text view shows a number in the configured project and a qualified reference in a selected sibling project, along with the workflow state and a single-line task summary. If a sibling name contains unprintable characters or begins with whitespace, the reference uses its stable project ID. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
+Use the direct user key to list issues. The text view shows a self-contained project/number reference for every issue, along with the workflow state and a single-line task summary. If a project name contains unprintable characters or begins with whitespace, the reference uses its stable project ID. Copy the full reference to use it with a different shell project default. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
 
-Use the printed reference with `issue show` or `issue edit` for a selected project's issue. Names match exactly, including case and spaces, and the final slash separates the issue number. Prefer simple project names and quote references with spaces, for example `shunt issue show -- 'Ops / Night Shift/42'`. Bare numbers and bare issue UUIDs use the configured project. The scoped owner detail and edit API accepts the issue UUID under `/v1/projects/{project_id}/issues/{issue_id}`.
+Use the printed reference with `issue show` or `issue edit` for a selected project's issue. Names match exactly, including case and spaces, and the final slash separates the issue number. Prefer simple project names and quote references with spaces, for example `shunt issue show -- 'Ops / Night Shift/42'`. For these commands, a bare number uses `SHUNT_PROJECT` or the sole accessible project. A qualified reference takes precedence. A UUID follows the existing UUID endpoint and skips project lookup. The scoped owner detail and edit API accepts the issue UUID under `/v1/projects/{project_id}/issues/{issue_id}`.
 ```sh
 issue list --number 1
 state=$(issue show "$id" | jq -er .workflow_state)
@@ -152,7 +152,7 @@ issue list --search 'review checklist' --state "$state" --workflow-revision 2 --
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue list --number 1 --json
 ```
 
-Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Use the top-level `--project` flag with `issue list` or `issue create` to select a project by exact ID or name. With no selector, the CLI uses the configured project. The explicit HTTP form is `GET /v1/projects/default/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
+Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Select the owner project using the top-level `--project` flag, then `SHUNT_PROJECT`, then the sole accessible project. The HTTP form is `GET /v1/projects/{project_id}/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
 
 Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass the printed cursor, or `next_cursor` in JSON, to `--cursor` with the same filters to continue. An empty page can still have a cursor. If the list prints no cursor or returns a null `next_cursor`, the scan has ended. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
 
@@ -162,7 +162,7 @@ Pages return up to 32 items in ascending issue-number order. For smaller pages, 
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue create --task 'Review the checklist'
 ```
 
-With no selector, `issue create` uses the configured project. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A request ID replays the same create within its project. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
+The same project selection applies to `issue create`. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A request ID replays the same create within its project. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
 
 For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to the project where the issue is created. Qualified numbers and issue UUIDs must identify issues in that same project.
 
@@ -367,7 +367,7 @@ Resume clears that issue's strikes, advances its version once, and records `issu
 
 A fresh database enables `local-command` with effort `fixed` for the default project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. The local command runner only supports the fixed pair.
 
-Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt workflow definition show "$workflow_id"`. Select a project by exact name or ID, or omit `--project` to use the configured project. This example starts with an unconfigured state.
+Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt workflow definition show "$workflow_id"`. Select a project by exact name or ID. Omitting `--project` uses `SHUNT_PROJECT` or the sole accessible project. This example starts with an unconfigured state.
 
 ```bash
 shunt --project "$project" project agent-pairs "$state_id"
@@ -489,7 +489,7 @@ Use the issue UUID and version you observed. The command reads `SHUNT_AGENT_RUN`
 
 A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
-Use `agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. The usage API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
+Use `agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. Both accept the same project-qualified references and shell default as plain owner `issue show`. The usage API is `GET /v1/issues/{issue_id}/runs/{run_id}/usage`. It returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
 
 The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Keep credentials out of the report.
 
@@ -497,7 +497,7 @@ Loss of the daemon or host before cleanup, failure to verify local stop, or a fi
 
 ### Export settled agent runs by time
 
-Use the direct user key with `usage export` to extract usage and settlements. The command uses the configured project by default. To select another project, put `--project` with its exact name or ID before `usage`.
+Use the direct user key with `usage export` to extract usage and settlements. Set `SHUNT_PROJECT` or put `--project` with the exact name or ID before `usage`. Without a selector, the CLI requires one accessible project.
 
 ```sh
 SHUNT_SERVER="$url" "$bin" usage export --since 1767225600 --until 1767312000
@@ -591,19 +591,27 @@ shunt project create ops --name 'Ops / Night Shift' --workflow-id "$workflow_id"
 shunt --project 'Ops / Night Shift' issue list
 ```
 
-Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. External actor queues remain scoped to the configured project. Backup and held restore retain all project records and their issue histories.
+## Select an owner project
+
+Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name match. For owner issue list and create, context, usage export, and project settings, `--project` overrides the environment. Without either selector, the CLI chooses the sole accessible project. If the registry lists zero projects or shows more than one, choose explicitly after checking `shunt project list`.
+
+For owner issue show, edit, workflow inspection for activation, activate, approve, reject, block and unblock, and file artifact upload and download, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+
+Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Some operations still use configured-project endpoints, including comments, moves, resume, claim revoke, duplicate edits, file metadata and reaffirmation, and folders. Those commands resolve numbered references with the same project rules and refuse a sibling selection before sending the operation. UUID handling is unchanged.
+
+Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
 
 ## Change the project default workflow
 
-Use the direct owner key. Run `shunt --project NAME project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt --project NAME project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. The selector accepts the exact project name or ID. Omit it to change the configured project. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
+Use the direct owner key. Run `shunt --project NAME project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt --project NAME project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. The selector accepts the exact project name or ID. Omitting it uses `SHUNT_PROJECT` or the sole accessible project. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
 
-The default applies to new owner-created issues that omit `--workflow-revision`. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID and original task, links, and workflow selector. If the original used the default, leave the selector omitted on retry.
+The default applies to new owner-created issues that omit `--workflow-revision`. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID, project, task, links, and workflow selector. If the original used the default workflow, omit `--workflow-revision` again.
 
 The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base_revision` and `workflow_id`. Use `PUT /v1/project/default-workflow` for the configured project.
 
 ## Pause project pickup
 
-Use the direct owner key. Run `shunt --project NAME project show` to read the saved `paused` setting and its `revision`. Pass that revision to `shunt --project NAME project pause --base-revision N` or `shunt --project NAME project resume --base-revision N`. The selector accepts the exact project name or ID. Omit it to control the configured project.
+Use the direct owner key. Run `shunt --project NAME project show` to read the saved `paused` setting and its `revision`. Pass that revision to `shunt --project NAME project pause --base-revision N` or `shunt --project NAME project resume --base-revision N`. The selector accepts the exact project name or ID. Omitting it uses `SHUNT_PROJECT` or the sole accessible project.
 
 The API uses GET and PUT at `/v1/projects/{project_id}/pickup` and `/v1/project/pickup` for the configured-project shorthand. PUT accepts `base_revision` and `paused`.
 
@@ -615,7 +623,7 @@ A pause holds new agent work. Existing claims can finish, and authorized actor a
 
 ## Archive or unarchive a project
 
-Pause pickup first. Use `shunt --project NAME project show` to read `archived` and `archive_revision`. Run `shunt --project NAME project archive --base-revision N` with that archive revision. Archive refuses while the project has a pending reservation, live claim, running agent, or unresolved verified-stop hold. Let the existing run finish or cancel it explicitly with `shunt agent cancel RUN`. For an admitted run, wait for its supervising runner to verify stop. Omitting the project selector targets the configured project.
+Pause pickup first. Use `shunt --project NAME project show` to read `archived` and `archive_revision`. Run `shunt --project NAME project archive --base-revision N` with that archive revision. Archive refuses while the project has a pending reservation, live claim, running agent, or unresolved verified-stop hold. Let the existing run finish or cancel it explicitly with `shunt agent cancel RUN`. For an admitted run, wait for its supervising runner to verify stop. Omitting `--project` uses `SHUNT_PROJECT` or the sole accessible project.
 
 Archived projects remain readable, including their agent-pair settings. They accept no fresh work or project writes, including changes to agent-pair settings. Run `shunt --project NAME project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `project resume --base-revision N` with the pickup `revision` from `project show`.
 

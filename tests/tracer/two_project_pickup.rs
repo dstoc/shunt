@@ -10,6 +10,7 @@ fn owner(url: &str, args: &[&str]) -> Value {
     let output = command()
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", url)
+        .env("SHUNT_PROJECT", "default")
         .args(args)
         .output()
         .unwrap();
@@ -430,6 +431,36 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(settled["claims"][0]["id"], sibling_stamp["claim"]);
     assert_eq!(settled["claims"][0]["outcome"], "transitioned");
     assert_eq!(settled["settlement"]["process"]["revision"], ops_commit);
+    for verb in ["show", "usage"] {
+        let observe = |ambient: &str, reference: &str| {
+            command()
+                .env("SHUNT_API_KEY", USER)
+                .env("SHUNT_SERVER", &url)
+                .env("SHUNT_PROJECT", ambient)
+                .args(["issue", verb, reference, "--run", &sibling_run])
+                .output()
+                .unwrap()
+        };
+        let expected = owner(&url, &["issue", verb, &sibling, "--run", &sibling_run]);
+        assert_eq!(expected["issue_id"], sibling);
+        if verb == "show" {
+            assert_eq!(expected["run"], settled);
+        } else {
+            assert_eq!(expected["run_id"], sibling_run);
+            assert_eq!(expected["usage_scope"], "agent_run");
+        }
+        for (ambient, reference) in [("default", "Ops/1"), ("Ops", "1")] {
+            let output = observe(ambient, reference);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                expected
+            );
+        }
+        let wrong_issue = observe("Ops", "default/1");
+        assert!(!wrong_issue.status.success() && wrong_issue.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&wrong_issue.stderr).contains("HTTP 404"));
+    }
     let default_later_stamp = stamp("default-fifo");
     let default_later_run = read_run(&default_later_stamp);
     assert_eq!(default_later_stamp["issue"], default_later);
@@ -776,7 +807,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         .unwrap()
         .json()
         .unwrap();
-    let default = cli(&url, &["create", "--task", "default issue 1"]);
+    let default = default_issue_cli(&url, &["create", "--task", "default issue 1"]);
     let sibling = owner(
         &url,
         &[
@@ -920,8 +951,11 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         attempt(&target, USER, "proof", "1", &Uuid::new_v4().to_string()).status(),
         409
     );
-    assert_eq!(cli(&url, &["show", "1"])["issue_id"], default["issue_id"]);
-    assert_eq!(cli(&url, &["show", "1"])["version"], 1);
+    assert_eq!(
+        cli(&url, &["show", "default/1"])["issue_id"],
+        default["issue_id"]
+    );
+    assert_eq!(cli(&url, &["show", "default/1"])["version"], 1);
 
     let observed = inspect();
     assert_eq!(observed["version"], receipt["issue_version"]);
@@ -1017,6 +1051,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         command()
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_SERVER", &url)
+            .env("SHUNT_PROJECT", "default")
             .args(["artifact", "download", reference, version])
             .arg(out)
             .output()

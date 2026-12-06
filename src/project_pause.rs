@@ -141,18 +141,15 @@ impl Command {
             api: &api,
             owner_key: &key,
         };
-        let project_id = selector
-            .map(|selector| project.resolve_owner_project(selector))
-            .transpose()?;
-        let project_path = |operation: &str, shorthand: &str| {
-            project_id.as_ref().map_or_else(
-                || shorthand.to_owned(),
-                |id| format!("/v1/projects/{id}/{operation}"),
-            )
+        let project_id = || project.resolve_owner_project(selector);
+        let project_path = |operation: &str| -> anyhow::Result<String> {
+            Ok(format!("/v1/projects/{}/{operation}", project_id()?))
         };
-        let agent_pairs_path = |state: Uuid| {
-            let id = project_id.as_deref().unwrap_or("default");
-            format!("{PROJECTS}/{id}/states/{state}/agent-pairs")
+        let agent_pairs_path = |state: Uuid| -> anyhow::Result<String> {
+            Ok(format!(
+                "{PROJECTS}/{}/states/{state}/agent-pairs",
+                project_id()?
+            ))
         };
         let request = match self {
             Self::List { after } => {
@@ -184,19 +181,19 @@ impl Command {
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(bytes)
             }
-            Self::Show => api.get(&project_path("pickup", PATH), &key),
+            Self::Show => api.get(&project_path("pickup")?, &key),
             Self::SetDefaultWorkflow {
                 workflow_id,
                 base_revision,
             } => {
-                let path = project_path("default-workflow", DEFAULT_WORKFLOW_PATH);
+                let path = project_path("default-workflow")?;
                 api.request(reqwest::Method::PUT, &path, &key)
                     .json(&SetDefaultWorkflow {
                         base_revision,
                         workflow_id,
                     })
             }
-            Self::AgentPairs { state } => api.get(&agent_pairs_path(state), &key),
+            Self::AgentPairs { state } => api.get(&agent_pairs_path(state)?, &key),
             Self::SetAgentPairs {
                 state,
                 base_revision,
@@ -208,22 +205,18 @@ impl Command {
                     .iter()
                     .map(|[model, effort]| ModelEffort { model, effort })
                     .collect();
-                api.request(reqwest::Method::PUT, &agent_pairs_path(state), &key)
+                api.request(reqwest::Method::PUT, &agent_pairs_path(state)?, &key)
                     .json(&serde_json::json!({"base_revision":base_revision,"pairs":pairs}))
             }
             Self::Pause { base_revision } | Self::Resume { base_revision } => api
-                .request(reqwest::Method::PUT, &project_path("pickup", PATH), &key)
+                .request(reqwest::Method::PUT, &project_path("pickup")?, &key)
                 .json(&SetPickup {
                     base_revision,
                     paused: matches!(self, Self::Pause { .. }),
                 }),
             Self::Archive { base_revision } | Self::Unarchive { base_revision } => {
                 let request = api
-                    .request(
-                        reqwest::Method::PUT,
-                        &project_path("archive", ARCHIVE_PATH),
-                        &key,
-                    )
+                    .request(reqwest::Method::PUT, &project_path("archive")?, &key)
                     .json(&SetArchive {
                         base_revision,
                         archived: matches!(self, Self::Archive { .. }),

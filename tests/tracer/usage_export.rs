@@ -10,6 +10,7 @@ pub(super) fn export(url: &str, since: &str, until: &str, cursor: Option<&str>) 
     command
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", url)
+        .env("SHUNT_PROJECT", "default")
         .args(["usage", "export", "--since", since, "--until", until]);
     if let Some(cursor) = cursor {
         command.args(["--cursor", cursor]);
@@ -49,7 +50,7 @@ pub(super) fn route_agent(url: &str, condition: &str) {
 }
 
 fn accepted(url: &str, task: &str, usage: Value) -> (String, String, String, Value) {
-    let issue = new_issue(url, task);
+    let issue = blockers::new_default_issue(url, task);
     route_agent(url, &format!(r#"input.issue.id == "{issue}""#));
     let (_stream, offer) = launch_fixture(url);
     let run = offer["run_id"].as_str().unwrap().to_owned();
@@ -138,7 +139,7 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     )
     .error_for_status()
     .unwrap();
-    let seed = new_issue(&url, "settled seed issue");
+    let seed = blockers::new_default_issue(&url, "settled seed issue");
     drop(server);
     let db = Connection::open(&f.db).unwrap();
     db.execute(
@@ -178,7 +179,7 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
         "failed command with usage",
         json!({"input_tokens":11,"output_tokens":0,"cache_write_tokens":-1,"scope":"per_attempt"}),
     );
-    let cancelled = new_issue(&url, "complete before start");
+    let cancelled = blockers::new_default_issue(&url, "complete before start");
     route_agent(&url, &format!(r#"input.issue.id == "{cancelled}""#));
     let (stream, offer) = launch_fixture(&url);
     let cancelled_run = offer["run_id"].as_str().unwrap();
