@@ -197,6 +197,21 @@ pub struct ExternalWorkflow {
 }
 
 #[derive(Serialize, ts_rs::TS)]
+pub struct QualifiedActorWorkflow {
+    #[serde(flatten)]
+    pub workflow: ExternalWorkflow,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub pull_requests: Vec<PullRequestEvidence>,
+}
+
+#[derive(Serialize, ts_rs::TS)]
+pub struct PullRequestEvidence {
+    pub version_id: Uuid,
+    pub url: String,
+}
+
+#[derive(Serialize, ts_rs::TS)]
 pub struct WorkflowView {
     pub issue_id: Uuid,
     pub version: i64,

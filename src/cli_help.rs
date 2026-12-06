@@ -483,9 +483,9 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nUse issue transition to take an available action. Pass --evidence-version once per gate, in order.",
             None,
         ),
-        ("actions", Integration) => typed_help::<ExternalWorkflow>(
-            command.mut_arg("issue", |arg| arg.help("Issue UUID.")),
-            "JSON Output\nroute_decision is the current actor route UUID, or null when unavailable.",
+        ("actions", Integration) => typed_help::<shunt::protocol::QualifiedActorWorkflow>(
+            command.mut_arg("issue", |arg| arg.help("Issue UUID, project/number, or number with --project.")),
+            "JSON Output\nWith an explicit project, pull_requests lists current PR URLs and version IDs authorized by the current entry or an available action.",
             None,
         ),
         ("actions", Run) => typed_help::<ClaimWorkflow>(

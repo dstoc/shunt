@@ -240,6 +240,49 @@ impl Store {
         self.qualified_actor_action(agent_work::PROJECT, id, key, action, body)
     }
 
+    pub(crate) fn qualified_actor_workflow(
+        &mut self,
+        project: &str,
+        reference: &str,
+        key: &str,
+    ) -> Result<QualifiedActorWorkflow> {
+        let tx = self.db.transaction()?;
+        let principal =
+            integration_keys::authorize(&tx, &self.keys, integration_keys::Proof::Bearer(key))?;
+        shunt::context::validate_id(project, "invalid project ID").map_err(Error::Invalid)?;
+        if project == AUTO_PROJECT_ID {
+            return Err(Error::Invalid("project ID auto is reserved"));
+        }
+        let scope = external_project_grants::project_grant_for(&tx, principal, project)?
+            .ok_or(Error::Unauthorized)?;
+        let actor = integration_keys::actor_name(&tx, principal.integration)?;
+        let id = issues::resolve_project_path_issue(&tx, project, reference).map_err(|err| {
+            if matches!(err, Error::Missing) {
+                Error::Unauthorized
+            } else {
+                err
+            }
+        })?;
+        let issue = id.to_string();
+        if !qualified_actor_route(&tx, &issue, project, &actor, scope.grant.grant_id)? {
+            return Err(Error::Unauthorized);
+        }
+        // Use the same checked projection and visit that authorize transitions.
+        let route_decision =
+            agent_work::actor_route(&tx, id, project, &actor)?.ok_or(Error::Unauthorized)?;
+        let mut view = workflow_for_external(&tx, &issue, &actor)?;
+        gates::preflight(&tx, &issue, &mut view)?;
+        let pull_requests = gates::preflight_pull_requests(&tx, &issue, &view)?;
+        tx.commit()?;
+        Ok(QualifiedActorWorkflow {
+            workflow: ExternalWorkflow {
+                view,
+                route_decision: Some(route_decision),
+            },
+            pull_requests,
+        })
+    }
+
     pub(crate) fn qualified_actor_action(
         &mut self,
         project: &str,
@@ -262,23 +305,7 @@ impl Store {
         issues::require_project_issue(&tx, project, &issue)?;
         let current = workflow_for_external(&tx, &issue, &actor)?;
         check_versions(&current, body.workflow_revision, body.base_version)?;
-        let eligible: bool = tx.query_row(
-            "SELECT EXISTS (
-                 SELECT 1 FROM actor_route_projection route
-                 JOIN issues i ON i.id=route.issue_id
-                 WHERE route.issue_id=?1 AND route.project_id=?2 AND route.route_actor=?3
-                   AND route.grant_id=?4 AND i.strikes<?5
-             )",
-            params![
-                issue,
-                project,
-                actor,
-                grant_id.to_string(),
-                STALL_LIMIT.get()
-            ],
-            |row| row.get(0),
-        )?;
-        if !eligible {
+        if !qualified_actor_route(&tx, &issue, project, &actor, grant_id)? {
             return Err(Error::Conflict(
                 "stale or unauthorized route. GET the workflow again",
             ));
@@ -615,6 +642,31 @@ impl Store {
             )
         })
     }
+}
+
+fn qualified_actor_route(
+    tx: &Transaction<'_>,
+    issue: &str,
+    project: &str,
+    actor: &str,
+    grant_id: Uuid,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM actor_route_projection route
+             JOIN issues i ON i.id=route.issue_id
+             WHERE route.issue_id=?1 AND route.project_id=?2 AND route.route_actor=?3
+               AND route.grant_id=?4 AND i.strikes<?5
+         )",
+        params![
+            issue,
+            project,
+            actor,
+            grant_id.to_string(),
+            STALL_LIMIT.get()
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn check_versions(view: &WorkflowView, revision: u32, version: i64) -> Result<()> {

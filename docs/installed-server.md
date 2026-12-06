@@ -200,3 +200,21 @@ registration omits `--base-version`. The key status reports a
 If a key-writing command fails after contacting the server, inspect that
 actor's credential version before retrying. Do not assume the previous key
 is still active.
+
+### Read pull request evidence for a routed issue
+
+With an integration credential, run `shunt issue actions ops/42`, or pass
+the issue UUID with `shunt --project ops issue actions ISSUE_UUID`. The response
+includes `pull_requests` for the PR pinned by the transition into this visit,
+if that version remains current, or by a satisfied gate on an available
+action. Each item pairs an exact version ID with its stored URL. Use the
+version IDs in the action's `artifact_gates` order to submit that transition.
+
+The issue must be currently routed to that integration in a granted project.
+Previous artifact versions, ungated links, and other artifact contents are
+not part of this response. Shunt returns the stored URL without fetching it.
+
+To take an action in a qualified project, use
+`POST /v1/integration/projects/{project}/issues/{issue_uuid}/transition/{action}`.
+This read command does not change permissions. Integration `issue transition`
+on the CLI still targets the default project.
