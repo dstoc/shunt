@@ -613,6 +613,23 @@ The default applies to new owner-created issues that omit `--workflow-revision`.
 
 The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base_revision` and `workflow_id`.
 
+## Manage integration project access
+
+Use the owner key to manage the explicit grant for the configured integration:
+
+```sh
+shunt integration grant show
+shunt integration grant set 'Ops / West' --base-generation 0 --base-grant-id none
+shunt integration grant set --all --base-generation GENERATION --base-grant-id GRANT_UUID
+shunt integration grant revoke --base-generation GENERATION --base-grant-id GRANT_UUID
+```
+
+Pass the observed `version.generation` and `version.grant_id` from `show` to each edit. A grant that has never been written reports generation 0 and a null ID; use `none` on the CLI. A stale version is refused, even when the requested grant matches the current grant. Repeating the same grant with its current version does not create a new version.
+
+An explicit list accepts up to 32 exact project names or IDs; only those projects are granted. `--all` includes projects created later. Revoke ends explicit scoped access, not the integration credential's existing configured-project access. It does not rotate or reveal the credential. Restore withdraws explicit access and requires activation before an owner can grant it again.
+
+`GET /v1/integration/grant` returns the scope, sorted project IDs (empty for non-selected grants), and version. `PUT` takes `{"expected":{"generation":0,"grant_id":null},"grant":{"scope":"selected","project_ids":["ops"]}}` and returns the current grant. The other request scopes are `all` and `revoked`, without project IDs. The response scopes are `none`, `selected`, `all`, and `revoked`.
+
 ## Pause project pickup
 
 Use the direct owner key. Run `shunt --project NAME project show` to read the saved `paused` setting and its `revision`. Pass that revision to `shunt --project NAME project pause --base-revision N` or `shunt --project NAME project resume --base-revision N`. The selector accepts the exact project name or ID. Omitting it uses `SHUNT_PROJECT` or the sole accessible project.

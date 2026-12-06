@@ -6,6 +6,7 @@ mod context;
 mod folders;
 mod guidance;
 mod health;
+mod integration_grant;
 mod issues;
 mod journals;
 mod owner_activation;
@@ -185,6 +186,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
         )
         .merge(owner_projects::routes())
+        .merge(integration_grant::routes())
         .merge(owner_activation::routes())
         .route("/v1/issues", get(issues::list_configured).post(create))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
@@ -1383,7 +1385,7 @@ mod tests {
         let workflow = Uuid::parse_str(&store.project_pickup(OWNER, None)?.default_workflow_id)?;
         use crate::store::external_project_grants::GrantRequest;
         let grant = store
-            .set_external_project_grant(OWNER, 0, GrantRequest::All)?
+            .fixture_set_external_project_grant(OWNER, 0, GrantRequest::All)?
             .unwrap();
         store.owner_create_project(
             OWNER,
@@ -1467,7 +1469,11 @@ destination := {"kind":"external_actor","actor":"tracer"}
             },
         )?;
         use crate::store::external_project_grants::GrantRequest;
-        store.set_external_project_grant(OWNER, 0, GrantRequest::Selected(&["ops".into()]))?;
+        store.fixture_set_external_project_grant(
+            OWNER,
+            0,
+            GrantRequest::Selected(&["ops".into()]),
+        )?;
         let issue = || CreateIssue {
             task: "routing fixture".into(),
             request_id: Uuid::new_v4(),

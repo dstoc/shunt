@@ -14,6 +14,7 @@ use crate::{
     artifacts::{NamePage, Receipt, VersionPage, folder::Entry},
     backup::Report,
     cli_config::ConfigReport,
+    integration_grant::GrantView,
     issue_comments::{CommentPage, CommentReceipt},
     issue_list::IssuePage,
     owner_context::Item,
@@ -111,6 +112,18 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                 serve,
                 format!("JSON Input (--workflow-definition)\nSupply the definition revision.\n{WORKFLOW_INPUT}\n\n{}", json_types::<WorkflowDefinition>(None)),
             )
+        })
+        .mut_subcommand("integration", |integration| {
+            integration.mut_subcommand("grant", |grant| {
+                grant.mut_subcommands(|sub| match sub.get_name() {
+                    "show" | "set" | "revoke" => typed_help::<GrantView>(
+                        sub,
+                        "JSON Output\nPass both version fields from grant show when changing access. A null grant_id means access has never been set.",
+                        None,
+                    ),
+                    _ => sub,
+                })
+            })
         })
         .mut_subcommand("project", |project| project.mut_subcommands(project_help))
         .mut_subcommand("context", |context| context.mut_subcommands(context_help))

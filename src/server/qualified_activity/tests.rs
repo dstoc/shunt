@@ -56,7 +56,7 @@ fn seed(path: &Path) -> anyhow::Result<(Uuid, Uuid)> {
         }
     }
     let grant = store
-        .set_external_project_grant(OWNER, 0, GrantRequest::All)?
+        .fixture_set_external_project_grant(OWNER, 0, GrantRequest::All)?
         .unwrap();
     store.install_destination(OWNER, ReplacePolicy {
         base_revision: 1,
@@ -294,7 +294,7 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
     );
 
     assert!(
-        app.db(|db| db.set_external_project_grant(OWNER, 1, GrantRequest::Selected(&[])))
+        app.db(|db| db.fixture_set_external_project_grant(OWNER, 1, GrantRequest::Selected(&[])))
             .await
             .is_ok()
     );
@@ -312,7 +312,7 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
         StatusCode::FORBIDDEN
     );
     assert!(
-        app.db(|db| db.set_external_project_grant(OWNER, 2, GrantRequest::All))
+        app.db(|db| db.fixture_set_external_project_grant(OWNER, 2, GrantRequest::All))
             .await
             .is_ok()
     );
@@ -358,7 +358,7 @@ async fn qualified_loopback_snapshot_resume_scope_and_restore() -> anyhow::Resul
             .is_ok()
     );
     assert!(
-        app.db(|db| db.set_external_project_grant(OWNER, 2, GrantRequest::All))
+        app.db(|db| db.fixture_set_external_project_grant(OWNER, 2, GrantRequest::All))
             .await
             .is_ok()
     );
@@ -446,7 +446,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
     assert_ne!(stale_proof.version_id, proof.version_id);
     let first_version = proof.issue_version;
     let completed_version = first_version + 1;
-    store.set_external_project_grant(OWNER, 0, GrantRequest::Selected(&["ops".into()]))?;
+    store.fixture_set_external_project_grant(OWNER, 0, GrantRequest::Selected(&["ops".into()]))?;
     store.install_destination(OWNER, ReplacePolicy {
         base_revision: 1,
         source: "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"} if input.issue.task != \"no route\"".into(),
@@ -572,7 +572,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
         .expect("valid old-generation policy");
     let untouched = current(app.clone(), next, "ops").await?;
     assert!(
-        app.db(|db| db.set_external_project_grant(OWNER, 1, GrantRequest::Selected(&[])))
+        app.db(|db| db.fixture_set_external_project_grant(OWNER, 1, GrantRequest::Selected(&[])))
             .await
             .is_ok()
     );
@@ -584,7 +584,7 @@ async fn qualified_transition_uses_current_grant_and_records_exact_audit() -> an
         403
     );
     assert!(
-        app.db(|db| db.set_external_project_grant(OWNER, 2, GrantRequest::All))
+        app.db(|db| db.fixture_set_external_project_grant(OWNER, 2, GrantRequest::All))
             .await
             .is_ok()
     );
