@@ -185,7 +185,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
             let observed = observed.clone();
             async move {
                 observed.send((method.clone(), uri.to_string())).unwrap();
@@ -198,6 +198,22 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
                     "/v1/projects/missing/issues" => (StatusCode::NOT_FOUND, Json(json!({}))),
+                    "/v1/projects/ops-7/issues" if method == Method::POST => {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        let forbidden = ["blocked_by", "blocks"].into_iter().any(|field|
+                            body[field].as_array().is_some_and(|refs| refs.iter().any(|item| item == "default/42" || item == FOREIGN))
+                        ) || body["duplicate_of"] == "default/42";
+                        if forbidden {
+                            (StatusCode::NOT_FOUND, Json(json!({})))
+                        } else if body["title"] == "single request" {
+                            assert_eq!(body["blocked_by"], json!(["42"]));
+                            assert_eq!(body["blocks"], json!(["ops-7/43"]));
+                            assert_eq!(body["duplicate_of"], ISSUE);
+                            (StatusCode::OK, Json(json!({"issue_id": ISSUE})))
+                        } else {
+                            (StatusCode::OK, Json(json!({"items":[],"next_cursor":null})))
+                        }
+                    }
                     path if path == format!("/v1/projects/wrong/issues/{ISSUE}") => (
                         StatusCode::NOT_FOUND, Json(json!({})),
                     ),
@@ -632,8 +648,8 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         ]);
         let result = bounded_output(create).await;
         assert!(!result.status.success() && result.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("different project"));
-        expect(&[]);
+        assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
+        expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
     }
 
     let mut create = owner();
@@ -650,7 +666,27 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     let result = bounded_output(create).await;
     assert!(!result.status.success() && result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
-    expect(&[(Method::GET, &format!("/v1/projects/ops-7/issues/{FOREIGN}"))]);
+    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
+    let mut create = owner();
+    create.args([
+        "--project",
+        "ops-7",
+        "issue",
+        "create",
+        "--title",
+        "single request",
+        "--blocked-by",
+        "42",
+        "--blocks",
+        "ops-7/43",
+        "--duplicate-of",
+        ISSUE,
+    ]);
+    assert_eq!(
+        parse_report(bounded_output(create).await)["issue_id"],
+        ISSUE
+    );
+    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
 
     for selector in ["ops / Night Shift", "Ops/Night Shift", "auto", "missing"] {
         let mut list = owner();

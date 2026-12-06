@@ -397,22 +397,61 @@ impl Store {
         &mut self,
         user: &str,
         project: Option<&str>,
-        request: CreateIssue,
+        request: CreateIssue<String>,
     ) -> Result<Created> {
         let project = self.owner_issue_project(user, project)?;
-        self.create_in_project(project, request)
+        self.create_with_references(project, request)
     }
 
+    pub(crate) fn create_with_references(
+        &mut self,
+        project: &str,
+        request: CreateIssue<String>,
+    ) -> Result<Created> {
+        self.create_resolving(project, request, |tx, reference| {
+            issues::resolve_scoped_issue(tx, project, &reference)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn create_in_project(
         &mut self,
         project: &str,
         request: CreateIssue,
     ) -> Result<Created> {
+        self.create_resolving(project, request, |_, id| Ok(id))
+    }
+
+    fn create_resolving<T: Ord>(
+        &mut self,
+        project: &str,
+        request: CreateIssue<T>,
+        resolve: impl Fn(&Transaction<'_>, T) -> Result<Uuid>,
+    ) -> Result<Created> {
         validate_title(&request.title)?;
         validate_description(request.description.as_deref())?;
+        let tx = self.db.transaction()?;
+        let request = CreateIssue {
+            request_id: request.request_id,
+            title: request.title,
+            description: request.description,
+            blocked_by: request
+                .blocked_by
+                .into_iter()
+                .map(|item| resolve(&tx, item))
+                .collect::<Result<_>>()?,
+            blocks: request
+                .blocks
+                .into_iter()
+                .map(|item| resolve(&tx, item))
+                .collect::<Result<_>>()?,
+            duplicate_of: request
+                .duplicate_of
+                .map(|item| resolve(&tx, item))
+                .transpose()?,
+        };
         let intention =
             serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
-        let tx = self.db.transaction()?;
         let existing = tx
             .query_row(
                 "SELECT id,create_task,create_description,initial_links FROM issues WHERE project_id=? AND request_id=?",

@@ -104,7 +104,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     );
     assert!(!missing.status.success() && missing.stdout.is_empty());
     let error = String::from_utf8_lossy(&missing.stderr);
-    assert!(error.contains("resolve --blocks"), "{error}");
+    assert!(error.contains("HTTP 404"), "{error}");
     assert_eq!(
         cli(&url, &["list", "--json"])["items"]
             .as_array()
@@ -126,10 +126,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         ],
     );
     assert!(created.status.success(), "{:?}", created);
-    assert_eq!(
-        String::from_utf8_lossy(&created.stderr),
-        format!("Resolved --blocked-by issue reference default/1 to {prerequisite}\n")
-    );
+    assert!(created.stderr.is_empty());
     let body: Value = serde_json::from_slice(&created.stdout).unwrap();
     let linked = body["issue_id"].as_str().unwrap();
     assert_eq!(

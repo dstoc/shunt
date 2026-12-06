@@ -933,22 +933,16 @@ fn main() -> Result<()> {
                     let body = CreateIssue {
                         title,
                         description,
-                        duplicate_of: duplicate_of
-                            .map(|issue| {
-                                project.resolve_create_relation("--duplicate-of", &issue, &path)
-                            })
-                            .transpose()?,
+                        duplicate_of: duplicate_of.map(|issue| issue.wire_reference()),
                         request_id,
                         blocked_by: blocked_by
                             .into_iter()
-                            .map(|issue| {
-                                project.resolve_create_relation("--blocked-by", &issue, &path)
-                            })
-                            .collect::<Result<_>>()?,
+                            .map(|issue| issue.wire_reference())
+                            .collect(),
                         blocks: blocks
                             .into_iter()
-                            .map(|issue| project.resolve_create_relation("--blocks", &issue, &path))
-                            .collect::<Result<_>>()?,
+                            .map(|issue| issue.wire_reference())
+                            .collect(),
                     };
                     client::request(api.post(&path, &key, &body))?
                 }
