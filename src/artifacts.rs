@@ -177,6 +177,7 @@ pub(crate) struct ListNames {
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ShowVersions {
+    /// Case-sensitive artifact name.
     pub name: String,
     /// Read older history before the artifact version returned as next_before.
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
@@ -247,6 +248,7 @@ impl ArtifactRevision {
 pub enum Command {
     /// List current artifact versions on an issue.
     List {
+        /// Issue UUID, project/number, or number in scope.
         issue: IssueReference,
         #[command(flatten)]
         query: ListNames,
@@ -256,6 +258,7 @@ pub enum Command {
     },
     /// Show an artifact’s versions and folder manifests.
     Show {
+        /// Issue UUID, project/number, or number in scope.
         issue: IssueReference,
         #[command(flatten)]
         query: ShowVersions,
@@ -263,15 +266,13 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Attach a new version of an artifact.
-    ///
-    /// Agents use their admitted execution's credentials and project scope.
-    /// Folder snapshots require an owner key.
-    /// Keep the request ID for an exact retry while the same claim remains live.
+    /// Attach a new artifact version.
     #[command(group(clap::ArgGroup::new("artifact_input").required(true)
         .args(["file", "folder", "text", "link", "pull_request"])))]
     Attach {
+        /// Issue UUID, project/number, or number in scope.
         issue: IssueReference,
+        /// Case-sensitive artifact name.
         name: String,
         /// Read a file from this path (up to 64 KiB).
         #[arg(long)]
@@ -291,26 +292,40 @@ pub enum Command {
         /// Declare a file or text media type for workflow gates.
         #[arg(long, conflicts_with_all = ["folder", "link", "pull_request"])]
         content_type: Option<String>,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
+        /// Reuse this ID to retry the same attachment.
         #[arg(long, default_value_t = Uuid::new_v4())]
         request_id: Uuid,
     },
     /// Reaffirm the current artifact version for this state visit.
     Reaffirm {
+        /// Issue UUID, project/number, or number in scope.
         issue: IssueReference,
+        /// Case-sensitive artifact name.
         name: String,
+        /// UUID of the current artifact version.
         source_version: Uuid,
+        /// Issue version from issue show.
         #[arg(long)]
         base_version: i64,
+        /// Reuse this ID to retry the same reaffirmation.
         #[arg(long)]
         request_id: Uuid,
     },
     /// Find the current version of an artifact.
-    Current { issue: IssueReference, name: String },
+    Current {
+        /// Issue UUID, project/number, or number in scope.
+        issue: IssueReference,
+        /// Case-sensitive artifact name.
+        name: String,
+    },
     /// Download an artifact to a new local path.
     Get {
+        /// Issue UUID, project/number, or number in scope.
         issue: IssueReference,
+        /// Case-sensitive artifact name.
         name: String,
         /// Artifact version number. Defaults to the current version.
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]

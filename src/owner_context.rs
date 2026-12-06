@@ -50,15 +50,20 @@ pub(crate) enum Command {
     },
     /// Create or replace one context item from a JSON file.
     Put {
+        /// New or existing context item UUID.
         item: Uuid,
+        /// Current item revision, or 0 for a new item.
         #[arg(long)]
         base_revision: i64,
+        /// JSON context item file.
         #[arg(long)]
         file: PathBuf,
     },
-    /// Record deletion of a context item at its observed revision.
+    /// Delete a context item.
     Delete {
+        /// Context item UUID.
         item: Uuid,
+        /// Current context item revision.
         #[arg(long)]
         base_revision: i64,
     },

@@ -69,16 +69,21 @@ pub(crate) struct SetDefaultWorkflow {
 pub(crate) enum Command {
     /// List projects in stable ID order.
     List {
+        /// Continue after this project ID.
         #[arg(long)]
         after: Option<String>,
     },
     /// Create a project with the observed revision of a shared workflow.
     Create {
+        /// New project ID.
         id: String,
+        /// Project display name.
         #[arg(long)]
         name: String,
+        /// Default workflow UUID.
         #[arg(long)]
         workflow_id: Uuid,
+        /// Current revision of that workflow.
         #[arg(long)]
         workflow_revision: u32,
     },
@@ -86,12 +91,17 @@ pub(crate) enum Command {
     Show,
     /// Set the shared workflow used for new issues.
     SetDefaultWorkflow {
+        /// New default workflow UUID.
         workflow_id: Uuid,
+        /// Default workflow revision from project show.
         #[arg(long)]
         base_revision: i64,
     },
     /// Read allowed model and effort pairs for a project state.
-    AgentPairs { state: Uuid },
+    AgentPairs {
+        /// Workflow state UUID.
+        state: Uuid,
+    },
     /// Replace allowed pairs for a project state at the observed setting revision.
     SetAgentPairs {
         /// Workflow state UUID.
@@ -109,21 +119,25 @@ pub(crate) enum Command {
     },
     /// Pause agent pickup for the selected project.
     Pause {
+        /// Pickup revision from project show.
         #[arg(long)]
         base_revision: i64,
     },
     /// Resume agent pickup for the selected project.
     Resume {
+        /// Pickup revision from project show.
         #[arg(long)]
         base_revision: i64,
     },
     /// Archive the selected project after pausing pickup and verified stop.
     Archive {
+        /// Archive revision from project show.
         #[arg(long)]
         base_revision: i64,
     },
     /// Restore project writes while keeping pickup paused.
     Unarchive {
+        /// Archive revision from project show.
         #[arg(long)]
         base_revision: i64,
     },

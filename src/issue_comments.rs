@@ -9,8 +9,9 @@ const MAX_COMMENT_BYTES: usize = 4096;
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppendComment {
-    /// Comment text, or '-' to read up to 4096 UTF-8 bytes from stdin.
-    /// Use --body=-text for text beginning with a dash.
+    /// Comment text, or "-" to read from stdin.
+    ///
+    /// Maximum 4,096 UTF-8 bytes. Use --body=-text for a leading dash.
     #[arg(long)]
     pub body: String,
     /// Issue version returned by issue show.
@@ -20,7 +21,7 @@ pub(crate) struct AppendComment {
     #[arg(long)]
     #[serde(default)]
     pub blind: bool,
-    /// Reuse this ID when retrying the same append across invocations.
+    /// Reuse this ID to retry the same comment.
     #[arg(long, default_value_t = Uuid::new_v4())]
     pub request_id: Uuid,
 }

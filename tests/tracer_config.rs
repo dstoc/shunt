@@ -831,34 +831,113 @@ fn invalid_origins_fail_without_echoing_inputs() {
 }
 
 #[test]
-fn help_names_the_server_setting_without_displaying_its_value() {
+fn help_omits_configuration_instructions_and_values() {
     let origin = "http://synthetic-user:synthetic-password@127.0.0.1/?key=synthetic-query";
     for (args, expected) in [
-        (&["--help"][..], "Show the effective API origin"),
-        (&["config", "--help"][..], "--json"),
+        (&["--help"][..], "Show client settings"),
+        (&["config", "--help"][..], "type ConfigReport"),
+        (
+            &["issue", "--help"][..],
+            "Create, inspect, and manage issues",
+        ),
+        (&["context", "--help"][..], "Manage scoped launch context"),
     ] {
         let output = cli()
             .env("SHUNT_SERVER", origin)
             .args(args)
             .output()
             .unwrap();
-        assert!(output.status.success());
+        assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8_lossy(&output.stdout);
-        assert!(help.contains("SHUNT_SERVER"));
-        assert!(!help.contains("--server"));
-        assert!(help.contains(expected));
-        if args == ["--help"] {
-            for label in [
-                "client commands",
-                "SHUNT_PROJECT",
-                "runner and execute",
-                "serve --listen",
-                "Backups work offline",
-            ] {
-                assert!(help.contains(label), "{help}");
-            }
-        }
+        assert!(help.contains(expected), "{help}");
+        assert!(
+            !help.contains("SHUNT_") && !help.contains("--server"),
+            "{help}"
+        );
         assert_no_marker(&output);
+    }
+}
+
+#[test]
+fn nested_help_describes_operands_without_key_instructions() {
+    for (prefix, args, expected) in [
+        (
+            "shu",
+            &["artifact", "attach"][..],
+            &[
+                "Case-sensitive artifact name",
+                "Reuse this ID to retry the same attachment",
+            ][..],
+        ),
+        (
+            "shr",
+            &["issue", "claim"],
+            &["One item from issue queue as JSON", "type Candidate"],
+        ),
+        (
+            "shr",
+            &["issue", "handoff"],
+            &["Issue version from issue show"],
+        ),
+        (
+            "shu",
+            &["project", "archive"],
+            &["Archive revision from project show"],
+        ),
+        (
+            "shu",
+            &["workflow", "definition", "create"],
+            &["JSON workflow definition file"],
+        ),
+        (
+            "she",
+            &["workflow", "watch"],
+            &["NDJSON Output", "type WatchFrame"],
+        ),
+        (
+            "shn",
+            &["execute"],
+            &["JSON Input (stdin)", "type Assignment"],
+        ),
+        (
+            "shu",
+            &["context", "put"],
+            &["Current item revision, or 0 for a new item"],
+        ),
+        (
+            "shu",
+            &["journal", "rewrite"],
+            &["UTF-8 file containing the replacement journal"],
+        ),
+        (
+            "shu",
+            &["backup", "restore"],
+            &["New directory for the restored database"],
+        ),
+    ] {
+        let output = cli()
+            .env("SHUNT_API_KEY", format!("sk-{prefix}-help-fixture"))
+            .args(args)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for fragment in expected {
+            assert!(help.contains(fragment), "{fragment:?} missing from {help}");
+        }
+        let prose = help.to_ascii_lowercase();
+        for forbidden in [
+            "shunt_",
+            "owner key",
+            "run key",
+            "run-key",
+            "integration key",
+            "runner key",
+            "environment variable",
+        ] {
+            assert!(!prose.contains(forbidden), "{forbidden:?} in {help}");
+        }
     }
 }
 
@@ -914,7 +993,7 @@ fn issue_help_lists_short_summaries_and_keeps_details_in_subcommands() {
         (
             "show",
             "Show an issue.",
-            ["--run", "including its ordered log chunks"],
+            ["--run", "Show the run and its ordered logs"],
         ),
         (
             "actions",
@@ -1048,12 +1127,8 @@ fn issue_output_help_uses_the_selected_key_kind() {
         (run, "transition", "type ActionReceipt ="),
         (run, "handoff", "type AgentHandoff ="),
         (owner, "usage", "usage: JsonValue | null"),
-        (
-            owner,
-            "actions",
-            "route_decision is null with an owner key.",
-        ),
-        (run, "actions", "Run-key responses omit route_decision."),
+        (owner, "actions", "Use issue transition"),
+        (run, "actions", "type ClaimWorkflow ="),
         (integration, "actions", "or null when unavailable."),
         (
             integration,
@@ -1090,7 +1165,6 @@ fn issue_output_help_uses_the_selected_key_kind() {
             "{page}"
         );
     }
-    assert!(render(owner, "actions").contains("with issue transition"));
     for (key, verb) in [(owner, "actions"), (run, "actions"), (run, "transition")] {
         assert!(render(key, verb).contains("project/number, or bare number in scope"));
     }
@@ -1199,7 +1273,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     }
     for (key, folders) in [(run, false), (owner, true)] {
         let attach = help(bounded_output(render(key, &["artifact", "attach", "--help"])).await);
-        assert!(attach.contains("Agents use their admitted execution"));
+        assert!(attach.contains("Attach a new artifact version"));
         assert!(attach.contains("type Receipt ="));
         for source in ["--file", "--text", "--link", "--pull-request"] {
             assert!(attach.contains(source), "{attach}");

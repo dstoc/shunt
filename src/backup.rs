@@ -519,13 +519,23 @@ pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<R
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Snapshot a stopped database into a new private bundle directory.
-    Create { database: PathBuf, bundle: PathBuf },
-    /// Verify a bundle against a supported snapshot schema.
-    Verify { bundle: PathBuf },
-    /// Restore a verified database into a new directory without starting Shunt.
-    Restore {
+    /// Back up a stopped database.
+    Create {
+        /// Source database file.
+        database: PathBuf,
+        /// New bundle directory.
         bundle: PathBuf,
+    },
+    /// Verify a backup bundle.
+    Verify {
+        /// Backup bundle directory.
+        bundle: PathBuf,
+    },
+    /// Restore a database without starting Shunt.
+    Restore {
+        /// Backup bundle directory.
+        bundle: PathBuf,
+        /// New directory for the restored database.
         destination: PathBuf,
     },
 }

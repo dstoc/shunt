@@ -8,9 +8,15 @@ pub(crate) enum Command {
     /// List active agent runs.
     List,
     /// Inspect an agent run.
-    History { run: Uuid },
-    /// Cancel an agent run on the configured runner.
-    Cancel { run: Uuid },
+    History {
+        /// Run UUID.
+        run: Uuid,
+    },
+    /// Cancel an agent run.
+    Cancel {
+        /// Run UUID.
+        run: Uuid,
+    },
 }
 
 impl Command {
