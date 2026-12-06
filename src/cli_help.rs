@@ -453,7 +453,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
         ),
         ("actions", Owner) => typed_help::<ExternalWorkflow>(
             command,
-            "JSON Output\nUse the action ID, issue version, and workflow revision with issue activate for a backlog issue. Pass --evidence-version once per gate in definition order.\nroute_decision is null with an owner key.",
+            "JSON Output\nUse the action ID, issue version, and workflow revision with issue transition for a backlog issue. Pass --evidence-version once per gate in definition order.\nroute_decision is null with an owner key.",
             None,
         ),
         ("actions", Integration) => typed_help::<ExternalWorkflow>(
@@ -466,8 +466,8 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             "JSON Output\nRun-key responses omit route_decision.",
             None,
         ),
-        ("activate", Owner) => command.after_long_help(format!(
-            "JSON Output\n\n{}",
+        ("transition", Owner) => command.after_long_help(format!(
+            "JSON Output\nUse a backlog activation action from issue actions.\n\n{}",
             json_types::<WorkflowView>(None),
         )),
         // Transition already has Clap long help and its short-help hint.
@@ -587,7 +587,7 @@ fn for_kind(mut command: Command, kind: Kind) -> Command {
                     }
                     "handoff" | "queue" | "claim" => kind == Run,
                     "actions" => matches!(kind, Owner | Run | Integration),
-                    "transition" => matches!(kind, Run | Integration),
+                    "transition" => matches!(kind, Owner | Run | Integration),
                     _ => kind == Owner,
                 };
                 verb.hide(!visible)

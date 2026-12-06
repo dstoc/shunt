@@ -258,10 +258,9 @@ enum Issue {
         /// Issue UUID, project/number, or bare number in scope.
         issue: IssueReference,
     },
-    /// Take a workflow action as an admitted agent or an integration.
+    /// Take a workflow action.
     ///
-    /// Read the current versions with issue actions.
-    #[command(hide = true)]
+    /// Read the available actions and current versions with issue actions.
     Transition {
         /// Issue UUID, project/number, or bare number in scope.
         #[arg(index = 1)]
@@ -296,22 +295,6 @@ enum Issue {
         id: IssueReference,
         #[command(flatten)]
         edit: issue_edit::EditIssue,
-    },
-    /// Activate a backlog issue.
-    ///
-    /// Use the direct owner key and the observations from issue actions.
-    Activate {
-        /// Issue UUID, project/number, or number in the selected project.
-        id: IssueReference,
-        /// Exact action slug from issue actions (lowercase ASCII letters, digits, _ or -).
-        action: String,
-        #[arg(long)]
-        base_version: i64,
-        #[arg(long)]
-        workflow_revision: u32,
-        /// Current artifact version for one gate. Repeat in definition order.
-        #[arg(long = "evidence-version")]
-        evidence_versions: Vec<Uuid>,
     },
     /// Move an issue to another active state in its workflow.
     Move {
@@ -659,6 +642,29 @@ fn main() -> Result<()> {
                     workflow_revision,
                     evidence_versions,
                 } => {
+                    if api_key::Kind::from_env() == Some(api_key::Kind::Owner) {
+                        anyhow::ensure!(
+                            shunt::workflow::valid_id(&action),
+                            "invalid workflow action ID"
+                        );
+                        let key = api_key::read()?;
+                        let project = ConfiguredProject {
+                            api: &api,
+                            owner_key: &key,
+                        };
+                        let path = project.owner_issue_path(&issue)?;
+                        let body = LifecycleAction {
+                            base_version,
+                            workflow_revision,
+                            evidence_versions,
+                        };
+                        return print_json(&client::request_action(api.post(
+                            &format!("{path}/activation/{action}"),
+                            &key,
+                            &body,
+                        ))
+                        .context("transition failed; inspect the same issue with shunt issue actions")?);
+                    }
                     let body = TakeClaimAction {
                         base_version,
                         workflow_revision,
@@ -767,29 +773,6 @@ fn main() -> Result<()> {
                         }
                     })?;
                     return Ok(());
-                }
-                Issue::Activate {
-                    id,
-                    action,
-                    base_version,
-                    workflow_revision,
-                    evidence_versions,
-                } => {
-                    anyhow::ensure!(
-                        shunt::workflow::valid_id(&action),
-                        "invalid workflow action ID"
-                    );
-                    let path = project.owner_issue_path(&id)?;
-                    client::request_action(api.post(
-                        &format!("{path}/activation/{action}"),
-                        &key,
-                        &LifecycleAction {
-                            base_version,
-                            workflow_revision,
-                            evidence_versions,
-                        },
-                    ))
-                    .context("activation failed; inspect the same issue with shunt issue actions")?
                 }
                 Issue::Move {
                     id,

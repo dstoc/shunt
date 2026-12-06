@@ -297,14 +297,14 @@ Backlog and terminal issues stay outside normal route queues. Use the direct use
 
 ```sh
 shunt issue actions 'Ops / Night/1'
-shunt issue activate 'Ops / Night/1' activate-open --base-version "$version" --workflow-revision "$revision"
+shunt issue transition 'Ops / Night/1' activate-open --base-version "$version" --workflow-revision "$revision"
 ```
 
 Use the observed version and revision. Copy the exact action slug from `available_actions`. Slugs use lowercase ASCII letters, digits, underscores, and hyphens. For a gated action, pass one `--evidence-version UUID` per gate in definition order. An activation that lacks required evidence remains blocked.
 
 Inspect with `GET /v1/issues/{id}/workflow` or the owner-only `GET /v1/projects/{project}/issues/{id}/workflow`. The owner response has a null `route_decision`. To activate, use `POST /v1/issues/{id}/activation/{action}` or `POST /v1/projects/{project}/issues/{id}/activation/{action}` with `base_version`, `workflow_revision`, and optional `evidence_versions`. The qualified paths use a stable project ID.
 
-The owner inspection also shows terminal reopening actions in the configured project. Apply them with `POST /v1/issues/{id}/workflow/{action}`, using the same version and evidence fields. Reopening can block dependent issues again. Owner inspection does not offer terminal reopening in a sibling project, or any actions while archived or held after restore.
+The owner inspection also shows terminal reopening actions in the configured project. Reopening remains HTTP-only. Apply them with `POST /v1/issues/{id}/workflow/{action}`, using the same version and evidence fields. Reopening can block dependent issues again. Owner inspection does not offer terminal reopening in a sibling project, or any actions while archived or held after restore.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
@@ -675,7 +675,7 @@ Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name
 
 Run commands that take an issue reference accept a UUID, an exact project name or ID followed by `/NUMBER`, or a bare number in the run's project. `SHUNT_PROJECT` does not change that project. All command permissions still apply. Integration actions and transitions, and the existing workflow activity stream, still take issue UUIDs.
 
-For owner issue show, edit, comment, comments, actions, activate, approve, reject, move, block and unblock, and artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue show, edit, comment, comments, actions, transition, approve, reject, move, block and unblock, and artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
 Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits, and folder operations follow the same project rules. Duplicate edits remain limited to the configured project. UUID handling is unchanged.
 

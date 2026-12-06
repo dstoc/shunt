@@ -69,6 +69,39 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
         json!({"workflow_revision":observed["workflow_revision"],"base_version":observed["version"],
             "evidence_versions":evidence.into_iter().collect::<Vec<_>>()})
     };
+    let transition = |credential: &str,
+                      issue: &str,
+                      action: &str,
+                      observed: &Value,
+                      evidence: Option<&Value>| {
+        let mut cmd = command();
+        cmd.env("SHUNT_API_KEY", credential)
+            .env("SHUNT_SERVER", &url)
+            .args([
+                "issue",
+                "transition",
+                issue,
+                action,
+                "--base-version",
+                &observed["version"].to_string(),
+                "--workflow-revision",
+                &observed["workflow_revision"].to_string(),
+            ]);
+        if let Some(evidence) = evidence {
+            cmd.args(["--evidence-version", evidence.as_str().unwrap()]);
+        }
+        cmd.output().unwrap()
+    };
+    let rejected = |output: std::process::Output, diagnostic: &str| {
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+    };
     assert_eq!(cli(&url, &["show", &issue])["status"], "backlog");
     let original = workflow(&issue, USER);
     assert_eq!(original["workflow_state"], backlog.to_string());
@@ -104,6 +137,22 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     assert_eq!(
         action(&issue, "activate", USER, update(&original, None)).status(),
         409
+    );
+    rejected(
+        transition(USER, "1", "activate-external", &original, None),
+        "HTTP 409",
+    );
+    rejected(
+        transition(USER, &issue, "activate", &original, None),
+        "HTTP 409",
+    );
+    rejected(
+        transition(EXTERNAL, &issue, "activate", &original, None),
+        "HTTP 409",
+    );
+    rejected(
+        transition(RUNNER, &issue, "activate", &original, None),
+        "configure SHUNT_AGENT_RUN",
     );
     assert_eq!(workflow(&issue, USER), original);
     assert!(
@@ -147,11 +196,15 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
         409
     );
     let payload = update(&observed, Some(&evidence["version_id"]));
-    let entered: Value = action(&issue, "activate", USER, payload.clone())
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    let entered = transition(
+        USER,
+        "1",
+        "activate",
+        &observed,
+        Some(&evidence["version_id"]),
+    );
+    assert!(entered.status.success(), "{entered:?}");
+    let entered: Value = serde_json::from_slice(&entered.stdout).unwrap();
     let changed_version = observed["version"].as_i64().unwrap() + 1;
     assert_eq!(entered["workflow_state"], active.to_string());
     assert_eq!(entered["state_entry_version"], changed_version);
@@ -242,6 +295,17 @@ fn configured_owner_actions_enter_active_work_and_reopen_with_exact_evidence() {
     );
     let reopen_proof = upload(&workflow(&issue, USER)["version"]);
     let current = workflow(&issue, USER);
+    rejected(
+        transition(
+            USER,
+            &issue,
+            "reopen",
+            &current,
+            Some(&reopen_proof["version_id"]),
+        ),
+        "HTTP 409",
+    );
+    assert_eq!(workflow(&issue, USER), current);
     let reopened: Value = action(
         &issue,
         "reopen",
@@ -514,7 +578,7 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
     let response = cli(
         &url,
         &[
-            "activate",
+            "transition",
             reference,
             observed_slug,
             "--base-version",
@@ -592,7 +656,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     cli(
         &url,
         &[
-            "activate",
+            "transition",
             "Ops Team/1",
             "activate-open",
             "--base-version",
@@ -740,7 +804,7 @@ fn sibling_agent_completes_its_proposal_after_evidenced_owner_activation() {
     let activated = cli(
         &url,
         &[
-            "activate",
+            "transition",
             reference,
             "activate",
             "--base-version",
