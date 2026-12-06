@@ -339,6 +339,15 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                     {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
+                    "/v1/projects/ops-7/issues/42" if method == Method::GET => (
+                        StatusCode::OK,
+                        Json(json!({
+                            "issue_id": ISSUE,
+                            "effective_status": "ready",
+                            "route": {"kind":"external_actor","actor":"ci"},
+                            "pickup_hold_reason": null,
+                        })),
+                    ),
                     "/v1/projects/missing/issues" => (StatusCode::NOT_FOUND, Json(json!({}))),
                     "/v1/projects/ops-7/issues" if method == Method::POST => {
                         let body: Value = serde_json::from_slice(&body).unwrap();
@@ -518,7 +527,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     ] {
         let mut show = owner();
         show.env("SHUNT_PROJECT", setting).args(args);
-        parse_report(bounded_output(show).await);
+        let view = parse_report(bounded_output(show).await);
+        assert_eq!(view["effective_status"], "ready");
+        assert_eq!(view["route"], json!({"kind":"external_actor","actor":"ci"}));
+        assert!(view["pickup_hold_reason"].is_null());
         expect(&[(Method::GET, "/v1/projects/ops-7/issues/42")]);
     }
 

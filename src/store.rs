@@ -140,6 +140,9 @@ pub(crate) struct OwnerIssueDetail {
     workflow_revision: u32,
     status: &'static str,
     hold_reason: Option<String>,
+    effective_status: IssueStatus,
+    route: IssueRoute,
+    pickup_hold_reason: Option<String>,
     manually_parked: bool,
     claim: Option<IssueClaim>,
     recent_claims: Vec<RecentIssueClaim>,
@@ -147,6 +150,50 @@ pub(crate) struct OwnerIssueDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     transition_evidence: Option<TransitionEvidence>,
+}
+
+impl agent_routes::Hold {
+    fn legacy_reason(&self) -> &'static str {
+        match self {
+            Self::MissingPolicy => "missing_policy",
+            Self::Pending => "route_pending",
+            Self::Undefined => "route_undefined",
+            Self::Conflicting => "route_conflicting",
+            Self::Invalid => "route_invalid",
+            Self::EvaluationFailed => "route_evaluation_failed",
+        }
+    }
+}
+
+/// The current route visible in issue detail, without a dispatch decision ID.
+#[derive(serde::Serialize, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum IssueRoute {
+    Ineligible,
+    Held { reason: agent_routes::Hold },
+    Agent,
+    ExternalActor { actor: String },
+    User { user_id: String },
+    AnyUser,
+    AnyActor,
+}
+
+impl From<agent_routes::RouteView> for IssueRoute {
+    fn from(route: agent_routes::RouteView) -> Self {
+        use agent_routes::RouteView;
+        use shunt_policy::Destination;
+        match route {
+            RouteView::Ineligible => Self::Ineligible,
+            RouteView::Held(reason) => Self::Held { reason },
+            RouteView::Routed { destination, .. } => match destination {
+                Destination::Agent => Self::Agent,
+                Destination::ExternalActor { actor } => Self::ExternalActor { actor },
+                Destination::User { user_id } => Self::User { user_id },
+                Destination::AnyUser => Self::AnyUser,
+                Destination::AnyActor => Self::AnyActor,
+            },
+        }
+    }
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -879,29 +926,33 @@ impl Store {
     }
 
     pub fn show(&self, user: &str, id: Uuid) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
         let (project, principal) = self.work_project(user, None)?;
-        self.show_in_project_as(project, id, principal.id())
+        self.show_in_project_as(&tx, project, id, principal.id())
     }
 
     #[cfg(test)]
     pub(crate) fn show_in_project(&self, project: &str, id: Uuid) -> Result<Value> {
-        self.show_in_project_as(project, id, "user")
+        let tx = self.db.unchecked_transaction()?;
+        self.show_in_project_as(&tx, project, id, "user")
     }
 
     pub(crate) fn show_in_project_as(
         &self,
+        tx: &Transaction<'_>,
         project: &str,
         id: Uuid,
         viewer: &str,
     ) -> Result<Value> {
         // Retain the existing JSON object ordering on the wire.
         Ok(serde_json::to_value(
-            self.owner_issue_detail(project, id, viewer)?,
+            self.owner_issue_detail(tx, project, id, viewer)?,
         )?)
     }
 
     fn owner_issue_detail(
         &self,
+        tx: &Transaction<'_>,
         project: &str,
         id: Uuid,
         viewer: &str,
@@ -921,9 +972,7 @@ impl Store {
             state_name,
             workflow,
             manually_parked,
-        ) = self
-            .db
-            .query_row(
+        ) = tx.query_row(
                 "SELECT i.number,i.task,i.description,i.version,i.strikes,i.workflow_state,i.state_entry_version,
                         i.duplicate_of,h.revision,s.kind,s.name,i.workflow_id,i.manually_parked
                  FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id
@@ -950,11 +999,9 @@ impl Store {
             )
             .optional()?
             .ok_or(Error::Missing)?;
-        let blockers = blockers::direct(&self.db, &issue)?;
-        let (blocks, blocks_truncated) = blockers::direct_dependents(&self.db, &issue)?;
-        let run = self
-            .db
-            .query_row(
+        let blockers = blockers::direct(tx, &issue)?;
+        let (blocks, blocks_truncated) = blockers::direct_dependents(tx, &issue)?;
+        let run = tx.query_row(
                 "SELECT id,issue_id,execution_id,launch,finish,receipt,recovery,stop_pending FROM runs WHERE issue_id=?1 AND EXISTS(SELECT 1 FROM runners r WHERE r.id=runs.runner AND r.owner=?2) ORDER BY rowid DESC LIMIT 1",
                 params![issue,viewer],
                 Run::from_row,
@@ -962,21 +1009,21 @@ impl Store {
             .optional()?;
         let done = kind.as_deref() == Some("terminal");
         let work = kind.as_deref() == Some("active");
-        let proposal = proposals::proposal(&self.db, &issue)?;
-        let retryable = self.db.query_row(
+        let proposal = proposals::proposal(tx, &issue)?;
+        let retryable = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM resumable_issues WHERE id=?)",
             [&issue],
             |r| r.get::<_, bool>(0),
         )?;
         let runner = match run.as_ref() {
-            Some(run) => Some(runner_registry::run_runner(&self.db, &run.id)?),
-            None => runner_registry::only_id(&self.db, viewer)?,
+            Some(run) => Some(runner_registry::run_runner(tx, &run.id)?),
+            None => runner_registry::only_id(tx, viewer)?,
         }
         .map(|id| id.to_string());
-        let held_run = self.db.query_row(
+        let held_run = tx.query_row(
             "SELECT id FROM runs WHERE runner=? AND stop_pending=1 AND (finish IS NOT NULL OR recovery IS NOT NULL) ORDER BY id LIMIT 1",
              [runner.as_deref()], |r|r.get::<_,String>(0)).optional()?;
-        let retry_after = self.db.query_row(
+        let retry_after = tx.query_row(
             "SELECT max(retry_after) FROM runs WHERE runner=?",
             [runner.as_deref()],
             |r| r.get::<_, Option<i64>>(0),
@@ -1001,7 +1048,7 @@ impl Store {
         };
         let mut view = None;
         if let Some(run) = run {
-            let mut past = self.db.prepare(
+            let mut past = tx.prepare(
                 "SELECT id, recovery, launch, receipt FROM runs WHERE issue_id=? AND id!=? ORDER BY rowid",
             )?;
             for row in past.query_map(params![issue, run.id], |r| {
@@ -1032,14 +1079,38 @@ impl Store {
             };
             view = Some(self.run_view(run)?);
         }
-        if work
-            && let Some(reason) = self.route_hold(
-                &issue,
+        let (route, agent_hold) = if work {
+            self.route_diagnostics(
+                tx,
+                id,
                 project,
                 &workflow,
                 state.as_deref().ok_or(Error::InvalidActivity)?,
             )?
+        } else {
+            (agent_routes::RouteView::Ineligible, None)
+        };
+        // The legacy hold can describe a single runner owned by the viewer.
+        // It does not block an actor or another eligible runner from acting.
+        let pickup_hold_reason = if work && restore::identity(tx)?.is_some() {
+            Some("restore_hold".into())
+        } else if matches!(
+            &route,
+            agent_routes::RouteView::Routed {
+                destination: shunt_policy::Destination::Agent,
+                ..
+            }
+        ) || agent_hold == Some("project_archived")
         {
+            agent_hold.map(str::to_owned)
+        } else {
+            None
+        };
+        let route_hold = match &route {
+            agent_routes::RouteView::Held(reason) => Some(reason.legacy_reason()),
+            _ => None,
+        };
+        if let Some(reason) = agent_hold.or(route_hold) {
             status = match reason {
                 "repository_declaration_invalid" | "repository_unavailable" => {
                     "repository_unavailable"
@@ -1050,7 +1121,7 @@ impl Store {
                 hold = Some(reason.into());
             }
         }
-        let evidence = self.db.query_row(
+        let evidence = tx.query_row(
             "SELECT a.sequence,a.actor,a.action,a.from_entry_version,a.issue_version,a.workflow_revision
              FROM activity a WHERE a.sequence=(
                  SELECT sequence FROM transition_evidence WHERE issue=? ORDER BY sequence DESC LIMIT 1
@@ -1066,7 +1137,7 @@ impl Store {
             })),
         ).optional()?;
         let evidence = if let Some((sequence, mut transition)) = evidence {
-            let mut pins = self.db.prepare(
+            let mut pins = tx.prepare(
                 "SELECT coalesce(f.id,d.id),coalesce(f.name,d.name),
                         coalesce(f.kind,'folder'),f.content_type
                  FROM transition_evidence e
@@ -1088,7 +1159,7 @@ impl Store {
         } else {
             None
         };
-        let claim = self.db.query_row(
+        let claim = tx.query_row(
             "SELECT id,run_id,state_entry FROM claims WHERE issue_id=? AND outcome IS NULL AND state_entry=?",
             params![issue,entry],
             IssueClaim::from_row,
@@ -1138,8 +1209,7 @@ impl Store {
             }
             _ => {}
         }
-        let recent_claims = self
-            .db
+        let recent_claims = tx
             .prepare(
                 "SELECT c.id,c.run_id,c.state_entry,c.outcome
              FROM claims c WHERE c.issue_id=? ORDER BY c.rowid DESC LIMIT 32",
@@ -1171,6 +1241,9 @@ impl Store {
             workflow_revision: revision,
             status,
             hold_reason: hold,
+            effective_status: effective,
+            route: route.into(),
+            pickup_hold_reason,
             manually_parked,
             claim,
             recent_claims,

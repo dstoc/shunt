@@ -127,9 +127,10 @@ impl Store {
         project: &str,
         reference: &str,
     ) -> Result<Value> {
+        let tx = self.db.unchecked_transaction()?;
         let (project, principal) = self.work_project(key, Some(project))?;
-        let id = resolve_project_path_issue(&self.db, project, reference)?;
-        self.show_in_project_as(project, id, principal.id())
+        let id = resolve_project_path_issue(&tx, project, reference)?;
+        self.show_in_project_as(&tx, project, id, principal.id())
     }
 
     pub(crate) fn show_project_issue_for_agent(

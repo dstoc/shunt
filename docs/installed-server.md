@@ -39,6 +39,21 @@ Set `SHUNT_SERVER` to override the default API origin, `http://127.0.0.1:3000`. 
 
 Run `shunt config` to report the effective origin and whether `SHUNT_API_KEY` is set. Use `shunt config --json` to include the recognized key kind. Both forms read local settings without connecting and omit the bearer value. An invalid origin produces an error without printing the supplied value.
 
+## Read issue status and routing
+
+For members, `shunt issue show ISSUE` reports `workflow_state` and
+`effective_status` separately. An issue in Implement can be `blocked`,
+`parked`, or `ready`. A ready issue can still wait for routing or pickup.
+
+`route` shows the current published destination, such as
+`{"kind":"external_actor","actor":"ci"}`. It reports `held` with a reason when there
+is no usable destination, and `ineligible` when the issue
+is not routable. `pickup_hold_reason` is separate: it can explain a paused
+project, a restore hold, or an unavailable repository. It does not report
+one viewer’s runner stop as blocking the whole issue. The read does not
+evaluate policy or change pickup. The existing `status` and `hold_reason`
+fields retain their behavior.
+
 ## Back up the stopped server
 
 After a successful exit, create and verify an offline backup at a fresh path. Verify a backup before upgrading.

@@ -403,7 +403,8 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
         .send().unwrap().error_for_status().unwrap();
     fs::write(&gate, "").unwrap();
     wait_until(|| agent_history(&url, &imported_run)["stop_pending"] == false);
-    let settled = cli(&url, &["show", &issue]);
+    let mut settled = cli(&url, &["show", &issue]);
+    assert_eq!(settled["pickup_hold_reason"], Value::Null);
     let history = agent_history(&url, &imported_run);
     assert_eq!(history["state"], BUILD);
     assert_eq!(settled["workflow_revision"], 13);
@@ -425,6 +426,7 @@ fn only_explicit_activation_routes_the_pinned_entry_and_survives_restore() {
     backup("restore", &[&dir, &restored]);
     f.db = restored.join("shunt.sqlite");
     let (_server, url) = f.server("");
+    settled["pickup_hold_reason"] = json!("restore_hold");
     assert_eq!(cli(&url, &["show", &issue]), settled);
     assert_eq!(agent_history(&url, &imported_run), history);
     let fresh = imported(&url, "use restored revision");
@@ -668,8 +670,9 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
             .status(),
         403,
     );
-    let fenced = cli(&url, &["show", &parent]);
+    let mut fenced = cli(&url, &["show", &parent]);
     assert_eq!(fenced["status"], "blocked");
+    assert_eq!(fenced["pickup_hold_reason"], Value::Null);
     assert!(fenced["claim"].is_null());
     assert_eq!(
         fenced["state_entry_version"],
@@ -697,6 +700,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     let (_server, url) = f.server("");
     assert_eq!(cli(&url, &["show", child]), rejected);
     assert_eq!(cli(&url, &["show", &parent, "--run", run]), history);
+    fenced["pickup_hold_reason"] = json!("restore_hold");
     assert_eq!(cli(&url, &["show", &parent]), fenced);
     assert!(set(&url, Method::DELETE, &parent, &wait, USER).is_success());
     let manifest: Value =

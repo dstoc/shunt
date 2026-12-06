@@ -778,19 +778,30 @@ impl Store {
                 .any(|scope| scope.project_id == project)
     }
 
-    pub(super) fn route_hold(
+    pub(super) fn route_diagnostics(
         &self,
-        issue: &str,
+        tx: &Transaction<'_>,
+        issue: Uuid,
+        project: &str,
+        workflow: &str,
+        state: &str,
+    ) -> Result<(RouteView, Option<&'static str>)> {
+        if project_archive::archived(tx, project)? {
+            return Ok((RouteView::Ineligible, Some("project_archived")));
+        }
+        let route = agent_routes::inspect(tx, issue, project, route_status(tx, issue)?)?;
+        let pickup_hold = self.pickup_hold(tx, &route, project, workflow, state)?;
+        Ok((route, pickup_hold))
+    }
+
+    fn pickup_hold(
+        &self,
+        tx: &Transaction<'_>,
+        route: &RouteView,
         project: &str,
         workflow: &str,
         state: &str,
     ) -> Result<Option<&'static str>> {
-        let tx = self.db.unchecked_transaction()?;
-        if project_archive::archived(&tx, project)? {
-            return Ok(Some("project_archived"));
-        }
-        let issue = parse_id(issue)?;
-        let route = agent_routes::inspect(&tx, issue, project, route_status(&tx, issue)?)?;
         let agent = matches!(
             route,
             RouteView::Routed {
@@ -802,7 +813,7 @@ impl Store {
             || (project != PROJECT
                 && matches!(route, RouteView::Held(Hold::Pending | Hold::MissingPolicy)))
         {
-            if project_pause::paused(&tx, project)? {
+            if project_pause::paused(tx, project)? {
                 return Ok(Some("project_pickup_paused"));
             }
             let mut declared = Vec::new();
@@ -816,9 +827,9 @@ impl Store {
                     continue;
                 }
                 let pairs = available_pairs(connection, &[]);
-                if agent_settings::accepts_any(&tx, project, state, &pairs)? {
+                if agent_settings::accepts_any(tx, project, state, &pairs)? {
                     matching += 1;
-                    if !runner_pickup::paused(&tx, *runner)? {
+                    if !runner_pickup::paused(tx, *runner)? {
                         unpaused += 1;
                     }
                 }
@@ -841,22 +852,14 @@ impl Store {
             if self.connections.is_empty() {
                 declared.push(FIXED_CHOICE);
             }
-            if agent && let Some(hold) = agent_settings::hold(&tx, project, state, &declared)? {
+            if agent && let Some(hold) = agent_settings::hold(tx, project, state, &declared)? {
                 return Ok(Some(hold));
             }
             if agent {
-                return self.repository_hold(&tx, project, state);
+                return self.repository_hold(tx, project, state);
             }
         }
-        Ok(match route {
-            RouteView::Held(Hold::MissingPolicy) => Some("missing_policy"),
-            RouteView::Held(Hold::Pending) => Some("route_pending"),
-            RouteView::Held(Hold::Undefined) => Some("route_undefined"),
-            RouteView::Held(Hold::Conflicting) => Some("route_conflicting"),
-            RouteView::Held(Hold::Invalid) => Some("route_invalid"),
-            RouteView::Held(Hold::EvaluationFailed) => Some("route_evaluation_failed"),
-            RouteView::Routed { .. } | RouteView::Ineligible => None,
-        })
+        Ok(None)
     }
 
     #[cfg(test)]
@@ -1150,6 +1153,216 @@ mod tests {
                 },
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_show_reports_current_destination_without_resolving_or_reserving_work()
+    -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let issue = Uuid::new_v4();
+        store.db.execute(
+            "INSERT INTO issues(number,id,task,workflow_state) VALUES (1,?,'route diagnostics',?)",
+            params![issue.to_string(), WorkflowStateId::IMPLEMENT.as_str()],
+        )?;
+        store
+            .db
+            .execute("UPDATE routing_policy SET source=NULL", [])?;
+        let show = |store: &Store| -> Result<Value> {
+            let changes = store.db.total_changes();
+            let reply = store.show_project_issue("test-user", PROJECT, "1")?;
+            assert_eq!(store.db.total_changes(), changes, "show must not write");
+            assert_eq!(reply["issue_id"], issue.to_string());
+            Ok(reply)
+        };
+
+        let missing_policy = show(&store)?;
+        assert_eq!(missing_policy["effective_status"], "ready");
+        assert_eq!(
+            missing_policy["route"],
+            json!({"kind":"held","reason":"missing_policy"})
+        );
+        assert!(missing_policy["pickup_hold_reason"].is_null());
+        assert_eq!(missing_policy["hold_reason"], "missing_policy");
+
+        for (index, destination) in [
+            json!({"kind":"agent"}),
+            json!({"kind":"external_actor","actor":"ci"}),
+            json!({"kind":"user","user_id":"alice"}),
+            json!({"kind":"any_user"}),
+            json!({"kind":"any_actor"}),
+            json!({"kind":"held","reason":"undefined"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = if destination["kind"] == "held" {
+                "package shunt.routing\ndestination := {\"kind\":\"agent\"} if input.issue.task == \"other\"".to_owned()
+            } else {
+                format!("package shunt.routing\ndestination := {destination}")
+            };
+            store.install_destination(
+                "test-user",
+                ReplacePolicy {
+                    base_revision: index as i64 + 1,
+                    source,
+                },
+            )?;
+            let pending = show(&store)?;
+            assert_eq!(pending["effective_status"], "ready");
+            assert_eq!(pending["route"], json!({"kind":"held","reason":"pending"}));
+            assert_eq!(pending["hold_reason"], "route_pending");
+            let work = store
+                .next_destination(PROJECT)?
+                .expect("show must not publish a route");
+            store.publish_destination(PROJECT, work.evaluate().unwrap())?;
+            let routed = show(&store)?;
+            assert_eq!(routed["effective_status"], "ready");
+            assert_eq!(routed["route"], destination);
+            assert!(routed["pickup_hold_reason"].is_null());
+
+            if destination["kind"] == "agent" {
+                store.set_project_pickup(
+                    "test-user",
+                    Some(PROJECT),
+                    crate::project_pause::SetPickup {
+                        base_revision: 1,
+                        paused: true,
+                    },
+                )?;
+                let paused = show(&store)?;
+                assert_eq!(paused["effective_status"], "ready");
+                assert_eq!(paused["route"], destination);
+                assert_eq!(paused["pickup_hold_reason"], "project_pickup_paused");
+                assert_eq!(paused["hold_reason"], "project_pickup_paused");
+                store.set_project_pickup(
+                    "test-user",
+                    Some(PROJECT),
+                    crate::project_pause::SetPickup {
+                        base_revision: 2,
+                        paused: false,
+                    },
+                )?;
+            }
+        }
+
+        store.db.execute(
+            "UPDATE restore_control SET restore_id=?",
+            [Uuid::new_v4().to_string()],
+        )?;
+        let held_restore = show(&store)?;
+        assert_eq!(held_restore["effective_status"], "ready");
+        assert_eq!(
+            held_restore["route"],
+            json!({"kind":"held","reason":"undefined"})
+        );
+        assert_eq!(held_restore["pickup_hold_reason"], "restore_hold");
+        assert_eq!(held_restore["hold_reason"], "route_undefined");
+
+        // An ineligible issue never publishes a destination from a retained policy row.
+        store.db.execute(
+            "UPDATE issues SET manually_parked=1 WHERE id=?",
+            [issue.to_string()],
+        )?;
+        let parked = show(&store)?;
+        assert_eq!(parked["effective_status"], "parked");
+        assert_eq!(parked["route"], json!({"kind":"ineligible"}));
+        Ok(())
+    }
+
+    #[test]
+    fn issue_show_does_not_apply_the_viewers_stop_hold_to_other_work() -> anyhow::Result<()> {
+        let fixture = recovery_tests::Fixture::new();
+        let mut store = fixture.open();
+        let earlier = recovery_tests::issue(&mut store);
+        let attempt = recovery_tests::claim(&mut store);
+        let execution = Uuid::new_v4();
+        store.start(
+            attempt.run_id,
+            &attempt.run_key,
+            Start {
+                execution_id: execution,
+            },
+        )?;
+        store.finish(
+            attempt.run_id,
+            &attempt.run_key,
+            execution,
+            Finish {
+                process: ProcessResult::Exited {
+                    code: 0,
+                    checkouts: vec![],
+                },
+                usage: None,
+            },
+        )?;
+        assert_eq!(
+            store.show("test-user", earlier)?["run"]["stop_pending"],
+            true
+        );
+        let current = recovery_tests::issue(&mut store);
+
+        let alternate_member = format!("sk-shu-{}", "ab".repeat(32));
+        let fingerprint = hex::encode(execution_access::fingerprint(&alternate_member).unwrap());
+        store.grant_member("test-user", "member".into(), &fingerprint)?;
+        let alternate_key = format!("sk-shn-{}", "cd".repeat(32));
+        let alternate = store.register_runner(
+            &alternate_member,
+            crate::runner_registration::Register {
+                name: "alternate runner".into(),
+                bearer: alternate_key.clone(),
+            },
+        )?;
+        let generation = store.declare(&alternate_key, None, Declaration::local_command())?;
+        let consent = store.issue_consent(&alternate_member, Some(PROJECT), current)?;
+        assert!(
+            store
+                .set_issue_consent(
+                    &alternate_member,
+                    Some(PROJECT),
+                    current,
+                    crate::issue_consent::SetConsent {
+                        base_version: consent.version,
+                        allowed: true
+                    },
+                )?
+                .allowed
+        );
+
+        for (index, destination) in [
+            json!({"kind":"external_actor","actor":"ci"}),
+            json!({"kind":"any_user"}),
+            json!({"kind":"agent"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.install_destination(
+                "test-user",
+                ReplacePolicy {
+                    base_revision: index as i64 + 1,
+                    source: format!("package shunt.routing\ndestination := {destination}"),
+                },
+            )?;
+            let work = {
+                let tx = store.db.unchecked_transaction()?;
+                Store::observe_destination(&tx, current, PROJECT)?.unwrap()
+            };
+            store.publish_destination(PROJECT, work.evaluate().unwrap())?;
+            let view = store.show("test-user", current)?;
+            assert_eq!(view["effective_status"], "ready");
+            assert_eq!(view["route"], destination);
+            assert_eq!(view["pickup_hold_reason"], Value::Null);
+            assert_eq!(
+                view["hold_reason"],
+                format!("awaiting verified local stop for run {}", attempt.run_id)
+            );
+        }
+        let available = store
+            .availability_for(alternate.id, generation)?
+            .expect("the alternate runner can pick up the agent-routed issue");
+        assert_eq!(available.project_id, PROJECT);
         Ok(())
     }
 
