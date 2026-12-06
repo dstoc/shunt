@@ -832,12 +832,8 @@ fn main() -> Result<()> {
                 | Issue::Actions { .. }
                 | Issue::Transition { .. } => unreachable!(),
                 Issue::Revoke { id, claim } => {
-                    let id = project.resolve(&id)?;
-                    client::request(api.post(
-                        &format!("/v1/issues/{id}/claims/{claim}/revoke"),
-                        &key,
-                        &(),
-                    ))?;
+                    let path = project.owner_issue_path(&id)?;
+                    client::request(api.post(&format!("{path}/claims/{claim}/revoke"), &key, &()))?;
                     return Ok(());
                 }
                 Issue::Approve {

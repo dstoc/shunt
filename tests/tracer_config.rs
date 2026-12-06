@@ -366,6 +366,31 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         &format!("/v1/issues?run_id={ISSUE}&execution_id={FOREIGN}"),
     )]);
 
+    for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
+        let mut revoke = owner();
+        revoke
+            .env("SHUNT_PROJECT", ambient)
+            .args(["issue", "revoke", issue, "--claim", FOREIGN]);
+        assert!(bounded_output(revoke).await.status.success());
+        expect(&[
+            (Method::GET, &catalog(NAME)),
+            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+            (
+                Method::POST,
+                &format!("/v1/projects/ops-7/issues/{ISSUE}/claims/{FOREIGN}/revoke"),
+            ),
+        ]);
+    }
+    let mut revoke = owner();
+    revoke
+        .env("SHUNT_PROJECT", "missing")
+        .args(["issue", "revoke", ISSUE, "--claim", FOREIGN]);
+    assert!(bounded_output(revoke).await.status.success());
+    expect(&[(
+        Method::POST,
+        &format!("/v1/issues/{ISSUE}/claims/{FOREIGN}/revoke"),
+    )]);
+
     let mut edit = owner();
     edit.args([
         "issue",

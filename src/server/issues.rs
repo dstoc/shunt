@@ -84,13 +84,20 @@ pub(super) async fn move_issue(
     result.map(|()| StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct RevokeClaimPath {
+    project: Option<String>,
+    id: Uuid,
+    claim: Uuid,
+}
+
 pub(super) async fn revoke_claim(
     State(app): State<App>,
-    Path((issue, claim)): Path<(Uuid, Uuid)>,
+    Path(path): Path<RevokeClaimPath>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
-    app.change(move |db| db.revoke_claim(&key, issue, claim))
+    app.change(move |db| db.revoke_claim(&key, path.project.as_deref(), path.id, path.claim))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
