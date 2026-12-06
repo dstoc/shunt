@@ -161,3 +161,70 @@ pub(crate) fn pin(check: &GateCheck) -> Option<(Uuid, ArtifactKind)> {
         _ => None,
     }
 }
+
+/// Resolve PR pins from the current entry and its authorized preflight.
+pub(super) fn preflight_pull_requests(
+    tx: &Transaction<'_>,
+    issue: &str,
+    view: &WorkflowView,
+) -> Result<Vec<PullRequestEvidence>> {
+    // Deduplicate pins shared by several actions. Keep the aggregate read
+    // bounded even if a definition requires many individually valid links.
+    let mut pins: std::collections::BTreeSet<_> = view
+        .artifact_gates
+        .values()
+        .flatten()
+        .filter_map(|gate| match pin(gate)? {
+            (id, ArtifactKind::PullRequest) => Some(id),
+            _ => None,
+        })
+        .collect();
+    if let Some(entry) = view.entry.as_ref() {
+        let mut query = tx.prepare_cached(
+            "SELECT v.id,v.name
+             FROM activity a INDEXED BY artifact_visit_history
+             JOIN transition_evidence e ON e.sequence=a.sequence AND e.issue=a.issue_id
+             JOIN artifact_versions v ON v.id=e.file_id AND v.issue=e.issue AND v.kind='pull_request'
+             WHERE a.issue_id=?1 AND a.issue_version=?2 AND a.workflow_state=?3
+               AND a.kind IN ('issue_created','proposal_approved','issue_transitioned','issue_directly_moved')
+               AND a.kind='issue_transitioned'",
+        )?;
+        let mut rows = query.query(params![issue, entry.entry_version, entry.state.as_str()])?;
+        // An incoming gate can identify the PR to check even when the
+        // outgoing gate requires a different artifact (such as a CI result).
+        while let Some(row) = rows.next()? {
+            let id = parse_id(&row.get::<_, String>(0)?)?;
+            let name = row.get::<_, String>(1)?;
+            if current_publication(tx, issue, &name, view.version)?.is_some_and(|p| p.id == id) {
+                pins.insert(id);
+            }
+        }
+    }
+    if pins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut remaining = crate::artifacts::LIMIT * MAX_REQUIREMENTS;
+    let mut query = tx.prepare_cached(
+        "SELECT content FROM artifact_versions v JOIN artifact_blobs b USING(sha256)
+         WHERE v.issue=?1 AND v.id=?2 AND v.kind='pull_request'",
+    )?;
+    pins.into_iter()
+        .map(|id| {
+            let mut rows = query.query(params![issue, id.to_string()])?;
+            let row = rows.next()?.ok_or(Error::InvalidActivity)?;
+            let content = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+            remaining = remaining.checked_sub(content.len()).ok_or(Error::Conflict(
+                "pull request evidence exceeds preflight limit",
+            ))?;
+            crate::artifacts::validate_payload(ArtifactKind::PullRequest, content)
+                .map_err(|_| Error::InvalidActivity)?;
+            let url = std::str::from_utf8(content)
+                .map_err(|_| Error::InvalidActivity)?
+                .to_owned();
+            Ok(PullRequestEvidence {
+                version_id: id,
+                url,
+            })
+        })
+        .collect()
+}

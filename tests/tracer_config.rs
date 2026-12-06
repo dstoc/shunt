@@ -1635,7 +1635,11 @@ fn issue_output_help_uses_the_selected_key_kind() {
         (owner, "usage", "usage: JsonValue | null"),
         (owner, "actions", "Use issue transition"),
         (run, "actions", "type ClaimWorkflow ="),
-        (integration, "actions", "or null when unavailable."),
+        (
+            integration,
+            "actions",
+            "authorized by the current entry or an available action.",
+        ),
         (
             integration,
             "transition",
@@ -1648,13 +1652,20 @@ fn issue_output_help_uses_the_selected_key_kind() {
     }
     for (key, verb, root, has_route) in [
         (owner, "actions", "ExternalWorkflow", true),
-        (integration, "actions", "ExternalWorkflow", true),
+        (integration, "actions", "QualifiedActorWorkflow", true),
         (run, "actions", "ClaimWorkflow", false),
         (integration, "transition", "WorkflowView", false),
         (owner, "transition", "WorkflowView", false),
     ] {
         let page = render(key, verb);
-        assert_workflow_declarations(&page, root, &[]);
+        let extra: &[&str] = if key == integration && verb == "actions" {
+            assert!(page.contains("pull_requests?:"), "{page}");
+            &["PullRequestEvidence"]
+        } else {
+            assert!(!page.contains("pull_requests"), "{page}");
+            &[]
+        };
+        assert_workflow_declarations(&page, root, extra);
         assert!(page.contains("type StateEntry ="), "{page}");
         assert!(page.contains("workflow_state: WorkflowStateId"), "{page}");
         assert!(page.contains("state_entry_version: number"), "{page}");
@@ -1674,10 +1685,9 @@ fn issue_output_help_uses_the_selected_key_kind() {
     for (key, verb) in [(owner, "actions"), (run, "actions"), (run, "transition")] {
         assert!(render(key, verb).contains("project/number, or bare number in scope"));
     }
-    for verb in ["actions", "transition"] {
-        assert!(render(integration, verb).contains("Issue UUID."));
-        assert!(!render(integration, verb).contains("bare number"));
-    }
+    assert!(render(integration, "actions").contains("project/number, or number with --project."));
+    assert!(render(integration, "transition").contains("Issue UUID."));
+    assert!(!render(integration, "transition").contains("bare number"));
     for key in [owner, run, integration] {
         assert!(render(key, "transition").contains("<ISSUE> <ACTION>"));
     }
@@ -1752,11 +1762,15 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(!entry("activate"));
         assert!(entry("transition"));
     }
-    for (key, diagnostic) in [
-        (integration, "this key requires an issue UUID"),
-        (run, "configure SHUNT_AGENT_RUN"),
+    for (key, issue, diagnostic) in [
+        (
+            integration,
+            "1",
+            "provide an issue UUID or an explicit project",
+        ),
+        (run, "default/1", "configure SHUNT_AGENT_RUN"),
     ] {
-        let result = bounded_output(render(key, &["issue", "actions", "default/1"])).await;
+        let result = bounded_output(render(key, &["issue", "actions", issue])).await;
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains(diagnostic));
@@ -3634,5 +3648,65 @@ async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
             "{help}"
         );
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn qualified_integration_preflight_makes_one_project_bound_request() {
+    const ISSUE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let sent = sent.clone();
+            async move {
+                sent.send((method, uri, headers["authorization"].clone()))
+                    .unwrap();
+                Json(json!({"issue_id":ISSUE}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (args, path) in [
+        (
+            vec!["--project", "ops", "issue", "actions", ISSUE],
+            format!("/instances/lab/v1/integration/projects/ops/issues/{ISSUE}/workflow"),
+        ),
+        (
+            vec!["issue", "actions", "ops/42"],
+            "/instances/lab/v1/integration/projects/ops/issues/42/workflow".into(),
+        ),
+        (
+            vec!["issue", "actions", ISSUE],
+            format!("/instances/lab/v1/issues/{ISSUE}/workflow"),
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_INSTANCE", "lab")
+            .env("SHUNT_PROJECT", "not-selected-for-an-integration")
+            .env("SHUNT_API_KEY", "sk-she-test")
+            .args(args);
+        assert_eq!(
+            parse_report(bounded_output(command).await),
+            json!({"issue_id":ISSUE})
+        );
+        let (method, uri, bearer) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.to_string(), path);
+        assert_eq!(bearer, "Bearer sk-she-test");
+        assert!(received.try_recv().is_err());
+    }
+    let mut invalid = cli();
+    invalid
+        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_API_KEY", "sk-she-test")
+        .args(["--project", "auto", "issue", "actions", ISSUE]);
+    assert!(!bounded_output(invalid).await.status.success());
+    assert!(received.try_recv().is_err());
     server.abort();
 }

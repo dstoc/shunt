@@ -697,9 +697,11 @@ fn main() -> Result<()> {
                 Issue::Actions { issue } => {
                     anyhow::ensure!(
                         cli.project.is_none()
-                            || api_key::Kind::from_env() == Some(api_key::Kind::Owner)
-                                && !agent_issue_selected(),
-                        "--project is only supported for direct-user issue actions"
+                            || matches!(
+                                api_key::Kind::from_env(),
+                                Some(api_key::Kind::Owner | api_key::Kind::Integration)
+                            ) && !agent_issue_selected(),
+                        "--project is not supported for these issue actions"
                     );
                     if agent_issue_selected() {
                         let (run, execution_id, key) = require_agent_work_credentials()?;
@@ -721,10 +723,19 @@ fn main() -> Result<()> {
                         }
                         .owner_show_path(&issue, cli.project.as_deref())?
                     } else {
-                        let IssueReference::Id(issue) = issue else {
-                            anyhow::bail!("this key requires an issue UUID");
-                        };
-                        format!("/v1/issues/{issue}")
+                        let (reference, qualified) = issue.relation_path_operand();
+                        match qualified.or(cli.project.as_deref()) {
+                            Some(selected)
+                                if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) =>
+                            {
+                                let project = issue_reference::explicit_project_id(selected)?;
+                                format!("/v1/integration/projects/{project}/issues/{reference}")
+                            }
+                            _ if matches!(issue, IssueReference::Id(_)) => {
+                                format!("/v1/issues/{reference}")
+                            }
+                            _ => anyhow::bail!("provide an issue UUID or an explicit project"),
+                        }
                     };
                     return print_json(&client::request(
                         api.get(&format!("{path}/workflow"), &key),
