@@ -219,7 +219,7 @@ authorized execution can replay its exact request after the issue is claimed.
 
 ## Reaffirm artifact evidence
 
-Use the direct owner key to reaffirm the current file or folder version for a
+Use the direct owner key to reaffirm the current artifact version for a
 name. Read the issue version and use the exact source UUID. If a file and folder
 share the name, use the latest publication across the two kinds.
 
@@ -236,7 +236,7 @@ original receipt. The HTTP equivalent is
 `POST /v1/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
 `source_version`, `base_version`, and `request_id`.
 
-To reaffirm a file or folder in a selected project, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The HTTP route is `POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with the stable project ID and issue UUID. Bare UUIDs use the configured-project route. An archived project allows exact retries, but not new reaffirmations.
+To reaffirm an artifact in a selected project, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The HTTP route is `POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with the stable project ID and issue UUID. Bare UUIDs use the configured-project route. An archived project allows exact retries, but not new reaffirmations.
 
 ## Follow qualified project activity
 
@@ -252,7 +252,7 @@ Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to rea
 
 Post to `/v1/agents/{id}/issues/{issue}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version`, `workflow_revision`, and the ordered `evidence_versions` array for gated actions. `issue transition ISSUE ACTION` requires `--base-version` and `--workflow-revision`. Repeat `--evidence-version UUID` for each satisfied gate shown by `issue actions`, in definition order. An action that changes the state ends that claim. An exact replay with the original revision returns the committed result while the same execution remains authorized.
 
-A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication can be a file or folder and must match the configured kind when specified. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
+A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication must match the configured kind and, for file or text evidence, the declared media-type prefix when specified. A newer publication of the wrong kind does not fall back to an older one. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
 
 External workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
 
@@ -344,7 +344,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 55 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 56 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Cancel an agent or revoke a claim
 
@@ -535,7 +535,9 @@ SHUNT_SERVER="$url" "$bin" artifact download "$id" "$version_id" ./saved-result.
 
 Upload and current return the immutable `version_id` and the issue version at publication. Download requires the owning issue reference, the exact version UUID, and a fresh destination path. The HTTP response serves opaque bytes as an attachment. The server treats a name as a label and keeps all versions. Equal content shares one SHA-256 blob across this instance. Each publication records its workflow entry if one exists, advances the issue version and emits one `artifact_published` event. Replacing a name preserves downloads of earlier versions.
 
-Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish or download a file in a selected project. The HTTP forms are `POST /v1/projects/{project}/issues/{id}/artifacts` and `GET /v1/projects/{project}/issues/{id}/artifacts/{version}`. Retain the returned version UUID for evidence selection and historical downloads. Owner `artifact list`, `artifact show`, `artifact current`, and `artifact get` also support qualified references. Folder reads use the configured project.
+Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish or download non-folder evidence in a selected project. The HTTP forms are `POST /v1/projects/{project}/issues/{id}/artifacts` and `GET /v1/projects/{project}/issues/{id}/artifacts/{version}`. Retain the returned version UUID for evidence selection and historical downloads. Owner `artifact list`, `artifact show`, `artifact current`, and `artifact get` also support qualified references. Owner folder reads also accept qualified references.
+
+For non-folder evidence, pass one input to `artifact upload`: a file path, `--text` to read UTF-8 from standard input, `--link URL`, or `--pull-request URL`. Links require absolute HTTP(S) URLs without user information; pull-request references require HTTPS. Shunt saves the URL as supplied and does not open it or verify a pull request. A file or text upload can declare `--content-type` for workflow gates. Text defaults to `text/plain`; an untyped file has no declared media type. Exact downloads are always byte attachments.
 
 An admitted agent uses the same upload command with the issue UUID, the observed issue version, and the run credentials injected by the executor. Shunt resolves the agent's live claim on that issue in its current state visit. An exact retry returns the original receipt only while that same claim remains live. Use a fresh request UUID for new evidence under a later claim. The HTTP form is `POST /v1/agents/{run}/executions/{execution}/issues/{issue}/artifacts` with the same metadata and file bytes as the owner upload.
 
@@ -609,7 +611,7 @@ shunt --project 'Ops / Night Shift' issue list
 
 Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name match. For owner issue list and create, context, usage export, and project settings, `--project` overrides the environment. Without either selector, the CLI chooses the sole accessible project. If the registry lists zero projects or shows more than one, choose explicitly after checking `shunt project list`.
 
-For owner issue show, edit, comment, comments, actions, activate, approve, reject, move, block and unblock, and file artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
+For owner issue show, edit, comment, comments, actions, activate, approve, reject, move, block and unblock, and artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
 Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits, and folder operations follow the same project rules. Duplicate edits remain limited to the configured project. UUID handling is unchanged.
 

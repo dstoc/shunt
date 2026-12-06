@@ -1185,14 +1185,20 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(fs::read(&absent).unwrap(), configured_bytes);
 
+    let file_metadata = |receipt: &Value| {
+        json!({
+            "version_id":receipt["version_id"],"issue_version":receipt["issue_version"],
+            "kind":"file","content_type":null
+        })
+    };
     let sibling_names = owner(&url, &["artifact", "list", "Ops Team/1", "--json"]);
     assert_eq!(
         sibling_names,
-        json!({"items":[{"name":"proof","version_id":held["version_id"],"issue_version":held["issue_version"]}],"next_after":null})
+        json!({"items":[{"name":"proof","version_id":held["version_id"],"issue_version":held["issue_version"],"kind":"file","content_type":null}],"next_after":null})
     );
     assert_eq!(
         owner(&url, &["artifact", "list", "1", "--json"]),
-        json!({"items":[{"name":"proof","version_id":configured["version_id"],"issue_version":configured["issue_version"]}],"next_after":null})
+        json!({"items":[{"name":"proof","version_id":configured["version_id"],"issue_version":configured["issue_version"],"kind":"file","content_type":null}],"next_after":null})
     );
     let versions = command()
         .env("SHUNT_API_KEY", USER)
@@ -1202,18 +1208,18 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         .output()
         .unwrap();
     assert!(versions.status.success(), "{versions:?}");
-    let history = json!({"name":"proof","current":held,"history":[receipt],"next_before":null});
+    let history = json!({"name":"proof","current":file_metadata(&held),"history":[file_metadata(&receipt)],"next_before":null});
     assert_eq!(
         serde_json::from_slice::<Value>(&versions.stdout).unwrap(),
         history
     );
     assert_eq!(
         owner(&url, &["artifact", "current", "ops/1", "proof"]),
-        held
+        file_metadata(&held)
     );
     assert_eq!(
         owner(&url, &["artifact", "current", default_id, "proof"]),
-        configured
+        file_metadata(&configured)
     );
 
     let exact_query = format!("?name=proof&version={pinned}");
@@ -1226,11 +1232,13 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             .send()
             .unwrap()
     };
+    let expected_current = file_metadata(&held);
+    let expected_exact = file_metadata(&receipt);
     for (suffix, expected, no_store) in [
         ("/names", &sibling_names, true),
         ("/versions?name=proof", &history, true),
-        ("?name=proof", &held, false),
-        (&exact_query, &receipt, false),
+        ("?name=proof", &expected_current, false),
+        (&exact_query, &expected_exact, false),
     ] {
         let response = metadata("ops", issue, suffix, USER)
             .error_for_status()

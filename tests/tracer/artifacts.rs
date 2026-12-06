@@ -26,6 +26,15 @@ fn run(url: &str, args: &[&str]) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
+fn file_metadata(receipt: &Value) -> Value {
+    serde_json::json!({
+        "version_id": receipt["version_id"],
+        "issue_version": receipt["issue_version"],
+        "kind": "file",
+        "content_type": null
+    })
+}
+
 #[test]
 fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -50,10 +59,13 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
             "1",
         ],
     )?;
-    assert_eq!(run(&url, &["artifact", "current", id, name])?, receipt);
+    assert_eq!(
+        run(&url, &["artifact", "current", id, name])?,
+        file_metadata(&receipt)
+    );
     assert_eq!(
         run(&url, &["artifact", "show", id, name, "--json"])?,
-        serde_json::json!({"name": name, "current": receipt, "history": [], "next_before": null})
+        serde_json::json!({"name": name, "current": file_metadata(&receipt), "history": [], "next_before": null})
     );
     let help = owner_cli(&url)
         .args(["artifact", "show", "--help"])
@@ -61,9 +73,9 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout)?;
     assert!(help.contains("JSON Output (--json)"));
-    assert!(help.contains("\n  current: Receipt,\n  history: Array<Receipt>,\n"));
+    assert!(help.contains("\n  current: Version,\n  history: Array<Version>,\n"));
     assert!(help.contains("\n  next_before: number | null,\n"));
-    assert_eq!(help.matches("type Receipt =").count(), 1);
+    assert_eq!(help.matches("type Version =").count(), 1);
     for field in receipt.as_object().unwrap().keys() {
         assert!(help.contains(&format!("\n  {field}: ")));
     }
@@ -73,7 +85,7 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     assert_eq!(
         run(&url, &["artifact", "list", &number, "--json"])?,
         serde_json::json!({
-            "items": [{"name": name, "version_id": receipt["version_id"], "issue_version": 2}],
+            "items": [{"name": name, "version_id": receipt["version_id"], "issue_version": 2, "kind": "file", "content_type": null}],
             "next_after": null
         })
     );
@@ -82,7 +94,7 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
         .output()?;
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout)?;
-    assert!(help.contains("items: Array<FileName>"));
+    assert!(help.contains("items: Array<ArtifactName>"));
     assert!(help.contains("next_after: string | null"));
     assert!(help.contains("name: string"));
     assert!(help.contains("version_id: string"));
@@ -188,9 +200,10 @@ fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
     for number in (1..34).rev() {
         publish(&format!("file-{number:02}"))?;
     }
-    let mut versions = (0..34)
+    let versions = (0..34)
         .map(|_| publish("file-00"))
         .collect::<Result<Vec<_>>>()?;
+    let mut versions: Vec<_> = versions.iter().map(file_metadata).collect();
     versions.reverse();
     let first = run(&url, &["artifact", "list", id, "--json"])?;
     assert_eq!(first["items"].as_array().unwrap().len(), 32);
@@ -236,7 +249,7 @@ fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
             "--json",
         ],
     )?;
-    assert_eq!(tail["current"], newer);
+    assert_eq!(tail["current"], file_metadata(&newer));
     assert_eq!(tail["history"].as_array().unwrap(), &versions[33..]);
     assert!(tail["next_before"].is_null());
     Ok(())
@@ -293,7 +306,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let mut response = String::new();
     socket.read_to_string(&mut response)?;
     assert!(!response.starts_with("HTTP/1.1 2"));
-    assert_eq!(run(&url, &current)?, v1);
+    assert_eq!(run(&url, &current)?, file_metadata(&v1));
     let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
     let endpoint = format!("{url}/v1/issues/{issue}/artifacts");
     let params = [
@@ -344,7 +357,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     let (server, url) = start_server(&db, root.path())?;
     fs::write(&path, b"<html>second version</html>")?;
     assert!(run(&url, &replace).is_err());
-    assert_eq!(run(&url, &current)?, v1);
+    assert_eq!(run(&url, &current)?, file_metadata(&v1));
     server.stop()?;
     {
         let sql = Connection::open(&db)?;
@@ -356,7 +369,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     assert!(run(&url, &upload).is_err());
     let v2 = run(&url, &replace)?;
     assert_ne!(v2["version_id"], v1["version_id"]);
-    assert_eq!(run(&url, &current)?, v2);
+    assert_eq!(run(&url, &current)?, file_metadata(&v2));
     fs::write(&path, &first)?;
     assert_eq!(run(&url, &upload)?, v1);
     run(
@@ -385,10 +398,10 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         assert_eq!(counts, (2, 3, 3));
     }
     let (_server, url) = start_server(&restored, root.path())?;
-    assert_eq!(run(&url, &current)?, v2);
+    assert_eq!(run(&url, &current)?, file_metadata(&v2));
     let shown = run(&url, &["artifact", "show", issue, "log", "--json"])?;
-    assert_eq!(shown["current"], v2);
-    assert_eq!(shown["history"], serde_json::json!([v1]));
+    assert_eq!(shown["current"], file_metadata(&v2));
+    assert_eq!(shown["history"], serde_json::json!([file_metadata(&v1)]));
     for (id, expected) in [
         (id1, first.as_slice()),
         (

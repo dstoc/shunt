@@ -1,5 +1,5 @@
 use super::*;
-use crate::artifacts::{FindVersion, ListNames, Reaffirm, Receipt, ShowVersions, Upload};
+use crate::artifacts::{FindVersion, ListNames, Reaffirm, Receipt, ShowVersions, Upload, Version};
 use axum::extract::rejection::QueryRejection;
 
 pub(super) async fn upload(
@@ -84,7 +84,7 @@ pub(super) async fn find_version(
     Path(ArtifactMetadataPath { project, id }): Path<ArtifactMetadataPath>,
     Query(query): Query<FindVersion>,
     headers: HeaderMap,
-) -> Result<Json<Receipt>, ApiError> {
+) -> Result<Json<Version>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
         app.db(move |db| {

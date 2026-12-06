@@ -168,7 +168,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
                     ),
                     path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders") => (
                         StatusCode::OK,
-                        Json(json!({"version_id":FOREIGN,"issue_version":2})),
+                        Json(json!({"version_id":FOREIGN,"issue_version":2,"kind":"file","content_type":null})),
                     ),
                     path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/folders/{FOREIGN}") => (
                         StatusCode::OK,

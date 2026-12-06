@@ -14,7 +14,7 @@ pub(crate) fn requirements(
     edge: &str,
 ) -> Result<Vec<ArtifactRequirement>> {
     let mut query = db.prepare(
-        "SELECT position,name,kind FROM workflow_edge_gates WHERE revision=? AND edge_id=? ORDER BY position",
+        "SELECT position,name,kind,content_type_prefix FROM workflow_edge_gates WHERE revision=? AND edge_id=? ORDER BY position",
     )?;
     let mut rows = query.query(params![revision, edge])?;
     let mut items = Vec::new();
@@ -24,14 +24,12 @@ pub(crate) fn requirements(
         }
         let kind = match row.get::<_, Option<String>>(2)?.as_deref() {
             None => None,
-            Some("file") => Some(ArtifactKind::File),
-            Some("folder") => Some(ArtifactKind::Folder),
-            Some(_) => return Err(Error::InvalidActivity),
+            Some(kind) => Some(ArtifactKind::from_name(kind).ok_or(Error::InvalidActivity)?),
         };
         items.push(ArtifactRequirement {
             name: row.get(1)?,
             kind,
-            content_type_prefix: None,
+            content_type_prefix: row.get(3)?,
         });
     }
     Ok(items)
@@ -47,20 +45,28 @@ pub(crate) fn evaluate(
     if gates.is_empty() {
         return Ok(Vec::new());
     }
-    let mut current = HashMap::with_capacity(gates.len());
+    let mut publications = HashMap::with_capacity(gates.len());
     for gate in &gates {
         let Some(publication) = current_publication(db, issue, &gate.name, observed_version)?
         else {
             continue;
         };
-        let version = CurrentArtifactVersion {
-            version_id: publication.id,
-            state_entry_version: publication.entry.filter(|_| publication.base >= entry),
-            kind: publication.kind,
-            content_type: None,
-        };
-        current.insert(gate.name.as_str(), version);
+        publications.insert(gate.name.as_str(), publication);
     }
+    let current = publications
+        .iter()
+        .map(|(&name, publication)| {
+            (
+                name,
+                CurrentArtifactVersion {
+                    version_id: publication.id,
+                    state_entry_version: publication.entry.filter(|_| publication.base >= entry),
+                    kind: publication.kind,
+                    content_type: publication.content_type.as_deref(),
+                },
+            )
+        })
+        .collect();
     let statuses = evaluate_artifact_gates(&gates, entry, &current);
     let kinds: Vec<_> = gates
         .iter()
@@ -84,6 +90,7 @@ pub(super) struct Publication {
     pub entry: Option<i64>,
     pub kind: ArtifactKind,
     pub base: i64,
+    pub content_type: Option<String>,
 }
 
 pub(super) fn current_publication(
@@ -95,10 +102,10 @@ pub(super) fn current_publication(
     // One indexed seek per kind and exact name. Both publishers advance the
     // issue version, so a publication belongs to the snapshot iff base < observed.
     let mut query = db.prepare_cached(
-        "SELECT id,state_entry_version,1 AS is_file,base_version FROM artifact_versions
+        "SELECT id,state_entry_version,kind,base_version,content_type FROM artifact_versions
          WHERE issue=?1 AND name=?2 AND base_version<?3
          UNION ALL
-         SELECT id,state_entry_version,0,base_version FROM artifact_folders
+         SELECT id,state_entry_version,'folder',base_version,NULL FROM artifact_folders
          WHERE issue=?1 AND name=?2 AND base_version<?3
          ORDER BY base_version DESC LIMIT 2",
     )?;
@@ -110,12 +117,9 @@ pub(super) fn current_publication(
     let publication = Publication {
         id: parse_id(&row.get::<_, String>(0)?)?,
         entry: row.get(1)?,
-        kind: if row.get(2)? {
-            ArtifactKind::File
-        } else {
-            ArtifactKind::Folder
-        },
+        kind: ArtifactKind::from_name(&row.get::<_, String>(2)?).ok_or(Error::InvalidActivity)?,
         base,
+        content_type: row.get(4)?,
     };
     if rows.next()?.map(|row| row.get(3)).transpose()? == Some(base) {
         return Err(Error::InvalidActivity);

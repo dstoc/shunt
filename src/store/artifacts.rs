@@ -1,11 +1,14 @@
 use super::*;
 use crate::artifacts::{
-    Checked, FileName, ListNames, NamePage, Receipt, ShowVersions, VersionPage, check_name,
+    ArtifactName, Checked, ListNames, NamePage, Receipt, ShowVersions, Version, VersionPage,
+    check_name, validate_content_type, validate_payload,
 };
+use anyhow::Context as _;
+use shunt::workflow_graph::ArtifactKind;
 
 const PAGE_SIZE: usize = 32;
 
-fn publish_file(
+fn publish_blob(
     tx: &Transaction<'_>,
     issue: &str,
     publisher: Option<(&str, &str)>,
@@ -23,6 +26,7 @@ fn publish_file(
                 AND a.issue_version IS v.base_version+1
                 AND a.actor IS ?3 AND a.run_id IS ?4 AND a.claim_id IS ?5
                 AND v.name=?6 AND v.base_version=?7 AND v.sha256=?8
+                AND v.kind=?9 AND v.content_type IS ?10
          FROM artifact_versions v LEFT JOIN activity a ON a.sequence=v.publication_sequence
          WHERE v.issue=?1 AND v.request_id=?2",
             params![
@@ -33,7 +37,9 @@ fn publish_file(
                 claim,
                 meta.name,
                 meta.base_version,
-                body.digest
+                body.digest,
+                meta.kind.as_str(),
+                meta.content_type,
             ],
             |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
         )
@@ -82,8 +88,9 @@ fn publish_file(
     let version_id = Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO artifact_versions(
-             id,issue,name,request_id,base_version,state_entry_version,sha256,publication_sequence
-         ) VALUES(?,?,?,?,?,?,?,?)",
+             id,issue,name,request_id,base_version,state_entry_version,sha256,publication_sequence,
+             kind,content_type
+         ) VALUES(?,?,?,?,?,?,?,?,?,?)",
         params![
             version_id,
             issue,
@@ -92,7 +99,9 @@ fn publish_file(
             current,
             entry,
             body.digest,
-            sequence
+            sequence,
+            meta.kind.as_str(),
+            meta.content_type,
         ],
     )?;
     Ok(Receipt {
@@ -120,7 +129,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
         issues::require_project_issue(&tx, project, &issue)?;
-        let receipt = publish_file(&tx, &issue, None, body)?;
+        let receipt = publish_blob(&tx, &issue, None, body)?;
         tx.commit()?;
         Ok(receipt)
     }
@@ -139,7 +148,7 @@ impl Store {
             let claim = agents::live_claim_for_issue(tx, run, &issue)?;
             restore::allow_work(tx)?;
             project_archive::allow_issue_write(tx, &issue)?;
-            publish_file(tx, &issue, Some((run, &claim)), body)
+            publish_blob(tx, &issue, Some((run, &claim)), body)
         })
     }
 
@@ -150,7 +159,7 @@ impl Store {
         issue: Uuid,
         name: &str,
         version: Option<Uuid>,
-    ) -> Result<Receipt> {
+    ) -> Result<Version> {
         if !self.keys.user(key) {
             return Err(Error::Unauthorized);
         }
@@ -161,21 +170,21 @@ impl Store {
         };
         self.db
             .query_row(
-                "SELECT id,base_version+1 FROM artifact_versions WHERE id=? AND issue=? AND name=?",
+                "SELECT id,base_version+1,kind,content_type FROM artifact_versions WHERE id=? AND issue=? AND name=?",
                 params![version.to_string(), issue, name],
-                version_receipt,
+                version_metadata,
             )
             .optional()?
             .ok_or(Error::MissingArtifact)
     }
 
-    fn latest_artifact(&self, issue: &str, name: &str) -> Result<Receipt> {
+    fn latest_artifact(&self, issue: &str, name: &str) -> Result<Version> {
         self.db
             .prepare_cached(
-                "SELECT id,base_version+1 FROM artifact_versions WHERE issue=? AND name=?
+                "SELECT id,base_version+1,kind,content_type FROM artifact_versions WHERE issue=? AND name=?
                  ORDER BY base_version DESC LIMIT 1",
             )?
-            .query_row(params![issue, name], version_receipt)
+            .query_row(params![issue, name], version_metadata)
             .optional()?
             .ok_or(Error::MissingArtifact)
     }
@@ -203,7 +212,7 @@ impl Store {
             "SELECT name FROM artifact_versions WHERE issue=? AND name>? ORDER BY name LIMIT 1",
         )?;
         let start = query.after.as_deref().unwrap_or("");
-        let mut items: Vec<FileName> = Vec::with_capacity(PAGE_SIZE);
+        let mut items: Vec<ArtifactName> = Vec::with_capacity(PAGE_SIZE);
         let next_after = loop {
             let after = items.last().map_or(start, |item| &item.name);
             let name = seek
@@ -214,7 +223,7 @@ impl Store {
                 break Some(after.to_owned());
             }
             let current = self.latest_artifact(&issue, &name)?;
-            items.push(FileName { name, current });
+            items.push(ArtifactName { name, current });
         };
         Ok(NamePage { items, next_after })
     }
@@ -241,13 +250,13 @@ impl Store {
             .unwrap_or(current.issue_version)
             .min(current.issue_version);
         let mut statement = self.db.prepare(
-            "SELECT id,base_version+1 FROM artifact_versions WHERE issue=? AND name=? AND base_version<?
+            "SELECT id,base_version+1,kind,content_type FROM artifact_versions WHERE issue=? AND name=? AND base_version<?
              ORDER BY base_version DESC LIMIT ?",
         )?;
         let mut history = statement
             .query_map(
                 params![issue, name, before - 1, PAGE_SIZE + 1],
-                version_receipt,
+                version_metadata,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let next_before = if history.len() > PAGE_SIZE {
@@ -289,11 +298,44 @@ impl Store {
     }
 }
 
-fn version_receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
-    Ok(Receipt {
+fn version_metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<Version> {
+    Ok(Version {
         version_id: row.get(0)?,
         issue_version: row.get(1)?,
+        kind: stored_kind(row, 2)?,
+        content_type: row.get(3)?,
     })
+}
+
+pub(super) fn stored_kind(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<ArtifactKind> {
+    let kind: String = row.get(column)?;
+    ArtifactKind::from_name(&kind).ok_or(rusqlite::Error::InvalidQuery)
+}
+
+pub(crate) fn verify_types(db: &Connection) -> anyhow::Result<()> {
+    let mut metadata = db.prepare("SELECT kind,content_type FROM artifact_versions")?;
+    let mut rows = metadata.query([])?;
+    while let Some(row) = rows.next()? {
+        let content_type: Option<&str> = row.get_ref(1)?.as_str_or_null()?;
+        validate_content_type(stored_kind(row, 0)?, content_type)
+            .context("invalid stored artifact content type")?;
+    }
+    // Validate bytes once per kind and digest, not once per version or
+    // reaffirmation. The separate blob verifier hashes every distinct blob.
+    let mut typed = db.prepare(
+        "SELECT content.kind,b.content FROM (
+            SELECT DISTINCT kind,sha256 FROM artifact_versions WHERE kind<>'file'
+         ) content JOIN artifact_blobs b USING(sha256)",
+    )?;
+    let mut rows = typed.query([])?;
+    while let Some(row) = rows.next()? {
+        validate_payload(stored_kind(row, 0)?, row.get_ref(1)?.as_blob()?)
+            .context("invalid stored typed artifact payload")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -304,6 +346,31 @@ mod tests {
     use crate::artifacts::{Reaffirm, Upload};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use ring::digest::{SHA256, digest};
+
+    #[test]
+    fn invalid_typed_payload_fails_verification_even_with_matching_digest() -> anyhow::Result<()> {
+        let db = schema_reference()?;
+        let url_with_credentials = b"https://user:fixture@example.invalid/review";
+        let sha = digest(&SHA256, url_with_credentials);
+        db.execute(
+            "INSERT INTO issues(number,id,task) VALUES(1,'fixture','evidence')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO artifact_blobs(sha256,content) VALUES(?,?)",
+            params![sha.as_ref(), url_with_credentials],
+        )?;
+        db.execute(
+            "INSERT INTO artifact_versions(id,issue,name,base_version,sha256,kind)
+             VALUES('fixture-evidence','fixture','review',1,?,'file')",
+            [sha.as_ref()],
+        )?;
+        verify_types(&db)?;
+        db.execute("UPDATE artifact_versions SET kind='pull_request'", [])?;
+        let error = verify_types(&db).unwrap_err();
+        assert!(format!("{error:#}").contains("invalid stored typed artifact payload"));
+        Ok(())
+    }
 
     #[test]
     fn owner_artifact_reads_and_writes_are_bound_to_the_requested_project() -> anyhow::Result<()> {
@@ -327,6 +394,8 @@ mod tests {
                 request_id,
                 base_version,
                 sha256: hex::encode(digest(&SHA256, bytes)),
+                kind: shunt::workflow_graph::ArtifactKind::File,
+                content_type: None,
             }
             .check(bytes.into())
         };

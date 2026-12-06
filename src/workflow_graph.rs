@@ -96,6 +96,31 @@ pub enum ArtifactKind {
     Folder,
 }
 
+impl ArtifactKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Link => "link",
+            Self::PullRequest => "pull_request",
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "text" => Some(Self::Text),
+            "link" => Some(Self::Link),
+            "pull_request" => Some(Self::PullRequest),
+            "file" => Some(Self::File),
+            "folder" => Some(Self::Folder),
+            _ => None,
+        }
+    }
+    pub const fn is_blob(self) -> bool {
+        !matches!(self, Self::Folder)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DefinitionError {
     #[error("workflow definition exceeds the byte limit")]

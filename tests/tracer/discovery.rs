@@ -295,7 +295,11 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
         "--base-version",
         "3",
     ]);
-    assert_eq!(artifact(&["current", "default/1", "proof"]), receipt);
+    assert_eq!(
+        artifact(&["current", "default/1", "proof"]),
+        json!({"version_id":receipt["version_id"],"issue_version":receipt["issue_version"],
+            "kind":"file","content_type":null})
+    );
 }
 
 #[test]

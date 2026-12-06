@@ -96,6 +96,7 @@ fn validate(db: &Connection, reference: &Connection) -> Result<Report> {
     crate::store::definitions::verify_project_references(db)?;
     crate::store::restore::identity(db)?;
     verify_artifact_blobs(db)?;
+    crate::store::artifacts::verify_types(db)?;
     crate::store::folders::verify_manifests(db)?;
     crate::store::artifact_reaffirmations::verify(db)?;
     verify_configured_evidence(db)?;
@@ -156,7 +157,6 @@ fn verify_workflow_publications(db: &Connection) -> Result<()> {
 
 fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
     use crate::store::gates;
-    use shunt::workflow_graph::ArtifactKind;
 
     const ERROR: &str = "inconsistent configured action evidence";
     let mut transitions = db.prepare(
@@ -208,10 +208,10 @@ fn verify_configured_evidence(db: &Connection) -> anyhow::Result<()> {
             let (id, kind) = gates::pin(check).context(ERROR)?;
             let pin = stored.next()?.context(ERROR)?;
             let id = id.to_string();
-            let (file, folder) = match kind {
-                ArtifactKind::File => (Some(id), None),
-                ArtifactKind::Folder => (None, Some(id)),
-                _ => anyhow::bail!(ERROR),
+            let (file, folder) = if kind.is_blob() {
+                (Some(id), None)
+            } else {
+                (None, Some(id))
             };
             ensure!(
                 pin.get::<_, usize>(0)? == position

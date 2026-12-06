@@ -52,7 +52,9 @@ CREATE TABLE workflow_edge_gates (
     edge_id TEXT NOT NULL,
     position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 15),
     name TEXT NOT NULL,
-    kind TEXT CHECK(kind IN ('file','folder')),
+    kind TEXT CHECK(kind IN ('text','link','pull_request','file','folder')),
+    content_type_prefix TEXT CHECK(length(content_type_prefix) BETWEEN 1 AND 128),
+    CHECK(content_type_prefix IS NULL OR kind IS NULL OR kind IN ('text','file')),
     PRIMARY KEY(revision,edge_id,position),
     UNIQUE(revision,edge_id,name),
     FOREIGN KEY(revision,edge_id) REFERENCES workflow_edges(revision,id)
@@ -436,6 +438,10 @@ CREATE TABLE artifact_versions (
     state_entry_version INTEGER,
     sha256 BLOB NOT NULL REFERENCES artifact_blobs(sha256),
     publication_sequence INTEGER UNIQUE REFERENCES activity(sequence),
+    kind TEXT NOT NULL DEFAULT 'file' CHECK(kind IN ('text','link','pull_request','file')),
+    content_type TEXT CHECK(length(content_type) BETWEEN 1 AND 128),
+    CHECK(kind IN ('text','file') OR content_type IS NULL),
+    CHECK(kind <> 'text' OR content_type IS NOT NULL),
     CHECK ((request_id IS NULL) = (publication_sequence IS NULL)),
     UNIQUE(issue,request_id),
     -- The last publication by issue version is the current pointer for the name.

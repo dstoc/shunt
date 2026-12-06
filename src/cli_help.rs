@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     api_key::Kind,
-    artifacts::{NamePage, Receipt, VersionPage, folder::Entry},
+    artifacts::{NamePage, Receipt, Version, VersionPage, folder::Entry},
     backup::Report,
     cli_config::ConfigReport,
     integration_grant::GrantView,
@@ -166,7 +166,8 @@ fn artifact_help(command: Command) -> Command {
         .mut_subcommands(|sub| match sub.get_name() {
             "list" => typed_help::<NamePage>(sub, "JSON Output (--json)\nThe default output is a table. Pass next_after to --after.", None),
             "show" => typed_help::<VersionPage>(sub, "JSON Output (--json)\nThe default output is a table.\nA null next_before means there are no older versions.", None),
-            "upload" | "current" | "reaffirm" => typed_help::<Receipt>(sub, "JSON Output", None),
+            "current" => typed_help::<Version>(sub, "JSON Output", None),
+            "upload" | "reaffirm" => typed_help::<Receipt>(sub, "JSON Output", None),
             _ => sub,
         })
         .mut_subcommand("folder", |folder| {

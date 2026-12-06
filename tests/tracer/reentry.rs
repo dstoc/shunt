@@ -2754,3 +2754,246 @@ fn unarchive_rejects_old_workflow_action_while_pickup_stays_paused() {
     assert_eq!(result["workflow_state"], BUILD);
     assert_eq!(show(&url, &local)["status"], "blocked");
 }
+
+#[test]
+fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
+    use std::io::Write as _;
+
+    let mut fixture = Fixture::new();
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    let text_gate = json!({"kind":"text","name":"notes","content_type_prefix":"text/"});
+    graph["transitions"][0]["requirements"] = json!([
+        text_gate,
+        {"kind":"pull_request","name":"review"}
+    ]);
+    graph["transitions"][2]["requirements"] = json!([text_gate]);
+    let definition = fixture.root.path().join("typed-artifacts.json");
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    allow_fixed_pair(&url, "default", BUILD);
+    policy(&url, 1, ROUTES);
+    let issue = create(&url, &["--workflow-revision", "13"]);
+    let note = "https://example.invalid/notes";
+    let input_id = Uuid::new_v4().to_string();
+    let command_line = |url: &str, key, args: &[&str]| {
+        let mut cmd = command();
+        cmd.env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", url)
+            .arg("artifact")
+            .args(args);
+        cmd
+    };
+    let parsed = |output: std::process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let text_upload = |base: i64, request: &str, media: &str| {
+        let mut child = command_line(
+            &url,
+            USER,
+            &[
+                "upload",
+                &issue,
+                "notes",
+                "--text",
+                "--content-type",
+                media,
+                "--base-version",
+                &base.to_string(),
+                "--request-id",
+                request,
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(note.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let initial_version = version(&url, &issue);
+    let first = parsed(text_upload(initial_version, &input_id, "text/markdown"));
+    assert_eq!(
+        parsed(text_upload(initial_version, &input_id, "text/markdown")),
+        first
+    );
+    assert!(
+        !text_upload(initial_version, &input_id, "text/plain")
+            .status
+            .success()
+    );
+    assert_eq!(version(&url, &issue), first["issue_version"]);
+    let link_request = Uuid::new_v4().to_string();
+    let link_base = version(&url, &issue).to_string();
+    let url_upload = |kind| {
+        command_line(
+            &url,
+            USER,
+            &[
+                "upload",
+                &issue,
+                "notes",
+                kind,
+                note,
+                "--base-version",
+                &link_base,
+                "--request-id",
+                &link_request,
+            ],
+        )
+        .output()
+        .unwrap()
+    };
+    let link = parsed(url_upload("--link"));
+    let changed_kind = url_upload("--pull-request");
+    assert!(!changed_kind.status.success());
+    assert!(
+        String::from_utf8_lossy(&changed_kind.stderr).contains("Shunt request rejected (HTTP 409)"),
+        "{changed_kind:?}"
+    );
+    assert_eq!(version(&url, &issue), link["issue_version"]);
+
+    let (stream, registration) = launch_fixture(&url);
+    let agent = Agent::registered(&registration);
+    agent.start(&url).error_for_status().unwrap();
+    let held = claim(&url, &agent, &issue);
+    let agent_actions = || {
+        http()
+            .get(format!(
+                "{url}/v1/agents/{}/issues/{issue}/workflow",
+                agent.id
+            ))
+            .bearer_auth(&agent.key)
+            .query(&[("execution_id", agent.execution)])
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let mismatched = agent_actions();
+    assert_eq!(
+        mismatched["artifact_gates"]["submit"][0]["status"], "type_mismatch",
+        "{mismatched:#}"
+    );
+    parsed(text_upload(
+        version(&url, &issue),
+        &Uuid::new_v4().to_string(),
+        "application/octet-stream",
+    ));
+    let mismatch = agent_actions();
+    assert_eq!(
+        mismatch["artifact_gates"]["submit"][0]["current_kind"],
+        "text"
+    );
+    assert_eq!(
+        mismatch["artifact_gates"]["submit"][0]["status"],
+        "type_mismatch"
+    );
+    let latest = parsed(text_upload(
+        version(&url, &issue),
+        &Uuid::new_v4().to_string(),
+        "text/markdown",
+    ));
+    let pr_url = "https://example.invalid/pulls/42";
+    let request = Uuid::new_v4().to_string();
+    let pr_version = version(&url, &issue).to_string();
+    let pr_args = [
+        "upload",
+        &issue,
+        "review",
+        "--pull-request",
+        pr_url,
+        "--base-version",
+        &pr_version,
+        "--request-id",
+        &request,
+    ];
+    let agent_upload = || {
+        command_line(&url, &agent.key, &pr_args)
+            .env("SHUNT_AGENT_RUN", &agent.id)
+            .env("SHUNT_AGENT_EXECUTION", agent.execution.to_string())
+            .output()
+            .unwrap()
+    };
+    let pr = parsed(agent_upload());
+    assert_eq!(parsed(agent_upload()), pr);
+    let agent_view = agent_actions();
+    assert_eq!(
+        agent_view["artifact_gates"]["submit"][0]["version_id"],
+        latest["version_id"]
+    );
+    assert_eq!(
+        agent_view["artifact_gates"]["submit"][1]["version_id"],
+        pr["version_id"]
+    );
+    post(
+        &format!("{url}/v1/agents/{}/claims/{held}/action",agent.id),
+        &agent.key,
+        json!({"execution_id":agent.execution,"action":"submit","body":{
+            "base_version":agent_view["version"],"workflow_revision":agent_view["workflow_revision"],
+            "evidence_versions":[latest["version_id"],pr["version_id"]]
+        }}),
+    ).error_for_status().unwrap();
+    assert!(!agent_upload().status.success());
+    finish(&url, &agent);
+    agent.stop(&url, agent.execution);
+    drop(stream);
+
+    let check = observed(&url, &issue);
+    assert_eq!(check["artifact_gates"]["accept"][0]["status"], "stale");
+    let fresh = parsed(
+        command_line(
+            &url,
+            USER,
+            &[
+                "reaffirm",
+                &issue,
+                "notes",
+                latest["version_id"].as_str().unwrap(),
+                "--base-version",
+                &version(&url, &issue).to_string(),
+                "--request-id",
+                &Uuid::new_v4().to_string(),
+            ],
+        )
+        .output()
+        .unwrap(),
+    );
+    let fresh_id = fresh["version_id"].as_str().unwrap();
+    let accepted = take(&url, &issue, "accept", version(&url, &issue), fresh_id);
+    assert_eq!(accepted["workflow_state"], DONE);
+    let pinned = show(&url, &issue)["transition_evidence"]["artifacts"][0].clone();
+    assert_eq!(pinned["version_id"], fresh_id);
+    assert_eq!(pinned["kind"], "text");
+    assert_eq!(pinned["content_type"], "text/markdown");
+
+    fixture.db = super::restore::restore_copy(&fixture, server).join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    assert_eq!(
+        show(&url, &issue)["transition_evidence"]["artifacts"][0],
+        pinned
+    );
+    for (version_id, kind, body) in [
+        (link["version_id"].as_str().unwrap(), "link", note),
+        (pr["version_id"].as_str().unwrap(), "pull_request", pr_url),
+        (fresh_id, "text", note),
+    ] {
+        let path = fixture.root.path().join(kind);
+        let out = command_line(
+            &url,
+            USER,
+            &["download", &issue, version_id, path.to_str().unwrap()],
+        )
+        .output()
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(&path).unwrap(), body.as_bytes());
+    }
+}
