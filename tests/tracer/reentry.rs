@@ -3080,3 +3080,147 @@ fn typed_evidence_pins_the_latest_kind_and_survives_restore() {
         assert_eq!(fs::read(&path).unwrap(), body.as_bytes());
     }
 }
+
+#[test]
+fn state_agents_check_review_and_merge_after_rework() {
+    const REVIEW: &str = "00000000-0000-0000-0000-000000000067";
+    let f = Fixture::new();
+    let definition = f.root.path().join("delivery.json");
+    let mut graph: Value = serde_json::from_str(DEFINITION).unwrap();
+    graph["states"].as_array_mut().unwrap().push(json!({
+        "id": REVIEW, "name":"Review", "position":3, "category":"active"
+    }));
+    let edges = graph["transitions"].as_array_mut().unwrap();
+    edges.retain(|edge| {
+        matches!(
+            edge["action"].as_str(),
+            Some("submit" | "accept" | "rework")
+        )
+    });
+    for edge in edges.iter_mut() {
+        edge["actors"] = json!([{"kind":"agent"}]);
+        if edge["action"] != "submit" {
+            edge["source_state_id"] = json!(REVIEW);
+        }
+        if edge["action"] == "accept" {
+            edge["action"] = json!("merge");
+            edge["requirements"] = json!([{"kind":"file","name":"proof"}]);
+        }
+    }
+    edges.push(json!({
+        "id":"00000000-0000-0000-0000-000000000073", "action":"checks-pass",
+        "source_state_id":CHECK, "destination_state_id":REVIEW,
+        "actors":[{"kind":"agent"}], "requirements":[]
+    }));
+    fs::write(&definition, graph.to_string()).unwrap();
+    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    for state in [BUILD, CHECK, REVIEW] {
+        allow_fixed_pair(&url, "default", state);
+    }
+    declarations::install_agent_policy(&url);
+    select_fixture_workflow(&url, "default", graph["id"].as_str().unwrap());
+    let issue = create(&url, &[]);
+    let mut stream = availability_stream(&url, WAIT);
+    let mut claims = std::collections::HashSet::new();
+    let mut start = |state: &str| {
+        assert_eq!(show(&url, &issue)["workflow_state"], state);
+        let offer = loop {
+            let offer = frame(&mut stream);
+            if offer["project_id"] == "default" && offer["state"] == state {
+                break offer;
+            }
+        };
+        let agent = Agent::registered(
+            &register(&url, Uuid::new_v4(), &offer)
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap(),
+        );
+        assert_eq!(agent.start(&url).status(), 204);
+        let id = claim(&url, &agent, &issue);
+        assert!(
+            claims.insert(id.clone()),
+            "a new state visit reused a claim"
+        );
+        (agent, id)
+    };
+    let proof_file = f.root.path().join("review-proof");
+    let publish_review = |agent: &Agent, content: &str| {
+        fs::write(&proof_file, content).unwrap();
+        let output = command()
+            .env("SHUNT_API_KEY", &agent.key)
+            .env("SHUNT_AGENT_RUN", &agent.id)
+            .env("SHUNT_AGENT_EXECUTION", agent.execution.to_string())
+            .env("SHUNT_SERVER", &url)
+            .args(["artifact", "attach", &issue, "proof", "--file"])
+            .arg(&proof_file)
+            .args([
+                "--base-version",
+                &version(&url, &issue).to_string(),
+                "--request-id",
+                &Uuid::new_v4().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["version_id"].clone()
+    };
+    let transition = |agent: &Agent, claim: &str, action, evidence| {
+        let current = show(&url, &issue);
+        post(
+            &format!("{url}/v1/agents/{}/claims/{claim}/action", agent.id),
+            &agent.key,
+            json!({"execution_id":agent.execution,"action":action,"body":{
+                "base_version":current["version"],
+                "workflow_revision":current["workflow_revision"],
+                "evidence_versions":evidence}}),
+        )
+    };
+    let settle = |agent: &Agent| {
+        assert_eq!(finish(&url, agent)["outcome"], "progress");
+        agent.stop(&url, agent.execution);
+    };
+
+    let mut earlier = Value::Null;
+    for revisit in [false, true] {
+        let (builder, id) = start(BUILD);
+        transition(&builder, &id, "submit", json!([]))
+            .error_for_status()
+            .unwrap();
+        settle(&builder);
+        let (checker, id) = start(CHECK);
+        transition(&checker, &id, "checks-pass", json!([]))
+            .error_for_status()
+            .unwrap();
+        settle(&checker);
+        let (reviewer, id) = start(REVIEW);
+        if revisit {
+            assert_eq!(
+                transition(&reviewer, &id, "merge", json!([earlier])).status(),
+                409
+            );
+            let current = publish_review(&reviewer, "review accepted");
+            assert_ne!(current, earlier);
+            transition(&reviewer, &id, "merge", json!([current]))
+                .error_for_status()
+                .unwrap();
+            let issue = show(&url, &issue);
+            assert_eq!(issue["workflow_state"], DONE);
+            assert_eq!(
+                issue["transition_evidence"]["artifacts"][0]["version_id"],
+                current
+            );
+        } else {
+            earlier = publish_review(&reviewer, "rework requested");
+            transition(&reviewer, &id, "rework", json!([earlier]))
+                .error_for_status()
+                .unwrap();
+        }
+        settle(&reviewer);
+    }
+}
