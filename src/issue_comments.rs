@@ -6,6 +6,21 @@ use uuid::Uuid;
 
 const MAX_COMMENT_BYTES: usize = 4096;
 
+#[derive(Clone, Copy)]
+pub(crate) enum CommentTarget<'a> {
+    Unscoped(Uuid),
+    Scoped {
+        project: &'a str,
+        reference: &'a str,
+    },
+}
+
+impl From<Uuid> for CommentTarget<'_> {
+    fn from(id: Uuid) -> Self {
+        Self::Unscoped(id)
+    }
+}
+
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppendComment {

@@ -237,7 +237,7 @@ SHUNT_SERVER="$url" "$bin" issue comment "$id" --base-version "$version" --reque
 SHUNT_SERVER="$url" "$bin" issue comments "$id"
 ```
 
-Use `PROJECT/NUMBER` for either command, or set `SHUNT_PROJECT` and pass the issue number. The owner-only HTTP route for a selected project is `/v1/projects/{project}/issues/{id}/comments`, with the stable project ID and issue UUID. Bare UUIDs on the CLI use the configured-project route.
+Use `PROJECT/NUMBER` for either command, or set `SHUNT_PROJECT` and pass the issue number. The HTTP route for a selected project is `/v1/projects/{project}/issues/{issue}/comments`. It takes the project ID and an issue number or UUID. Numbered comment commands send one request. Bare UUIDs on the CLI use the configured-project route.
 
 Use `--body -` to read a comment from a file redirection, pipe, or heredoc. For example, replace the text argument above with `--body - < note.txt`. Standard input must be noninteractive UTF-8 and at most 4096 bytes. It must contain nonblank text and no NUL bytes. The command preserves whitespace, including a final newline. Use `--body=-text` for an argument beginning with a dash. An argument such as `--body '@note.txt'` posts the literal text.
 
@@ -249,7 +249,7 @@ The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`
 
 Inside an admitted executor, use `"$SHUNT_AGENT_CLI" issue show "$id"` and
 `"$SHUNT_AGENT_CLI" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the checklist.'`.
-These calls use issue UUIDs. `issue show --run` remains an owner command and is unavailable in agent mode.
+You can also use numbers in the run’s project. The CLI uses `auto` for a bare number; only an admitted run can use that project alias. `issue show --run` remains an owner command and is unavailable in agent mode.
 For these commands, a run key in `SHUNT_API_KEY` or either agent ID variable selects agent mode. Supply the run key and both IDs. The executor sets them automatically. For owner mode use the owner key and leave both agent ID variables unset.
 
 An admitted agent can also use its run bearer with `GET /v1/issues/{id}` and
