@@ -92,6 +92,11 @@ fn owner_resumes_parked_issues_in_the_selected_project() {
     ] {
         assert_eq!(resume(&wrong, USER, version).status(), 404);
     }
+    assert_eq!(resume("/v1/issues/1", USER, version).status(), 400);
+    assert_eq!(
+        resume("/v1/projects/auto/issues/1", USER, version).status(),
+        404
+    );
     let stale = resume(&path, USER, version + 1);
     assert_eq!(stale.status(), 409);
     assert_eq!(
@@ -144,7 +149,7 @@ fn owner_resumes_parked_issues_in_the_selected_project() {
     let rejected = command("default", "ops/1", version + 1);
     assert!(!rejected.status.success(), "{rejected:?}");
     let stderr = String::from_utf8(rejected.stderr).unwrap();
-    assert!(stderr.contains(&format!("GET {path}")), "{stderr}");
+    assert!(stderr.contains("GET /v1/projects/ops/issues/1"), "{stderr}");
 
     let resumed = command("default", "ops/1", version);
     assert!(resumed.status.success(), "{resumed:?}");

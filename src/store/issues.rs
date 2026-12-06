@@ -29,6 +29,39 @@ const CLAIM_LIST_SQL: &str = "SELECT c.rowid,i.id,i.task,i.version,h.revision,i.
      WHERE c.run_id=?8 AND c.outcome IS NULL AND c.rowid>?1 AND c.rowid<=?2
      ORDER BY c.rowid LIMIT ?6";
 
+/// An existing owner-write operand, resolved inside the write transaction.
+pub(crate) enum OwnerWriteIssue<'a> {
+    Id(Uuid),
+    Reference(&'a str),
+}
+
+impl From<Uuid> for OwnerWriteIssue<'_> {
+    fn from(id: Uuid) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl<'a> From<&'a str> for OwnerWriteIssue<'a> {
+    fn from(reference: &'a str) -> Self {
+        Self::Reference(reference)
+    }
+}
+
+impl OwnerWriteIssue<'_> {
+    pub(super) fn resolve(self, db: &Connection, project: Option<&str>) -> Result<String> {
+        let id = match self {
+            Self::Id(id) => id,
+            Self::Reference(reference) => match project {
+                Some(project) => resolve_project_path_issue(db, project, reference)?,
+                None => Uuid::parse_str(reference).map_err(|_| {
+                    Error::Invalid("numbered issue references require a project ID")
+                })?,
+            },
+        };
+        Ok(id.to_string())
+    }
+}
+
 #[derive(serde::Serialize, ts_rs::TS)]
 pub(crate) struct AgentIssueView {
     issue_id: Uuid,
@@ -106,11 +139,11 @@ impl Store {
         })
     }
 
-    pub(crate) fn resume_issue(
+    pub(crate) fn resume_issue<'a>(
         &mut self,
         key: &str,
         project: Option<&str>,
-        id: Uuid,
+        id: impl Into<OwnerWriteIssue<'a>>,
         base_version: i64,
     ) -> Result<()> {
         if !self.keys.user(key) {
@@ -120,7 +153,7 @@ impl Store {
             return Err(Error::Invalid("expected a positive issue version"));
         }
         let tx = self.db.transaction()?;
-        let issue = id.to_string();
+        let issue = id.into().resolve(&tx, project)?;
         let project = project.unwrap_or(agent_work::PROJECT);
         issues::require_project_issue(&tx, project, &issue)?;
         project_archive::allow_write(&tx, project)?;
@@ -188,10 +221,10 @@ impl Store {
         self.edit_issue_in_project(project, id, edit)
     }
 
-    pub(crate) fn edit_issue_in_project(
+    pub(crate) fn edit_issue_in_project<'a>(
         &mut self,
         project: &str,
-        id: Uuid,
+        id: impl Into<OwnerWriteIssue<'a>>,
         edit: Result<EditIssue>,
     ) -> Result<()> {
         let edit = edit?;
@@ -200,7 +233,7 @@ impl Store {
             return Err(Error::Invalid("expected a positive issue version"));
         }
         let tx = self.db.transaction()?;
-        let issue = id.to_string();
+        let issue = id.into().resolve(&tx, Some(project))?;
         let version: i64 = tx
             .query_row(
                 "SELECT version FROM issues WHERE id=? AND project_id=?",

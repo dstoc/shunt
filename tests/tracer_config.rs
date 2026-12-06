@@ -580,13 +580,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             .env("SHUNT_PROJECT", ambient)
             .args(["issue", "revoke", issue, "--claim", FOREIGN]);
         assert!(bounded_output(revoke).await.status.success());
-        expect(&[
-            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-            (
-                Method::POST,
-                &format!("/v1/projects/ops-7/issues/{ISSUE}/claims/{FOREIGN}/revoke"),
-            ),
-        ]);
+        expect(&[(
+            Method::POST,
+            &format!("/v1/projects/ops-7/issues/42/claims/{FOREIGN}/revoke"),
+        )]);
     }
     let mut revoke = owner();
     revoke
@@ -771,10 +768,47 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "1",
     ]);
     assert!(bounded_output(edit).await.status.success());
-    expect(&[
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::PATCH, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
-    ]);
+    expect(&[(Method::PATCH, "/v1/projects/ops-7/issues/42")]);
+    for (args, path) in [
+        (
+            &["issue", "park", "ops-7/42", "--base-version", "2"][..],
+            "park",
+        ),
+        (
+            &["issue", "resume", "42", "--base-version", "2"][..],
+            "resume",
+        ),
+        (
+            &[
+                "issue",
+                "move",
+                "42",
+                "--state",
+                FOREIGN,
+                "--base-version",
+                "2",
+                "--workflow-revision",
+                "3",
+            ][..],
+            "move",
+        ),
+        (
+            &["issue", "approve", "42", "--base-version", "2"][..],
+            "review",
+        ),
+        (
+            &["issue", "reject", "42", "--base-version", "2"][..],
+            "review",
+        ),
+    ] {
+        let mut write = owner();
+        write.env("SHUNT_PROJECT", "ops-7").args(args);
+        assert!(bounded_output(write).await.status.success());
+        expect(&[(
+            Method::POST,
+            &format!("/v1/projects/ops-7/issues/42/{path}"),
+        )]);
+    }
 
     for flag in ["--blocked-by", "--blocks", "--duplicate-of"] {
         let mut create = owner();

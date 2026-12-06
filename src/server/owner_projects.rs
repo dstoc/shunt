@@ -132,7 +132,7 @@ async fn workflow(
 
 async fn edit(
     State(app): State<App>,
-    Path((project, id)): Path<(String, Uuid)>,
+    Path((project, id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Result<Json<EditIssue>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -142,12 +142,12 @@ async fn edit(
 
 async fn review(
     State(app): State<App>,
-    Path((project, id)): Path<(String, Uuid)>,
+    Path((project, id)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<Review>,
 ) -> Result<StatusCode, ApiError> {
     let key = bearer(&headers)?;
-    app.change(move |db| db.review_in_scope(&key, Some(&project), id, body))
+    app.change(move |db| db.review_in_scope(&key, Some(&project), id.as_str(), body))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

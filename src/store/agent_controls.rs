@@ -107,11 +107,11 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn revoke_claim(
+    pub(crate) fn revoke_claim<'a>(
         &mut self,
         key: &str,
         project: Option<&str>,
-        issue: Uuid,
+        issue: impl Into<issues::OwnerWriteIssue<'a>>,
         claim: Uuid,
     ) -> Result<()> {
         if !self.keys.user(key) {
@@ -121,7 +121,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = claim.to_string();
-        let issue = issue.to_string();
+        let issue = issue.into().resolve(&tx, project)?;
         let (outcome, current, revoked_by_owner, version): (Option<String>, bool, bool, i64) = tx
             .query_row(
                 "SELECT c.outcome,c.state_entry IS i.state_entry_version,

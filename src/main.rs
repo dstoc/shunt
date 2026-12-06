@@ -803,7 +803,7 @@ fn main() -> Result<()> {
                     client::request(api.get(&format!("{path}/comments"), &key).query(&page))?
                 }
                 Issue::Edit { id, edit } => {
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     client::request(api.request(reqwest::Method::PATCH, &path, &key).json(&edit))
                         .with_context(|| match path.strip_prefix("/v1/issues/") {
                         Some(id) => format!("edit failed. Inspect with `shunt issue show {id}`"),
@@ -820,7 +820,7 @@ fn main() -> Result<()> {
                     base_version,
                     workflow_revision,
                 } => {
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     client::request(api.post(
                         &format!("{path}/move"),
                         &key,
@@ -841,7 +841,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Park { id, base_version } => {
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     client::request(api.post(
                         &format!("{path}/park"),
                         &key,
@@ -853,7 +853,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Resume { id, base_version } => {
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     let result = client::request(api.post(
                         &format!("{path}/resume"),
                         &key,
@@ -874,7 +874,7 @@ fn main() -> Result<()> {
                 | Issue::Actions { .. }
                 | Issue::Transition { .. } => unreachable!(),
                 Issue::Revoke { id, claim } => {
-                    let path = project.owner_issue_path(&id)?;
+                    let path = project.owner_show_path(&id, None)?;
                     client::request(api.post(&format!("{path}/claims/{claim}/revoke"), &key, &()))?;
                     return Ok(());
                 }
@@ -886,7 +886,7 @@ fn main() -> Result<()> {
                     ref id,
                     base_version,
                 } => {
-                    let path = project.owner_issue_path(id)?;
+                    let path = project.owner_show_path(id, None)?;
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve
                     } else {

@@ -2,14 +2,16 @@
 use super::*;
 
 impl Store {
-    pub(crate) fn park_issue(
+    pub(crate) fn park_issue<'a>(
         &mut self,
         owner: &str,
         project: Option<&str>,
-        id: Uuid,
+        id: impl Into<issues::OwnerWriteIssue<'a>>,
         base_version: Result<i64>,
     ) -> Result<()> {
-        let project = self.owner_registry_project(owner, project.unwrap_or(agent_work::PROJECT))?;
+        let selected = project;
+        let project =
+            self.owner_registry_project(owner, selected.unwrap_or(agent_work::PROJECT))?;
         let base_version = base_version?;
         if base_version < 1 {
             return Err(Error::Invalid("expected a positive issue version"));
@@ -17,7 +19,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let issue = id.to_string();
+        let issue = id.into().resolve(&tx, selected)?;
         let (version, before, category): (i64, bool, Option<String>) = tx
             .query_row(
                 "SELECT i.version,i.manually_parked,s.kind FROM issues i
