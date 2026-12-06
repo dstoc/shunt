@@ -28,7 +28,7 @@ root = pathlib.Path(sys.argv[1])
 inputs = json.load(sys.stdin)
 project = inputs["context"]["project_id"]
 expected = {"default": "committed fixture", "ops": "ops committed fixture"}
-assert pathlib.Path("fixture").read_text().strip() == expected[project]
+assert (pathlib.Path(inputs["launch"]["repositories"][0]["checkout_dir"]) / "fixture").read_text().strip() == expected[project]
 def agent(*args):
     return json.loads(subprocess.check_output([os.environ["SHUNT_AGENT_CLI"], "issue", *args], timeout=5))
 queue = agent("queue")
@@ -41,7 +41,7 @@ temp = root / (task + ".tmp")
 temp.write_text(json.dumps({
     "run": os.environ["SHUNT_AGENT_RUN"], "claim": claim,
     "execution": os.environ["SHUNT_AGENT_EXECUTION"], "project": project,
-    "issue": observed["issue_id"], "commit": inputs["launch"]["repository"]["commit"],
+    "issue": observed["issue_id"], "commit": inputs["launch"]["repositories"][0]["repository"]["commit"],
     "workflow_revision": observed["workflow_revision"], "actions": observed["available_actions"],
 }))
 temp.rename(record)
@@ -204,6 +204,19 @@ destination := {"kind":"agent"} if input.issue.task != "actor-observation"
 destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
 "#,
     );
+    let item = Uuid::new_v4();
+    let set_repo = |base, reference| {
+        let response = http().put(format!("{url}/v1/projects/ops/context/items/{item}"))
+            .bearer_auth(USER).json(&json!({"base_revision":base,"item":{
+                "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"ops-repo",
+                "payload":{"kind":"repository","source":other.repo,"reference":reference,"checkout_dir":"ops"}
+            }})).send().unwrap();
+        let status = response.status();
+        let body = response.text().unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    set_repo(0, Value::Null);
     assert_no_available_work(&url);
     let connect = |url: &str| {
         BufReader::new(
@@ -231,26 +244,14 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(denied.status(), 409);
     assert_eq!(
         denied.text().unwrap(),
-        "launch requires one project-scoped local repository with an explicit reference"
+        "launch repositories require absolute local paths and explicit references"
     );
 
     assert_eq!(frame(&mut pending_stream)["project_id"], "default");
     // Isolate the sibling attempt. Only its metadata changes after reservation.
     owner(&url, &["project", "pause", "--base-revision", "1"]);
     drop(pending_stream);
-    let item = Uuid::new_v4();
-    let set_repo = |base, reference| {
-        let response = http().put(format!("{url}/v1/projects/ops/context/items/{item}"))
-            .bearer_auth(USER).json(&json!({"base_revision":base,"item":{
-                "scope":{"scope":"project","project_id":"ops"},"position":0,"name":"ops-repo",
-                "payload":{"kind":"repository","source":other.repo,"reference":reference,"checkout_dir":"ops"}
-            }})).send().unwrap();
-        let status = response.status();
-        let body = response.text().unwrap();
-        assert!(status.is_success(), "{status}: {body}");
-        serde_json::from_str::<Value>(&body).unwrap()
-    };
-    set_repo(0, json!("ops-work"));
+    set_repo(1, json!("ops-work"));
     let mut pending_stream = connect(&url);
     let available = frame(&mut pending_stream);
     assert_eq!(available["project_id"], "ops");
@@ -281,11 +282,10 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         let record = agent_history(&url, pending_run);
         assert_eq!(record["project_id"], "ops");
         assert_eq!(record["phase"], "assigned");
-        for key in ["admitted_at", "repository", "repository_context"] {
-            assert!(record[key].is_null(), "{key}");
-        }
+        assert!(record["admitted_at"].is_null());
+        assert_eq!(record["repositories"], json!([]));
     };
-    set_repo(1, Value::Null);
+    set_repo(2, Value::Null);
     assert_eq!(
         register(&url, pending_request, &available)
             .error_for_status()
@@ -295,15 +295,15 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         pending
     );
     refused(
-        "launch requires one project-scoped local repository with an explicit reference",
-        "repository_declaration_required",
+        "launch repositories require absolute local paths and explicit references",
+        "repository_declaration_invalid",
     );
-    set_repo(2, json!("unresolvable-fixture-ref"));
+    set_repo(3, json!("unresolvable-fixture-ref"));
     refused(
         "declared local repository or reference is unavailable",
         "repository_unavailable",
     );
-    let repo = set_repo(3, json!("ops-work"));
+    let repo = set_repo(4, json!("ops-work"));
     assert!(cli(&url, &["show", "ops/1"])["hold_reason"].is_null());
     post(
         &format!("{url}/v1/agents/{pending_run}/cancel"),
@@ -314,8 +314,8 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     .unwrap();
 
     drop(pending_stream);
-    // The sibling route is now published. An omitted declaration still
-    // cannot receive or register a fresh sibling offer.
+    // The sibling route is now published. A runner without an explicit sibling
+    // agent tuple still cannot receive or register a fresh sibling offer.
     assert_no_available_work(&url);
     let implicit = declarations::availability_stream(&url, WAIT);
     let mut forged = available;
@@ -387,18 +387,18 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         assert_eq!(stamp["actions"], json!(["deliver"]));
     }
     assert_eq!(
-        agent_history(&url, &default_run)["repository_context"]["source"]["item_id"],
+        agent_history(&url, &default_run)["repositories"][0]["source"]["item_id"],
         primary_context.to_string()
     );
     let active = agent_history(&url, &sibling_run);
     assert_eq!(active["claims"][0]["id"], sibling_stamp["claim"]);
     assert!(active["claims"][0]["outcome"].is_null());
     assert_eq!(
-        active["repository_context"]["source"]["item_id"],
+        active["repositories"][0]["source"]["item_id"],
         repo["item_id"]
     );
     assert_eq!(
-        active["repository_context"]["source"]["revision"],
+        active["repositories"][0]["source"]["revision"],
         repo["revision"]
     );
     let control = |url, project, action, revision| {
@@ -431,7 +431,10 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     let settled = agent_history(&url, &sibling_run);
     assert_eq!(settled["claims"][0]["id"], sibling_stamp["claim"]);
     assert_eq!(settled["claims"][0]["outcome"], "transitioned");
-    assert_eq!(settled["settlement"]["process"]["revision"], ops_commit);
+    assert_eq!(
+        settled["settlement"]["process"]["checkouts"][0]["commit"],
+        ops_commit
+    );
     let run_report = |project: &str, issue: &str, run: &str, key: &str, suffix: &str| {
         http()
             .get(format!(
@@ -1043,7 +1046,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         &format!("{url}/v1/runs/{id}/finish"),
         key,
         json!({"execution_id":execution,
-        "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+        "report":{"process":{"status":"exited","code":0,"checkouts":[{"checkout_dir":"ops","commit":fixture.revision}]}}}),
     )
     .error_for_status()
     .unwrap();
@@ -1445,10 +1448,10 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         .unwrap();
         let admitted = agent_history(&url, id);
         assert_eq!(
-            admitted["repository_context"]["source"]["item_id"],
+            admitted["repositories"][0]["source"]["item_id"],
             json!(item)
         );
-        assert_eq!(admitted["repository_context"]["checkout_dir"], checkout_dir);
+        assert_eq!(admitted["repositories"][0]["checkout_dir"], checkout_dir);
 
         let local = before["issue_id"].as_str().unwrap();
         let foreign = issue_ids
@@ -1506,7 +1509,7 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
             key,
             json!({
                 "execution_id":execution,
-                "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}
+                "report":{"process":{"status":"exited","code":0,"checkouts":[{"checkout_dir":checkout_dir,"commit":fixture.revision}]}}
             }),
         )
         .error_for_status()

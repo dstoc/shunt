@@ -235,7 +235,7 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
         post(
             &format!("{route}/finish"),
             key,
-            json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":f.revision}}}),
+            json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
         )
     };
     assert_eq!(finish(&other).status(), 403);

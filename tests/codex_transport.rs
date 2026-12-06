@@ -33,11 +33,11 @@ async fn drive(case: &str, ready: &Path, issue: &str) -> Result<u8> {
     ensure!(
         std::env::current_dir()?
             != Path::new(
-                launch["repository"]["path"]
+                launch["repositories"][0]["repository"]["path"]
                     .as_str()
                     .context("repository path")?
             )
-            && std::fs::read("sentinel.txt")? == b"committed fixture\n",
+            && std::fs::read("source/sentinel.txt")? == b"committed fixture\n",
         "unexpected checkout"
     );
     let agent = |args: &[&str]| -> Result<Value> {

@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 fn usage_capture_belongs_to_one_real_agent_run() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
+    declare_fixture_repository(&url, &f.repo, "main", "source");
     let unrelated = blockers::new_issue(&url, "unrelated issue");
     let harness = f.root.path().join("harness");
     let stale = f.root.path().join("prior-usage.json");
@@ -27,7 +28,7 @@ fn usage_capture_belongs_to_one_real_agent_run() {
         &harness,
         r#"#!/bin/sh
 set -eu
-test "$(cat fixture)" = "committed fixture"
+test "$(cat source/fixture)" = "committed fixture"
 test ! -e previous-run
 touch previous-run
 test ! -e "$SHUNT_USAGE_FILE"
@@ -132,7 +133,10 @@ echo success-marker
 
     let failed = settle("failed with usage");
     assert_eq!(failed["settlement"]["process"]["code"], 7);
-    assert_eq!(failed["settlement"]["process"]["revision"], f.revision);
+    assert_eq!(
+        failed["settlement"]["process"]["checkouts"][0]["commit"],
+        f.revision
+    );
     assert_eq!(failed["settlement"]["usage"]["input_tokens"], 11);
     assert_eq!(failed["settlement"]["usage"]["output_tokens"], 0);
     assert_eq!(
@@ -150,7 +154,10 @@ echo success-marker
         let ran = settle(task);
         assert_ne!(ran["run_id"], failed["run_id"]);
         assert_eq!(ran["settlement"]["process"]["code"], 0);
-        assert_eq!(ran["settlement"]["process"]["revision"], f.revision);
+        assert_eq!(
+            ran["settlement"]["process"]["checkouts"][0]["commit"],
+            f.revision
+        );
         assert!(ran["settlement"]["usage"].is_null());
         assert_eq!(ran["logs"][0]["text"], "success-marker\n");
     }
@@ -185,18 +192,11 @@ echo success-marker
         assert!(history["settlement"]["usage"].is_null());
         history
     };
-    let repo = f.root.path().join("moved-source");
-    let checkout_failed = failed_launch("checkout unavailable", &|| {
-        fs::rename(&f.repo, &repo).unwrap()
-    });
-    assert!(checkout_failed["settlement"]["process"]["revision"].is_null());
-    fs::rename(repo, &f.repo).unwrap();
-
     let spawn_failed = failed_launch("command unavailable", &|| {
         fs::remove_file(&harness).unwrap()
     });
     assert_eq!(
-        spawn_failed["settlement"]["process"]["revision"],
+        spawn_failed["settlement"]["process"]["checkouts"][0]["commit"],
         f.revision
     );
 

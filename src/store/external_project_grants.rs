@@ -508,7 +508,6 @@ mod tests {
         Store::open(
             path,
             Keys::new(&"ab".repeat(32), USER, RUNNER, key)?,
-            Err("no fixture checkout".into()),
             String::new(),
             None,
         )

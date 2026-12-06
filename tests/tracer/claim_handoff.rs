@@ -399,7 +399,7 @@ fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
     assert_eq!(after["status"], "blocked");
     let finished = post(
         &format!("{url}/v1/runs/{run}/finish"), key,
-        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":7,"revision":"fixture"},"usage":null}}),
+        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":7,"checkouts":[]},"usage":null}}),
     ).error_for_status().unwrap().json::<Value>().unwrap();
     assert_eq!(finished["outcome"], "progress");
     drop(stream);

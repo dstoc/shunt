@@ -39,11 +39,11 @@ fn launch_inputs(url: &str, run: &str, key: &str, execution: Uuid) -> RequestBui
     get(&format!("{url}/v1/runs/{run}/launch"), key).query(&[("execution_id", execution)])
 }
 
-fn finish_agent(url: &str, run: &str, key: &str, execution: Uuid, revision: &str) -> Value {
+fn finish_agent(url: &str, run: &str, key: &str, execution: Uuid) -> Value {
     ok(post(
         &format!("{url}/v1/runs/{run}/finish"),
         key,
-        &json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":revision},"usage":null}}),
+        &json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}}),
     ))
 }
 
@@ -257,9 +257,9 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         409
     );
     assert_eq!(post(&journal, key, &third).send().unwrap().status(), 409);
-    let finish = finish_agent(&url, run, key, execution, &f.revision);
+    let finish = finish_agent(&url, run, key, execution);
     assert_eq!(finish["outcome"], "progress");
-    assert_eq!(finish_agent(&url, run, key, execution, &f.revision), finish);
+    assert_eq!(finish_agent(&url, run, key, execution), finish);
     assert_eq!(post(&journal, key, &third).send().unwrap().status(), 403);
     assert_journal_denied(&journal, key, execution);
     stop(&url, run, &execution.to_string());
@@ -764,7 +764,7 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         blocked["state_entry_version"],
         active["state_entry_version"]
     );
-    finish_agent(&url, run, key, execution, &f.revision);
+    finish_agent(&url, run, key, execution);
     stop(&url, run, &execution_text);
     drop(stream);
     drop(server);
@@ -821,7 +821,7 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         next_key,
         &json!({"execution_id":next_execution,"action":"complete","body":{"base_version":current["version"],"workflow_revision":current["workflow_revision"]}}),
     ));
-    finish_agent(&url, next, next_key, next_execution, &f.revision);
+    finish_agent(&url, next, next_key, next_execution);
     stop(&url, next, &next_execution.to_string());
     drop(stream);
 
@@ -1175,7 +1175,7 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
     );
     assert_eq!(agent_history(&url, run)["launch_context"], a["context"]);
     post(&format!("{url}/v1/runs/{run}/finish"), key,
-        &json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"},"usage":null}}))
+        &json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}}))
         .send().unwrap().error_for_status().unwrap();
     stop(&url, run, &execution.to_string());
     drop(stream);

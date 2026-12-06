@@ -84,17 +84,10 @@ fn actor_take(
         .unwrap()
 }
 
-fn finish_agent(
-    url: &str,
-    run: &str,
-    key: &str,
-    execution: Uuid,
-    revision: &str,
-    code: i32,
-) -> Value {
+fn finish_agent(url: &str, run: &str, key: &str, execution: Uuid, code: i32) -> Value {
     super::quarantine::post(
         &format!("{url}/v1/runs/{run}/finish"),
-        key, json!({"execution_id":execution,"report":{"process":{"status":"exited","code":code,"revision":revision}}}),
+        key, json!({"execution_id":execution,"report":{"process":{"status":"exited","code":code,"checkouts":[]}}}),
     ).error_for_status().unwrap().json().unwrap()
 }
 
@@ -535,7 +528,7 @@ fn only_an_admitted_run_completes_imported_work_and_releases_its_dependents() {
     assert_eq!(after_retry["version"], terminal["version"]);
     assert_eq!(after_retry["workflow_state"], SHIPPED);
     assert_eq!(cli(&url, &["show", dep])["blockers"][0]["complete"], true);
-    let receipt = finish_agent(&url, run, key, owner, &f.revision, 7);
+    let receipt = finish_agent(&url, run, key, owner, 7);
     assert_eq!(receipt["outcome"], "progress");
     drop(server);
     let db = Connection::open(&f.db).unwrap();
@@ -634,7 +627,7 @@ fn imported_work_resumes_after_rejection_and_preserves_history_through_restore()
     post(
         &format!("{route}/finish"),
         key,
-        json!({"execution_id":owner,"report":{"process":{"status":"exited","code":7,"revision":f.revision}}}),
+        json!({"execution_id":owner,"report":{"process":{"status":"exited","code":7,"checkouts":[]}}}),
     )
     .error_for_status()
     .unwrap();
@@ -740,15 +733,7 @@ fn refused_start(f: &Fixture, listen: &str, definition: &Path) -> String {
             .env("SHUNT_USER_KEY", USER)
             .env("SHUNT_RUNNER_KEY", RUNNER)
             .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-            .args([
-                "serve",
-                "--listen",
-                listen,
-                "--revision",
-                "main",
-                "--repository",
-            ])
-            .arg(&f.repo)
+            .args(["serve", "--listen", listen])
             .arg("--database")
             .arg(&f.db)
             .arg("--workflow-definition")
@@ -1322,7 +1307,7 @@ fn configured_submit_and_evidenced_accept_share_the_pinned_workflow() {
         .status(),
         409
     );
-    let report = json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"}}});
+    let report = json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]}}});
     let finish = || {
         post(&format!("{route}/finish"), key, report.clone())
             .error_for_status()
@@ -1656,7 +1641,7 @@ fn mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restor
     );
     assert_eq!(show(&url)["transition_evidence"]["actor"], run);
     assert_eq!(
-        finish_agent(&url, run, key, execution, &f.revision, 0)["outcome"],
+        finish_agent(&url, run, key, execution, 0)["outcome"],
         "progress"
     );
     stop(&url, run, &execution.to_string());

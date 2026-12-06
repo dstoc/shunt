@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Command;
 
-use shunt::{protocol::Repository, workspace::Checkout};
+use shunt::{protocol::Repository, workspace::Workspace};
 
 #[test]
 fn fresh_checkout_contains_only_committed_inputs() {
@@ -37,23 +37,25 @@ fn fresh_checkout_contains_only_committed_inputs() {
     assert!(Repository::local_context(child, "main".into()).is_err());
     assert!(Repository::local_context(repo.path().to_owned(), "0".repeat(40)).is_err());
     let scoped = Repository::local_context(repo.path().to_owned(), head.clone()).unwrap();
-    let nested = Checkout::at(&scoped, Some("work/repo")).unwrap();
-    assert!(nested.path().ends_with("work/repo"));
-    assert_eq!(nested.revision, head);
-    assert!(Checkout::at(&scoped, Some("../escape")).is_err());
+    let nested = Workspace::prepare(&[(&scoped, "work/repo")]).unwrap();
+    assert!(nested.path().join("work/repo/.git").is_dir());
+    assert!(!nested.path().join(".git").exists());
+    assert_eq!(nested.checkouts[0].commit, head);
+    assert!(Workspace::prepare(&[(&scoped, "../escape")]).is_err());
+    assert!(Workspace::prepare(&[(&scoped, "tree"), (&scoped, "tree/nested")]).is_err());
 
-    let first = Checkout::create(&pinned).unwrap();
-    assert_eq!(first.revision, head);
-    fs::write(first.path().join("fixture"), "left by first run").unwrap();
+    let first = Workspace::prepare(&[(&pinned, "repo")]).unwrap();
+    assert_eq!(first.checkouts[0].commit, head);
+    fs::write(first.path().join("repo/fixture"), "left by first run").unwrap();
 
     assert_eq!(local("HEAD").unwrap().commit, head);
-    let next = Checkout::create(&local(&head).unwrap()).unwrap();
+    let next = Workspace::prepare(&[(&local(&head).unwrap(), "repo")]).unwrap();
     assert_ne!(first.path(), next.path());
     assert_eq!(
-        fs::read_to_string(next.path().join("fixture")).unwrap(),
+        fs::read_to_string(next.path().join("repo/fixture")).unwrap(),
         "committed"
     );
-    assert_eq!(next.revision, head);
+    assert_eq!(next.checkouts[0].commit, head);
     assert!(
         local("missing")
             .err()
@@ -66,13 +68,16 @@ fn fresh_checkout_contains_only_committed_inputs() {
     git(&["add", "fixture"]);
     git(&["commit", "-m", "unrelated replacement"]);
     git(&["branch", "-M", "main"]);
-    let error = Checkout::create(&pinned).err().unwrap().to_string();
+    let error = Workspace::prepare(&[(&pinned, "repo")])
+        .err()
+        .unwrap()
+        .to_string();
     assert!(error.contains(&head) && error.contains("unavailable"));
     assert_ne!(local("HEAD").unwrap().commit, head);
 
     let absent = Repository::local(repo.path().join("gone"), head.clone()).unwrap();
     assert!(
-        Checkout::create(&absent)
+        Workspace::prepare(&[(&absent, "repo")])
             .err()
             .unwrap()
             .to_string()

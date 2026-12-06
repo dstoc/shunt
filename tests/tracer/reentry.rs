@@ -167,10 +167,10 @@ fn claim(url: &str, agent: &Agent, issue: &str) -> String {
     agent.claim(url, candidate)
 }
 
-fn finish(url: &str, agent: &Agent, revision: &str) -> Value {
+fn finish(url: &str, agent: &Agent) -> Value {
     agent.finish(
         url,
-        &json!({"process":{"status":"exited","code":0,"revision":revision}}),
+        &json!({"process":{"status":"exited","code":0,"checkouts":[]}}),
     )
 }
 
@@ -551,9 +551,9 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
             .status(),
         200
     );
-    let receipt = finish(&url, &run, &f.revision);
+    let receipt = finish(&url, &run);
     assert_eq!(receipt["outcome"], "progress");
-    assert_eq!(finish(&url, &run, &f.revision), receipt);
+    assert_eq!(finish(&url, &run), receipt);
     run.stop(&url, Uuid::new_v4());
     assert_eq!(agent_history(&url, &run.id)["stop_pending"], true);
     drop(stream);
@@ -719,7 +719,7 @@ fn rework_uses_a_fresh_entry_but_retains_exact_stop_and_evidence() {
     let denied = upload(&url);
     assert!(!denied.status.success() && denied.stdout.is_empty());
     let mut stream = availability_stream(&url, WAIT);
-    assert_eq!(finish(&url, &run, &f.revision), receipt);
+    assert_eq!(finish(&url, &run), receipt);
     assert_eq!(
         show(&url, &issue)["transition_evidence"]["artifacts"][0]["version_id"],
         replacement
@@ -897,7 +897,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
         )
         .error_for_status()
         .unwrap();
-        let original_receipt = finish(&url, &root, &f.revision);
+        let original_receipt = finish(&url, &root);
         root.stop(&url, root.execution);
         drop(stream);
         let mut stream = availability_stream(&url, WAIT);
@@ -1013,7 +1013,7 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
                 assert_ne!(packet["event"]["issue_id"], dependent, "{packet}");
             }
         }
-        assert_eq!(finish(&url, &root, &f.revision), original_receipt);
+        assert_eq!(finish(&url, &root), original_receipt);
         let current = show(&url, &dependent);
         assert_eq!(
             current["version"].as_i64().unwrap(),
@@ -1032,9 +1032,9 @@ fn reopen_reblocks_direct_and_alias_dependents_and_fences_only_unadmitted_work()
             let usage = export(&url, "0", "9223372036854775807", None);
             assert_eq!(usage["items"].as_array().unwrap().len(), 1);
             assert_eq!(usage["items"][0]["run_id"], root.id);
-            let receipt = finish(&url, &attempt, &f.revision);
+            let receipt = finish(&url, &attempt);
             assert_eq!(receipt["outcome"], "stalled");
-            assert_eq!(finish(&url, &attempt, &f.revision), receipt);
+            assert_eq!(finish(&url, &attempt), receipt);
             assert_eq!(show(&url, &dependent)["status"], "blocked");
             attempt.stop(&url, Uuid::new_v4());
             assert_eq!(agent_history(&url, &root.id)["claims"][0]["id"], root_claim);
@@ -2567,7 +2567,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         r#"
         jq -e '.context.project_id == "ops"' >/dev/null
         test "${PWD##*/}" = ops
-        test "$(cat fixture)" = "committed fixture"
+        test "$(cat ops/fixture)" = "committed fixture"
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" '.[] | select(.issue == $id)')
         "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
         observed=$("$SHUNT_AGENT_CLI" issue actions "$1")
@@ -2583,13 +2583,16 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let history = agent_history(&url, run);
     assert_eq!(history["project_id"], "ops");
     assert_eq!(
-        history["repository_context"]["source"]["item_id"],
+        history["repositories"][0]["source"]["item_id"],
         json!(ops_repository)
     );
-    assert_eq!(history["repository_context"]["checkout_dir"], "ops");
+    assert_eq!(history["repositories"][0]["checkout_dir"], "ops");
     assert_eq!(history["phase"], "settled");
     assert_eq!(history["settlement"]["process"]["code"], 0);
-    assert_eq!(history["settlement"]["process"]["revision"], f.revision);
+    assert_eq!(
+        history["settlement"]["process"]["checkouts"][0]["commit"],
+        f.revision
+    );
     assert_eq!(history["settlement"]["outcome"], "progress");
     assert_eq!(history["claims"].as_array().unwrap().len(), 1);
     assert_eq!(history["claims"][0]["issue_id"], id);

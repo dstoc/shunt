@@ -784,10 +784,7 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id ==
         .status(),
         204
     );
-    assert_eq!(
-        next.finish(&url, &fixture.revision, 0)["outcome"],
-        "completed"
-    );
+    assert_eq!(next.finish(&url, 0)["outcome"], "completed");
     next.stop(&url);
     assert_eq!(show(&first)["strikes"], 0);
     assert_eq!(

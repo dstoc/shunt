@@ -68,9 +68,6 @@ fn unusable_database_fails_before_publishing_the_listener() {
             .env("SHUNT_SERVER_SEED", SEED)
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])
             .arg(f.root.path()) // Directory in place of a database file.
-            .arg("--repository")
-            .arg(&f.repo)
-            .args(["--revision", "main"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

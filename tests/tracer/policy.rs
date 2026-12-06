@@ -135,7 +135,7 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
         .json()
         .unwrap();
     assert_eq!(receipt["state"], WorkflowStateId::DONE.as_str());
-    let report = json!({"process":{"status":"exited","code":0,"revision":f.revision},"usage":null});
+    let report = json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null});
     assert_eq!(agent.finish(&url, &report)["outcome"], "progress");
     agent.stop(&url, agent.execution);
     assert_eq!(agent_history(&url, &agent.id)["claims"][0]["id"], claim);

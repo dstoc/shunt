@@ -48,8 +48,7 @@ fn verify_settlements(db: &Connection) -> Result<()> {
     ensure!(consistent, "inconsistent run settlement activity");
     let mut scoped = db.prepare(
         "SELECT launch,finish,receipt FROM runs
-         WHERE issue_id IS NULL AND finish IS NOT NULL
-           AND json_type(launch,'$.repository_context')='object'",
+         WHERE issue_id IS NULL AND finish IS NOT NULL",
     )?;
     let mut rows = scoped.query([])?;
     while let Some(row) = rows.next()? {

@@ -373,7 +373,7 @@ fn admitted_alias_keeps_its_report_and_exact_stop_barrier_through_retarget_and_r
     duplicate_cli(&url, &["move", &a, &b, &c]);
     assert_eq!(view(&url, &a)["claim"]["id"], claim);
     assert_eq!(view(&url, &a)["claim"]["run_id"], agent.id());
-    let report = agent.finish(&url, &f.revision, 7);
+    let report = agent.finish(&url, 7);
     assert_eq!(report["outcome"], "stalled");
     assert_eq!(report["process"]["code"], 7);
     assert_eq!(view(&url, &a)["status"], "duplicate");
@@ -384,7 +384,7 @@ fn admitted_alias_keeps_its_report_and_exact_stop_barrier_through_retarget_and_r
     super::activity::stop_activity_server(server);
     let (_server, url) = f.server("");
     assert_eq!(agent.history(&url), settled);
-    assert_eq!(agent.finish(&url, &f.revision, 7), report);
+    assert_eq!(agent.finish(&url, 7), report);
     quarantine::stop(&url, agent.id(), &Uuid::new_v4().to_string());
     assert_eq!(agent.history(&url)["stop_pending"], true);
     assert_no_available_work(&url);

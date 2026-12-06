@@ -57,14 +57,11 @@ fn maintenance(action: &str, paths: &[&Path]) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn start_server(database: &Path, repository: &Path) -> Result<(Process, String)> {
+fn start_server(database: &Path, _repository: &Path) -> Result<(Process, String)> {
     let mut server = Process(
         cli()
             .args(["serve", "--listen", "127.0.0.1:0", "--database"])
             .arg(database)
-            .arg("--repository")
-            .arg(repository)
-            .args(["--revision", "HEAD"])
             .env("SHUNT_SERVER_SEED", "ab".repeat(32))
             .env("SHUNT_USER_KEY", "sk-shu-synthetic-test-user")
             .env("SHUNT_RUNNER_KEY", "sk-shn-synthetic-test-runner")
@@ -691,7 +688,7 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
                           assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
                           recovery,settlement_sequence,settlement_timestamp)
          SELECT fixture.id,fixture.id,p.id,d.workflow_id,d.initial,'runner','fingerprint',
-                json_object('repository',json_object('path','/fixture','revision','HEAD','commit','fixture'),
+                json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
                             'workflow_revision',d.revision,'admitted_at',fixture.started),
                 10,fixture.id,50,fixture.started+10,
@@ -711,6 +708,11 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
                (16,5,'agent_cancelled','user',NULL,'author',NULL),
                (17,6,'agent_started','later',NULL,'later',NULL),
                (18,7,'comment_added','later','i','later',3);
+         UPDATE runs SET agent_activity_cutoff=(
+             SELECT coalesce(max(previous.sequence),0) FROM activity started
+             LEFT JOIN activity previous ON previous.sequence<started.sequence
+             WHERE started.kind='agent_started' AND started.run_id=runs.id
+         ) WHERE id IN ('earlier','author','later');
          INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
          VALUES('i',2,15,'first',1,'archived comment'),('i',3,18,'second',2,'live comment');",
     )?;
@@ -729,7 +731,7 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
             ),
             (
                 "UPDATE runs SET agent_activity_cutoff=14 WHERE id='author'",
-                ERROR,
+                "inconsistent frozen repository activity cutoff",
             ),
         ],
     )?;
@@ -814,7 +816,7 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
                           assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
                           recovery,settlement_sequence,settlement_timestamp)
          SELECT fixture.id,fixture.request,p.id,d.workflow_id,d.initial,'runner','fingerprint',
-                json_object('repository',json_object('path','/fixture','revision','HEAD','commit','fixture'),
+                json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
                             'workflow_revision',d.revision,'admitted_at',fixture.admitted_at),
                 10,fixture.execution,fixture.owner_deadline,fixture.cutoff,
@@ -835,7 +837,8 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
          INSERT INTO proposals(child,creator_run,creator_claim,request_id,initial_task,requested_state,parent_base_version,blocks_parent)
          SELECT 'child','agent','c','proposal request','proposal',workflow_state,1,1 FROM issues WHERE id='claimed';
          INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
-         VALUES(12,11,'issue_claimed','agent','claimed','agent','c','implement',1),
+         VALUES(11,10,'agent_started','agent',NULL,'agent',NULL,NULL,NULL),
+               (12,11,'issue_claimed','agent','claimed','agent','c','implement',1),
                (13,12,'issue_claimed','agent','peer','agent','prior','implement',1),
                (14,13,'blocking_relations_added','agent','peer','agent','c','implement',1),
                (15,14,'blocking_relations_removed','agent','peer','agent','c','implement',1),
@@ -845,6 +848,8 @@ fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
                (19,18,'issue_proposed','agent','child','agent','c',NULL,1),
                (21,30,'agent_cancelled','user',NULL,'agent',NULL,NULL,NULL),
                (22,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);
+         UPDATE runs SET agent_activity_cutoff=(SELECT coalesce(max(sequence),0) FROM activity WHERE sequence<11)
+         WHERE id='agent';
          UPDATE issues SET version=2 WHERE id='claimed';
          INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version,run_id)
          SELECT 19,id,'blocking_relations_added',workflow_state,version,'agent' FROM issues WHERE id='claimed';"#,
@@ -1069,7 +1074,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
             ),
             (
                 "UPDATE runs SET agent_project='sibling'",
-                "launch requires one project-scoped local repository",
+                "inconsistent claim activity",
             ),
         ],
     )?;

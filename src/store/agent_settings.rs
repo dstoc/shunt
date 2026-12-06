@@ -343,7 +343,7 @@ mod tests {
             Err(Error::CapabilityUnavailable)
         ));
         assert!(matches!(
-            store.finish_registered_admission(*plan, key, Ok(None)),
+            store.finish_registered_admission(*plan, key, Ok(vec![])),
             Err(Error::CapabilityUnavailable)
         ));
 

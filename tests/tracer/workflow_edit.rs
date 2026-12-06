@@ -231,7 +231,7 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     assert_eq!(held.text().unwrap(), "dispatch held after restore");
 }
 
-fn rejected_startup(f: &Fixture, database: &Path, definition: Option<&Path>) -> String {
+fn rejected_startup(_f: &Fixture, database: &Path, definition: Option<&Path>) -> String {
     let mut serve = command();
     serve
         .env("SHUNT_USER_KEY", USER)
@@ -239,9 +239,6 @@ fn rejected_startup(f: &Fixture, database: &Path, definition: Option<&Path>) -> 
         .env("SHUNT_SERVER_SEED", SEED)
         .args(["serve", "--listen", "127.0.0.1:0", "--database"])
         .arg(database)
-        .arg("--repository")
-        .arg(&f.repo)
-        .args(["--revision", "main"])
         .stderr(Stdio::piped());
     if let Some(definition) = definition {
         serve.arg("--workflow-definition").arg(definition);
@@ -1265,7 +1262,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         .unwrap();
     };
     move_parent(&target);
-    agent.finish(&url, &f.revision, 0);
+    agent.finish(&url, 0);
     agent.stop(&url);
     drop(agent);
 
@@ -1273,7 +1270,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
     assert_eq!(agent.history(&url)["state"], target);
     move_parent(WorkflowStateId::IMPLEMENT.as_str());
     refused("unsettled run", agent.id());
-    agent.finish(&url, &f.revision, 0);
+    agent.finish(&url, 0);
     let settled = agent.history(&url);
     assert_eq!(settled["stop_pending"], true);
     let execution = agent.execution.to_string();

@@ -577,7 +577,7 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
         &format!("{url}/v1/runs/{run}/finish"),
         key,
         json!({"execution_id":execution,
-            "report":{"process":{"status":"exited","code":0,"revision":fixture.revision}}}),
+            "report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
     )
     .error_for_status()
     .unwrap();
@@ -1050,7 +1050,7 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
         }
     }
     let finished: Value = post(&format!("{url}/v1/runs/{run_id}/finish"), key,
-        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"revision":"fixture"}}}))
+        json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]}}}))
         .error_for_status().unwrap().json().unwrap();
     assert_eq!(finished["outcome"], "progress");
     stop(&url, run_id, &execution.to_string());

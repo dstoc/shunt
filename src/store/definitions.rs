@@ -984,7 +984,7 @@ mod tests {
             Finish {
                 process: ProcessResult::Exited {
                     code: 0,
-                    revision: "test".into(),
+                    checkouts: vec![],
                 },
                 usage: None,
             },

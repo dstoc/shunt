@@ -239,7 +239,7 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
         key,
         &json!({
             "execution_id":execution,"report":{
-                "process":{"status":"exited","code":0,"revision":f.revision},"usage":null
+                "process":{"status":"exited","code":0,"checkouts":[]},"usage":null
             }
         }),
     ));

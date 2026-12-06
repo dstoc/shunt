@@ -310,7 +310,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
 
     rejected(
         &store.db,
-        "UPDATE runs SET launch=json_set(launch,'$.repository',
+        "UPDATE runs SET launch=json_set(launch,'$.repositories[0].repository',
             json_object('path','/configured','revision','main','commit','fixture')) WHERE id=?",
         "inconsistent frozen repository context",
     )?;
@@ -328,7 +328,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
     recovery_tests::issue(&mut store);
     store.admit_agent(run, &key, execution, |_| Ok(()))?;
     let inputs = store.agent_inputs(run, &key, execution)?;
-    let frozen = inputs.launch.repository_context.unwrap();
+    let frozen = &inputs.launch.repositories[0];
     store.owner_context_delete(
         "test-user",
         Some("sibling"),
@@ -354,7 +354,7 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
             "inconsistent frozen repository activity cutoff",
         ),
         (
-            "UPDATE runs SET launch=json_set(launch,'$.repository_context.source.revision',99) WHERE id=?",
+            "UPDATE runs SET launch=json_set(launch,'$.repositories[0].source.revision',99) WHERE id=?",
             "inconsistent frozen repository context",
         ),
         (
@@ -386,7 +386,15 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
         Finish {
             process: ProcessResult::Exited {
                 code: 0,
-                revision: inputs.launch.repository.commit,
+                checkouts: inputs
+                    .launch
+                    .repositories
+                    .iter()
+                    .map(|entry| CheckoutRevision {
+                        checkout_dir: entry.checkout_dir.clone(),
+                        commit: entry.repository.commit.clone(),
+                    })
+                    .collect(),
             },
             usage: None,
         },
@@ -490,7 +498,6 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
     let startup = Store::open(
         &path,
         Keys::new(&"ab".repeat(32), "test-user", RUNNER, None)?,
-        Err("fixture repository unavailable".into()),
         String::new(),
         None,
     );
@@ -1729,7 +1736,7 @@ fn finish_report() -> Finish {
     Finish {
         process: ProcessResult::Exited {
             code: 0,
-            revision: "test".into(),
+            checkouts: vec![],
         },
         usage: Some(json!({"input_tokens": 15})),
     }
@@ -2856,7 +2863,6 @@ destination := {"kind":"external_actor","actor":"tracer"}
     let open = Store::open(
         &image,
         Keys::new(&"ab".repeat(32), owner, RUNNER, None)?,
-        Err("fixture repository unavailable".into()),
         String::new(),
         None,
     );
@@ -3082,7 +3088,6 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
         let startup = Store::open(
             &image,
             Keys::new(&"ab".repeat(32), owner, RUNNER, None)?,
-            Err("fixture repository unavailable".into()),
             String::new(),
             None,
         );

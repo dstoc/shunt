@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use shunt::{protocol::*, workspace::Checkout};
+use shunt::{protocol::*, workspace::Workspace};
 use uuid::Uuid;
 
 use crate::client::{Api, until_acknowledged};
@@ -76,24 +76,23 @@ pub fn execute(endpoint: &str, config: CommandConfig) -> Result<()> {
         ),
     ];
 
-    let mut revision = None;
+    let mut checkouts = Vec::new();
     let execution = (|| -> Result<_> {
-        let checkout = Checkout::at(
-            &launch.launch.repository,
-            launch
-                .launch
-                .repository_context
-                .as_ref()
-                .map(|scope| scope.checkout_dir.as_str()),
-        )?;
-        revision = Some(checkout.revision.clone());
-        run_command(&config, &checkout, &launch, &harness_env)
+        let declarations = launch
+            .launch
+            .repositories
+            .iter()
+            .map(|repo| (&repo.repository, repo.checkout_dir.as_str()))
+            .collect::<Vec<_>>();
+        let workspace = Workspace::prepare(&declarations)?;
+        checkouts.clone_from(&workspace.checkouts);
+        run_command(&config, &workspace, &launch, &harness_env)
     })();
     let (process, logs, usage) = execution.unwrap_or_else(|error| {
         (
             ProcessResult::LaunchFailed {
                 error: error.to_string(),
-                revision,
+                checkouts,
             },
             Vec::new(),
             None,
@@ -127,7 +126,7 @@ fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
 
 fn run_command(
     config: &CommandConfig,
-    checkout: &Checkout,
+    workspace: &Workspace,
     launch: &AgentInputs,
     env: &[(&str, String)],
 ) -> Result<(ProcessResult, Vec<LogChunk>, Option<Value>)> {
@@ -151,7 +150,7 @@ fn run_command(
     }
     let mut child = Command::new(&config.command[0])
         .args(&config.command[1..])
-        .current_dir(checkout.path())
+        .current_dir(workspace.path())
         .env_clear()
         .env("PATH", crate::path())
         .env("SHUNT_USAGE_FILE", &usage_path)
@@ -189,10 +188,10 @@ fn run_command(
         }
         Ok((status, logs))
     })?;
-    let revision = checkout.revision.clone();
+    let checkouts = workspace.checkouts.clone();
     let result = match status.code() {
-        Some(code) => ProcessResult::Exited { code, revision },
-        None => ProcessResult::Interrupted { revision },
+        Some(code) => ProcessResult::Exited { code, checkouts },
+        None => ProcessResult::Interrupted { checkouts },
     };
     Ok((result, chunks, read_usage(&usage_path)))
 }

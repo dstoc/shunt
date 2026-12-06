@@ -307,7 +307,7 @@ fn interrupted_run_cannot_replay_a_finish_it_never_recorded() {
     assert_eq!(before["logs"], json!([]));
     assert_eq!(before["stop_pending"], true);
     for id in [owner, Uuid::new_v4()] {
-        let body = json!({"execution_id":id,"report":{"process":{"status":"exited","code":0,"revision":"fixture"},"usage":null}});
+        let body = json!({"execution_id":id,"report":{"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}});
         assert_eq!(post(&url, "finish", key, body).status(), 403);
     }
     assert_eq!(observe(&url, Uuid::new_v4(), "stopped"), "stop");

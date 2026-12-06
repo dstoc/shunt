@@ -74,7 +74,7 @@ fn accepted(url: &str, task: &str, usage: Value) -> (String, String, String, Val
         403
     );
     let body = json!({"execution_id":execution,"report":{
-        "process":{"status":"exited","code":7,"revision":"fixture"},
+        "process":{"status":"exited","code":7,"checkouts":[]},
         "usage":usage
     }});
     let route = format!("{url}/v1/runs/{run}/finish");
@@ -343,8 +343,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         "phase": "assigned",
         "launch_context": null,
         "admitted_at": null,
-        "repository": {"path": f.repo, "revision": "main", "commit": f.revision},
-        "repository_context": null,
+        "repositories": [],
         "runner": "runner",
         "model": offer["model"],
         "effort": offer["effort"],
@@ -449,7 +448,7 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     assert_eq!(window(&url)["items"], json!([]));
 
     let report = json!({"execution_id":execution,"report":{
-        "process":{"status":"exited","code":7,"revision":"fixture"},
+        "process":{"status":"exited","code":7,"checkouts":[]},
         "usage":{"input_tokens":41,"output_tokens":0,"cache_write_tokens":-1,
                  "effort_applied":false,"scope":"provider-thread-total",
                  "reporter_fixture":{"extra":[null,42,{"detail":true}]}}
