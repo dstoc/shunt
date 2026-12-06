@@ -1016,10 +1016,15 @@ fn issue_output_help_uses_the_selected_key_kind() {
         );
     }
     assert!(render(owner, "actions").contains("with issue activate for a backlog issue"));
-    assert!(render(owner, "actions").contains("bare number with an owner key"));
+    for (key, verb) in [(owner, "actions"), (run, "actions"), (run, "transition")] {
+        assert!(render(key, verb).contains("project/number, or bare number in scope"));
+    }
+    for verb in ["actions", "transition"] {
+        assert!(render(integration, verb).contains("Issue UUID."));
+        assert!(!render(integration, verb).contains("bare number"));
+    }
     for key in [run, integration] {
-        assert!(render(key, "actions").contains("Issue UUID."));
-        assert!(!render(key, "actions").contains("bare number"));
+        assert!(render(key, "transition").contains("<ISSUE> <ACTION>"));
     }
     for key in [None, run, integration] {
         assert!(!render(key, "activate").contains("type WorkflowView ="));
@@ -1094,17 +1099,14 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(!entry("workflow"));
         assert_eq!(entry("activate"), key == owner);
     }
-    for key in [integration, run] {
-        let mut action = render(key, &["issue", "actions", "default/1"]);
-        if key == run {
-            let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-            action
-                .env("SHUNT_AGENT_RUN", id)
-                .env("SHUNT_AGENT_EXECUTION", id);
-        }
-        let result = bounded_output(action).await;
+    for (key, diagnostic) in [
+        (integration, "this key requires an issue UUID"),
+        (run, "configure SHUNT_AGENT_RUN"),
+    ] {
+        let result = bounded_output(render(key, &["issue", "actions", "default/1"])).await;
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(diagnostic));
         assert_no_marker(&result);
     }
     for mode in ["--help", "-h"] {
@@ -1123,7 +1125,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         }
     }
     let upload = help(bounded_output(render(run, &["artifact", "upload", "--help"])).await);
-    assert!(upload.contains("Agents pass the issue UUID"));
+    assert!(upload.contains("Agents use their admitted execution"));
     assert!(upload.contains("type Receipt ="));
     let issue_help = help(bounded_output(render(run, &["issue", "--help"])).await);
     assert!(issue_help.contains("handoff"));

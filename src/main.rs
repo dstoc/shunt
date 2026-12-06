@@ -29,7 +29,7 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use issue_reference::{ConfiguredProject, IssueReference};
+use issue_reference::{ConfiguredProject, IssueReference, resolve_agent_issue};
 use shunt::protocol::{
     ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue,
     Review, ReviewDecision, TakeClaimAction,
@@ -255,7 +255,7 @@ enum Issue {
     },
     #[command(about = "Show available workflow actions.")]
     Actions {
-        /// Issue UUID, or a project-qualified or bare number with an owner key.
+        /// Issue UUID, project/number, or bare number in scope.
         issue: IssueReference,
     },
     /// Take a workflow action as an admitted agent or an integration.
@@ -263,9 +263,11 @@ enum Issue {
     /// Read the current versions with issue actions.
     #[command(hide = true)]
     Transition {
-        /// Issue UUID.
-        issue: Uuid,
+        /// Issue UUID, project/number, or bare number in scope.
+        #[arg(index = 1)]
+        issue: IssueReference,
         /// Exact action ID from the workflow observation.
+        #[arg(index = 2)]
         action: String,
         #[arg(long)]
         base_version: i64,
@@ -342,8 +344,8 @@ enum Issue {
     },
     /// Release this execution's claim on an issue with an effective blocker.
     Handoff {
-        #[arg(value_name = "ISSUE_UUID")]
-        issue: Uuid,
+        /// Issue UUID, project/number, or number in this run's project.
+        issue: IssueReference,
         #[arg(long)]
         base_version: i64,
     },
@@ -386,7 +388,7 @@ enum Issue {
     Unblock(BlockerArgs),
     /// Manage declared duplicate relations.
     ///
-    /// With a run key, use issue UUIDs from the run's project. Add and remove
+    /// With a run key, all issues must be in the run's project. Add and remove
     /// require a live claim on either endpoint. Move requires a claim on the
     /// alias or on both targets.
     Duplicate {
@@ -415,7 +417,7 @@ struct BlockerArgs {
     blocker: IssueReference,
     /// Dependent issue reference (UUID, project/number, or number).
     blocked: IssueReference,
-    /// Use the key for this admitted run. Both issue arguments must be UUIDs.
+    /// Use the key and project scope for this admitted run.
     #[arg(long, requires_all = ["execution_id", "claim_id"])]
     run_id: Option<Uuid>,
     /// The ID presented at start admission.
@@ -488,10 +490,8 @@ fn agent_issue_request(
     method: reqwest::Method,
     suffix: &str,
 ) -> Result<reqwest::blocking::RequestBuilder> {
-    let IssueReference::Id(id) = id else {
-        anyhow::bail!("agent issue commands require an issue UUID");
-    };
     let (run, execution, key) = agent_issue_credentials()?;
+    let id = resolve_agent_issue(api, &key, (run, execution), &id)?;
     Ok(api
         .request(method, &format!("/v1/issues/{id}{suffix}"), &key)
         .query(&[("run_id", run), ("execution_id", execution)]))
@@ -591,6 +591,7 @@ fn main() -> Result<()> {
         } => {
             let api = client::Api::new(server()?)?;
             let (run, execution_id, key) = agent_issue_credentials()?;
+            let issue = resolve_agent_issue(&api, &key, (run, execution_id), &issue)?;
             print_json(&client::request_action(api.post(
                 &format!("/v1/agents/{run}/issues/{issue}/handoff"),
                 &key,
@@ -627,10 +628,8 @@ fn main() -> Result<()> {
                 }
                 Issue::Actions { issue } => {
                     if agent_issue_selected() {
-                        let IssueReference::Id(issue) = issue else {
-                            anyhow::bail!("agent action inspection requires an issue UUID");
-                        };
                         let (run, execution_id, key) = require_agent_work_credentials()?;
+                        let issue = resolve_agent_issue(&api, &key, (run, execution_id), &issue)?;
                         return print_json(&client::request_action(
                             api.get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
                                 .query(&[("execution_id", execution_id)]),
@@ -645,7 +644,7 @@ fn main() -> Result<()> {
                         .owner_issue_path(&issue)?
                     } else {
                         let IssueReference::Id(issue) = issue else {
-                            anyhow::bail!("only owner keys can inspect actions by issue number");
+                            anyhow::bail!("this key requires an issue UUID");
                         };
                         format!("/v1/issues/{issue}")
                     };
@@ -674,6 +673,9 @@ fn main() -> Result<()> {
                             shunt::workflow::valid_id(&action),
                             "invalid workflow action ID"
                         );
+                        let IssueReference::Id(issue) = issue else {
+                            anyhow::bail!("integration transitions require an issue UUID");
+                        };
                         let key = api_key::read()?;
                         let result = client::request_action(api.post(
                             &format!("/v1/integration/issues/{issue}/transition/{action}"),
@@ -684,6 +686,7 @@ fn main() -> Result<()> {
                         return print_json(&result);
                     }
                     let (run, execution_id, key) = require_agent_work_credentials()?;
+                    let issue = resolve_agent_issue(&api, &key, (run, execution_id), &issue)?;
                     return print_json(&client::request_action(api.post(
                         &format!("/v1/agents/{run}/issues/{issue}/action"),
                         &key,
@@ -706,10 +709,8 @@ fn main() -> Result<()> {
                     );
                 }
                 Issue::Comments { id, page } if agent_issue_selected() => {
-                    let IssueReference::Id(id) = id else {
-                        anyhow::bail!("agent issue comments require an issue UUID");
-                    };
                     let (run, execution, key) = require_agent_work_credentials()?;
+                    let id = resolve_agent_issue(&api, &key, (run, execution), &id)?;
                     return print_json(&client::request(
                         api.get(&format!("/v1/issues/{id}/comments"), &key)
                             .query(&[("run_id", run), ("execution_id", execution)])
@@ -726,7 +727,7 @@ fn main() -> Result<()> {
                         agent_issue_request(&api, id, reqwest::Method::POST, "/comments")?;
                     let comment = comment.resolve_cli_body()?;
                     let bytes = client::request(request.json(&comment))
-                        .context("comment failed. Inspect with `shunt issue show` using the same issue UUID and agent environment")?;
+                        .context("comment failed. Inspect with `shunt issue show` using the same issue reference and agent environment")?;
                     return print_json(&bytes);
                 }
                 command => command,
@@ -895,7 +896,7 @@ fn main() -> Result<()> {
                         );
                         let run_relations = |refs: Vec<IssueReference>| {
                             refs.into_iter()
-                                .map(IssueReference::into_wire_reference)
+                                .map(|reference| reference.wire_reference())
                                 .collect()
                         };
                         let bytes = client::request_action(api.post(
@@ -943,8 +944,18 @@ fn main() -> Result<()> {
                     } else {
                         reqwest::Method::DELETE
                     };
-                    let (prerequisite, dependent) = if args.run_id.is_some() {
-                        (args.blocker.run_scoped_id()?, args.blocked.run_scoped_id()?)
+                    let scope = match (args.run_id, args.execution_id, args.claim_id) {
+                        (Some(run), Some(execution), Some(claim)) => Some((run, execution, claim)),
+                        (None, None, None) => None,
+                        _ => anyhow::bail!(
+                            "provide --run-id, --execution-id, and --claim-id together"
+                        ),
+                    };
+                    let (prerequisite, dependent) = if let Some((run, execution, _)) = scope {
+                        (
+                            resolve_agent_issue(&api, &key, (run, execution), &args.blocker)?,
+                            resolve_agent_issue(&api, &key, (run, execution), &args.blocked)?,
+                        )
                     } else {
                         (
                             project.resolve_blocker_relation("blocker", &args.blocker)?,
@@ -956,16 +967,13 @@ fn main() -> Result<()> {
                         &format!("/v1/issues/{dependent}/blockers/{prerequisite}"),
                         &key,
                     );
-                    let request = match (args.run_id, args.execution_id, args.claim_id) {
-                        (Some(run), Some(execution), Some(claim)) => request.query(&[
+                    let request = match scope {
+                        Some((run, execution, claim)) => request.query(&[
                             ("run_id", run),
                             ("execution_id", execution),
                             ("claim_id", claim),
                         ]),
-                        (None, None, None) => request,
-                        _ => anyhow::bail!(
-                            "provide --run-id, --execution-id, and --claim-id together"
-                        ),
+                        None => request,
                     };
                     client::request(request)?;
                     return Ok(());
@@ -976,11 +984,8 @@ fn main() -> Result<()> {
                         .transpose()?;
                     let mut collection = None;
                     let mut resolve = |label, reference: &IssueReference| {
-                        if agent.is_some() {
-                            let IssueReference::Id(id) = reference else {
-                                anyhow::bail!("agent duplicate edits require issue UUIDs");
-                            };
-                            Ok(*id)
+                        if let Some((run, execution, key)) = agent.as_ref() {
+                            resolve_agent_issue(&api, key, (*run, *execution), reference)
                         } else {
                             project.resolve_duplicate_relation(label, reference, &mut collection)
                         }

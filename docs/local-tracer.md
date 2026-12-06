@@ -601,7 +601,7 @@ Use `PROJECT/NUMBER` with `artifact upload` and `artifact download` to publish o
 
 For non-folder evidence, pass one input to `artifact upload`: a file path, `--text` to read UTF-8 from standard input, `--link URL`, or `--pull-request URL`. Links require absolute HTTP(S) URLs without user information; pull-request references require HTTPS. Shunt saves the URL as supplied and does not open it or verify a pull request. A file or text upload can declare `--content-type` for workflow gates. Text defaults to `text/plain`; an untyped file has no declared media type. Exact downloads are always byte attachments.
 
-An admitted agent uses the same upload command with the issue UUID, the observed issue version, and the run credentials injected by the executor. Shunt resolves the agent's live claim on that issue in its current state visit. An exact retry returns the original receipt only while that same claim remains live. Use a fresh request UUID for new evidence under a later claim. The HTTP form is `POST /v1/agents/{run}/executions/{execution}/issues/{issue}/artifacts` with the same metadata and file bytes as the owner upload.
+An admitted agent uses the same upload command with an issue reference, the observed issue version, and the run credentials injected by the executor. Shunt resolves the agent's live claim on that issue in its current state visit. An exact retry returns the original receipt only while that same claim remains live. Use a fresh request UUID for new evidence under a later claim. The HTTP form is `POST /v1/agents/{run}/executions/{execution}/issues/{issue}/artifacts` with the same metadata and file bytes as the owner upload.
 
 Offline backup includes the bytes in the database image. Create, verify and restore validate the foreign keys and hash each distinct blob before publication. Storage and offline backup size grow with retained unique content.
 
@@ -672,6 +672,8 @@ shunt --project 'Ops / Night Shift' issue list
 ## Select an owner project
 
 Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name match. For owner issue list and create, context, usage export, and project settings, `--project` overrides the environment. Without either selector, the CLI chooses the sole accessible project. If the registry lists zero projects or shows more than one, choose explicitly after checking `shunt project list`.
+
+Run commands that take an issue reference accept a UUID, an exact project name or ID followed by `/NUMBER`, or a bare number in the run's project. `SHUNT_PROJECT` does not change that project. All command permissions still apply. Integration actions and transitions, and the existing workflow activity stream, still take issue UUIDs.
 
 For owner issue show, edit, comment, comments, actions, activate, approve, reject, move, block and unblock, and artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 

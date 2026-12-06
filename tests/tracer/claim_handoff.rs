@@ -81,7 +81,7 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
     assert!(help.status.success());
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("shunt issue handoff"));
-    assert!(help.contains("<ISSUE_UUID>"));
+    assert!(help.contains("<ISSUE>") && help.contains("project/number"));
     assert!(help.contains("--base-version <BASE_VERSION>"));
     let old = command()
         .args(["run", "handoff", "--help"])
@@ -107,7 +107,8 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
     }
     assert_eq!(cli(&url, &["show", &first]), first_before);
-    let first_receipt = handoff_cli(&url, key, run, &execution_text, &first, &first_version);
+    let reference = format!("default/{}", first_before["number"]);
+    let first_receipt = handoff_cli(&url, key, run, &execution_text, &reference, &first_version);
     assert_eq!(
         first_receipt["blockers"],
         json!([{"issue_id":first_child,"canonical_issue_id":first_child}])

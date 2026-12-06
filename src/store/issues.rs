@@ -3,6 +3,7 @@ mod claim_cursor;
 use super::*;
 use crate::issue_edit::EditIssue;
 use crate::issue_list::{IssueList, IssuePage, IssueSummary};
+use crate::issue_reference::IssueReference;
 
 const PAGE_LIMIT: usize = 32;
 const SCAN_LIMIT: usize = 128;
@@ -42,6 +43,18 @@ pub(crate) struct AgentIssueView {
 }
 
 impl Store {
+    pub(crate) fn resolve_issue_for_agent(
+        &mut self,
+        key: &str,
+        (run, execution): (Uuid, Uuid),
+        reference: &str,
+    ) -> Result<Uuid> {
+        self.agent_transaction(run, key, execution, |tx, run| {
+            let (project, _) = agents::agent_scope(tx, run)?;
+            resolve_scoped_issue(tx, &project, reference)
+        })
+    }
+
     pub(crate) fn show_for_agent(
         &mut self,
         key: &str,
@@ -402,6 +415,39 @@ impl Store {
             })
             .filter(|&(after, through)| after > 0 && after < through)
             .ok_or(Error::Invalid("invalid issue list cursor"))
+    }
+}
+
+pub(super) fn resolve_scoped_issue(
+    db: &Connection,
+    project: &str,
+    reference: &str,
+) -> Result<Uuid> {
+    match reference
+        .parse::<IssueReference>()
+        .map_err(Error::Invalid)?
+    {
+        IssueReference::Id(id) => {
+            require_project_issue(db, project, &id.to_string())?;
+            Ok(id)
+        }
+        IssueReference::Number {
+            project: selected,
+            number,
+        } => {
+            let id: String = db
+                .query_row(
+                    "SELECT id FROM issues WHERE project_id=?1 AND number=?2
+                     AND (?3 IS NULL OR ?1=coalesce(
+                         (SELECT id FROM projects WHERE id=?3),
+                         (SELECT id FROM projects WHERE name=?3)))",
+                    params![project, number, selected],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(Error::Missing)?;
+            parse_id(&id)
+        }
     }
 }
 

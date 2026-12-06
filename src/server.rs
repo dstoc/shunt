@@ -250,6 +250,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         )
         .route("/v1/issues/{id}/review", post(review_proposal))
         .route("/v1/agents/{id}/issues", post(propose_issue))
+        .route("/v1/agents/{id}/issues/resolve", get(resolve_agent_issue))
         .route(
             "/v1/agents/{id}/executions/{execution}/issues/{issue}/artifacts",
             post(artifacts::upload_for_agent).layer(DefaultBodyLimit::max(crate::artifacts::LIMIT)),
@@ -660,6 +661,28 @@ async fn propose_issue(
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(app.change(move |db| db.propose(id, &key, req)).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentIssueLookup {
+    execution_id: Uuid,
+    reference: String,
+}
+
+async fn resolve_agent_issue(
+    State(app): State<App>,
+    Path(run): Path<Uuid>,
+    headers: HeaderMap,
+    Query(lookup): Query<AgentIssueLookup>,
+) -> Result<Json<Uuid>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(
+        app.db(move |db| {
+            db.resolve_issue_for_agent(&key, (run, lookup.execution_id), &lookup.reference)
+        })
+        .await?,
+    ))
 }
 
 async fn confirm_handoff(

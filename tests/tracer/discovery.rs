@@ -219,7 +219,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         assert!(!run_scoped.status.success() && run_scoped.stdout.is_empty());
         assert!(
             String::from_utf8_lossy(&run_scoped.stderr)
-                .contains("run-scoped blocker edits require issue UUIDs")
+                .contains("Shunt request rejected (HTTP 403)")
         );
     }
 }
@@ -254,7 +254,7 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
     assert!(!agent.status.success() && agent.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&agent.stderr)
-            .contains("agent issue commands require an issue UUID")
+            .contains("configure SHUNT_AGENT_RUN as UTF-8 in the environment")
     );
 
     let changed = issue_command(
@@ -1199,4 +1199,221 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn run_issue_references_use_the_admitted_project_without_extending_access() {
+    use super::declarations::{connect_work, install_agent_policy, register};
+    use shunt::runner_declaration::Declaration;
+
+    let f = Fixture::new();
+    let (_server, url) = f.server("");
+    let project_name = "Ops / Láminas + Night & Day";
+    let qualified = format!("{project_name}/1");
+    let default = default_issue_cli(&url, &["create", "--title", "default issue"]);
+    let default = default["issue_id"].as_str().unwrap();
+    let owner = command()
+        .env("SHUNT_API_KEY", USER)
+        .env("SHUNT_SERVER", &url)
+        .args(["project", "show"])
+        .output()
+        .unwrap();
+    assert!(owner.status.success(), "{owner:?}");
+    let project: Value = serde_json::from_slice(&owner.stdout).unwrap();
+    let workflow = project["default_workflow_id"].as_str().unwrap();
+    let state = WorkflowStateId::IMPLEMENT.as_str();
+    let project_path = format!("{url}/v1/projects");
+    let create_project = |id, name| {
+        http()
+            .post(&project_path)
+            .bearer_auth(USER)
+            .json(&json!({"id":id,"name":name,"workflow_id":workflow,
+                "workflow_revision":WORKFLOW_REVISION}))
+            .send()
+            .unwrap()
+    };
+    assert!(create_project("ops", project_name).status().is_success());
+    // A display name cannot shadow an existing canonical ID.
+    assert_eq!(create_project("other", "ops").status(), 409);
+    http()
+        .put(format!("{project_path}/ops/states/{state}/agent-pairs"))
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let first = issue_cli(&url, Some("ops"), &["create", "--title", "first ops issue"]);
+    let second = issue_cli(
+        &url,
+        Some("ops"),
+        &["create", "--title", "unclaimed ops issue"],
+    );
+    let first = first["issue_id"].as_str().unwrap();
+    let second = second["issue_id"].as_str().unwrap();
+    install_agent_policy(&url);
+    let declaration =
+        serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("ops/{workflow}/{state}").parse().unwrap(),
+        ])))
+        .unwrap();
+    let mut work = BufReader::new(
+        connect_work(&url, RUNNER, &declaration, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let offer = frame(&mut work);
+    assert_eq!(offer["project_id"], "ops");
+    let run: Value = register(&url, Uuid::new_v4(), &offer)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let id = run["run_id"].as_str().unwrap();
+    let key = run["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4().to_string();
+    let lookup = |reference: &str, key: &str, execution: &str| {
+        http()
+            .get(format!("{url}/v1/agents/{id}/issues/resolve"))
+            .bearer_auth(key)
+            .query(&[("execution_id", execution), ("reference", reference)])
+            .send()
+            .unwrap()
+    };
+    assert_eq!(lookup("1", key, &execution).status(), 403);
+    quarantine::post(
+        &format!("{url}/v1/runs/{id}/start"),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let execution_id = execution.parse().unwrap();
+    for reference in ["1", "ops/1", &qualified, first] {
+        let found = lookup(reference, key, &execution)
+            .error_for_status()
+            .unwrap();
+        assert_eq!(found.json::<String>().unwrap(), first);
+        for unauthorized in [USER, RUNNER, EXTERNAL] {
+            assert_eq!(lookup(reference, unauthorized, &execution).status(), 403);
+        }
+        assert_eq!(
+            lookup(reference, key, &Uuid::new_v4().to_string()).status(),
+            403
+        );
+    }
+    let mut missing_body = None;
+    for reference in ["default/1", default, "ops/9999", "missing/1", "Ops/1"] {
+        let denied = lookup(reference, key, &execution);
+        assert_eq!(denied.status(), 404);
+        let body = denied.text().unwrap();
+        assert_eq!(missing_body.get_or_insert(body.clone()), &body);
+    }
+
+    let run_cmd = |args: &[&str]| {
+        command()
+            .env("SHUNT_API_KEY", key)
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_PROJECT", "default")
+            .env("SHUNT_AGENT_RUN", id)
+            .env("SHUNT_AGENT_EXECUTION", &execution)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let value = |args: &[&str]| -> Value {
+        let output = run_cmd(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let show = value(&["issue", "show", first]);
+    assert_eq!(show["issue_id"], first);
+    for reference in ["1", "ops/1", &qualified] {
+        assert_eq!(value(&["issue", "show", reference]), show);
+    }
+    for reference in ["default/1", default, "Ops/1", "ops/9999"] {
+        let denied = run_cmd(&["issue", "show", reference]);
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
+    }
+    let claim = declarations::claim_fixture(&url, id, key, execution_id);
+    let actions = value(&["issue", "actions", &qualified]);
+    assert_eq!(actions["issue_id"], first);
+    let denied_comment = run_cmd(&["issue", "comment", "ops/1", "--body", "denied", "--blind"]);
+    assert!(!denied_comment.status.success());
+    assert!(String::from_utf8_lossy(&denied_comment.stderr).contains("HTTP 409"));
+    let note = value(&[
+        "issue",
+        "comment",
+        "ops/2",
+        "--body",
+        "numbered note",
+        "--blind",
+    ]);
+    let note_version = note["issue_version"].as_i64().unwrap();
+    let page = value(&["issue", "comments", "2"]);
+    assert_eq!(page["items"][0]["body"], "numbered note");
+    assert_eq!(page["items"][0]["issue_version"], note_version);
+
+    for (verb, blocker, blocked) in [("block", "1", "ops/2"), ("unblock", &qualified, "2")] {
+        let output = run_cmd(&[
+            "issue",
+            verb,
+            blocker,
+            blocked,
+            "--run-id",
+            id,
+            "--execution-id",
+            &execution,
+            "--claim-id",
+            &claim,
+        ]);
+        assert!(output.status.success(), "{verb}: {output:?}");
+    }
+
+    let attach = |reference: &str, version: &str, request: &str| {
+        run_cmd(&[
+            "artifact",
+            "upload",
+            reference,
+            "evidence",
+            "--link",
+            "https://example.invalid/proof",
+            "--base-version",
+            version,
+            "--request-id",
+            request,
+        ])
+    };
+    let request = Uuid::new_v4().to_string();
+    let denied = attach("2", &note_version.to_string(), &request);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    // Resolve an unclaimed issue for reading, but never for publishing evidence.
+    assert_eq!(value(&["issue", "show", "2"])["issue_id"], second);
+    let base = value(&["issue", "show", "1"])["version"].to_string();
+    let written = attach(&qualified, &base, &request);
+    assert!(written.status.success(), "{written:?}");
+    let retry = attach(first, &base, &request);
+    assert!(retry.status.success(), "{retry:?}");
+    let receipt: Value = serde_json::from_slice(&written.stdout).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&retry.stdout).unwrap(),
+        receipt
+    );
+    let version = receipt["issue_version"].to_string();
+    let revision = actions["workflow_revision"].to_string();
+    value(&[
+        "issue",
+        "transition",
+        "1",
+        "complete",
+        "--base-version",
+        &version,
+        "--workflow-revision",
+        &revision,
+    ]);
+    assert_eq!(
+        value(&["issue", "show", first])["workflow_state"],
+        WorkflowStateId::DONE.as_str()
+    );
 }

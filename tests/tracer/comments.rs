@@ -870,10 +870,15 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
             assert!(output.stdout.is_empty());
         }
     }
+    assert_eq!(agent_cli(&["show", &number]), observed);
+    assert_eq!(
+        agent_cli(&["comments", &number]),
+        agent_cli(&["comments", &issue])
+    );
     for args in [
-        &["show", &number][..],
-        &["comments", &number],
-        &["comment", &number, "--blind", "--body", "denied"],
+        &["show", "999"][..],
+        &["comments", "999"],
+        &["comment", "999", "--blind", "--body", "denied"],
         &["show", &issue, "--run", run],
     ] {
         let output = denied_cli(args, &agent_env);
@@ -883,7 +888,7 @@ fn admitted_agent_reads_and_comments_with_exact_authority() {
         assert!(error.contains(if args.contains(&"--run") {
             "does not support --run"
         } else {
-            "require an issue UUID"
+            "HTTP 404"
         }));
     }
     assert_eq!(cli(&url, &["show", &issue])["version"], 1);
