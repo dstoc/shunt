@@ -1526,6 +1526,155 @@ fn owner_direct_move_revokes_one_claim_and_preserves_audited_entries() {
 }
 
 #[test]
+fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
+    let mut fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let local = super::blockers::new_issue(&url, "same-number default issue");
+    let configured: Value = http()
+        .get(format!("{url}/v1/project/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let name = "Ops / Night";
+    quarantine::post(
+        &format!("{url}/v1/projects"),
+        USER,
+        json!({"id":"ops","name":name,"workflow_id":configured["default_workflow_id"],
+               "workflow_revision":shunt::workflow::WORKFLOW_REVISION}),
+    )
+    .error_for_status()
+    .unwrap();
+    let sibling = issue_cli(&url, Some(name), &["create", "--task", "selected issue"]);
+    let sibling = sibling["issue_id"].as_str().unwrap();
+    let reference = "Ops / Night/1";
+    assert_eq!(show(&url, reference)["issue_id"], sibling);
+    assert_eq!(show(&url, "default/1")["issue_id"], local);
+    let artifact = |url: &str, project: &str, args: &[&str]| {
+        let output = command()
+            .env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", url)
+            .env("SHUNT_PROJECT", project)
+            .arg("artifact")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        if output.stdout.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        }
+    };
+    let source = fixture.root.path().join("proof.bin");
+    let path = source.to_str().unwrap();
+    let upload = |issue, base| {
+        artifact(
+            &url,
+            "default",
+            &["upload", issue, "proof", path, "--base-version", base],
+        )
+    };
+    fs::write(&source, b"retired").unwrap();
+    let retired = upload(reference, "1");
+    fs::write(&source, b"\0\xffcurrent").unwrap();
+    let current = upload(reference, "2");
+    let local_proof = upload("default/1", "1");
+    let version = |value: &Value| value["version_id"].as_str().unwrap().to_owned();
+    let current_id = version(&current);
+    let request_id = Uuid::new_v4();
+    let request = json!({"name":"proof","source_version":current_id,"base_version":3,"request_id":request_id});
+    let scoped = |origin: &str, project, issue| {
+        format!("{origin}/v1/projects/{project}/issues/{issue}/artifacts/reaffirm")
+    };
+    let path = scoped(&url, "ops", sibling);
+    let before = show(&url, reference);
+    let local_before = show(&url, "default/1");
+    for wrong in [
+        scoped(&url, "default", sibling),
+        scoped(&url, "ops", &local),
+    ] {
+        assert_eq!(
+            quarantine::post(&wrong, USER, request.clone()).status(),
+            404
+        );
+    }
+    for key in [EXTERNAL, RUNNER] {
+        assert_eq!(quarantine::post(&path, key, request.clone()).status(), 403);
+    }
+    for (id, base) in [
+        (version(&retired), 3),
+        (version(&local_proof), 3),
+        (current_id.clone(), 2),
+    ] {
+        let invalid = json!({"name":"proof","source_version":id,"base_version":base,"request_id":Uuid::new_v4()});
+        assert_eq!(quarantine::post(&path, USER, invalid).status(), 409);
+    }
+    assert_eq!(show(&url, reference), before);
+    assert_eq!(show(&url, "default/1"), local_before);
+
+    let request_text = request_id.to_string();
+    let mut args = [
+        "reaffirm",
+        reference,
+        "proof",
+        &current_id,
+        "--base-version",
+        "3",
+        "--request-id",
+        &request_text,
+    ];
+    let receipt = artifact(&url, "default", &args);
+    assert_ne!(receipt["version_id"], current_id);
+    assert_eq!(receipt["issue_version"], 4);
+    args[1] = "1";
+    assert_eq!(artifact(&url, name, &args), receipt);
+    let after = show(&url, reference);
+    assert_eq!(after["state_entry_version"], before["state_entry_version"]);
+    assert_eq!(after["workflow_state"], before["workflow_state"]);
+    let download = fixture.root.path().join("reaffirmed.bin");
+    artifact(
+        &url,
+        name,
+        &[
+            "download",
+            "1",
+            &version(&receipt),
+            download.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::read(download).unwrap(), b"\0\xffcurrent");
+
+    for (action, body) in [
+        ("pickup", json!({"base_revision":1,"paused":true})),
+        ("archive", json!({"base_revision":1,"archived":true})),
+    ] {
+        http()
+            .put(format!("{url}/v1/projects/ops/{action}"))
+            .bearer_auth(USER)
+            .json(&body)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let fresh = json!({"name":"proof","source_version":receipt["version_id"],
+                       "base_version":4,"request_id":Uuid::new_v4()});
+    assert_eq!(quarantine::post(&path, USER, fresh).status(), 409);
+    let restored = super::restore::restore_copy(&fixture, server);
+    fixture.db = restored.join("shunt.sqlite");
+    let (_server, url) = fixture.server("");
+    assert_eq!(artifact(&url, name, &args), receipt);
+    assert_eq!(
+        quarantine::post(&scoped(&url, "default", sibling), USER, request).status(),
+        404
+    );
+}
+
+#[test]
 fn owner_reaffirms_current_file_and_folder_on_reentry_and_verifies_the_history() {
     use super::activation::publish_gate_artifact;
     use super::blockers::issue_activity;
