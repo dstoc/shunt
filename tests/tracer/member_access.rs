@@ -395,3 +395,201 @@ fn owner_can_withdraw_snapshot_membership_before_activating_a_held_copy() {
     );
     assert!(json_ok(get(&format!("{url}/v1/restore"), USER))["restore_id"].is_string());
 }
+
+#[test]
+fn named_keys_rotate_and_revoke_without_changing_member_attribution() {
+    let mut f = Fixture::new();
+    let (server, url) = f.server("");
+    let create = |name: &str| {
+        let path = f.root.path().join(format!("{name}.key"));
+        let proof = cli(
+            "",
+            "",
+            &["member", "key", "--key-file", path.to_str().unwrap()],
+        );
+        let key = fs::read_to_string(&path).unwrap().trim().to_owned();
+        (key, proof["fingerprint"].as_str().unwrap().to_owned())
+    };
+    let (alice, alice_proof) = create("alice");
+    let (bob, bob_proof) = create("bob");
+    for (name, proof) in [("alice", &alice_proof), ("bob", &bob_proof)] {
+        cli(
+            &url,
+            USER,
+            &["member", "grant", name, "--fingerprint", proof],
+        );
+    }
+    let list_url = format!("{url}/v1/member-keys");
+    assert_eq!(get(&list_url, USER).status(), StatusCode::FORBIDDEN);
+    let list = || json_ok(get(&list_url, &alice));
+    assert_eq!(
+        list(),
+        json!([{"name":"default","generation":1,"revoked":false,"current":true}])
+    );
+    let revoke = |url: &str, key: &str, name: &str, generation: i64| {
+        http()
+            .delete(format!("{url}/v1/member-keys/{name}"))
+            .bearer_auth(key)
+            .json(&json!({"generation":generation}))
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        revoke(&url, &alice, "default", 1).status(),
+        StatusCode::CONFLICT
+    );
+
+    let laptop = f.root.path().join("laptop.key");
+    let laptop_args = [
+        "member",
+        "keys",
+        "add",
+        "laptop",
+        "--key-file",
+        laptop.to_str().unwrap(),
+    ];
+    let laptop_receipt = cli(&url, &alice, &laptop_args);
+    assert_eq!(
+        laptop_receipt,
+        json!({"name":"laptop","generation":1,"revoked":false,"current":false})
+    );
+    assert_eq!(cli(&url, &alice, &laptop_args), laptop_receipt);
+    let laptop = fs::read_to_string(laptop).unwrap().trim().to_owned();
+    assert_eq!(
+        get(&list_url, &bob)
+            .json::<Value>()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        revoke(&url, &bob, "laptop", 1).status(),
+        StatusCode::NOT_FOUND
+    );
+    let issue = json_ok(post(
+        &format!("{url}/v1/issues"),
+        &laptop,
+        json!({"title":"Still Alice’s issue","request_id":Uuid::new_v4()}),
+    ));
+
+    let watch_url = format!(
+        "{url}/v1/issues/{}/activity?snapshot=true",
+        issue["issue_id"].as_str().unwrap()
+    );
+    let watch = http()
+        .get(&watch_url)
+        .bearer_auth(&laptop)
+        .timeout(WAIT)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut watch = BufReader::new(watch);
+    assert_eq!(frame(&mut watch)["type"], "snapshot");
+    let survivor = http()
+        .get(&watch_url)
+        .bearer_auth(&alice)
+        .timeout(WAIT)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut survivor = BufReader::new(survivor);
+    assert_eq!(frame(&mut survivor)["type"], "snapshot");
+    let next_file = f.root.path().join("latest.key");
+    let rotate = [
+        "member",
+        "keys",
+        "rotate",
+        "laptop",
+        "--generation",
+        "1",
+        "--key-file",
+        next_file.to_str().unwrap(),
+    ];
+    assert_eq!(cli(&url, &laptop, &rotate)["generation"], 2);
+    let mut after_rotation = String::new();
+    std::io::Read::read_to_string(&mut watch, &mut after_rotation).unwrap();
+    assert!(!after_rotation.contains("data:"));
+    let next = fs::read_to_string(&next_file).unwrap().trim().to_owned();
+    assert_eq!(get(&list_url, &laptop).status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        cli(&url, &next, &rotate),
+        json!({"name":"laptop","generation":2,"revoked":false,"current":true})
+    );
+    assert_eq!(
+        revoke(&url, &alice, "laptop", 1).status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        json_ok(get(
+            &format!("{url}/v1/issues/{}", issue["issue_id"].as_str().unwrap()),
+            &next
+        ))["title"],
+        "Still Alice’s issue"
+    );
+
+    cli(
+        &url,
+        &next,
+        &[
+            "issue",
+            "comment",
+            issue["issue_id"].as_str().unwrap(),
+            "--blind",
+            "--body",
+            "Same member, new key",
+        ],
+    );
+    assert_eq!(frame(&mut survivor)["type"], "tail");
+    drop(survivor);
+
+    let restored = restore_copy(&f, server);
+    f.db = restored.join("shunt.sqlite");
+    let (server, url) = f.server("");
+    let list_url = format!("{url}/v1/member-keys");
+    assert_eq!(get(&list_url, &laptop).status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(
+            &format!("{list_url}/blocked"),
+            &next,
+            json!({"fingerprint":"12".repeat(32)})
+        )
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        json_ok(revoke(&url, &next, "default", 1))["revoked"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(get(&list_url, &alice).status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        revoke(&url, &next, "laptop", 2).status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        cli(&url, USER, &["member", "revoke", "alice"])["active"],
+        false
+    );
+    assert_eq!(get(&list_url, &next).status(), StatusCode::FORBIDDEN);
+    assert_eq!(get(&list_url, &bob).status(), StatusCode::OK);
+    super::restore::stop_server(server);
+    let db = rusqlite::Connection::open(&f.db).unwrap();
+    let events: Vec<(String, String, i64, String, i64)> = db.prepare(
+        "SELECT e.kind,a.name,a.generation,t.name,t.generation FROM member_key_events e
+         JOIN member_credentials a ON a.locator=e.actor JOIN member_credentials t ON t.locator=e.target
+         ORDER BY e.sequence"
+    ).unwrap().query_map([], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))
+        .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(
+        events,
+        [
+            ("add".into(), "default".into(), 1, "laptop".into(), 1),
+            ("rotate".into(), "laptop".into(), 1, "laptop".into(), 2),
+            ("revoke".into(), "laptop".into(), 2, "default".into(), 1),
+        ]
+    );
+}

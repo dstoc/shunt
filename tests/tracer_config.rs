@@ -2407,3 +2407,75 @@ async fn membership_and_consent_invoke_one_operation_without_a_lookup() {
     }
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_key_changes_send_the_fingerprint_in_one_request() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, payload: axum::body::Bytes| {
+                let sent = sent.clone();
+                async move {
+                    let body = (!payload.is_empty())
+                        .then(|| serde_json::from_slice::<Value>(&payload).unwrap());
+                    sent.send((method, uri.to_string(), body)).unwrap();
+                    Json(json!({}))
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("member.key");
+    let proof = report(cli().args(["member", "key", "--key-file"]).arg(&path));
+    let key_file = path.to_str().unwrap();
+    for (args, method, path, body) in [
+        (vec!["list"], Method::GET, "/v1/member-keys", None),
+        (
+            vec!["add", "laptop", "--key-file", key_file],
+            Method::POST,
+            "/v1/member-keys/laptop",
+            Some(proof.clone()),
+        ),
+        (
+            vec![
+                "rotate",
+                "laptop",
+                "--generation",
+                "1",
+                "--key-file",
+                key_file,
+            ],
+            Method::PUT,
+            "/v1/member-keys/laptop",
+            Some(json!({"generation":1,"fingerprint":proof["fingerprint"]})),
+        ),
+        (
+            vec!["revoke", "laptop", "--generation", "2"],
+            Method::DELETE,
+            "/v1/member-keys/laptop",
+            Some(json!({"generation":2})),
+        ),
+    ] {
+        let origin = origin.clone();
+        let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+        tokio::task::spawn_blocking(move || {
+            report(
+                cli()
+                    .env("SHUNT_API_KEY", "sk-shu-fixture")
+                    .env("SHUNT_SERVER", origin)
+                    .args(["member", "keys"])
+                    .args(args),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen.try_recv().unwrap(), (method, path.to_owned(), body));
+        assert!(seen.try_recv().is_err());
+    }
+    server.abort();
+}

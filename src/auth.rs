@@ -6,9 +6,25 @@ use uuid::Uuid;
 
 use crate::api_key::{EXTERNAL_PREFIX, RUN_PREFIX};
 
+pub(crate) fn member_fingerprint(bearer: &str) -> Option<[u8; 32]> {
+    let payload = bearer.strip_prefix(crate::api_key::Kind::Owner.prefix())?;
+    if payload.len() != 64
+        || !payload
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"shunt/member-fingerprint/v1\0");
+    digest.update(bearer.as_bytes());
+    digest.finish().as_ref().try_into().ok()
+}
+
 pub struct Keys {
     seed: hmac::Key,
     user_tag: hmac::Tag,
+    bootstrap_fingerprint: Option<[u8; 32]>,
     #[cfg(test)]
     fixture_runner: Option<String>,
     #[cfg(test)]
@@ -61,6 +77,7 @@ impl Keys {
         Ok(Self {
             seed,
             user_tag,
+            bootstrap_fingerprint: member_fingerprint(user),
             #[cfg(test)]
             fixture_runner: None,
             #[cfg(test)]
@@ -71,6 +88,10 @@ impl Keys {
 
     pub fn user(&self, key: &str) -> bool {
         hmac::verify(&self.seed, key.as_bytes(), self.user_tag.as_ref()).is_ok()
+    }
+
+    pub(crate) fn bootstrap_fingerprint(&self, proof: &[u8; 32]) -> bool {
+        self.bootstrap_fingerprint.as_ref() == Some(proof)
     }
 
     pub(crate) fn member_locator(&self, fingerprint: &[u8; 32]) -> hmac::Tag {

@@ -23,6 +23,7 @@ pub(crate) mod integration_keys;
 pub(crate) mod issue_parking;
 pub(crate) mod issues;
 pub(crate) mod journals;
+pub(crate) mod member_keys;
 #[cfg(test)]
 #[path = "store/owner_project_tests.rs"]
 mod owner_project_tests;
@@ -101,7 +102,7 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 const RUNNER_ID: &str = "11111111-1111-4111-8111-111111111111";
-pub(crate) const SCHEMA_VERSION: u32 = 67;
+pub(crate) const SCHEMA_VERSION: u32 = 68;
 
 #[cfg(test)]
 enum RunAccess {
