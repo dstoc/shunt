@@ -78,6 +78,8 @@ mod runner_pickup;
 mod runner_registry;
 #[path = "tracer/shutdown.rs"]
 mod shutdown;
+#[path = "tracer/state_agent_configuration.rs"]
+mod state_agent_configuration;
 #[path = "tracer/transitions.rs"]
 mod transitions;
 #[path = "tracer/two_project_pickup.rs"]
