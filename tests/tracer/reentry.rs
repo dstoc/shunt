@@ -1583,9 +1583,9 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
     )
     .error_for_status()
     .unwrap();
-    let sibling = issue_cli(&url, Some(name), &["create", "--title", "selected issue"]);
+    let sibling = issue_cli(&url, Some("ops"), &["create", "--title", "selected issue"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
-    let reference = "Ops / Night/1";
+    let reference = "ops/1";
     assert_eq!(show(&url, reference)["issue_id"], sibling);
     assert_eq!(show(&url, "default/1")["issue_id"], local);
     let artifact = |url: &str, project: &str, args: &[&str]| {
@@ -1675,14 +1675,14 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
     assert_eq!(receipt["version"], 3);
     assert_eq!(receipt["issue_version"], 4);
     args[1] = "1";
-    assert_eq!(artifact(&url, name, &args), receipt);
+    assert_eq!(artifact(&url, "ops", &args), receipt);
     let after = show(&url, reference);
     assert_eq!(after["state_entry_version"], before["state_entry_version"]);
     assert_eq!(after["workflow_state"], before["workflow_state"]);
     let download = fixture.root.path().join("reaffirmed.bin");
     artifact(
         &url,
-        name,
+        "ops",
         &[
             "get",
             "1",
@@ -1714,7 +1714,7 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
     let restored = super::restore::restore_copy(&fixture, server);
     fixture.db = restored.join("shunt.sqlite");
     let (_server, url) = fixture.server("");
-    assert_eq!(artifact(&url, name, &args), receipt);
+    assert_eq!(artifact(&url, "ops", &args), receipt);
     assert_eq!(
         quarantine::post(&scoped(&url, "default", sibling), USER, request).status(),
         404
@@ -1730,7 +1730,7 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     fs::write(&definition, graph.to_string()).unwrap();
     let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     const NAME: &str = "Ops / Night";
-    const REF: &str = "Ops / Night/1";
+    const REF: &str = "ops/1";
     quarantine::post(
         &format!("{url}/v1/projects"),
         USER,
@@ -1738,7 +1738,11 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     )
     .error_for_status()
     .unwrap();
-    let created = issue_cli(&url, Some(NAME), &["create", "--title", "sibling evidence"]);
+    let created = issue_cli(
+        &url,
+        Some("ops"),
+        &["create", "--title", "sibling evidence"],
+    );
     let id = created["issue_id"].as_str().unwrap();
     let local = default_issue_cli(&url, &["create", "--title", "default evidence"]);
     let local = local["issue_id"].as_str().unwrap();
@@ -1781,11 +1785,11 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     );
     let first = upload["version_id"].as_str().unwrap();
     assert_eq!(upload["issue_version"], 2);
-    let info = run(&url, NAME, &["current", "1", "results"]);
+    let info = run(&url, "ops", &["current", "1", "results"]);
     assert_eq!(info["version_id"], upload["version_id"]);
     assert_eq!(info["version"], 1);
     let inspect = ["show", "1", "results", "--json"];
-    let before_manifest = run(&url, NAME, &inspect)["current"]["manifest"].clone();
+    let before_manifest = run(&url, "ops", &inspect)["current"]["manifest"].clone();
 
     let folder = |origin: &str, project, issue: &str| {
         format!("{origin}/v1/projects/{project}/issues/{issue}/folders")
@@ -1925,11 +1929,11 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
         confirmed["state_entry_version"],
         observed["state_entry_version"]
     );
-    let info = run(&url, NAME, &["current", "1", "results"]);
+    let info = run(&url, "ops", &["current", "1", "results"]);
     assert_eq!(info["version_id"], receipt["version_id"]);
     assert_eq!(info["version"], 2);
     assert_eq!(
-        run(&url, NAME, &inspect)["current"]["manifest"],
+        run(&url, "ops", &inspect)["current"]["manifest"],
         before_manifest
     );
     assert_eq!(
@@ -1940,7 +1944,7 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     let destination = fixture.root.path().join("download");
     run(
         &url,
-        NAME,
+        "ops",
         &[
             "get",
             "1",
@@ -2007,7 +2011,7 @@ fn owner_reaffirms_qualified_folder_evidence_without_reuploading() {
     let (_server, url) = fixture.server("");
     assert_eq!(run(&url, "default", &reaffirm), receipt);
     assert_eq!(
-        run(&url, NAME, &inspect)["current"]["manifest"],
+        run(&url, "ops", &inspect)["current"]["manifest"],
         before_manifest
     );
     assert_eq!(
@@ -2396,7 +2400,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let project = |url: &str, args: &[&str]| {
         read_result(owner(
             url,
-            &[&["--project", "Ops / Night", "project"], args].concat(),
+            &[&["--project", "ops", "project"], args].concat(),
         ))
     };
     let workflow = "00000000-0000-0000-0000-000000000061";
@@ -2438,7 +2442,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         &url,
         &[
             "--project",
-            "Ops / Night",
+            "ops",
             "issue",
             "create",
             "--title",
@@ -2446,13 +2450,13 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         ],
     ));
     let id = dependent["issue_id"].as_str().unwrap();
-    let sibling = |url: &str| read_result(owner(url, &["issue", "show", "Ops / Night/1"]));
+    let sibling = |url: &str| read_result(owner(url, &["issue", "show", "ops/1"]));
     assert_eq!(show(&url, &prerequisite)["number"], 1);
     assert_eq!(sibling(&url)["number"], 1);
     assert_eq!(sibling(&url)["issue_id"], id);
     assert_ne!(id, prerequisite);
 
-    let link = |url: &str, verb: &str| owner(url, &["issue", verb, "default/1", "Ops / Night/1"]);
+    let link = |url: &str, verb: &str| owner(url, &["issue", verb, "default/1", "ops/1"]);
     let denied = |status, output: std::process::Output| {
         assert!(!output.status.success(), "{output:?}");
         assert!(
@@ -2483,10 +2487,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     let edited = link(&url, "block");
     assert!(edited.status.success(), "{edited:?}");
     assert_eq!(sibling(&url)["version"], linked["version"]);
-    denied(
-        422,
-        owner(&url, &["issue", "block", "Ops / Night/1", "default/1"]),
-    );
+    denied(422, owner(&url, &["issue", "block", "ops/1", "default/1"]));
     let edited = link(&url, "unblock");
     assert!(edited.status.success(), "{edited:?}");
     assert!(sibling(&url)["blockers"].as_array().unwrap().is_empty());
@@ -2500,10 +2501,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
     assert_eq!(frozen["status"], "blocked");
     assert!(link(&url, "block").status.success());
     denied(409, link(&url, "unblock"));
-    denied(
-        409,
-        owner(&url, &["issue", "block", "Ops / Night/1", "default/2"]),
-    );
+    denied(409, owner(&url, &["issue", "block", "ops/1", "default/2"]));
     let complete = |url: &str, key: &str| {
         for action in ["send", "accept"] {
             issue_action_as(
@@ -2665,10 +2663,7 @@ fn owner_links_projects_and_archived_dependents_follow_live_prerequisites() {
         "--until",
         "9223372036854775807",
     ];
-    let usage = read_result(owner(
-        &url,
-        &[&["--project", "Ops / Night"][..], &window].concat(),
-    ));
+    let usage = read_result(owner(&url, &[&["--project", "ops"][..], &window].concat()));
     assert!(usage["next_cursor"].is_null());
     let rows = usage["items"].as_array().unwrap();
     assert_eq!(rows.len(), 1);

@@ -103,12 +103,14 @@ async fn detail(
     actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    if project == crate::store::AUTO_PROJECT_ID {
-        let actor = issue_actor(actor)?.ok_or(ApiError::Domain(Error::Unauthorized))?;
+    if let Some(actor) = issue_actor(actor)? {
         let view = app
-            .db(move |db| db.show_project_issue_for_agent(&key, actor, &reference))
+            .db(move |db| db.show_project_issue_for_agent(&key, actor, &project, &reference))
             .await?;
         return Ok(Json(view).into_response());
+    }
+    if project == crate::store::AUTO_PROJECT_ID {
+        return Err(ApiError::Domain(Error::Unauthorized));
     }
     let view = app
         .db(move |db| db.show_project_issue(&key, &project, &reference))

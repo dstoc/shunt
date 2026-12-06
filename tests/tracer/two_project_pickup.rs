@@ -509,7 +509,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
             assert_eq!(expected["usage_scope"], "agent_run");
             assert_eq!(expected, sibling_usage);
         }
-        for (ambient, reference) in [("default", "Ops/1"), ("Ops", "1")] {
+        for (ambient, reference) in [("default", "ops/1"), ("ops", "1")] {
             let output = observe(ambient, reference);
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
@@ -517,7 +517,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
                 expected
             );
         }
-        let wrong_issue = observe("Ops", "default/1");
+        let wrong_issue = observe("ops", "default/1");
         assert!(!wrong_issue.status.success() && wrong_issue.stdout.is_empty());
         assert!(String::from_utf8_lossy(&wrong_issue.stderr).contains("HTTP 404"));
     }
@@ -541,7 +541,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         &url,
         &[
             "--project",
-            "Ops",
+            "ops",
             "usage",
             "export",
             "--since",
@@ -936,7 +936,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             .args([
                 "artifact",
                 "attach",
-                "Ops Team/1",
+                "ops/1",
                 "proof",
                 "--file",
                 file.to_str().unwrap(),
@@ -1127,19 +1127,15 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             .unwrap()
     };
     let saved = fixture.root.path().join("saved-evidence");
-    let output = download(USER, "Ops Team/1", "1", &saved);
+    let output = download(USER, "ops/1", "1", &saved);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(fs::read(&saved).unwrap(), bytes);
     let latest = held["version"].to_string();
     let saved_latest = fixture.root.path().join("saved-replacement");
-    let output = download(USER, "Ops Team/1", &latest, &saved_latest);
+    let output = download(USER, "ops/1", &latest, &saved_latest);
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(fs::read(&saved_latest).unwrap(), replacement);
-    assert!(
-        !download(USER, "Ops Team/1", &latest, &saved)
-            .status
-            .success()
-    );
+    assert!(!download(USER, "ops/1", &latest, &saved).status.success());
     assert_eq!(fs::read(&saved).unwrap(), bytes);
 
     let unknown = Uuid::new_v4().to_string();
@@ -1165,8 +1161,8 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     let absent = fixture.root.path().join("absent-evidence");
     for (key, reference, version) in [
         (USER, "default/1", "1"),
-        (USER, "Ops Team/1", "3"),
-        (EXTERNAL, "Ops Team/1", "1"),
+        (USER, "ops/1", "3"),
+        (EXTERNAL, "ops/1", "1"),
     ] {
         assert!(!download(key, reference, version, &absent).status.success());
         assert!(!absent.exists());
@@ -1196,7 +1192,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
             "kind":"file","content_type":null
         })
     };
-    let sibling_names = owner(&url, &["artifact", "list", "Ops Team/1", "--json"]);
+    let sibling_names = owner(&url, &["artifact", "list", "ops/1", "--json"]);
     assert_eq!(
         sibling_names,
         json!({"items":[{"name":"proof","version_id":held["version_id"],"version":held["version"],"issue_version":held["issue_version"],"kind":"file","content_type":null}],"next_after":null})
@@ -1208,7 +1204,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     let versions = command()
         .env("SHUNT_API_KEY", USER)
         .env("SHUNT_SERVER", &url)
-        .env("SHUNT_PROJECT", "Ops Team")
+        .env("SHUNT_PROJECT", "ops")
         .args(["artifact", "show", "1", "proof", "--json"])
         .output()
         .unwrap();
@@ -1279,10 +1275,10 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         cli.output().unwrap()
     };
     for (ambient, reference, version, expected) in [
-        ("default", "Ops Team/1", None, replacement.as_slice()),
+        ("default", "ops/1", None, replacement.as_slice()),
         ("default", "1", None, configured_bytes.as_slice()),
-        ("Ops Team", "1", Some("1"), bytes.as_slice()),
-        ("Ops Team", default_id, None, configured_bytes.as_slice()),
+        ("ops", "1", Some("1"), bytes.as_slice()),
+        ("ops", default_id, None, configured_bytes.as_slice()),
     ] {
         let out = fixture.root.path().join(format!("get-{}", Uuid::new_v4()));
         let result = get(ambient, reference, "proof", version, &out);
@@ -1348,7 +1344,7 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
             &url,
             &[
                 "--project",
-                "Ops Team",
+                "ops",
                 "project",
                 "set-agent-pairs",
                 state,
@@ -1365,10 +1361,10 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         ops_pairs
     );
     assert_eq!(read_pairs("default"), default_pairs);
-    assert_eq!(read_pairs("Ops Team"), ops_pairs);
+    assert_eq!(read_pairs("ops"), ops_pairs);
     let projects = [
-        ("default", default["name"].as_str().unwrap(), "primary"),
-        ("ops", "Ops Team", "operations"),
+        ("default", "default", "primary"),
+        ("ops", "ops", "operations"),
     ];
     let show = |selector: &str| cli(&url, &["show", &format!("{selector}/1")]);
     let fixtures = projects.map(|(project, selector, checkout_dir)| {
@@ -1422,7 +1418,7 @@ fn shared_workflow_edit_changes_claim_actions_in_both_projects() {
         .unwrap();
     assert_ne!(edited["revision"], graph["revision"]);
     assert_eq!(read_pairs("default"), default_pairs);
-    assert_eq!(read_pairs("Ops Team"), ops_pairs);
+    assert_eq!(read_pairs("ops"), ops_pairs);
 
     declarations::install_agent_policy(&url);
     for ((project, selector, checkout_dir), (item, before)) in projects.into_iter().zip(fixtures) {
@@ -1666,7 +1662,7 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     };
     for (reference, hint) in [
         (
-            "Ops Team/1",
+            "ops/1",
             format!("Fetch the current issue with GET {issue_path}"),
         ),
         (issue, format!("Inspect with `shunt issue show {issue}`")),
@@ -1676,7 +1672,7 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains(&hint), "{stderr}");
     }
-    let output = move_cli("default", "Ops Team/1", &destination, base);
+    let output = move_cli("default", "ops/1", &destination, base);
     assert!(output.status.success(), "{output:?}");
     let moved = show("ops/1");
     assert_eq!(moved["version"], base + 1);
@@ -1691,7 +1687,7 @@ fn owner_moves_a_claimed_issue_by_qualified_reference_and_shell_project() {
     assert_eq!(history["stop_pending"], true);
     assert!(history["settlement"].is_null());
 
-    let output = move_cli("Ops Team", "1", active, base + 1);
+    let output = move_cli("ops", "1", active, base + 1);
     assert!(output.status.success(), "{output:?}");
     let returned = show("ops/1");
     assert_eq!(returned["workflow_state"], active);

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{client, project_pause::ProjectRecord};
+use crate::client;
 
 #[derive(Clone)]
 pub(crate) enum IssueReference {
@@ -25,9 +25,11 @@ impl FromStr for IssueReference {
             return Ok(Self::Id(id));
         }
         let invalid = "expected a positive issue number, project/number, or issue UUID";
-        let (project, number) = match value.rsplit_once('/') {
-            Some(("", _)) => return Err(invalid),
-            Some((project, number)) => (Some(project), number),
+        let (project, number) = match value.split_once('/') {
+            Some((project, number)) => {
+                shunt::context::validate_id(project, invalid)?;
+                (Some(project), number)
+            }
             None => (None, value),
         };
         if number.bytes().all(|b| b.is_ascii_digit())
@@ -101,29 +103,18 @@ struct LookupIssue {
     issue_id: Uuid,
 }
 
-pub(crate) fn select_project_id<'a>(
-    selector: &str,
-    projects: &[(&'a str, &str)],
-) -> Option<&'a str> {
-    projects
-        .iter()
-        .find(|(id, _)| *id == selector)
-        .or_else(|| projects.iter().find(|(_, name)| *name == selector))
-        .map(|(id, _)| *id)
+pub(crate) fn explicit_project_id(id: &str) -> Result<&str> {
+    shunt::context::validate_id(id, "invalid project ID").map_err(anyhow::Error::msg)?;
+    ensure!(
+        id != crate::store::AUTO_PROJECT_ID,
+        "project ID auto is reserved for authenticated runs"
+    );
+    Ok(id)
 }
 
-fn environment_project(key: &str) -> Result<Option<String>> {
-    if crate::api_key::Kind::of(key) != Some(crate::api_key::Kind::Owner) {
-        return Ok(None);
-    }
+fn environment_project() -> Result<Option<String>> {
     match std::env::var("SHUNT_PROJECT") {
-        Ok(selector) => {
-            ensure!(
-                !selector.is_empty(),
-                "SHUNT_PROJECT must be a nonempty project ID or name"
-            );
-            Ok(Some(selector))
-        }
+        Ok(id) => Ok(Some(id)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => bail!("SHUNT_PROJECT must be UTF-8"),
     }
@@ -131,73 +122,37 @@ fn environment_project(key: &str) -> Result<Option<String>> {
 
 impl ConfiguredProject<'_> {
     pub(crate) fn owner_collection_path(&self, selector: Option<&str>) -> Result<String> {
-        Ok(self.owner_collection(selector)?.0)
-    }
-
-    pub(crate) fn owner_collection(
-        &self,
-        selector: Option<&str>,
-    ) -> Result<(String, ProjectRecord)> {
-        let project = self.owner_project(selector)?;
-        let path = format!("/v1/projects/{}/issues", project.id);
-        Ok((path, project))
+        let id = self.resolve_owner_project(selector)?;
+        Ok(format!("/v1/projects/{id}/issues"))
     }
 
     pub(crate) fn resolve_owner_project(&self, selector: Option<&str>) -> Result<String> {
-        Ok(self.owner_project(selector)?.id)
+        let id = match selector {
+            Some(id) => id.to_owned(),
+            None => environment_project()?.context("provide a project ID or set SHUNT_PROJECT")?,
+        };
+        explicit_project_id(&id)?;
+        Ok(id)
     }
 
-    fn owner_project(&self, selector: Option<&str>) -> Result<ProjectRecord> {
-        let from_environment = if selector.is_none() {
-            environment_project(self.owner_key)?
-        } else {
-            None
-        };
-        let selector = selector.or(from_environment.as_deref());
-        let request = self.api.get(crate::project_pause::PROJECTS, self.owner_key);
-        let request = match selector {
-            Some(selector) => request.query(&[("selector", selector)]),
-            None => request,
-        };
-        let response = client::request_bounded(request, 256 * 1024)
-            .context("read the owner project registry")?;
-        let mut page: crate::project_pause::ProjectPage =
-            serde_json::from_slice(&response).context("invalid project selection response")?;
-        let project = match selector {
-            Some(selector) => {
-                ensure!(
-                    page.next_after.is_none(),
-                    "incomplete project selection response"
-                );
-                let projects: Vec<_> = page
-                    .items
-                    .iter()
-                    .map(|item| (item.id.as_str(), item.name.as_str()))
-                    .collect();
-                let id = select_project_id(selector, &projects)
-                    .with_context(|| format!("unknown project {selector:?}"))?
-                    .to_owned();
-                page.items
-                    .into_iter()
-                    .find(|item| item.id == id)
-                    .context("invalid project selection response")?
-            }
-            None => match (page.items.len(), page.next_after) {
-                (1, None) => page
-                    .items
-                    .pop()
-                    .context("invalid project selection response")?,
-                (0, None) => {
-                    bail!("no accessible projects. Use shunt project list to check access")
-                }
-                _ => bail!(
-                    "multiple accessible projects. Set SHUNT_PROJECT or choose a project explicitly"
-                ),
+    pub(crate) fn owner_show_path(
+        &self,
+        reference: &IssueReference,
+        selector: Option<&str>,
+    ) -> Result<String> {
+        match reference {
+            IssueReference::Id(id) => match selector {
+                Some(project) => Ok(format!(
+                    "{}/{id}",
+                    self.owner_collection_path(Some(project))?
+                )),
+                None => Ok(format!("/v1/issues/{id}")),
             },
-        };
-        shunt::context::validate_id(&project.id, "invalid project ID in metadata")
-            .map_err(anyhow::Error::msg)?;
-        Ok(project)
+            IssueReference::Number { project, number } => {
+                let path = self.owner_collection_path(project.as_deref().or(selector))?;
+                Ok(format!("{path}/{number}"))
+            }
+        }
     }
 
     pub(crate) fn owner_issue_path(&self, reference: &IssueReference) -> Result<String> {
@@ -211,8 +166,9 @@ impl ConfiguredProject<'_> {
     }
 
     fn resolve_owner_number(&self, selector: Option<&str>, number: i64) -> Result<(String, Uuid)> {
-        let (path, selected) = self.owner_collection(selector)?;
-        let id = self.lookup_number(&path, Some(&selected.id), number)?;
+        let id = self.resolve_owner_project(selector)?;
+        let path = format!("/v1/projects/{id}/issues");
+        let id = self.lookup_number(&path, Some(&id), number)?;
         Ok((path, id))
     }
 
@@ -293,14 +249,15 @@ impl ConfiguredProject<'_> {
                 IssueReference::Id(id) => return Ok(*id),
                 IssueReference::Number { project, number } => (project, number),
             };
-            let (collection, selected) = self.owner_collection(project.as_deref())?;
+            let project = self.resolve_owner_project(project.as_deref())?;
+            let collection = format!("/v1/projects/{project}/issues");
             if let Some(previous) = selected_collection {
                 ensure!(
                     *previous == collection,
                     "duplicate references must use the same project"
                 );
             }
-            let id = self.lookup_number(&collection, Some(&selected.id), *number)?;
+            let id = self.lookup_number(&collection, Some(&project), *number)?;
             *selected_collection = Some(collection);
             Ok(id)
         };

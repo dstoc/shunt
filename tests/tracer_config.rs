@@ -175,11 +175,10 @@ async fn config_and_api_commands_use_the_same_canonical_origin() {
 }
 
 #[tokio::test]
-async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests() {
+async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     const NAME: &str = "Ops / Night Shift";
     const ISSUE: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
     const FOREIGN: &str = "5dfad185-68e4-4a37-9ded-f2996f309839";
-    const METADATA: &str = "/v1/projects";
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -191,38 +190,16 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
             async move {
                 observed.send((method.clone(), uri.to_string())).unwrap();
                 match uri.path() {
-                    METADATA
+                    "/v1/projects/ops-7/issues/42"
                         if headers
                             .get("authorization")
                             .is_some_and(|value| value == "Bearer sk-shu-denied") =>
                     {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
-                    METADATA if headers.get("authorization").is_some_and(|value| value == "Bearer sk-shu-empty") => (
-                        StatusCode::OK,
-                        Json(json!({"items":[],"next_after":null})),
-                    ),
-                    METADATA if headers.get("authorization").is_some_and(|value| value == "Bearer sk-shu-many") => (
-                        StatusCode::OK,
-                        Json(json!({"items":[{"id":"default","name":"default","default_workflow_id":ISSUE},
-                            {"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
-                    ),
-                    METADATA if headers.get("authorization").is_some_and(|value| value == "Bearer sk-shu-more") => (
-                        StatusCode::OK,
-                        Json(json!({"items":[{"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":"ops-7"})),
-                    ),
-                    METADATA if uri.query() == Some("selector=ops-7") => (
-                        StatusCode::OK,
-                        Json(json!({"items":[{"id":"ambiguous","name":"ops-7","default_workflow_id":ISSUE},
-                            {"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
-                    ),
-                    METADATA if uri.query() == Some("selector=default") => (
-                        StatusCode::OK,
-                        Json(json!({"items":[{"id":"default","name":"default","default_workflow_id":ISSUE}],"next_after":null})),
-                    ),
-                    METADATA => (
-                        StatusCode::OK,
-                        Json(json!({"items":[{"id":"ops-7","name":NAME,"default_workflow_id":ISSUE}],"next_after":null})),
+                    "/v1/projects/missing/issues" => (StatusCode::NOT_FOUND, Json(json!({}))),
+                    path if path == format!("/v1/projects/wrong/issues/{ISSUE}") => (
+                        StatusCode::NOT_FOUND, Json(json!({})),
                     ),
                     "/v1/projects/ops-7/issues" if uri.query() == Some("number=42") => (
                         StatusCode::OK,
@@ -277,20 +254,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         }
         assert!(requests.try_recv().is_err());
     };
-    let catalog = |selector| {
-        let url = reqwest::Url::parse_with_params(
-            "http://127.0.0.1/v1/projects",
-            [("selector", selector)],
-        )
-        .unwrap();
-        format!("{METADATA}?{}", url.query().unwrap())
-    };
-    for (explicit, environment, selected) in [
-        (None, None, None),
-        (None, Some(NAME), Some(NAME)),
-        (Some("ops-7"), Some("default"), Some("ops-7")),
-        (Some(NAME), Some("missing"), Some(NAME)),
-    ] {
+    for (explicit, environment) in [(None, "ops-7"), (Some("ops-7"), "default")] {
         for (operation, method) in [
             (&["issue", "list", "--json"][..], Method::GET),
             (&["issue", "create", "--title", "fixture"][..], Method::POST),
@@ -299,69 +263,95 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
             if let Some(selector) = explicit {
                 request.args(["--project", selector]);
             }
-            if let Some(value) = environment {
-                request.env("SHUNT_PROJECT", value);
-            }
-            request.args(operation);
+            request.env("SHUNT_PROJECT", environment).args(operation);
             assert_eq!(
                 parse_report(bounded_output(request).await),
                 json!({"items":[],"next_cursor":null})
             );
-            let lookup = selected.map_or_else(|| METADATA.into(), catalog);
-            expect(&[
-                (Method::GET, &lookup),
-                (method, "/v1/projects/ops-7/issues"),
-            ]);
+            expect(&[(method, "/v1/projects/ops-7/issues")]);
         }
     }
 
-    let reference = format!("{NAME}/42");
-    let mut show = owner();
-    show.env("SHUNT_PROJECT", "default")
-        .args(["issue", "show", &reference]);
-    parse_report(bounded_output(show).await);
-    expect(&[
-        (Method::GET, &catalog(NAME)),
-        (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-        (Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
-    ]);
-
-    for (setting, lookup) in [(None, METADATA.to_owned()), (Some(NAME), catalog(NAME))] {
+    let reference = "ops-7/42";
+    for (args, setting) in [
+        (&["issue", "show", reference][..], "default"),
+        (&["issue", "show", "42"][..], "ops-7"),
+        (
+            &["--project", "ops-7", "issue", "show", "42"][..],
+            "default",
+        ),
+        (
+            &["--project", "default", "issue", "show", reference][..],
+            "other",
+        ),
+    ] {
         let mut show = owner();
-        if let Some(setting) = setting {
-            show.env("SHUNT_PROJECT", setting);
-        }
-        show.args(["issue", "show", "42"]);
+        show.env("SHUNT_PROJECT", setting).args(args);
         parse_report(bounded_output(show).await);
-        expect(&[
-            (Method::GET, &lookup),
-            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-            (Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
-        ]);
+        expect(&[(Method::GET, "/v1/projects/ops-7/issues/42")]);
     }
 
-    let mut invalid = owner();
-    invalid
-        .env("SHUNT_PROJECT", "")
-        .args(["issue", "show", "42"]);
-    let output = bounded_output(invalid).await;
-    assert!(!output.status.success() && output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("SHUNT_PROJECT must be a nonempty"));
-    expect(&[]);
+    for (setting, error) in [
+        (None, "provide a project ID"),
+        (Some(""), "invalid project ID"),
+        (Some("auto"), "reserved"),
+    ] {
+        let mut invalid = owner();
+        if let Some(setting) = setting {
+            invalid.env("SHUNT_PROJECT", setting);
+        }
+        invalid.args(["issue", "show", "42"]);
+        let output = bounded_output(invalid).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(error),
+            "{output:?}"
+        );
+        expect(&[]);
+    }
 
     let mut show = owner();
     show.env("SHUNT_PROJECT", "missing")
         .args(["issue", "show", ISSUE]);
     parse_report(bounded_output(show).await);
     expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}"))]);
-    for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
+    let mut scoped_uuid = owner();
+    scoped_uuid.env("SHUNT_PROJECT", "missing").args([
+        "--project",
+        "ops-7",
+        "issue",
+        "show",
+        ISSUE,
+    ]);
+    parse_report(bounded_output(scoped_uuid).await);
+    expect(&[(Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}"))]);
+    for selector in ["auto", "Ops / West"] {
+        let mut invalid = owner();
+        invalid.args(["--project", selector, "issue", "show", ISSUE]);
+        assert!(!bounded_output(invalid).await.status.success());
+        expect(&[]);
+    }
+    for reference in [ISSUE, "42"] {
+        let mut history = owner();
+        history.args([
+            "--project",
+            "ops-7",
+            "issue",
+            "show",
+            reference,
+            "--run",
+            FOREIGN,
+        ]);
+        assert!(!bounded_output(history).await.status.success());
+        expect(&[]);
+    }
+    for (ambient, issue) in [("default", reference), ("ops-7", "42")] {
         let mut actions = owner();
         actions
             .env("SHUNT_PROJECT", ambient)
             .args(["issue", "actions", issue]);
         parse_report(bounded_output(actions).await);
         expect(&[
-            (Method::GET, &catalog(NAME)),
             (Method::GET, "/v1/projects/ops-7/issues?number=42"),
             (
                 Method::GET,
@@ -377,14 +367,13 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}/workflow"))]);
 
     for (verb, suffix) in [("show", ""), ("usage", "/usage")] {
-        for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
+        for (ambient, issue) in [("default", reference), ("ops-7", "42")] {
             let mut detail = owner();
             detail
                 .env("SHUNT_PROJECT", ambient)
                 .args(["issue", verb, issue, "--run", FOREIGN]);
             parse_report(bounded_output(detail).await);
             expect(&[
-                (Method::GET, &catalog(NAME)),
                 (Method::GET, "/v1/projects/ops-7/issues?number=42"),
                 (
                     Method::GET,
@@ -403,19 +392,6 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         )]);
     }
 
-    for (key, problem) in [
-        ("sk-shu-empty", "no accessible projects"),
-        ("sk-shu-many", "multiple accessible projects"),
-        ("sk-shu-more", "multiple accessible projects"),
-    ] {
-        let mut show = owner();
-        show.env("SHUNT_API_KEY", key).args(["issue", "show", "42"]);
-        let output = bounded_output(show).await;
-        assert!(!output.status.success() && output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(problem));
-        expect(&[(Method::GET, METADATA)]);
-    }
-
     for (args, path) in [
         (&["project", "show"][..], "/v1/projects/ops-7/pickup"),
         (&["context", "list"], "/v1/projects/ops-7/context/items"),
@@ -425,9 +401,9 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         ),
     ] {
         let mut command = owner();
-        command.env("SHUNT_PROJECT", NAME).args(args);
+        command.env("SHUNT_PROJECT", "ops-7").args(args);
         parse_report(bounded_output(command).await);
-        expect(&[(Method::GET, &catalog(NAME)), (Method::GET, path)]);
+        expect(&[(Method::GET, path)]);
     }
 
     for (args, method) in [
@@ -438,10 +414,9 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         ),
     ] {
         let mut comment = owner();
-        comment.env("SHUNT_PROJECT", NAME).args(args);
+        comment.env("SHUNT_PROJECT", "ops-7").args(args);
         parse_report(bounded_output(comment).await);
         expect(&[
-            (Method::GET, &catalog(NAME)),
             (Method::GET, "/v1/projects/ops-7/issues?number=42"),
             (
                 method,
@@ -449,15 +424,6 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
             ),
         ]);
     }
-    let mut legacy = owner();
-    legacy
-        .env("SHUNT_API_KEY", "sk-shu-many")
-        .args(["issue", "comments", "42"]);
-    let output = bounded_output(legacy).await;
-    assert!(!output.status.success() && output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("multiple accessible projects"));
-    expect(&[(Method::GET, METADATA)]);
-
     let mut agent = owner();
     agent
         .env("SHUNT_PROJECT", "missing")
@@ -471,14 +437,52 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         &format!("/v1/issues?run_id={ISSUE}&execution_id={FOREIGN}"),
     )]);
 
-    for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
+    for (reference, path) in [
+        ("42", "/v1/projects/auto/issues/42".to_owned()),
+        ("ops-7/42", "/v1/projects/ops-7/issues/42".to_owned()),
+        (ISSUE, format!("/v1/issues/{ISSUE}")),
+    ] {
+        let mut agent = owner();
+        agent
+            .env("SHUNT_PROJECT", "ambient-ignored")
+            .env("SHUNT_API_KEY", "sk-shr-synthetic-project-fixture")
+            .env("SHUNT_AGENT_RUN", ISSUE)
+            .env("SHUNT_AGENT_EXECUTION", FOREIGN)
+            .args(["issue", "show", reference]);
+        parse_report(bounded_output(agent).await);
+        expect(&[(
+            Method::GET,
+            &format!("{path}?run_id={ISSUE}&execution_id={FOREIGN}"),
+        )]);
+    }
+
+    for (selector, success) in [("ops-7", true), ("wrong", false)] {
+        let mut agent = owner();
+        agent
+            .env("SHUNT_API_KEY", "sk-shr-synthetic-project-fixture")
+            .env("SHUNT_AGENT_RUN", ISSUE)
+            .env("SHUNT_AGENT_EXECUTION", FOREIGN)
+            .args(["--project", selector, "issue", "show", ISSUE]);
+        let output = bounded_output(agent).await;
+        assert_eq!(output.status.success(), success, "{output:?}");
+        if !success {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
+        }
+        expect(&[(
+            Method::GET,
+            &format!(
+                "/v1/projects/{selector}/issues/{ISSUE}?run_id={ISSUE}&execution_id={FOREIGN}"
+            ),
+        )]);
+    }
+
+    for (ambient, issue) in [("default", reference), ("ops-7", "42")] {
         let mut revoke = owner();
         revoke
             .env("SHUNT_PROJECT", ambient)
             .args(["issue", "revoke", issue, "--claim", FOREIGN]);
         assert!(bounded_output(revoke).await.status.success());
         expect(&[
-            (Method::GET, &catalog(NAME)),
             (Method::GET, "/v1/projects/ops-7/issues?number=42"),
             (
                 Method::POST,
@@ -498,13 +502,12 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
 
     let mut folder_current = owner();
     folder_current
-        .env("SHUNT_PROJECT", NAME)
+        .env("SHUNT_PROJECT", "ops-7")
         .args(["artifact", "current", "42", "proof"]);
     assert!(bounded_output(folder_current).await.status.success());
     let folders = format!("/v1/projects/ops-7/issues/{ISSUE}/folders");
     let artifacts = format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts");
     expect(&[
-        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::GET, &format!("{artifacts}?name=proof")),
     ]);
@@ -513,10 +516,9 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let mut folder_show = owner();
     folder_show
         .env("SHUNT_PROJECT", "default")
-        .args(["artifact", "show", &reference, "proof", "--json"]);
+        .args(["artifact", "show", reference, "proof", "--json"]);
     assert!(bounded_output(folder_show).await.status.success());
     expect(&[
-        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::GET, &format!("{artifacts}/versions?name=proof")),
     ]);
@@ -527,14 +529,13 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     std::fs::write(source.join("one.txt"), "fixture").unwrap();
     let mut folder_upload = owner();
     folder_upload
-        .env("SHUNT_PROJECT", NAME)
+        .env("SHUNT_PROJECT", "ops-7")
         .args(["artifact", "attach", "42", "proof", "--folder"])
         .arg(&source)
         .args(["--base-version", "1", "--request-id", FOREIGN]);
     let output = bounded_output(folder_upload).await;
     assert!(output.status.success(), "{output:?}");
     expect(&[
-        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (
             Method::POST,
@@ -545,13 +546,12 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let out = root.path().join("proof");
     let mut folder_download = owner();
     folder_download
-        .env("SHUNT_PROJECT", NAME)
+        .env("SHUNT_PROJECT", "ops-7")
         .args(["artifact", "get", "42", "proof", "--version", "1", "--out"])
         .arg(&out);
     let output = bounded_output(folder_download).await;
     assert!(!output.status.success() && !out.exists(), "{output:?}");
     expect(&[
-        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::GET, &format!("{artifacts}?name=proof&version=1")),
         (Method::GET, &version),
@@ -565,11 +565,10 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         "duplicate",
         "add",
         FOREIGN,
-        &reference,
+        reference,
     ]);
     assert!(bounded_output(duplicate).await.status.success());
     expect(&[
-        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (
             Method::POST,
@@ -578,12 +577,16 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     ]);
 
     let mut duplicate = owner();
-    duplicate
-        .env("SHUNT_PROJECT", NAME)
-        .args(["issue", "duplicate", "move", "42", FOREIGN, ISSUE]);
+    duplicate.env("SHUNT_PROJECT", "ops-7").args([
+        "issue",
+        "duplicate",
+        "move",
+        "42",
+        FOREIGN,
+        ISSUE,
+    ]);
     assert!(bounded_output(duplicate).await.status.success());
     expect(&[
-        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::POST, &qualified_duplicate),
     ]);
@@ -603,7 +606,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     edit.args([
         "issue",
         "edit",
-        &reference,
+        reference,
         "--task",
         "edited",
         "--base-version",
@@ -611,7 +614,6 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     ]);
     assert!(bounded_output(edit).await.status.success());
     expect(&[
-        (Method::GET, &catalog(NAME)),
         (Method::GET, "/v1/projects/ops-7/issues?number=42"),
         (Method::PATCH, &format!("/v1/projects/ops-7/issues/{ISSUE}")),
     ]);
@@ -620,7 +622,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         let mut create = owner();
         create.args([
             "--project",
-            NAME,
+            "ops-7",
             "issue",
             "create",
             "--title",
@@ -631,16 +633,13 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
         let result = bounded_output(create).await;
         assert!(!result.status.success() && result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains("different project"));
-        expect(&[
-            (Method::GET, &catalog(NAME)),
-            (Method::GET, &catalog("default")),
-        ]);
+        expect(&[]);
     }
 
     let mut create = owner();
     create.args([
         "--project",
-        NAME,
+        "ops-7",
         "issue",
         "create",
         "--title",
@@ -651,18 +650,19 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let result = bounded_output(create).await;
     assert!(!result.status.success() && result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
-    expect(&[
-        (Method::GET, &catalog(NAME)),
-        (Method::GET, &format!("/v1/projects/ops-7/issues/{FOREIGN}")),
-    ]);
+    expect(&[(Method::GET, &format!("/v1/projects/ops-7/issues/{FOREIGN}"))]);
 
-    for selector in ["ops / Night Shift", "Ops/Night Shift", "missing"] {
+    for selector in ["ops / Night Shift", "Ops/Night Shift", "auto", "missing"] {
         let mut list = owner();
         list.args(["--project", selector, "issue", "list", "--json"]);
         let output = bounded_output(list).await;
         assert!(!output.status.success() && output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown project"));
-        expect(&[(Method::GET, &catalog(selector))]);
+        if selector == "missing" {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
+            expect(&[(Method::GET, "/v1/projects/missing/issues")]);
+        } else {
+            expect(&[]);
+        }
     }
 
     let mut invalid = owner();
@@ -673,11 +673,11 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let mut denied = owner();
     denied
         .env("SHUNT_API_KEY", "sk-shu-denied")
-        .args(["issue", "show", &reference]);
+        .args(["issue", "show", reference]);
     let output = bounded_output(denied).await;
     assert!(!output.status.success() && output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 403"));
-    expect(&[(Method::GET, &catalog(NAME))]);
+    expect(&[(Method::GET, "/v1/projects/ops-7/issues/42")]);
 
     let mut list_projects = owner();
     list_projects
@@ -704,7 +704,7 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     let mut unsupported = owner();
     unsupported.args([
         "--project",
-        NAME,
+        "ops-7",
         "issue",
         "edit",
         "1",

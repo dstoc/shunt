@@ -635,7 +635,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
         "--workflow-revision",
         &shunt::workflow::WORKFLOW_REVISION.to_string(),
     ]);
-    let sibling = owner(&["--project", "Ops", "issue", "create", "--title", "sibling"]);
+    let sibling = owner(&["--project", "ops", "issue", "create", "--title", "sibling"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
     assert_eq!(qualified("ops"), 404);
     assert_eq!(view(&url, &other_alias), after);
@@ -715,7 +715,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
     run_cli(&["add", &alias, &old], None);
     run_cli(&["move", "default/4", &old, "2"], Some(403));
     run_cli(&["move", &alias, &old, sibling], Some(404));
-    run_cli(&["move", &alias, &old, "Ops/1"], Some(404));
+    run_cli(&["move", &alias, &old, "ops/1"], Some(404));
     assert_eq!(view(&url, &alias), before);
     assert_eq!(last_sequence(&url, &alias), sequence);
 

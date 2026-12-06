@@ -41,7 +41,7 @@ mod usage_export;
 #[derive(Parser)]
 #[command(version, about = "Self-hosted work orchestration")]
 struct Cli {
-    /// Exact project name or ID.
+    /// Project ID.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -501,7 +501,9 @@ fn main() -> Result<()> {
                 Command::Context { .. }
                     | Command::Usage { .. }
                     | Command::Issue {
-                        command: Issue::List(_) | Issue::Create { .. }
+                        command: Issue::List(_)
+                            | Issue::Create { .. }
+                            | Issue::Show { run: None, .. }
                     }
                     | Command::Project {
                         command: project_pause::Command::Show
@@ -514,7 +516,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, usage export, issue list/create, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, usage export, issue list/create/show, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
@@ -732,7 +734,29 @@ fn main() -> Result<()> {
                 }
                 Issue::Show { id, run } if agent_issue_selected() => {
                     anyhow::ensure!(run.is_none(), "agent issue show does not support --run");
-                    let request = agent_issue_request(&api, id, reqwest::Method::GET, "")?;
+                    let (run, execution, key) = agent_issue_credentials()?;
+                    let path = match id {
+                        IssueReference::Id(id) => match cli.project.as_deref() {
+                            Some(project) => {
+                                shunt::context::validate_id(project, "invalid project ID")
+                                    .map_err(anyhow::Error::msg)?;
+                                format!("/v1/projects/{project}/issues/{id}")
+                            }
+                            None => format!("/v1/issues/{id}"),
+                        },
+                        IssueReference::Number { project, number } => {
+                            let project = project
+                                .as_deref()
+                                .or(cli.project.as_deref())
+                                .unwrap_or(store::AUTO_PROJECT_ID);
+                            shunt::context::validate_id(project, "invalid project ID")
+                                .map_err(anyhow::Error::msg)?;
+                            format!("/v1/projects/{project}/issues/{number}")
+                        }
+                    };
+                    let request = api
+                        .get(&path, &key)
+                        .query(&[("run_id", run), ("execution_id", execution)]);
                     return print_json(&client::request(request)?);
                 }
                 Issue::Comment { id, comment } if agent_issue_selected() => {
@@ -1007,10 +1031,12 @@ fn main() -> Result<()> {
                     client::request(api.get(&format!("{path}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
-                    let path = project.owner_issue_path(&id)?;
                     let path = match run {
-                        Some(run) => format!("{path}/runs/{run}"),
-                        None => path,
+                        Some(run) => {
+                            let path = project.owner_issue_path(&id)?;
+                            format!("{path}/runs/{run}")
+                        }
+                        None => project.owner_show_path(&id, cli.project.as_deref())?,
                     };
                     client::request(api.get(&path, &key))?
                 }

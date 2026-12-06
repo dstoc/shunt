@@ -183,15 +183,14 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let before = cli(&url, &["show", &dependent]);
     assert_eq!(post(&endpoint, key, missing).status(), 404);
     assert_eq!(cli(&url, &["show", &dependent]), before);
-    for reference in [
-        foreign["issue_id"].as_str().unwrap(),
-        "sibling/1",
-        "Sibling Project/1",
-    ] {
+    for reference in [foreign["issue_id"].as_str().unwrap(), "sibling/1"] {
         let mut invalid = body.clone();
         invalid["blocked_by"] = json!([reference]);
         assert_eq!(post(&endpoint, key, invalid).status(), 404);
     }
+    let mut invalid = body.clone();
+    invalid["blocked_by"] = json!(["Sibling Project/1"]);
+    assert_eq!(post(&endpoint, key, invalid).status(), 422);
     let submit = || {
         ok(proposal_command(&url, key, run, &execution.to_string())
             .args([
@@ -481,7 +480,7 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     let approve = propose(false);
     let reject = propose(true);
     let pending = propose(false);
-    let show = |number| cli(&url, &["show", &format!("Ops Team/{number}")]);
+    let show = |number| cli(&url, &["show", &format!("ops/{number}")]);
     let target = |id: &str| format!("{url}/v1/projects/ops/issues/{id}/review");
     let body = json!({"decision":"approve","base_version":1});
     let original = show(2);
@@ -526,7 +525,7 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
             &["issue", decision, reference, "--base-version", "1"],
         ));
     };
-    review("approve", "Ops Team/2");
+    review("approve", "ops/2");
     let approved = show(2);
     assert_eq!(approved["workflow_state"], work.to_string());
     assert_eq!(approved["state_entry_version"], 2);

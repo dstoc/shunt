@@ -456,9 +456,9 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     )
     .error_for_status()
     .unwrap();
-    let sibling = issue_cli(&url, Some(name), &["create", "--title", "sibling issue"]);
+    let sibling = issue_cli(&url, Some("ops"), &["create", "--title", "sibling issue"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
-    let reference = "Ops / Night/1";
+    let reference = "ops/1";
     assert_eq!(cli(&url, &["show", reference])["issue_id"], sibling);
     assert_eq!(default_issue_cli(&url, &["show", "1"])["issue_id"], local);
 
@@ -479,9 +479,9 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     let receipt = default_issue_cli(&url, &args);
     assert_eq!(receipt["issue_version"], 2);
     args[1] = "1";
-    assert_eq!(issue_cli(&url, Some(name), &args), receipt);
+    assert_eq!(issue_cli(&url, Some("ops"), &args), receipt);
 
-    let sibling_page = issue_cli(&url, Some(name), &["comments", "1"]);
+    let sibling_page = issue_cli(&url, Some("ops"), &["comments", "1"]);
     assert_eq!(
         sibling_page,
         default_issue_cli(&url, &["comments", reference])
@@ -490,7 +490,7 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     assert_eq!(sibling_page["items"][0]["body"], note);
     assert_eq!(sibling_page["items"][0]["sequence"], receipt["sequence"]);
     assert_eq!(
-        issue_cli(&url, Some(name), &["comments", "1", "--after", "2"])["items"],
+        issue_cli(&url, Some("ops"), &["comments", "1", "--after", "2"])["items"],
         json!([])
     );
     let local_page = cli(&url, &["comments", &local]);

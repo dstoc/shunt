@@ -15,5 +15,6 @@ Before 1.0.0, do not add database migrations or require older database formats t
 
 - Use the `engineering-discipline`, `design-gates`, and `precise-writing` skills when available. Test behavior and failure cases at the appropriate boundary. Keep the default tests deterministic and independent of external services.
 - Pin the toolchain and commit `Cargo.lock`. Install rustfmt and Clippy with the pinned toolchain. Run `scripts/all-checks.sh` before opening or updating a PR. Use the real entry points for end-to-end tests as they are implemented.
+- Ordinary online CLI commands must make one logical API request; offline commands make zero. Send project IDs and issue references with the operation instead of doing lookup requests first. For new or changed request paths, add a CLI test that asserts the request count and rejects unexpected calls. Transport retries are not separate operations. For transfers, streams, or other multi-step protocols that require more requests, explain the exception in the PR and test the expected sequence.
 - Update affected docs and tests in the same change. Distinguish what is implemented and verified from what the proposal describes. Do not commit build outputs, live data, or secrets.
 - Use a branch and PR rather than pushing directly to `main`. Use Conventional Commits for commit subjects and PR titles.

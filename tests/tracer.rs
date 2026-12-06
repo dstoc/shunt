@@ -144,7 +144,9 @@ fn command() -> Command {
             .as_ref()
             .map_or_else(|| Command::new(BIN), Command::new)
     });
-    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("SHUNT_PROJECT", "default");
     cmd
 }
 
