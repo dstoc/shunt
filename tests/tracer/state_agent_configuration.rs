@@ -1,4 +1,6 @@
-use super::declarations::{agent_history, availability_stream, install_agent_policy, register};
+use super::declarations::{
+    agent_history, availability_stream, generation, install_agent_policy, register, replace,
+};
 use super::transitions::{Agent, post};
 use super::*;
 
@@ -37,6 +39,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
         assert_eq!(response.text().unwrap(), message);
     };
     let mut stream = availability_stream(&url, WAIT);
+    let runner_generation = generation(stream.get_ref());
     let offer = frame(&mut stream);
     let request = Uuid::new_v4();
     set_pair(1, false);
@@ -64,6 +67,21 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     let run = Agent::registered(&assignment);
     assert_eq!(assignment["model"], "local-command");
     assert_eq!(assignment["effort"], "fixed");
+
+    let declare_harness = |sequence, harness| {
+        let mut declaration =
+            serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+        declaration["sequence"] = json!(sequence);
+        declaration["groups"][0]["pairs"][0]["harness"] = json!(harness);
+        assert_eq!(replace(&url, RUNNER, runner_generation, &declaration), 204);
+    };
+    declare_harness(2, "other-harness");
+    pair_refused(
+        run.start(&url),
+        "frozen runner capability is currently unavailable",
+    );
+    assert_eq!(agent_history(&url, &run.id)["harness"], "local-command");
+    declare_harness(3, "local-command");
 
     set_pair(3, false);
     pair_refused(
@@ -110,6 +128,19 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
         .unwrap();
     let spare_before = cli(&url, &["show", &spare]);
 
+    declare_harness(4, "other-harness");
+    pair_refused(
+        claim(&spare_request),
+        "frozen runner capability is currently unavailable",
+    );
+    assert_eq!(
+        claim(&first_request)
+            .error_for_status()
+            .unwrap()
+            .json::<String>()
+            .unwrap(),
+        held
+    );
     set_pair(5, false);
     assert_eq!(
         run.queue(&url, &run.key)
@@ -135,6 +166,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     assert_eq!(spare_after["version"], spare_before["version"]);
     assert!(spare_after["claim"].is_null());
 
+    // The replacement harness stays declared while the old claim completes.
     let current = cli(&url, &["show", &first]);
     run.action(
         &url,
@@ -156,6 +188,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     assert_eq!(settled["outcome"], "progress");
     run.stop(&url, run.execution);
     let finished = agent_history(&url, &run.id);
+    assert_eq!(finished["harness"], "local-command");
     assert_eq!(finished["stop_pending"], false);
     assert_eq!(finished["claims"].as_array().unwrap().len(), 1);
     assert_eq!(finished["claims"][0]["outcome"], "transitioned");

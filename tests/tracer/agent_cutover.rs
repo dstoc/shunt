@@ -53,6 +53,9 @@ assert pathlib.Path("source/fixture").read_text() == "committed fixture\n"
 launch = json.load(sys.stdin)
 assert launch["launch"]["guidance"] == "state agent fixture"
 assert launch["launch"]["workflow_revision"] == 2
+assert launch["launch"]["model"] == "local-command"
+assert launch["launch"]["harness"] == "fixture-python"
+assert launch["launch"]["runner_name"] == "fixture runner"
 assert all(k not in os.environ for k in ("SHUNT_USER_KEY", "SHUNT_RUNNER_KEY", "SHUNT_EXTERNAL_KEY", "SHUNT_SERVER_SEED"))
 def signal(name, message):
     temp = root/(name + ".tmp")
@@ -129,8 +132,15 @@ assert all(f"\n  {field}:" in transition_help for field in receipt)
 denied_inspection(c["issue"])
 print(instruction["message"])
 "#;
+    let declaration = fixture.root.path().join("provenance-runner.json");
+    let mut capabilities =
+        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+    capabilities["groups"][0]["pairs"][0]["harness"] = json!("fixture-python");
+    fs::write(&declaration, serde_json::to_vec(&capabilities).unwrap()).unwrap();
     let runner = Process(
         runner_command(&url)
+            .arg("--declaration")
+            .arg(declaration)
             .args(["--", "/usr/bin/python3", "-c", harness])
             .arg(fixture.root.path())
             .spawn()
@@ -205,6 +215,8 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
     );
     drop(runner);
     let recorded = history(&url);
+    assert_eq!(recorded["harness"], "fixture-python");
+    assert_eq!(recorded["runner_name"], "fixture runner");
     assert_eq!(recorded["claims"].as_array().unwrap().len(), 1);
     assert_eq!(recorded["claims"][0]["outcome"], "transitioned");
     assert!(
@@ -236,10 +248,30 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
             assert_eq!(events, 3, "{kind}");
         }
     }
+    // The public API has no rename command. Changing the registry label in
+    // this offline fixture proves historical reads do not join the live name.
+    assert_eq!(
+        db.execute(
+            "UPDATE runners SET name='later runner name' WHERE id=?1",
+            [recorded["runner"].as_str().unwrap()]
+        )
+        .unwrap(),
+        1
+    );
     drop(db);
 
     let (_server, url) = fixture.server("");
     assert_eq!(history(&url), recorded);
+    let runner_list: Value = http()
+        .get(format!("{url}/v1/runners"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(runner_list[0]["name"], "later runner name");
     http()
         .put(format!("{url}/v1/policy"))
         .bearer_auth(USER)

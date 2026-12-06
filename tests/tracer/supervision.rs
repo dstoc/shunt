@@ -483,7 +483,10 @@ fn two_local_profiles(failure: Failure) {
         &declaration,
         serde_json::to_vec(&json!({
             "version":1, "sequence":1, "total_slots":2,
-            "groups":[{"id":"a","slots":1,"pairs":[a]},{"id":"b","slots":1,"pairs":[b.clone()]}]
+            "groups":[
+                {"id":"a","slots":1,"pairs":[{"model":a["model"],"effort":a["effort"],"harness":"local-command"}]},
+                {"id":"b","slots":1,"pairs":[{"model":b["model"],"effort":b["effort"],"harness":"local-command"}]}
+            ]
         }))
         .unwrap(),
     )

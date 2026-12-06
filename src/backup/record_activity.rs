@@ -429,6 +429,11 @@ fn verify_agent_launch_scopes(db: &Connection) -> Result<()> {
                 && launch.admitted_at.is_some() == admitted,
             "inconsistent frozen agent launch scope"
         );
+        ensure!(
+            crate::runner_registration::valid_name(&launch.runner_name)
+                && shunt::runner_declaration::valid_harness(&launch.harness),
+            "invalid frozen agent launch provenance"
+        );
         let id: String = row.get(4)?;
         // Admission inserts its typed start directly after sampling the activity
         // high-water mark, in the same write transaction.

@@ -346,6 +346,8 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
         "admitted_at": null,
         "repositories": [],
         "runner": registered["id"],
+        "runner_name": "fixture runner",
+        "harness": "local-command",
         "model": offer["model"],
         "effort": offer["effort"],
         "usage_scope": "agent_run",

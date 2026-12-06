@@ -526,8 +526,8 @@ The daemon uses its runner key to open `POST /v1/work-availability` with its dec
 
 ```json
 {"version":1,"sequence":1,"total_slots":2,"groups":[
-  {"id":"a","slots":1,"pairs":[{"model":"fixture-a","effort":"high"}]},
-  {"id":"b","slots":1,"pairs":[{"model":"fixture-b","effort":"low"}]}
+  {"id":"a","slots":1,"pairs":[{"model":"fixture-a","effort":"high","harness":"local-command"}]},
+  {"id":"b","slots":1,"pairs":[{"model":"fixture-b","effort":"low","harness":"local-command"}]}
 ]}
 ```
 
@@ -536,7 +536,7 @@ Configure the same pairs for the project state. Shunt passes the selected pair t
 Without a file, the daemon sends this declaration:
 
 ```json
-{"version":1,"sequence":1,"total_slots":1,"groups":[{"id":"local","slots":1,"pairs":[{"model":"local-command","effort":"fixed"}]}]}
+{"version":1,"sequence":1,"total_slots":1,"groups":[{"id":"local","slots":1,"pairs":[{"model":"local-command","effort":"fixed","harness":"local-command"}]}]}
 ```
 
 The response header `Shunt-Runner-Generation` identifies the active connection. A new connection with the same runner key supersedes it without affecting other runners. Use that runner's key and `PUT /v1/runner/declarations/{generation}` to replace the declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. A group with a reservation must retain its ID even if its pairs are withdrawn.
@@ -635,7 +635,7 @@ Use the issue reference and version you observed. The command reads `SHUNT_AGENT
 
 A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
-Use `agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. Both accept the same project-qualified references and shell default as plain owner `issue show`. For a numbered issue reference, the CLI reads history in one request via `GET /v1/projects/{project}/issues/{number}/runs/{run_id}` and usage via the same path with `/usage` appended. Both reads require the issue and run to belong to that project and the run to have claimed that issue. A bare issue UUID still uses the corresponding unqualified path. The usage response returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
+Use `agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. `runner_name` and `harness` are launch-time values. The runner declares a bounded harness ID on each model/effort pair; the built-in local command declares `local-command`. This records the runner's configuration, not a verified provider identity or an executable path. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. Both accept the same project-qualified references and shell default as plain owner `issue show`. For a numbered issue reference, the CLI reads history in one request via `GET /v1/projects/{project}/issues/{number}/runs/{run_id}` and usage via the same path with `/usage` appended. Both reads require the issue and run to belong to that project and the run to have claimed that issue. A bare issue UUID still uses the corresponding unqualified path. The usage response returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
 
 The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Keep credentials out of the report.
 

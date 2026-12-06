@@ -4,8 +4,8 @@
   "total_slots": 6,
   "groups": [
     {"id": "a", "slots": 4, "pairs": [
-      {"model": "fixture-a", "effort": "low"}, {"model": "fixture-a", "effort": "high"}
+      {"model": "fixture-a", "effort": "low", "harness": "local-command"}, {"model": "fixture-a", "effort": "high", "harness": "local-command"}
     ]},
-    {"id": "b", "slots": 4, "pairs": [{"model": "fixture-b", "effort": "low"}]}
+    {"id": "b", "slots": 4, "pairs": [{"model": "fixture-b", "effort": "low", "harness": "local-command"}]}
   ]
 }

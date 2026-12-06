@@ -430,6 +430,8 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     }
     let old_history_path = format!("{}/v1/agents/{run}", scoped(&url, winner_id));
     let restored_history = json_response(get(&old_history_path, owner));
+    assert_eq!(restored_history["runner_name"], "local test runner");
+    assert_eq!(restored_history["harness"], "local-command");
     assert_eq!(restored_history["claims"].as_array().unwrap().len(), 1);
     assert_eq!(restored_history["claims"][0]["id"], old_claim);
     assert_eq!(

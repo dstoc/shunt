@@ -8,6 +8,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub const MAX_BACKOFF_SECONDS: u16 = 3600;
+/// The built-in declaration invokes a trusted local command.
+pub const LOCAL_COMMAND_HARNESS: &str = "local-command";
+
+/// A runner-configured label, not a command, model, provider or capacity group.
+pub fn valid_harness(harness: &str) -> bool {
+    crate::context::validate_id(harness, "invalid harness ID").is_ok()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +90,7 @@ struct Group {
 struct Pair {
     model: String,
     effort: String,
+    harness: String,
 }
 
 impl Pair {
@@ -136,6 +144,7 @@ impl Declaration {
                 pairs: vec![Pair {
                     model: choice.model.into(),
                     effort: choice.effort.into(),
+                    harness: LOCAL_COMMAND_HARNESS.into(),
                 }],
             }],
         }
@@ -168,6 +177,14 @@ impl Declaration {
             .iter()
             .flat_map(|g| g.pairs.iter().map(Pair::as_pair))
     }
+    pub fn harness_for(&self, pair: ModelEffort<'_>) -> Option<&str> {
+        self.groups
+            .iter()
+            .flat_map(|group| &group.pairs)
+            .find(|candidate| candidate.as_pair() == pair)
+            .map(|candidate| candidate.harness.as_str())
+    }
+
     fn group_for(&self, pair: ModelEffort<'_>) -> Option<&Group> {
         self.groups
             .iter()
@@ -176,14 +193,18 @@ impl Declaration {
 
     /// Compare scheduling-visible declarations, not heartbeat sequence or list order.
     pub fn same_advertised_capabilities(&self, other: &Self) -> bool {
-        type GroupShape<'a> = (&'a str, u16, Vec<ModelEffort<'a>>);
+        type GroupShape<'a> = (&'a str, u16, Vec<(ModelEffort<'a>, &'a str)>);
         fn shape(d: &Declaration) -> (u16, Vec<GroupShape<'_>>) {
             let mut groups = d
                 .groups
                 .iter()
                 .filter(|g| !g.pairs.is_empty() && g.slots != 0 && d.total_slots != 0)
                 .map(|g| {
-                    let mut pairs: Vec<_> = g.pairs.iter().map(Pair::as_pair).collect();
+                    let mut pairs: Vec<_> = g
+                        .pairs
+                        .iter()
+                        .map(|p| (p.as_pair(), p.harness.as_str()))
+                        .collect();
                     pairs.sort_unstable();
                     (g.id.as_str(), g.slots, pairs)
                 })
@@ -241,7 +262,10 @@ impl Declaration {
                 return Err(Rejected::InvalidGroup);
             }
             for p in &g.pairs {
-                if p.model.trim().is_empty() || p.effort.trim().is_empty() {
+                if p.model.trim().is_empty()
+                    || p.effort.trim().is_empty()
+                    || !valid_harness(&p.harness)
+                {
                     return Err(Rejected::InvalidPair);
                 }
                 if pairs.insert(p.as_pair(), g.id.as_str()).is_some() {
@@ -432,12 +456,25 @@ mod tests {
         let mut state = RunnerConnection::default();
         let g = state.open(declaration(ONE), &[]).unwrap();
         let ambiguous = update(SHARED, 2, |v| {
-            v["groups"][1]["pairs"][0] = v["groups"][0]["pairs"][1].clone()
+            v["groups"][1]["pairs"][0] = v["groups"][0]["pairs"][1].clone();
+            v["groups"][1]["pairs"][0]["harness"] = json!("different-harness");
         });
         assert_eq!(
             state.replace(g, ambiguous, &[]),
             Err(Rejected::DuplicatePair)
         );
+        let invalid_harness = update(ONE, 2, |v| {
+            v["groups"][0]["pairs"][0]["harness"] = json!("bad path")
+        });
+        assert_eq!(
+            state.replace(g, invalid_harness, &[]),
+            Err(Rejected::InvalidPair)
+        );
+        let renamed = update(ONE, 2, |v| {
+            v["groups"][0]["pairs"][0]["harness"] = json!("other-harness")
+        });
+        assert!(!renamed.same_advertised_capabilities(state.declaration().unwrap()));
+        assert_eq!(renamed.harness_for(LOCAL), Some("other-harness"));
         let bad = update(ONE, 2, |v| v["version"] = json!(2));
         assert_eq!(
             state.replace(g, bad, &[]),

@@ -234,6 +234,7 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
          SELECT 'agent','request',p.id,d.workflow_id,d.initial,runner.id,runner.seed_id,
                 json_object('repositories',json_array(),
                             'model','local-command','effort','fixed','guidance','',
+                            'harness','local-command','runner_name','fixture runner',
                             'workflow_revision',d.revision,'admitted_at',10),
                 15,'execution',20,1
          FROM projects p JOIN workflow_heads h ON h.id=p.default_workflow_id
@@ -252,6 +253,19 @@ fn claim_and_proposal_ownership_distinguish_projects_sharing_a_workflow() -> Res
          VALUES('issue_proposed','agent','child','agent',NULL,1);",
     )?;
     record_activity::verify_claims(&db)?;
+
+    for (field, invalid) in [("harness", "not a harness ID"), ("runner_name", "")] {
+        let tx = db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE runs SET launch=json_set(launch,?1,?2) WHERE id='agent'",
+            rusqlite::params![format!("$.{field}"), invalid],
+        )?;
+        assert_eq!(
+            record_activity::verify_claims(&tx).unwrap_err().to_string(),
+            "invalid frozen agent launch provenance"
+        );
+        tx.rollback()?;
+    }
 
     for mutation in [
         "UPDATE activity SET issue_version=2 WHERE kind='issue_proposed' AND issue_id='child'",
