@@ -415,6 +415,24 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         );
     }
 
+    // Workflow event attribution has a distinct diagnostic so corrupt activity
+    // remains distinguishable from consent or credential corruption.
+    let workflow_writers_valid: bool = db.query_row(
+        "SELECT NOT EXISTS(
+            SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
+            WHERE (a.kind='workflow_definition_retired'
+                   OR (a.kind='workflow_definition_published' AND a.actor<>'server'))
+              AND (u.id IS NULL OR (u.id<>'user' AND
+                   (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence)))
+        )",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        workflow_writers_valid,
+        "missing or inconsistent workflow activity provenance"
+    );
+
     let valid = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id='user' AND active=1)
          AND NOT EXISTS(
@@ -440,10 +458,9 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
                    OR (a.kind='issue_created' AND a.actor IS NOT i.create_actor))
          ) AND NOT EXISTS(
             SELECT 1 FROM activity a LEFT JOIN instance_users u ON a.actor=u.id
-            WHERE (a.kind IN ('workflow_definition_retired','project_pickup_paused','project_pickup_resumed',
+            WHERE (a.kind IN ('project_pickup_paused','project_pickup_resumed',
                               'project_default_workflow_changed','project_archived','project_unarchived','project_agent_pairs_changed')
-                   OR (a.kind='project_created' AND a.actor<>'server')
-                   OR (a.kind='workflow_definition_published' AND a.actor<>'server'))
+                   OR (a.kind='project_created' AND a.actor<>'server'))
               AND (u.id IS NULL OR (u.id<>'user' AND
                    (u.grant_sequence>=a.sequence OR u.revoke_sequence<=a.sequence)))
          ) AND NOT EXISTS(
