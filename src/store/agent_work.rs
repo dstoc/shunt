@@ -1207,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn sibling_offers_skip_an_earlier_tuple_without_repository_metadata() -> anyhow::Result<()> {
+    fn sibling_offers_allow_no_repository_and_skip_invalid_declarations() -> anyhow::Result<()> {
         let fixture = recovery_tests::Fixture::new();
         let mut store = fixture.open();
         let workflow = definitions::STARTER_WORKFLOW.to_string();
@@ -1259,7 +1259,22 @@ mod tests {
         ]));
         let generation = store.declare("test-runner", None, declaration)?;
         let offer = store.availability(generation)?.unwrap();
-        assert_eq!(offer.state, later_state.to_string());
+        assert_eq!(offer.state, first_state);
+
+        let mut invalid = recovery_tests::repository_fixture_item(
+            "ops",
+            Path::new("/synthetic-repository"),
+            None,
+        );
+        invalid.scope = shunt::context::ContextScope::ProjectState {
+            project_id: "ops".into(),
+            state_id: Uuid::parse_str(first_state)?,
+        };
+        store.owner_context_put("test-user", Some("ops"), invalid)?;
+        assert_eq!(
+            store.availability(generation)?.unwrap().state,
+            later_state.to_string()
+        );
         Ok(())
     }
 

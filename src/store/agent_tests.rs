@@ -310,8 +310,12 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
 
     rejected(
         &store.db,
-        "UPDATE runs SET launch=json_set(launch,'$.repositories[0].repository',
-            json_object('path','/configured','revision','main','commit','fixture')) WHERE id=?",
+        "UPDATE runs SET launch=json_set(launch,'$.repositories',json_array(json_object(
+            'name','unadmitted','checkout_dir','workspace',
+            'source',json_object('item_id','00000000-0000-0000-0000-000000000003',
+                'revision',1,'activity_sequence',1,'scope',json_object('scope','global'),'position',0),
+            'repository',json_object('path','/configured','revision','main','commit','fixture')
+        ))) WHERE id=?",
         "inconsistent frozen repository context",
     )?;
 
@@ -412,8 +416,8 @@ fn sibling_persisted_evidence_guards_backup_and_startup() -> anyhow::Result<()> 
             "inconsistent run settlement activity",
         ),
         (
-            "UPDATE runs SET finish=json_set(finish,'$.process.revision','other') WHERE id=?",
-            "reported checkout revision differs from frozen commit",
+            "UPDATE runs SET finish=json_set(finish,'$.process.checkouts[0].commit','other') WHERE id=?",
+            "reported checkouts differ from frozen repositories",
         ),
         (
             "UPDATE activity SET actor='server' WHERE kind='run_finished' AND run_id=?",
@@ -3075,6 +3079,15 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
             }
             _ => unreachable!(),
         }
+        // Synthetic timeline edits can change the event just before admission.
+        // Keep that separate witness coherent to isolate archive validation.
+        db.execute_batch(
+            "UPDATE runs SET agent_activity_cutoff=(
+                SELECT coalesce(max(previous.sequence),0) FROM activity started
+                LEFT JOIN activity previous ON previous.sequence<started.sequence
+                WHERE started.kind='agent_started' AND started.run_id=runs.id
+             ) WHERE execution_id IS NOT NULL;",
+        )?;
         drop(db);
         let changed = fs::read(&image)?;
         let mut metadata = manifest.clone();
@@ -3092,17 +3105,15 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
             None,
         );
         assert!(matches!(startup, Err(failure) if failure.to_string().contains(error)));
+        let verify_error = verify(&bundle, &reference).unwrap_err();
         assert!(
-            verify(&bundle, &reference)
-                .unwrap_err()
-                .to_string()
-                .contains(error)
+            verify_error.to_string().contains(error),
+            "{defect}: {verify_error:#}"
         );
+        let restore_error = restore(&bundle, &refused, &reference).unwrap_err();
         assert!(
-            restore(&bundle, &refused, &reference)
-                .unwrap_err()
-                .to_string()
-                .contains(error)
+            restore_error.to_string().contains(error),
+            "{defect}: {restore_error:#}"
         );
         assert!(!refused.exists());
         assert_eq!(fs::read(&image)?, changed);
