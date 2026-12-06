@@ -820,7 +820,7 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
     let run_id = run["run_id"].as_str().unwrap();
     let key = run["run_key"].as_str().unwrap();
     let project: Value = http()
-        .get(format!("{url}/v1/project/pickup"))
+        .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(USER)
         .send()
         .unwrap()

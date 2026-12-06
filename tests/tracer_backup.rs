@@ -581,7 +581,7 @@ fn offline_commands_require_creation_to_pin_the_bootstrap_starter_revision() -> 
         .build()?;
     let owner = "sk-shu-synthetic-test-user";
     let project: Value = http
-        .get(format!("{url}/v1/project/pickup"))
+        .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(owner)
         .send()?
         .error_for_status()?
@@ -945,7 +945,7 @@ fn offline_commands_verify_agent_scope_at_the_frozen_graph_revision() -> Result<
         .timeout(Duration::from_secs(15))
         .build()?;
     let configured: Value = http
-        .get(format!("{url}/v1/project/pickup"))
+        .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth("sk-shu-synthetic-test-user")
         .send()?
         .error_for_status()?

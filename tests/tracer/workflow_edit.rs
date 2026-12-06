@@ -855,7 +855,7 @@ fn owner_creates_shared_workflow_and_replays_original_after_edit_and_restore() {
 
     let default = || {
         http()
-            .get(format!("{url}/v1/project/pickup"))
+            .get(format!("{url}/v1/projects/default/pickup"))
             .bearer_auth(USER)
             .send()
             .unwrap()

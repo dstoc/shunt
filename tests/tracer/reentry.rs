@@ -1531,7 +1531,7 @@ fn owner_reaffirms_only_current_file_evidence_in_the_selected_project() {
     let (server, url) = fixture.server("");
     let local = super::blockers::new_issue(&url, "same-number default issue");
     let configured: Value = http()
-        .get(format!("{url}/v1/project/pickup"))
+        .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(USER)
         .send()
         .unwrap()

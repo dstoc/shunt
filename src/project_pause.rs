@@ -5,8 +5,6 @@ use uuid::Uuid;
 
 use crate::{client, issue_reference::ConfiguredProject, print_json};
 
-pub(crate) const PATH: &str = "/v1/project/pickup";
-
 pub(crate) const PROJECTS: &str = "/v1/projects";
 pub(crate) const PROJECT_PAGE_LIMIT: usize = 32;
 pub(crate) const PROJECT_BODY_LIMIT: usize = 4096;

@@ -437,7 +437,7 @@ fn owner_comments_select_the_exact_project_and_keep_existing_write_fences() {
     let (_server, url) = f.server("");
     let local = new_issue(&url, "local issue");
     let configured: Value = http()
-        .get(format!("{url}/v1/project/pickup"))
+        .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(USER)
         .send()
         .unwrap()

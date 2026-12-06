@@ -113,7 +113,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     let (server, url) = fixture.server("");
     let configured = record(
         http()
-            .get(format!("{url}/v1/project/pickup"))
+            .get(format!("{url}/v1/projects/default/pickup"))
             .bearer_auth(USER)
             .send()
             .unwrap(),

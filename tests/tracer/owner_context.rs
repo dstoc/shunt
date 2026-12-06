@@ -165,7 +165,7 @@ exec /usr/bin/git "$@"
     };
     let delayed = start_background();
     wait_until(|| gate.join("first").is_dir());
-    let owner_read = get(&format!("{url}/v1/project/pickup"), USER)
+    let owner_read = get(&format!("{url}/v1/projects/default/pickup"), USER)
         .timeout(Duration::from_secs(1))
         .send()
         .unwrap()

@@ -123,7 +123,7 @@ fn owner_exports_settlement_windows_and_resumes_through_timestamp_ties() {
     let empty = json!({"items":[], "next_cursor":null});
     assert_eq!(export(&url, "100", "110", None), empty);
     let configured: Value = http()
-        .get(format!("{url}/v1/project/pickup"))
+        .get(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(USER)
         .send()
         .unwrap()
