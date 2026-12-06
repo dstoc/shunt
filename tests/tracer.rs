@@ -1493,6 +1493,10 @@ fn settled_history_reopens_when_declared_branch_repository_disappears() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "tracer/runner_restart_recovery.rs"]
+mod runner_restart_recovery;
+
+#[cfg(target_os = "linux")]
 #[path = "tracer/supervision.rs"]
 mod supervision;
 
