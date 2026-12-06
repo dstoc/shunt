@@ -344,7 +344,21 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 56 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 57 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+
+## Pause runner pickup
+
+This covers the configured runner portion of the [later delivery gate](proposal.md#later-delivery-gates). It does not add the per-user private runner activity log. With the direct user key, inspect the revision before pausing or resuming the configured runner.
+
+```sh
+shunt runner show
+shunt runner pause --base-revision 1
+shunt runner resume --base-revision 2
+```
+
+The pause holds new offers, launch reservations, admissions, and claims across projects. If pause wins the race with admission, the executor can exit without starting work. The reservation still occupies the slot until a valid start, cancellation, or the existing assignment timeout. Use `shunt agent cancel RUN` to release an abandoned reservation immediately. An already admitted agent can finish work it has claimed and report completion and stop. Exact retries of committed operations keep their original results. Issue detail reports `runner_pickup_paused` for work routed to a paused runner.
+
+`GET /v1/runner/pickup` returns `paused` and `revision`. `PUT /v1/runner/pickup` accepts `paused` and `base_revision` and returns the saved setting. A stale change returns HTTP 409. Resuming does not unpause projects or release a restore hold. The runner's saved setting survives restart and backup/restore.
 
 ## Cancel an agent or revoke a claim
 

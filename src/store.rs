@@ -29,6 +29,7 @@ pub(crate) mod project_pause;
 mod project_registry;
 mod proposals;
 pub(crate) mod restore;
+pub(crate) mod runner_pickup;
 mod transitions;
 pub(crate) mod usage_export;
 
@@ -92,7 +93,7 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 const RUNNER_ID: &str = "runner";
-pub(crate) const SCHEMA_VERSION: u32 = 56;
+pub(crate) const SCHEMA_VERSION: u32 = 57;
 
 #[cfg(test)]
 enum RunAccess {
@@ -253,6 +254,7 @@ fn bootstrap_schema(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     agent_settings::seed_starter(tx)?;
     tx.execute_batch(include_str!("store/route_activity.sql"))?;
     tx.execute("INSERT INTO routing_policy VALUES (1,1,NULL)", [])?;
+    tx.execute("INSERT INTO runner_pickup VALUES (1,0,1)", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -325,6 +327,7 @@ impl Store {
         agents::verify_startup_project_scope(&tx)?;
         project_pause::verify_default_workflow_history(&tx)?;
         project_pause::verify_pickup_history(&tx)?;
+        runner_pickup::verify(&tx)?;
         project_archive::verify(&tx)?;
         external_project_grants::verify(&tx)?;
         external_project_grants::reconcile_credential(&tx, keys.external_audit_id())?;

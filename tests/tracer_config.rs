@@ -1061,7 +1061,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     };
     for (key, visible, hidden) in [
         (None, "workflow", ""),
-        (Some("sk-shu-synthetic-owner"), "project", "runner"),
+        (Some("sk-shu-synthetic-owner"), "project", "run"),
         (Some("sk-she-synthetic-integration"), "workflow", "agent"),
         (Some("sk-shn-synthetic-runner"), "runner", "agent"),
         (Some("sk-shr-synthetic-run"), "issue", "workflow"),
@@ -1078,6 +1078,9 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         }
         if key.is_some_and(|key| key.starts_with("sk-shr-")) {
             assert!(entry("artifact"));
+        }
+        if key.is_some_and(|key| key.starts_with("sk-shu-")) {
+            assert!(entry("runner"));
         }
         if key.is_some_and(|key| key.starts_with("sk-shn-")) {
             for name in ["issue", "workflow", "agent", "run", "serve", "execute"] {
@@ -1641,6 +1644,41 @@ fn active_agent_list_help_describes_json_only_for_owner() {
         "sk-she-synthetic-integration",
     ] {
         assert!(!help(key, &["agent", "list", "--help"]).contains("JSON Output"));
+    }
+}
+
+#[test]
+fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
+    let help = |key: &str, args: &[&str]| {
+        let output = cli().env("SHUNT_API_KEY", key).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let owner = "sk-shu-pickup-help-owner";
+    let runner = "sk-shn-pickup-help-runner";
+    let controls = help(owner, &["runner", "--help"]);
+    assert!(
+        controls.contains("Show whether runner pickup is paused"),
+        "{controls}"
+    );
+    assert!(
+        controls.contains("Pause new work on the runner"),
+        "{controls}"
+    );
+    assert!(
+        controls.contains("Resume new work on the runner"),
+        "{controls}"
+    );
+    assert!(!controls.contains("--enable-agent"), "{controls}");
+    let daemon = help(runner, &["runner", "--help"]);
+    assert!(daemon.contains("--enable-agent"), "{daemon}");
+    assert!(daemon.contains("Trusted local command"), "{daemon}");
+    assert!(!daemon.contains("Pause new work"), "{daemon}");
+    for verb in ["show", "pause", "resume"] {
+        let command = help(owner, &["runner", verb, "--help"]);
+        assert!(command.contains("type Pickup ="), "{command}");
+        assert!(command.contains("revision: number"), "{command}");
+        assert!(!help(runner, &["runner", verb, "--help"]).contains("JSON Output"));
     }
 }
 

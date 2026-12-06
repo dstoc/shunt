@@ -17,6 +17,7 @@ mod owner_journal;
 mod project_pause;
 mod recovery;
 mod restore;
+mod runner_pickup;
 mod server;
 mod store;
 mod supervisor;
@@ -109,7 +110,7 @@ enum Command {
         #[command(subcommand)]
         command: project_pause::Command,
     },
-    /// Connect a local runner and execute assigned work.
+    /// Run a local runner or control its pickup.
     Runner(client::RunnerConfig),
     /// Receive one assignment on stdin and execute it.
     Execute(executor::CommandConfig),
@@ -572,7 +573,7 @@ fn main() -> Result<()> {
         Command::Usage { command } => command.run(server()?, cli.project.as_deref()),
         Command::Integration { command } => command.run(server()?),
         Command::Project { command } => command.run(server()?, cli.project.as_deref()),
-        Command::Runner(config) => client::runner(server()?, config),
+        Command::Runner(config) => config.run(server()?),
         Command::Execute(config) => executor::execute(server()?, config),
         Command::Workflow {
             command: Workflow::Definition { command },
