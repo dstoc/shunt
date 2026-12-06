@@ -956,32 +956,30 @@ fn main() -> Result<()> {
                     let agent = (api_key::Kind::of(&key) == Some(api_key::Kind::Run))
                         .then(require_agent_work_credentials)
                         .transpose()?;
+                    let ((dependent, dp), (prerequisite, pp)) = if agent.is_some() {
+                        let (dep, dp) = args.blocked.relation_path_operand();
+                        let (pre, pp) = args.blocker.relation_path_operand();
+                        ((dep, dp.map(str::to_owned)), (pre, pp.map(str::to_owned)))
+                    } else {
+                        (
+                            project.owner_relation_operand(&args.blocked)?,
+                            project.owner_relation_operand(&args.blocker)?,
+                        )
+                    };
+                    let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
+                    let query: Vec<_> = [
+                        ("dependent_project", dp.as_deref()),
+                        ("prerequisite_project", pp.as_deref()),
+                    ]
+                    .into_iter()
+                    .filter_map(|(name, value)| value.map(|value| (name, value)))
+                    .collect();
                     let request = match agent {
-                        Some((run, execution, key)) => {
-                            let prerequisite =
-                                resolve_agent_issue(&api, &key, (run, execution), &args.blocker)?;
-                            let dependent =
-                                resolve_agent_issue(&api, &key, (run, execution), &args.blocked)?;
-                            let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
-                            api.request(method, &path, &key)
-                                .query(&[("run_id", run), ("execution_id", execution)])
-                        }
-                        None => {
-                            let (dependent, dependent_project) =
-                                project.owner_relation_operand(&args.blocked)?;
-                            let (prerequisite, prerequisite_project) =
-                                project.owner_relation_operand(&args.blocker)?;
-                            let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
-                            let query = [
-                                ("dependent_project", dependent_project.as_deref()),
-                                ("prerequisite_project", prerequisite_project.as_deref()),
-                            ];
-                            let query: Vec<_> = query
-                                .into_iter()
-                                .filter_map(|(name, value)| value.map(|value| (name, value)))
-                                .collect();
-                            api.request(method, &path, &key).query(&query)
-                        }
+                        Some((run, execution, key)) => api
+                            .request(method, &path, &key)
+                            .query(&query)
+                            .query(&[("run_id", run), ("execution_id", execution)]),
+                        None => api.request(method, &path, &key).query(&query),
                     };
                     client::request(request)?;
                     return Ok(());
@@ -1000,12 +998,13 @@ fn main() -> Result<()> {
                     };
                     let request = if agent_issue_selected() {
                         let (run, execution, key) = require_agent_work_credentials()?;
-                        let resolve = |reference| {
-                            resolve_agent_issue(&api, &key, (run, execution), &reference)
-                        };
-                        let issue = resolve(issue)?;
-                        let edit = edit.try_map(resolve)?;
-                        api.post(&format!("/v1/issues/{issue}/duplicate"), &key, &edit)
+                        let (issue, selected) = issue.relation_path_operand();
+                        let selected = selected.unwrap_or(store::AUTO_PROJECT_ID);
+                        let path = format!("/v1/projects/{selected}/issues/{issue}/duplicate");
+                        let edit = edit.try_map(|reference| {
+                            Ok::<_, anyhow::Error>(reference.wire_reference())
+                        })?;
+                        api.post(&path, &key, &edit)
                             .query(&[("run_id", run), ("execution_id", execution)])
                     } else {
                         let mut selected = None;

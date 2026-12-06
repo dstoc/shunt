@@ -591,18 +591,54 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn set_agent_blocker(
         &mut self,
-        (run, execution): (Uuid, Uuid),
+        authority: (Uuid, Uuid),
         key: &str,
         endpoints: (Uuid, Uuid),
         add: bool,
     ) -> Result<()> {
-        let (dependent, prerequisite) = endpoints;
-        let dependent = dependent.to_string();
-        let prerequisite = prerequisite.to_string();
+        self.set_agent_blocker_resolving(authority, key, add, |_, _| Ok(endpoints))
+    }
+
+    pub(crate) fn set_agent_blocker_references(
+        &mut self,
+        authority: (Uuid, Uuid),
+        key: &str,
+        dependent: (&str, Option<&str>),
+        prerequisite: (&str, Option<&str>),
+        add: bool,
+    ) -> Result<()> {
+        self.set_agent_blocker_resolving(authority, key, add, |tx, project| {
+            let resolve = |(reference, selected): (&str, Option<&str>)| {
+                if selected
+                    .is_some_and(|selected| selected != project && selected != AUTO_PROJECT_ID)
+                {
+                    return Err(Error::Missing);
+                }
+                match Uuid::parse_str(reference) {
+                    Ok(id) => Ok(id),
+                    Err(_) => issues::resolve_scoped_issue(tx, project, reference),
+                }
+            };
+            Ok((resolve(dependent)?, resolve(prerequisite)?))
+        })
+    }
+
+    fn set_agent_blocker_resolving(
+        &mut self,
+        (run, execution): (Uuid, Uuid),
+        key: &str,
+        add: bool,
+        resolve: impl FnOnce(&Transaction<'_>, &str) -> Result<(Uuid, Uuid)>,
+    ) -> Result<()> {
         let now = (self.clock)();
         self.agent_transaction(run, key, execution, |tx, run| {
+            let (project, _) = agents::agent_scope(tx, run)?;
+            let (dependent, prerequisite) = resolve(tx, &project)?;
+            let dependent = dependent.to_string();
+            let prerequisite = prerequisite.to_string();
             // Prefer the dependent's claim so attribution is stable if both are live.
             let (issue, claim) = match agents::live_claim_for_issue(tx, run, &dependent) {
                 Ok(claim) => (dependent.as_str(), claim),
@@ -613,7 +649,6 @@ impl Store {
                 Err(error) => return Err(error),
             };
             restore::allow_work(tx)?;
-            let (project, _) = agents::agent_scope(tx, run)?;
             issues::require_project_issue(tx, &project, &dependent)?;
             issues::require_project_issue(tx, &project, &prerequisite)?;
             edit_blocker(
@@ -679,17 +714,37 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn change_agent_duplicate(
+    pub(crate) fn change_agent_duplicate_references(
         &mut self,
         key: &str,
         (run, execution): (Uuid, Uuid),
-        id: Uuid,
-        edit: ChangeDuplicate,
+        selected: Option<&str>,
+        reference: &str,
+        edit: ChangeDuplicate<String>,
     ) -> Result<()> {
         let now = (self.clock)();
         self.agent_transaction(run, key, execution, |tx, run| {
             restore::allow_work(tx)?;
             let (project, _) = agents::agent_scope(tx, run)?;
+            if selected.is_some_and(|selected| selected != project && selected != AUTO_PROJECT_ID) {
+                return Err(Error::Missing);
+            }
+            let uuid = |reference: &str| {
+                Uuid::parse_str(reference)
+                    .map_err(|_| Error::Invalid("numbered duplicate operands require a project ID"))
+            };
+            let (id, edit) = match selected {
+                Some(_) => (
+                    issues::resolve_project_path_issue(tx, &project, reference)?,
+                    edit.try_map(|reference| {
+                        issues::resolve_scoped_issue(tx, &project, &reference)
+                    })?,
+                ),
+                None => (
+                    uuid(reference)?,
+                    edit.try_map(|reference| uuid(&reference))?,
+                ),
+            };
             edit_duplicate(tx, &project, id, edit, Some(run), now)?;
             Ok(())
         })

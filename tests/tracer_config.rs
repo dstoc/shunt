@@ -227,6 +227,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         assert_eq!(body, json!({"action":"add","target":"42"}));
                         (StatusCode::NO_CONTENT, Json(json!(null)))
                     }
+                    "/v1/projects/auto/issues/42/duplicate" => {
+                        let body: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body, json!({"action":"move","from":"ops-7/43","to":FOREIGN}));
+                        (StatusCode::NO_CONTENT, Json(json!(null)))
+                    }
                     "/v1/projects/ops-7/issues/42/duplicate" => {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body, json!({"action":"move","from":FOREIGN,"to":"43"}));
@@ -661,6 +666,40 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     ]);
     assert!(bounded_output(duplicate).await.status.success());
     expect(&[(Method::POST, &format!("/v1/issues/{ISSUE}/duplicate"))]);
+
+    let run = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", "sk-shr-fixture-only")
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "ignored")
+            .env("SHUNT_AGENT_RUN", ISSUE)
+            .env("SHUNT_AGENT_EXECUTION", FOREIGN);
+        command
+    };
+    let actor = format!("run_id={ISSUE}&execution_id={FOREIGN}");
+    let mut block = run();
+    block.args(["issue", "block", "ops-7/42", "43"]);
+    assert!(bounded_output(block).await.status.success());
+    expect(&[(
+        Method::PUT,
+        &format!("/v1/issues/43/blockers/42?prerequisite_project=ops-7&{actor}"),
+    )]);
+    let mut unblock = run();
+    unblock.args(["issue", "unblock", "42", "43"]);
+    assert!(bounded_output(unblock).await.status.success());
+    expect(&[(
+        Method::DELETE,
+        &format!("/v1/issues/43/blockers/42?{actor}"),
+    )]);
+
+    let mut duplicate = run();
+    duplicate.args(["issue", "duplicate", "move", "42", "ops-7/43", FOREIGN]);
+    assert!(bounded_output(duplicate).await.status.success());
+    expect(&[(
+        Method::POST,
+        &format!("/v1/projects/auto/issues/42/duplicate?{actor}"),
+    )]);
 
     let mut edit = owner();
     edit.args([

@@ -611,10 +611,6 @@ struct BlockerActor {
     prerequisite_project: Option<String>,
 }
 
-fn relation_uuid(reference: &str) -> Result<Uuid, Error> {
-    Uuid::parse_str(reference).map_err(|_| Error::Invalid("expected an issue UUID"))
-}
-
 async fn set_blocker(
     State(app): State<App>,
     Path((dependent, prerequisite)): Path<(String, String)>,
@@ -634,17 +630,13 @@ async fn set_blocker(
             (&prerequisite, actor.prerequisite_project.as_deref()),
             add,
         ),
-        Some(scope) => {
-            if actor.dependent_project.is_some() || actor.prerequisite_project.is_some() {
-                return Err(Error::Unauthorized);
-            }
-            db.set_agent_blocker(
-                scope,
-                &key,
-                (relation_uuid(&dependent)?, relation_uuid(&prerequisite)?),
-                add,
-            )
-        }
+        Some(scope) => db.set_agent_blocker_references(
+            scope,
+            &key,
+            (&dependent, actor.dependent_project.as_deref()),
+            (&prerequisite, actor.prerequisite_project.as_deref()),
+            add,
+        ),
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -666,13 +658,9 @@ async fn change_duplicate(
     let key = bearer(&headers)?;
     let actor = issue_actor(actor)?;
     app.change(move |db| match (project.as_deref(), actor) {
-        (None, Some(scope)) => db.change_agent_duplicate(
-            &key,
-            scope,
-            relation_uuid(&id)?,
-            edit.try_map(|id| relation_uuid(&id))?,
-        ),
-        (Some(_), Some(_)) => Err(Error::Unauthorized),
+        (project, Some(scope)) => {
+            db.change_agent_duplicate_references(&key, scope, project, &id, edit)
+        }
         (project, None) => db.change_duplicate_references(&key, project, &id, edit),
     })
     .await?;
