@@ -31,13 +31,6 @@ async fn page(
     ))
 }
 
-#[derive(serde::Deserialize)]
-struct IssueRun {
-    project: Option<String>,
-    id: Uuid,
-    run: Uuid,
-}
-
 async fn run_usage(
     State(app): State<App>,
     Path(path): Path<IssueRun>,

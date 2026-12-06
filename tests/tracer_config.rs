@@ -271,30 +271,32 @@ async fn project_names_resolve_to_ids_before_owner_collection_or_issue_requests(
     parse_report(bounded_output(show).await);
     expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}"))]);
 
-    for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
-        let mut usage = owner();
-        usage
-            .env("SHUNT_PROJECT", ambient)
-            .args(["issue", "usage", issue, "--run", FOREIGN]);
-        parse_report(bounded_output(usage).await);
-        expect(&[
-            (Method::GET, &catalog(NAME)),
-            (Method::GET, "/v1/projects/ops-7/issues?number=42"),
-            (
-                Method::GET,
-                &format!("/v1/projects/ops-7/issues/{ISSUE}/runs/{FOREIGN}/usage"),
-            ),
-        ]);
+    for (verb, suffix) in [("show", ""), ("usage", "/usage")] {
+        for (ambient, issue) in [("default", reference.as_str()), (NAME, "42")] {
+            let mut detail = owner();
+            detail
+                .env("SHUNT_PROJECT", ambient)
+                .args(["issue", verb, issue, "--run", FOREIGN]);
+            parse_report(bounded_output(detail).await);
+            expect(&[
+                (Method::GET, &catalog(NAME)),
+                (Method::GET, "/v1/projects/ops-7/issues?number=42"),
+                (
+                    Method::GET,
+                    &format!("/v1/projects/ops-7/issues/{ISSUE}/runs/{FOREIGN}{suffix}"),
+                ),
+            ]);
+        }
+        let mut detail = owner();
+        detail
+            .env("SHUNT_PROJECT", "missing")
+            .args(["issue", verb, ISSUE, "--run", FOREIGN]);
+        parse_report(bounded_output(detail).await);
+        expect(&[(
+            Method::GET,
+            &format!("/v1/issues/{ISSUE}/runs/{FOREIGN}{suffix}"),
+        )]);
     }
-    let mut usage = owner();
-    usage
-        .env("SHUNT_PROJECT", "missing")
-        .args(["issue", "usage", ISSUE, "--run", FOREIGN]);
-    parse_report(bounded_output(usage).await);
-    expect(&[(
-        Method::GET,
-        &format!("/v1/issues/{ISSUE}/runs/{FOREIGN}/usage"),
-    )]);
 
     for (key, problem) in [
         ("sk-shu-empty", "no accessible projects"),

@@ -432,16 +432,22 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
     assert_eq!(settled["claims"][0]["id"], sibling_stamp["claim"]);
     assert_eq!(settled["claims"][0]["outcome"], "transitioned");
     assert_eq!(settled["settlement"]["process"]["revision"], ops_commit);
-    let run_usage = |project: &str, issue: &str, run: &str, key: &str| {
+    let run_report = |project: &str, issue: &str, run: &str, key: &str, suffix: &str| {
         http()
             .get(format!(
-                "{url}/v1/projects/{project}/issues/{issue}/runs/{run}/usage"
+                "{url}/v1/projects/{project}/issues/{issue}/runs/{run}{suffix}"
             ))
             .bearer_auth(key)
             .send()
             .unwrap()
     };
-    let sibling_usage: Value = run_usage("ops", &sibling, &sibling_run, USER)
+    let sibling_history: Value = run_report("ops", &sibling, &sibling_run, USER, "")
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(sibling_history, json!({"issue_id":sibling,"run":settled}));
+    let sibling_usage: Value = run_report("ops", &sibling, &sibling_run, USER, "/usage")
         .error_for_status()
         .unwrap()
         .json()
@@ -451,7 +457,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         sibling_usage["usage"]["raw"],
         json!({"input_tokens":17,"fixture_project":"ops"})
     );
-    let default_usage: Value = run_usage("default", &default, &default_run, USER)
+    let default_usage: Value = run_report("default", &default, &default_run, USER, "/usage")
         .error_for_status()
         .unwrap()
         .json()
@@ -467,14 +473,18 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         ("ops", sibling.as_str(), default_run.as_str()),
         ("unknown-project", sibling.as_str(), sibling_run.as_str()),
     ] {
-        assert_eq!(run_usage(project, issue, run, USER).status(), 404);
+        for suffix in ["", "/usage"] {
+            assert_eq!(run_report(project, issue, run, USER, suffix).status(), 404);
+        }
     }
     for key in [RUNNER, EXTERNAL] {
         for project in ["ops", "unknown-project"] {
-            assert_eq!(
-                run_usage(project, &sibling, &sibling_run, key).status(),
-                403
-            );
+            for suffix in ["", "/usage"] {
+                assert_eq!(
+                    run_report(project, &sibling, &sibling_run, key, suffix).status(),
+                    403
+                );
+            }
         }
     }
     for verb in ["show", "usage"] {

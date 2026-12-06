@@ -422,6 +422,17 @@ fn one_export_row_for_multiple_claims_survives_held_restore() {
     };
     for project in ["default", "unknown-project"] {
         assert_eq!(inspect_qualified(project, &first, key).status(), 403);
+        assert_eq!(
+            http()
+                .get(format!(
+                    "{url}/v1/projects/{project}/issues/{first}/runs/{run}"
+                ))
+                .bearer_auth(key)
+                .send()
+                .unwrap()
+                .status(),
+            403
+        );
     }
     assert_eq!(inspect_qualified("default", &third, USER).status(), 404);
     let pending_usage = inspect(&url, &second, USER).json::<Value>().unwrap();
