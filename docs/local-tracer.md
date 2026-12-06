@@ -299,8 +299,9 @@ authorized execution can replay its exact request after the issue is claimed.
 ## Reaffirm artifact evidence
 
 Use the direct owner key to reaffirm the current artifact version for a
-name. Read the issue version and use the exact source UUID. If a file and folder
-share the name, use the latest publication across the two kinds.
+name. Read the issue version and use the exact source UUID. Use the latest
+publication for that name, regardless of its kind. For a pull-request reference,
+reaffirmation stores the same URL without opening it; it does not verify the PR.
 
 ```bash
 shunt artifact reaffirm "$issue" "$name" "$source_version" \
