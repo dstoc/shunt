@@ -102,7 +102,7 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
 
     let (_restarted, url) = f.server("");
     let work = cli(&url, &["show", queued]);
-    assert_eq!(work["task"], task);
+    assert_eq!(work["title"], task);
     assert!(work["claim"].is_null());
     assert_eq!(cli(&url, &["show", id]), before);
     assert_eq!(agent_history(&url, run), history);

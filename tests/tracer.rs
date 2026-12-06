@@ -1540,7 +1540,7 @@ fn server_checks_typed_bearers_against_the_requested_role() {
         ),
         agent.key(),
     );
-    assert_eq!(agent_view["title"], "typed bearer fixture");
+    assert_eq!(agent_view["task"], "typed bearer fixture");
     assert_eq!(agent_view["has_effective_blocker"], false);
     assert!(agent_view.get("route_decision").is_none());
     for (path, valid, invalid) in [
