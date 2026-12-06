@@ -98,17 +98,22 @@ async fn create_project(
 
 async fn detail(
     State(app): State<App>,
-    Path((project, id)): Path<(String, Uuid)>,
+    Path((project, reference)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+    actor: Result<Query<IssueActor>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
     let key = bearer(&headers)?;
-    Ok(Json(
-        app.db(move |db| {
-            let project = db.owner_registry_project(&key, &project)?;
-            db.show_in_project(project, id)
-        })
-        .await?,
-    ))
+    if project == crate::store::AUTO_PROJECT_ID {
+        let actor = issue_actor(actor)?.ok_or(ApiError::Domain(Error::Unauthorized))?;
+        let view = app
+            .db(move |db| db.show_project_issue_for_agent(&key, actor, &reference))
+            .await?;
+        return Ok(Json(view).into_response());
+    }
+    let view = app
+        .db(move |db| db.show_project_issue(&key, &project, &reference))
+        .await?;
+    Ok(Json(view).into_response())
 }
 
 async fn workflow(

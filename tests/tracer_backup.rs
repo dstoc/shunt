@@ -530,6 +530,11 @@ fn project_name_and_relation_bounds_guard_startup_and_offline_restore() -> Resul
                 "UPDATE projects SET name=printf('%020000d',0) WHERE id='sibling'",
                 "expected a UTF-8 project name of 1 to 512 bytes",
             ),
+            (
+                "INSERT INTO projects(id,name,default_workflow_id)
+                 SELECT 'auto','Reserved project',default_workflow_id FROM projects WHERE id='default'",
+                "project ID auto is reserved",
+            ),
         ],
     )?;
     let image = root.path().join("bundle/shunt.sqlite");

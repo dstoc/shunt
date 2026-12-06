@@ -184,6 +184,12 @@ Search matches a literal substring of the title with ASCII case folding. Supply 
 
 Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass the printed cursor, or `next_cursor` in JSON, to `--cursor` with the same filters to continue. An empty page can still have a cursor. If the list prints no cursor or returns a null `next_cursor`, the scan has ended. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
 
+## Read an issue by project
+
+An owner can get the issue detail with `GET /v1/projects/{project_id}/issues/{issue}`. The project must be an ID, not a display name. The issue can be a UUID or its positive number in that project.
+
+A live run can use `GET /v1/projects/auto/issues/{issue}?run_id={run_id}&execution_id={execution_id}` with its run key. Shunt uses the admitted execution's project and returns the same issue fields as the unqualified run read. This only applies to this GET route. The ID `auto` is reserved; a project can still use it as its display name.
+
 ## Create an issue
 
 ```sh
