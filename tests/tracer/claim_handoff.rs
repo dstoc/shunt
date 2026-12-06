@@ -447,3 +447,288 @@ fn failure_after_handoff_writes_leaves_claim_strikes_and_evidence_intact() {
         receipt["blockers"]
     );
 }
+
+#[test]
+fn rejection_replays_one_parent_unblock_after_handoff() {
+    let fixture = Fixture::new();
+    let (server, url) = fixture.server("");
+    let parent = new_issue(&url, "parent waiting for proposed work");
+    let (_runner_stream, agent, execution) = admit_agent(&url);
+    let key = agent["run_key"].as_str().unwrap();
+    let run = agent["run_id"].as_str().unwrap();
+    let execution_text = execution.to_string();
+    let claim_path = claim_issue(&url, &agent, execution, &parent);
+    let claim = claim_path.rsplit('/').next().unwrap();
+    let child = propose_blocker(&url, key, run, &parent, &execution_text);
+    let child = child["issue_id"].as_str().unwrap();
+    let sibling_blocker = new_issue(&url, "unrelated prerequisite");
+    let sibling = cli(
+        &url,
+        &[
+            "create",
+            "--title",
+            "still-blocked sibling",
+            "--blocked-by",
+            &sibling_blocker,
+        ],
+    );
+    let sibling = sibling["issue_id"].as_str().unwrap();
+
+    let show = |issue: &str| cli(&url, &["show", issue]);
+    let claimed = show(&parent);
+    let receipt = handoff_cli(
+        &url,
+        key,
+        run,
+        &execution_text,
+        &parent,
+        &claimed["version"].to_string(),
+    );
+    assert_eq!(
+        receipt["blockers"],
+        json!([{"issue_id":child,"canonical_issue_id":child}])
+    );
+    let handoff_record = || {
+        agent_history(&url, run)["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == claim)
+            .expect("original claim")
+            .clone()
+    };
+    let saved_handoff = handoff_record();
+    assert_eq!(saved_handoff["outcome"], "handed_off");
+    assert_eq!(saved_handoff["handoff"], receipt);
+
+    // Enroll after the original claim is released so sharing does not change
+    // the consent required to arrange the handoff.
+    let member_path = fixture.root.path().join("rejection-observer.key");
+    let proof = ok(invoke(
+        &url,
+        USER,
+        &["member", "key", "--key-file", member_path.to_str().unwrap()],
+    ));
+    let member = fs::read_to_string(member_path).unwrap();
+    let member = member.trim();
+    let member_id = "rejection-observer";
+    let enrollment = ok(invoke(
+        &url,
+        USER,
+        &[
+            "member",
+            "grant",
+            member_id,
+            "--fingerprint",
+            proof["fingerprint"].as_str().unwrap(),
+        ],
+    ));
+    assert_eq!(enrollment, json!({"id":member_id,"active":true}));
+
+    let blocked = show(&parent);
+    assert_eq!(blocked["status"], "blocked");
+    assert!(blocked["claim"].is_null());
+    assert_eq!(
+        blocked["state_entry_version"],
+        claimed["state_entry_version"]
+    );
+    let sibling_before = show(sibling);
+    assert_eq!(sibling_before["status"], "blocked");
+    assert_eq!(sibling_before["blockers"][0]["issue_id"], sibling_blocker);
+    let pending = show(child);
+    assert_eq!(pending["status"], "quarantined");
+
+    let parent_route = format!("{url}/v1/issues/{parent}/activity");
+    let child_route = format!("{url}/v1/issues/{child}/activity");
+    let sibling_route = format!("{url}/v1/issues/{sibling}/activity");
+    let parent_filter = "kind=blocker_resolution_changed";
+    let mut owner_feed = sse_stream(
+        &format!("{parent_route}?snapshot=true&{parent_filter}"),
+        USER,
+        WAIT,
+    );
+    let mut member_feed = sse_stream(
+        &format!("{parent_route}?snapshot=true&{parent_filter}"),
+        member,
+        WAIT,
+    );
+    let mut child_feed = sse_stream(
+        &format!("{child_route}?snapshot=true&kind=proposal_rejected"),
+        member,
+        WAIT,
+    );
+    let mut sibling_feed = sse_stream(&format!("{sibling_route}?snapshot=true"), member, WAIT);
+    let snapshot_cursor =
+        |input: &mut BufReader<reqwest::blocking::Response>, issue: &str, before: &Value| {
+            let snapshot = frame(input);
+            assert_eq!(snapshot["type"], "snapshot");
+            assert_eq!(snapshot["issue"]["issue_id"], issue);
+            if before["status"] == "quarantined" {
+                assert_eq!(snapshot["issue"]["status"], "quarantined");
+            }
+            assert_eq!(snapshot["issue"]["version"], before["version"]);
+            snapshot["high_water"].as_i64().unwrap()
+        };
+    let owner_start = snapshot_cursor(&mut owner_feed, &parent, &blocked);
+    let member_start = snapshot_cursor(&mut member_feed, &parent, &blocked);
+    let child_start = snapshot_cursor(&mut child_feed, child, &pending);
+    let sibling_start = snapshot_cursor(&mut sibling_feed, sibling, &sibling_before);
+
+    // Use the enrolled direct member for the durable rejection; the fixture
+    // doesn't inject activity or alter relational state behind the server.
+    post(
+        &format!("{url}/v1/issues/{child}/review"),
+        member,
+        json!({"base_version":pending["version"],"decision":"reject"}),
+    )
+    .error_for_status()
+    .unwrap();
+    let rejected = show(child);
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["proposal"]["reviewer"], member_id);
+    let after = show(&parent);
+    assert_ne!(after["status"], "blocked");
+    assert_eq!(after["version"], blocked["version"].as_i64().unwrap() + 1);
+    for unchanged in ["workflow_state", "state_entry_version", "strikes"] {
+        assert_eq!(after[unchanged], blocked[unchanged], "{unchanged}");
+    }
+    assert!(after["claim"].is_null());
+    assert_eq!(after["blockers"].as_array().unwrap().len(), 1);
+    assert_eq!(after["blockers"][0]["issue_id"], child);
+    assert_eq!(after["blockers"][0]["withdrawn"], true);
+    assert_eq!(show(sibling), sibling_before);
+    assert_eq!(handoff_record(), saved_handoff);
+
+    // Discover the rejection sequence from the filtered child stream, then
+    // compare it with the durable rows after releasing the server's DB lock.
+    let child_event = loop {
+        let packet = frame(&mut child_feed);
+        if packet["type"] == "checkpoint" {
+            assert_eq!(packet["phase"], "tail");
+            continue;
+        }
+        assert_eq!(packet["type"], "tail");
+        assert_eq!(packet["event"]["kind"], "proposal_rejected");
+        break packet["event"].clone();
+    };
+    let sequence = child_event["sequence"].as_i64().unwrap();
+    for before in [owner_start, member_start, child_start, sibling_start] {
+        assert!(before < sequence);
+    }
+
+    let events_through =
+        |input: &mut BufReader<reqwest::blocking::Response>, phase: &str, end: i64| {
+            let mut events = Vec::new();
+            loop {
+                let packet = frame(input);
+                if packet["type"] == "checkpoint" {
+                    assert_eq!(packet["phase"], phase, "{packet}");
+                    let through = packet["through"].as_i64().unwrap();
+                    if through >= end {
+                        return (events, through);
+                    }
+                } else {
+                    assert_eq!(packet["type"], phase, "{packet}");
+                    events.push(packet["event"].clone());
+                }
+            }
+        };
+    let (owner_events, _) = events_through(&mut owner_feed, "tail", sequence);
+    let (member_events, _) = events_through(&mut member_feed, "tail", sequence);
+    let (child_duplicates, _) = events_through(&mut child_feed, "tail", sequence);
+    let (sibling_events, _) = events_through(&mut sibling_feed, "tail", sequence);
+    assert_eq!(owner_events, member_events);
+    assert!(sibling_events.is_empty(), "{sibling_events:?}");
+    assert_eq!(owner_events.len(), 1, "{owner_events:?}");
+    assert!(child_duplicates.is_empty(), "{child_duplicates:?}");
+    for (event, issue, kind, version) in [
+        (
+            &owner_events[0],
+            parent.as_str(),
+            "blocker_resolution_changed",
+            &after["version"],
+        ),
+        (
+            &child_event,
+            child,
+            "proposal_rejected",
+            &rejected["version"],
+        ),
+    ] {
+        assert_eq!(event["issue_id"], issue);
+        assert_eq!(event["kind"], kind);
+        assert_eq!(event["sequence"], sequence);
+        assert_eq!(&event["issue_version"], version);
+        assert_eq!(event["actor"], member_id);
+    }
+    drop((owner_feed, member_feed, child_feed, sibling_feed));
+
+    let mut replay = sse_stream(
+        &format!("{parent_route}?after={member_start}&history_through={sequence}&{parent_filter}"),
+        member,
+        WAIT,
+    );
+    assert_eq!(frame(&mut replay)["type"], "opened");
+    let (replayed, cursor) = events_through(&mut replay, "replay", sequence);
+    assert_eq!(replayed, member_events);
+    assert_eq!(cursor, sequence);
+    drop(replay);
+
+    // Advance the global watermark using a real unrelated write; this forces
+    // the checkpoint to advance even when no parent event should be repeated.
+    let marker = new_issue(&url, "unrelated checkpoint marker");
+    let mut resumed = sse_stream(
+        &format!("{parent_route}?after={cursor}&{parent_filter}"),
+        member,
+        WAIT,
+    );
+    let opened = frame(&mut resumed);
+    assert_eq!(opened["type"], "opened");
+    let replay_high_water = opened["high_water"].as_i64().unwrap();
+    assert!(replay_high_water > cursor);
+    let (duplicates, _) = events_through(&mut resumed, "replay", replay_high_water);
+    assert!(duplicates.is_empty(), "{duplicates:?}");
+    drop(resumed);
+    drop(_runner_stream);
+    crate::restore::stop_server(server);
+
+    // Cross-check wire sequences against both durable rows, not merely the
+    // relative ordering or the server's current read model.
+    let db = Connection::open_with_flags(&fixture.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap();
+    let stored_rejection_sequence: i64 = db
+        .query_row(
+            "SELECT sequence FROM activity WHERE issue_id=? AND kind='proposal_rejected'",
+            [child],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_rejection_sequence, sequence);
+    let mut peers = db
+        .prepare("SELECT issue_id,kind,issue_version FROM activity_related WHERE sequence=?")
+        .unwrap();
+    let rows: Vec<(String, String, i64)> = peers
+        .query_map([sequence], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [(
+            parent.clone(),
+            "blocker_resolution_changed".to_owned(),
+            after["version"].as_i64().unwrap()
+        )]
+    );
+    let marker_sequence: i64 = db
+        .query_row(
+            "SELECT sequence FROM activity WHERE issue_id=? AND kind='issue_created'",
+            [&marker],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(marker_sequence > cursor);
+    assert!(replay_high_water >= marker_sequence);
+}
