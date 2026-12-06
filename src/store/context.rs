@@ -1388,6 +1388,7 @@ mod tests {
                 "user",
                 None,
                 CreateIssue {
+                    workflow_id: None,
                     request_id: Uuid::new_v4(),
                     title: "cutoff test".into(),
                     description: None,

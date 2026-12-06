@@ -520,6 +520,7 @@ mod tests {
         store.create_in_project(
             "ops",
             CreateIssue {
+                workflow_id: None,
                 request_id: Uuid::new_v4(),
                 title: "Sibling pair fixture".into(),
                 description: None,

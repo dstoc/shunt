@@ -35,6 +35,8 @@ pub const ISSUE_DESCRIPTION_LIMIT: usize = 8192;
 #[serde(deny_unknown_fields)]
 pub struct CreateIssue<T: Ord = Uuid> {
     pub request_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
     pub title: String,
     pub description: Option<String>,
     #[serde(default)]

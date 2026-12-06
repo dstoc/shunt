@@ -122,6 +122,12 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     invalid["requested_state"] = json!(WorkflowStateId::DONE);
     assert_eq!(create(CREATE, EXTERNAL, invalid).status(), 422);
 
+    for selector in [json!(workflow), json!(Uuid::new_v4())] {
+        let mut invalid = original.clone();
+        invalid["workflow_id"] = selector;
+        assert_eq!(create(CREATE, EXTERNAL, invalid).status(), 403);
+    }
+
     let terminal = Uuid::new_v4();
     let invalid_graph = json!({
         "id":Uuid::new_v4(),"name":"Starts terminal","initial_state_id":terminal,

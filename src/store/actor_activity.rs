@@ -982,6 +982,7 @@ mod tests {
         store.create_in_project(
             "ops",
             CreateIssue {
+                workflow_id: None,
                 title: "qualified work".into(),
                 description: None,
                 request_id: Uuid::new_v4(),
