@@ -1,6 +1,7 @@
 use super::*;
 use crate::issue_comments::{
-    AppendComment, Comment, CommentPage, CommentReceipt, CommentTarget, ListComments,
+    AppendComment, Comment, CommentEditReceipt, CommentHistory, CommentPage, CommentReceipt,
+    CommentRevision, CommentTarget, EditComment, ListCommentHistory, ListComments, validate_body,
 };
 
 const PAGE_ROWS: usize = 32;
@@ -75,6 +76,47 @@ impl Store {
         })
     }
 
+    pub(crate) fn edit_comment<'a>(
+        &mut self,
+        key: &str,
+        target: impl Into<CommentTarget<'a>>,
+        comment_version: i64,
+        request: Result<EditComment>,
+    ) -> Result<CommentEditReceipt> {
+        let target = target.into();
+        let project = match target {
+            CommentTarget::Unscoped(_) => agent_work::PROJECT,
+            CommentTarget::Scoped { project, .. } => project,
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = execution_access::direct_principal(&tx, &self.keys, key)?;
+        let issue = target.resolve(&tx, project)?;
+        let receipt = edit_in(&tx, &issue, comment_version, actor.id(), request?)?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn comment_history<'a>(
+        &self,
+        key: &str,
+        target: impl Into<CommentTarget<'a>>,
+        comment_version: i64,
+        query: Result<ListCommentHistory>,
+    ) -> Result<CommentHistory> {
+        let target = target.into();
+        let (project, _) = target.shared_project(self, key)?;
+        let issue = target.resolve(&self.db, project)?;
+        let after = query?.after.unwrap_or(0);
+        if after < 0 {
+            return Err(Error::Invalid(
+                "comment history cursor must be a nonnegative revision",
+            ));
+        }
+        history_page(&self.db, &issue, comment_version, after)
+    }
+
     pub(crate) fn list_comments<'a>(
         &self,
         key: &str,
@@ -115,8 +157,11 @@ fn comment_after(query: ListComments) -> Result<i64> {
 
 fn comment_page(db: &Connection, issue: &str, after: i64) -> Result<CommentPage> {
     let mut stmt = db.prepare(
-        "SELECT c.issue_version,c.sequence,a.timestamp,c.body
+        "SELECT c.issue_version,c.sequence,a.timestamp,coalesce(e.body,c.body),coalesce(e.revision,1)
          FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
+         LEFT JOIN issue_comment_edits e ON e.issue_id=c.issue_id AND e.comment_version=c.issue_version
+           AND e.revision=(SELECT max(history.revision) FROM issue_comment_edits history
+                           WHERE history.issue_id=c.issue_id AND history.comment_version=c.issue_version)
          WHERE c.issue_id=? AND c.issue_version>? ORDER BY c.issue_version LIMIT ?",
     )?;
     let mut rows = stmt.query(params![issue, after, PAGE_ROWS + 1])?;
@@ -128,6 +173,7 @@ fn comment_page(db: &Connection, issue: &str, after: i64) -> Result<CommentPage>
                 issue_version: row.get(0)?,
                 sequence: row.get(1)?,
             },
+            revision: row.get(4)?,
             timestamp: row.get(2)?,
             body: row.get(3)?,
         });
@@ -138,6 +184,131 @@ fn comment_page(db: &Connection, issue: &str, after: i64) -> Result<CommentPage>
         None
     };
     Ok(CommentPage { items, next_after })
+}
+
+fn history_page(
+    db: &Connection,
+    issue: &str,
+    comment_version: i64,
+    after: i64,
+) -> Result<CommentHistory> {
+    let original = db
+        .query_row(
+            "SELECT a.timestamp, CASE WHEN ?3=0 THEN c.body END
+             FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
+             WHERE c.issue_id=?1 AND c.issue_version=?2",
+            params![issue, comment_version, after],
+            |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::Missing)?;
+    let mut items = Vec::with_capacity(PAGE_ROWS + 1);
+    if let (timestamp, Some(body)) = original {
+        items.push(CommentRevision {
+            revision: 1,
+            timestamp,
+            body,
+        });
+    }
+    let mut stmt = db.prepare(
+        "SELECT e.revision,a.timestamp,e.body FROM issue_comment_edits e
+         JOIN activity a ON a.sequence=e.sequence
+         WHERE e.issue_id=?1 AND e.comment_version=?2 AND e.revision>?3
+         ORDER BY e.revision LIMIT ?4",
+    )?;
+    for row in stmt.query_map(
+        params![issue, comment_version, after, PAGE_ROWS + 1 - items.len()],
+        |row| {
+            Ok(CommentRevision {
+                revision: row.get(0)?,
+                timestamp: row.get(1)?,
+                body: row.get(2)?,
+            })
+        },
+    )? {
+        items.push(row?);
+    }
+    let next_after = if items.len() > PAGE_ROWS {
+        items.pop();
+        items.last().map(|item| item.revision)
+    } else {
+        None
+    };
+    Ok(CommentHistory { items, next_after })
+}
+
+fn edit_in(
+    tx: &Transaction<'_>,
+    issue: &str,
+    comment_version: i64,
+    actor: &str,
+    request: EditComment,
+) -> Result<CommentEditReceipt> {
+    let owns: bool = tx
+        .query_row(
+            "SELECT a.actor=?3 AND a.kind='comment_added' AND a.run_id IS NULL
+             FROM issue_comments c JOIN activity a ON a.sequence=c.sequence
+             WHERE c.issue_id=?1 AND c.issue_version=?2",
+            params![issue, comment_version, actor],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Missing)?;
+    if !owns {
+        return Err(Error::Unauthorized);
+    }
+    let revision = request
+        .base_revision
+        .checked_add(1)
+        .filter(|next| *next >= 2)
+        .ok_or(Error::Invalid("invalid base comment revision"))?;
+    validate_body(&request.body).map_err(Error::Invalid)?;
+    let previous = tx
+        .query_row(
+            "SELECT e.issue_id=?2 AND e.comment_version=?3 AND e.revision=?4 AND e.body=?5 AND a.actor=?6,
+                    e.revision,e.issue_version,e.sequence
+             FROM issue_comment_edits e JOIN activity a USING(sequence) WHERE e.request_id=?1",
+            params![request.request_id.to_string(), issue, comment_version, revision, request.body, actor],
+            |row| Ok((row.get::<_, bool>(0)?, CommentEditReceipt {
+                revision: row.get(1)?, issue_version: row.get(2)?, sequence: row.get(3)?,
+            })),
+        )
+        .optional()?;
+    if let Some((matches, receipt)) = previous {
+        return if matches {
+            Ok(receipt)
+        } else {
+            Err(Error::Conflict(
+                "request ID already used for a different comment edit",
+            ))
+        };
+    }
+    project_archive::allow_issue_write(tx, issue)?;
+    let current: i64 = tx.query_row(
+        "SELECT coalesce(max(revision),1) FROM issue_comment_edits WHERE issue_id=? AND comment_version=?",
+        params![issue, comment_version],
+        |row| row.get(0),
+    )?;
+    if current != request.base_revision {
+        return Err(Error::Conflict("stale comment revision"));
+    }
+    let issue_version = advance_issue_version(tx, issue, issue_version(tx, issue)?)?;
+    tx.execute(
+        "INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,comment_version)
+         SELECT 'comment_edited',?2,id,workflow_state,version,?3 FROM issues WHERE id=?1",
+        params![issue, actor, comment_version],
+    )?;
+    let sequence = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO issue_comment_edits(issue_id,comment_version,revision,issue_version,sequence,request_id,body)
+         VALUES(?,?,?,?,?,?,?)",
+        params![issue, comment_version, revision, issue_version, sequence, request.request_id.to_string(), request.body],
+    )?;
+    Ok(CommentEditReceipt {
+        revision,
+        issue_version,
+        sequence,
+    })
 }
 
 fn append_in(
@@ -206,14 +377,7 @@ fn append_in(
     if request.base_version.is_some_and(|base| base != version) {
         return Err(Error::Conflict("stale issue version"));
     }
-    let issue_version = version
-        .checked_add(1)
-        .ok_or(Error::Conflict("issue version exhausted"))?;
-    preserve_route_version(tx, issue, issue_version)?;
-    tx.execute(
-        "UPDATE issues SET version=? WHERE id=?",
-        params![issue_version, issue],
-    )?;
+    let issue_version = advance_issue_version(tx, issue, version)?;
     event(tx, "comment_added", actor, issue, run)?;
     let sequence = tx.last_insert_rowid();
     tx.execute(
@@ -232,6 +396,18 @@ fn append_in(
         issue_version,
         sequence,
     })
+}
+
+fn advance_issue_version(tx: &Transaction<'_>, issue: &str, version: i64) -> Result<i64> {
+    let issue_version = version
+        .checked_add(1)
+        .ok_or(Error::Conflict("issue version exhausted"))?;
+    preserve_route_version(tx, issue, issue_version)?;
+    tx.execute(
+        "UPDATE issues SET version=? WHERE id=?",
+        params![issue_version, issue],
+    )?;
+    Ok(issue_version)
 }
 
 pub(super) fn issue_version(db: &Connection, issue: &str) -> Result<i64> {

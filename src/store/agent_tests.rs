@@ -211,7 +211,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
     assert_eq!(
         serde_json::to_value(row)?,
         json!({
-            "issue_version": 2, "sequence": row.receipt.sequence,
+            "issue_version": 2, "sequence": row.receipt.sequence, "revision": 1,
             "timestamp": row.timestamp, "body": "comment 0",
         })
     );

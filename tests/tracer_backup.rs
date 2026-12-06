@@ -652,7 +652,7 @@ fn offline_commands_reject_inconsistent_record_activity() -> Result<()> {
                (15,35,'issue_created','user','other',NULL,1);
          UPDATE runs SET settlement_sequence=13,settlement_timestamp=20 WHERE id='run';
          INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
-         VALUES('i',2,14,'request',1,'fixture body');",
+         VALUES('i',2,14,'7870e7fc-fbee-46f5-863b-ec538b49641b',1,'fixture body');",
     )?;
     assert_inconsistent_activity_rejected(
         root.path(),
@@ -732,7 +732,8 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
              WHERE started.kind='agent_started' AND started.run_id=runs.id
          ) WHERE id IN ('earlier','author','later');
          INSERT INTO issue_comments(issue_id,issue_version,sequence,request_id,base_version,body)
-         VALUES('i',2,15,'first',1,'archived comment'),('i',3,18,'second',2,'live comment');",
+         VALUES('i',2,15,'7870e7fc-fbee-46f5-863b-ec538b49641b',1,'archived comment'),
+               ('i',3,18,'1eb44f2e-92b8-4290-8132-84c8d21eb784',2,'live comment');",
     )?;
     const ERROR: &str = "inconsistent comment activity";
     assert_inconsistent_activity_rejected(
@@ -771,8 +772,18 @@ fn offline_commands_require_agent_comments_to_fall_inside_execution_lifetime() -
     assert_eq!(
         observed,
         [
-            ("first".into(), 2, 15, "author".into()),
-            ("second".into(), 3, 18, "later".into()),
+            (
+                "7870e7fc-fbee-46f5-863b-ec538b49641b".into(),
+                2,
+                15,
+                "author".into()
+            ),
+            (
+                "1eb44f2e-92b8-4290-8132-84c8d21eb784".into(),
+                3,
+                18,
+                "later".into()
+            ),
         ]
     );
     Ok(())
@@ -1235,3 +1246,88 @@ mod artifacts;
 
 #[path = "tracer/folders.rs"]
 mod folders;
+
+#[test]
+fn backup_rejects_comment_edit_history_with_valid_digest_but_invalid_records() -> Result<()> {
+    const USER: &str = "sk-shu-synthetic-test-user";
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("original.sqlite");
+    let (server, url) = start_server(&database, root.path())?;
+    let send = |method, path: &str, body: Value| -> Result<Value> {
+        Ok(reqwest::blocking::Client::new()
+            .request(method, format!("{url}{path}"))
+            .bearer_auth(USER)
+            .json(&body)
+            .send()?
+            .error_for_status()?
+            .json()?)
+    };
+    use reqwest::Method;
+    use serde_json::json;
+    use uuid::Uuid;
+    let issue = send(
+        Method::POST,
+        "/v1/issues",
+        json!({"title":"Correction","request_id":Uuid::new_v4()}),
+    )?;
+    let issue = issue["issue_id"].as_str().unwrap();
+    for body in ["Original", "A second comment by the same author"] {
+        send(
+            Method::POST,
+            &format!("/v1/issues/{issue}/comments"),
+            json!({
+                "request_id":Uuid::new_v4(),"blind":true,"body":body,
+            }),
+        )?;
+    }
+    send(
+        Method::PATCH,
+        &format!("/v1/issues/{issue}/comments/2"),
+        json!({
+            "request_id":Uuid::new_v4(),"base_revision":1,"body":"Correction",
+        }),
+    )?;
+    server.stop()?;
+    assert_inconsistent_activity_rejected(
+        root.path(),
+        &database,
+        &[
+            (
+                "UPDATE activity SET actor='server' WHERE kind='comment_edited'",
+                "inconsistent comment edit activity",
+            ),
+            (
+                "UPDATE issue_comment_edits SET revision=3",
+                "inconsistent comment edit activity",
+            ),
+            (
+                "UPDATE issue_comment_edits SET comment_version=3",
+                "inconsistent comment edit activity",
+            ),
+            (
+                "DELETE FROM issue_comment_edits",
+                "inconsistent comment edit activity",
+            ),
+            (
+                "DELETE FROM issue_comments WHERE issue_version=3",
+                "inconsistent comment activity",
+            ),
+            (
+                "UPDATE issue_comments SET body='   ' WHERE issue_version=2",
+                "invalid original comment record",
+            ),
+            (
+                "UPDATE issue_comments SET body='before' || char(0) || 'after' WHERE issue_version=2",
+                "invalid original comment record",
+            ),
+            (
+                "UPDATE issue_comments SET request_id='not-a-uuid' WHERE issue_version=2",
+                "invalid original comment record",
+            ),
+            (
+                "UPDATE issue_comment_edits SET body='   '",
+                "invalid comment edit record",
+            ),
+        ],
+    )
+}

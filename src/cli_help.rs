@@ -15,7 +15,7 @@ use crate::{
     backup::Report,
     cli_config::ConfigReport,
     integration_grant::GrantView,
-    issue_comments::{CommentPage, CommentReceipt},
+    issue_comments::{CommentEditReceipt, CommentHistory, CommentPage, CommentReceipt},
     issue_list::IssuePage,
     owner_context::Item,
     project_pause::{ProjectPage, ProjectRecord, ProjectView},
@@ -463,6 +463,12 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
         ("create", Owner | Run | Integration) => typed_help::<Created>(command, "JSON Output", None),
         ("comment", Owner | Run) => typed_help::<CommentReceipt>(command, "JSON Output", None),
         ("comments", Owner) => typed_help::<CommentPage>(
+            command,
+            "JSON Output\nPass next_after to --after when it is not null.",
+            None,
+        ),
+        ("comment-edit", Owner) => typed_help::<CommentEditReceipt>(command, "JSON Output", None),
+        ("comment-history", Owner) => typed_help::<CommentHistory>(
             command,
             "JSON Output\nPass next_after to --after when it is not null.",
             None,

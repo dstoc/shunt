@@ -835,6 +835,40 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
         StatusCode::NOT_FOUND
     );
 
+    let work_issue = issue["issue_id"].as_str().unwrap();
+    let work_comments =
+        format!("{url}/instances/work/v1/projects/default/issues/{work_issue}/comments");
+    let lab_comments =
+        format!("{url}/instances/lab/v1/projects/default/issues/{work_issue}/comments");
+    json_response(post(
+        &work_comments,
+        &alice,
+        json!({
+            "request_id":Uuid::new_v4(),"blind":true,"body":"Work-only first comment",
+        }),
+    ));
+    let edit = |path: &str, key| {
+        http()
+            .patch(format!("{path}/2"))
+            .bearer_auth(key)
+            .json(&json!({
+                "request_id":Uuid::new_v4(),"base_revision":1,"body":"Work-only correction",
+            }))
+            .send()
+            .unwrap()
+    };
+    assert_eq!(edit(&work_comments, &bob).status(), StatusCode::FORBIDDEN);
+    assert_eq!(edit(&lab_comments, &bob).status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        get(&format!("{lab_comments}/2/history"), &bob).status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(json_response(edit(&work_comments, &alice))["revision"], 2);
+    assert_eq!(
+        json_response(get(&format!("{work_comments}/2/history"), &alice))["items"][1]["body"],
+        "Work-only correction"
+    );
+
     let register_actor = |instance: &str, owner: &str| {
         let base = format!("{url}/instances/{instance}/v1/integrations/ci");
         let registered = json_response(

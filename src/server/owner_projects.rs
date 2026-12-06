@@ -40,6 +40,15 @@ pub(super) fn routes() -> Router<App> {
                 .layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
         )
         .route(
+            "/v1/projects/{project}/issues/{id}/comments/{comment}",
+            axum::routing::patch(comments::edit_selected)
+                .layer(DefaultBodyLimit::max(comments::BODY_LIMIT)),
+        )
+        .route(
+            "/v1/projects/{project}/issues/{id}/comments/{comment}/history",
+            get(comments::history_selected),
+        )
+        .route(
             "/v1/projects/{project}/issues/{id}/artifacts",
             get(artifacts::find_version)
                 .post(artifacts::upload_selected)
