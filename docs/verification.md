@@ -82,11 +82,18 @@ Race an ordinary finish against the offline sweep for a started run with no work
 
 Drive one small Shunt change through Shunt. From the issue, recover the run, commit, check results and accepted evidence versions. Replace a logical artifact and verify the acceptance record still resolves its original bytes. Record the accepting actor and transition.
 
-### Project workflow rehearsals
+### Multi-project workflow rehearsals
 
-Run two separate fixture workflows and retain the issue histories. In the first, decompose a parent, clear a backlog child's blocker and verify it stays in backlog until activation. Trigger scheduled assessment with two simultaneous ticks for the same occurrence. Require one receipt and one issue waiting for the external actor. Record its decision and the milestone acceptance.
+Run the following tracer tests with a fresh fixture per test. Use `cargo test --locked --test tracer MODULE::TEST -- --exact` for each named case. These checks use local processes and synthetic credentials; they do not exercise a live provider or CI integration.
 
-In the second, follow implementation, checks, review, rework and merge in a fixture repository. Record each state entry, routing decision, checkout revision and evidence version. On return to Review, try to advance with the earlier visit's evidence. Require a rejected transition until the current entry has qualifying evidence or an explicit reaffirmation.
+| Observable behavior | Tracer tests |
+| --- | --- |
+| Two projects use one workflow; the current definition edit applies in both. Project-local numbering, reads, agent settings, and repository context remain separate. | `two_project_pickup::shared_workflow_edit_changes_claim_actions_in_both_projects` |
+| A project default or a sibling issue's current state prevents removal. After references are cleared, the historical definition or state remains readable. | `workflow_edit::owner_retires_unused_definition_and_reads_it_under_held_restore`, `workflow_edit::state_removal_checks_current_issues_in_a_sibling_project`, `workflow_edit::state_removal_keeps_rejected_proposal_and_context_history_through_held_restore` |
+| Owner-authorized cross-project relations use the intended issue on both sides and survive a dependent project archive. | `reentry::owner_links_projects_and_archived_dependents_follow_live_prerequisites` |
+| Pause stops pickup, not the active agent. Archive refuses until its matching stop, including after settlement or a mismatched acknowledgement. Unarchive restores writes but not pickup. | `project_pause::project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused` |
+| Decompose a parent, explicitly activate the backlog work, and let the configured external actor assess and accept it. | `activation::local_command_decomposes_then_owner_activates_and_actor_accepts` |
+| Build, Check, and Review get distinct state-agent claims on each pass. Rework requires fresh claims; old review evidence cannot satisfy Merge, and the accepted evidence version is pinned. | `reentry::state_agents_check_review_and_merge_after_rework` |
 
 ### Cutover
 
