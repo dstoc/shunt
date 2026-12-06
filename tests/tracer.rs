@@ -28,6 +28,8 @@ mod installed_acceptance;
 mod integration_grant;
 #[path = "tracer/integration_key.rs"]
 mod integration_key;
+#[path = "tracer/issue_create.rs"]
+mod issue_create;
 #[path = "tracer/issue_edit.rs"]
 mod issue_edit;
 #[path = "tracer/issue_parking.rs"]
@@ -511,7 +513,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let request_id = Uuid::new_v4().to_string();
     let args = [
         "create",
-        "--task",
+        "--title",
         "task from CLI",
         "--request-id",
         &request_id,
@@ -568,7 +570,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     assert_eq!(run["claims"][0]["outcome"], "stalled");
     assert!(view["claim"].is_null());
     assert_eq!(view["strikes"], 1);
-    assert_eq!(view["task"], "task from CLI");
+    assert_eq!(view["title"], "task from CLI");
     assert_eq!(run["logs"].as_array().unwrap().len(), 1);
     assert_eq!(run["logs"][0]["text"], "tracer-log-marker\n");
     assert_eq!(
@@ -713,7 +715,7 @@ fn unacknowledged_claim_survives_restart_and_only_one_start_owner_wins() {
     let fixture = Fixture::new();
     let (first, url) = fixture.server("original guidance");
     install_agent_policy(&url);
-    let created = cli(&url, &["create", "--task", "inspect snapshot"]);
+    let created = cli(&url, &["create", "--title", "inspect snapshot"]);
     let issue = created["issue_id"].as_str().unwrap();
     let request = Uuid::new_v4();
     let mut stream = availability_stream(&url, WAIT);
@@ -900,7 +902,7 @@ fn failed_claim_commits_no_claim_or_activity() {
 
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
-    let created = cli(&url, &["create", "--task", "transactional claim"]);
+    let created = cli(&url, &["create", "--title", "transactional claim"]);
     let issue = created["issue_id"].as_str().unwrap();
     install_agent_policy(&url);
     let (stream, offer) = launch_fixture(&url);
@@ -980,7 +982,7 @@ fn failed_settlement_rolls_back_usage_receipt_and_issue_accounting() {
 
     let fixture = Fixture::new();
     let (server, url) = fixture.server("");
-    let created = cli(&url, &["create", "--task", "transactional finish"]);
+    let created = cli(&url, &["create", "--title", "transactional finish"]);
     let issue = created["issue_id"].as_str().unwrap();
     install_agent_policy(&url);
     let (stream, a) = launch_fixture(&url);
@@ -1075,7 +1077,7 @@ fn checkout_failure_is_observable_without_executing_a_new_branch_tip() {
     let (_server, url) = fixture.server("");
     declare_fixture_repository(&url, &fixture.repo, &fixture.revision, "source");
     install_agent_policy(&url);
-    let created = cli(&url, &["create", "--task", "keep the frozen commit"]);
+    let created = cli(&url, &["create", "--title", "keep the frozen commit"]);
     let issue = created["issue_id"].as_str().unwrap();
     let (_stream, registered) = launch_fixture(&url);
     let run = registered["run_id"].as_str().unwrap();
@@ -1135,7 +1137,7 @@ fn in_flight_append_and_cross_run_credentials_cannot_change_settled_work() {
     let (_server, url) = fixture.server("");
     install_agent_policy(&url);
     let create = |task| {
-        cli(&url, &["create", "--task", task])["issue_id"]
+        cli(&url, &["create", "--title", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -1320,7 +1322,7 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     "#,
         &[&invocations, &gate, &done, &usage, &next_gate],
     );
-    let first = cli(&url, &["create", "--task", "survive outage"]);
+    let first = cli(&url, &["create", "--title", "survive outage"]);
     let first_id = first["issue_id"].as_str().unwrap();
     let recorded = |index: &str, phase: &str| {
         let path = invocations.with_extension(index);
@@ -1338,7 +1340,7 @@ fn live_executor_reports_after_server_outage_and_releases_slot() {
     let running_agent = agent_history(&url, &first_run);
     assert!(running_agent["settlement"].is_null());
     assert_eq!(running_agent["stop_pending"], true);
-    let second = cli(&url, &["create", "--task", "use released slot"]);
+    let second = cli(&url, &["create", "--title", "use released slot"]);
     let second_id = second["issue_id"].as_str().unwrap();
     assert!(cli(&url, &["show", second_id])["claim"].is_null());
     drop(server);
@@ -1403,7 +1405,7 @@ fn settled_history_reopens_when_declared_branch_repository_disappears() {
     let (server, url) = f.server("");
     declare_fixture_repository(&url, &f.repo, "main", "source");
     install_agent_policy(&url);
-    let created = cli(&url, &["create", "--task", "retain history"]);
+    let created = cli(&url, &["create", "--title", "retain history"]);
     let id = created["issue_id"].as_str().unwrap();
     let (stream, registered) = launch_fixture(&url);
     let run = registered["run_id"].as_str().unwrap();
@@ -1435,7 +1437,7 @@ fn settled_history_reopens_when_declared_branch_repository_disappears() {
     let (_restarted, url) = f.server("");
     assert_eq!(cli(&url, &["show", id]), before);
     assert_eq!(agent_history(&url, run), history);
-    let waiting = cli(&url, &["create", "--task", "hold unresolved repository"]);
+    let waiting = cli(&url, &["create", "--title", "hold unresolved repository"]);
     let waiting_id = waiting["issue_id"].as_str().unwrap();
     let (_stream, pending) = launch_fixture(&url);
     let pending_run = pending["run_id"].as_str().unwrap();
@@ -1464,7 +1466,7 @@ mod inherited_output;
 fn server_checks_typed_bearers_against_the_requested_role() {
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
-    let issue = cli(&url, &["create", "--task", "typed bearer fixture"])["issue_id"]
+    let issue = cli(&url, &["create", "--title", "typed bearer fixture"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();

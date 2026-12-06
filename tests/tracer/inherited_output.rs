@@ -53,8 +53,8 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
     let (server, url) = fixture.server("");
     install_agent_policy(&url);
     let marker = fixture.root.path().join("background-child");
-    let first = cli(&url, &["create", "--task", "leave both pipes open"]);
-    let next = cli(&url, &["create", "--task", "check cleanup"]);
+    let first = cli(&url, &["create", "--title", "leave both pipes open"]);
+    let next = cli(&url, &["create", "--title", "check cleanup"]);
     let mut sibling = Process(Command::new("/bin/sleep").arg("30").spawn().unwrap());
     let runner = run_runner(
         &url,
@@ -124,8 +124,8 @@ fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
     let text = "prompt".to_owned() + &"\u{1b}".repeat(8192 - 6);
     let (server, url) = fixture.server(&text);
     install_agent_policy(&url);
-    let first = cli(&url, &["create", "--task", "hold stdin"]);
-    let next = cli(&url, &["create", "--task", "read the complete launch"]);
+    let first = cli(&url, &["create", "--title", "hold stdin"]);
+    let next = cli(&url, &["create", "--title", "read the complete launch"]);
     let marker = fixture.root.path().join("stdin-holder");
     let runner = run_runner(
         &url,

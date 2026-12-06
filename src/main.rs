@@ -10,6 +10,7 @@ mod executor;
 mod integration_grant;
 mod integration_key;
 mod issue_comments;
+mod issue_create;
 mod issue_edit;
 mod issue_list;
 mod issue_reference;
@@ -360,8 +361,12 @@ enum Issue {
     },
     /// Create an issue in the selected project.
     Create {
+        /// Issue title.
         #[arg(long)]
-        task: String,
+        title: String,
+        /// Markdown description (up to 8,192 bytes). Use "-" to read from stdin.
+        #[arg(long)]
+        description: Option<String>,
         /// Existing prerequisite, repeatable.
         #[arg(long)]
         blocked_by: Vec<IssueReference>,
@@ -874,12 +879,14 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Create {
-                    task,
+                    title,
+                    description,
                     request_id,
                     blocked_by,
                     blocks,
                     duplicate_of,
                 } => {
+                    let description = issue_create::description(description)?;
                     if agent_issue_selected() {
                         let (run, execution_id, key) = require_agent_work_credentials()?;
                         anyhow::ensure!(
@@ -897,7 +904,8 @@ fn main() -> Result<()> {
                             &ProposeIssue {
                                 execution_id,
                                 request_id,
-                                task,
+                                title,
+                                description,
                                 blocked_by: run_relations(blocked_by),
                                 blocks: run_relations(blocks),
                             },
@@ -908,7 +916,8 @@ fn main() -> Result<()> {
                     }
                     let path = project.owner_collection_path(cli.project.as_deref())?;
                     let body = CreateIssue {
-                        task,
+                        title,
+                        description,
                         duplicate_of: duplicate_of
                             .map(|issue| {
                                 project.resolve_create_relation("--duplicate-of", &issue, &path)

@@ -42,7 +42,7 @@ fn replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restar
         assert_eq!(get(&url, USER).json::<Value>().unwrap(), original);
     }
     let create = |task| {
-        cli(&url, &["create", "--task", task])["issue_id"]
+        cli(&url, &["create", "--title", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()

@@ -53,7 +53,7 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
     let request = Uuid::new_v4().to_string();
     let create = [
         "create",
-        "--task",
+        "--title",
         "middle",
         "--duplicate-of",
         &root,
@@ -63,7 +63,7 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
     let middle = cli(&url, &create)["issue_id"].as_str().unwrap().to_owned();
     let leaf = cli(
         &url,
-        &["create", "--task", "leaf", "--duplicate-of", &middle],
+        &["create", "--title", "leaf", "--duplicate-of", &middle],
     )["issue_id"]
         .as_str()
         .unwrap()
@@ -72,7 +72,7 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "dependent",
             "--blocked-by",
             &leaf,
@@ -159,7 +159,7 @@ fn duplicate_chain_edits_commit_one_scoped_projection_per_changed_issue() {
     let wrong = http()
         .post(format!("{url}/v1/issues"))
         .bearer_auth(USER)
-        .json(&json!({"task":"middle","duplicate_of":new_root,"request_id":request}))
+        .json(&json!({"title":"middle","duplicate_of":new_root,"request_id":request}))
         .send()
         .unwrap();
     assert_eq!(wrong.status(), 409);
@@ -245,7 +245,7 @@ fn duplicate_mixed_cycles_and_racing_edits_roll_back_the_entire_write() {
     let id = Uuid::new_v4();
     let create = |blocker: &str| {
         http().post(format!("{url}/v1/issues")).bearer_auth(USER)
-        .json(&json!({"request_id":id,"task":"atomic create","duplicate_of":x,"blocked_by":[blocker]})).send().unwrap()
+        .json(&json!({"request_id":id,"title":"atomic create","duplicate_of":x,"blocked_by":[blocker]})).send().unwrap()
     };
     assert_eq!(create(&a).status(), 422);
     assert_eq!(view(&url, &x)["version"], before);
@@ -318,7 +318,7 @@ fn duplicate_and_retarget_fence_observed_candidates_until_canonical_blockers_cle
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "consumer",
             "--blocked-by",
             &a,
@@ -406,14 +406,14 @@ fn retarget_and_unblock_orders_preserve_live_claims_and_fence_stale_pickup() {
         complete(&url, &done);
         let alias = cli(
             &url,
-            &["create", "--task", "alias", "--duplicate-of", &done],
+            &["create", "--title", "alias", "--duplicate-of", &done],
         )["issue_id"]
             .as_str()
             .unwrap()
             .to_owned();
         let d = cli(
             &url,
-            &["create", "--task", "dependent", "--blocked-by", &alias],
+            &["create", "--title", "dependent", "--blocked-by", &alias],
         )["issue_id"]
             .as_str()
             .unwrap()
@@ -475,7 +475,7 @@ fn initial_alias_and_blockers_share_a_receipt_and_keep_the_canonical_claim_indep
     let request = Uuid::new_v4().to_string();
     let args = [
         "create",
-        "--task",
+        "--title",
         "alias",
         "--request-id",
         &request,
@@ -635,7 +635,7 @@ fn run_duplicate_edits_require_claims_for_each_changed_edge() {
         "--workflow-revision",
         &shunt::workflow::WORKFLOW_REVISION.to_string(),
     ]);
-    let sibling = owner(&["--project", "Ops", "issue", "create", "--task", "sibling"]);
+    let sibling = owner(&["--project", "Ops", "issue", "create", "--title", "sibling"]);
     let sibling = sibling["issue_id"].as_str().unwrap();
     assert_eq!(qualified("ops"), 404);
     assert_eq!(view(&url, &other_alias), after);

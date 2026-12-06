@@ -116,9 +116,16 @@ pub(super) fn direct_dependents(db: &Connection, issue: &str) -> Result<(Vec<Str
     Ok((dependents, truncated))
 }
 
-pub(super) fn validate_task(task: &str) -> Result<()> {
-    if task.trim().is_empty() || task.len() > 8192 {
-        return Err(Error::Invalid("task must contain 1 to 8192 bytes"));
+pub(super) fn validate_title(title: &str) -> Result<()> {
+    if title.trim().is_empty() || title.len() > 8192 {
+        return Err(Error::Invalid("title must contain 1 to 8192 bytes"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_description(description: Option<&str>) -> Result<()> {
+    if description.is_some_and(|text| text.len() > ISSUE_DESCRIPTION_LIMIT) {
+        return Err(Error::Invalid("issue description exceeds 8,192 bytes"));
     }
     Ok(())
 }
@@ -401,19 +408,20 @@ impl Store {
         project: &str,
         request: CreateIssue,
     ) -> Result<Created> {
-        validate_task(&request.task)?;
+        validate_title(&request.title)?;
+        validate_description(request.description.as_deref())?;
         let intention =
             serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
         let tx = self.db.transaction()?;
         let existing = tx
             .query_row(
-                "SELECT id,create_task,initial_links FROM issues WHERE project_id=? AND request_id=?",
+                "SELECT id,create_task,create_description,initial_links FROM issues WHERE project_id=? AND request_id=?",
                 params![project, request.request_id.to_string()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
             )
             .optional()?;
-        if let Some((id, task, links)) = existing {
-            if task != request.task || intention != links {
+        if let Some((id, title, description, links)) = existing {
+            if title != request.title || description != request.description || intention != links {
                 return Err(Error::Conflict(
                     "request ID already used for a different create",
                 ));
@@ -443,14 +451,14 @@ impl Store {
         }
         let number = issues::next_issue_number(&tx, project)?;
         tx.execute(
-            "INSERT INTO issues(project_id,number,id,request_id,task,initial_links,duplicate_of,workflow_id,workflow_state,create_task)
-             VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO issues(project_id,number,id,request_id,task,description,initial_links,duplicate_of,workflow_id,workflow_state,create_task,create_description)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 project, number, issue,
                 request.request_id.to_string(),
-                request.task,
+                request.title, request.description,
                 intention,
-                duplicate, workflow, initial, request.task
+                duplicate, workflow, initial, request.title, request.description
             ],
         )?;
         insert_create_blockers(&tx, project, &issue, &request.blocked_by, &request.blocks)?;
@@ -751,7 +759,8 @@ mod tests {
                     SIBLING,
                     CreateIssue {
                         request_id: Uuid::new_v4(),
-                        task: "Sibling fixture".into(),
+                        title: "Sibling fixture".into(),
+                        description: None,
                         blocked_by: Default::default(),
                         blocks: Default::default(),
                         duplicate_of: None,

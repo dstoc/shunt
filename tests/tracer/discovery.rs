@@ -97,7 +97,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "do not create",
             "--blocked-by",
             "1",
@@ -120,7 +120,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "linked issue",
             "--blocked-by",
             "default/1",
@@ -269,7 +269,7 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
         ],
     );
     assert!(changed.status.success() && changed.stdout.is_empty() && changed.stderr.is_empty());
-    assert_eq!(cli(&url, &["show", &id])["task"], "updated");
+    assert_eq!(cli(&url, &["show", &id])["title"], "updated");
     cli(&url, &["comment", "1", "--body", "owner note", "--blind"]);
     assert_eq!(cli(&url, &["comments", "1"]), cli(&url, &["comments", &id]));
 
@@ -335,7 +335,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
                 project,
                 "issue",
                 "create",
-                "--task",
+                "--title",
                 task,
                 "--request-id",
                 &request,
@@ -421,7 +421,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         let mut lines = text.lines();
         assert_eq!(
             lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
-            ["REFERENCE", "STATE", "TASK"]
+            ["REFERENCE", "STATE", "TITLE"]
         );
         let printed = lines.next().unwrap().split_once("  ").unwrap().0;
         assert_eq!(printed, expected_ref);
@@ -487,7 +487,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             "/v1/issues",
             USER,
             Some(&json!({
-                "task":"sibling agent","request_id":request
+                "title":"sibling agent","request_id":request
             }))
         )
         .status(),
@@ -506,7 +506,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
                 Method::POST,
                 sibling_route,
                 key,
-                Some(&json!({"task":"denied","request_id":Uuid::new_v4()}))
+                Some(&json!({"title":"denied","request_id":Uuid::new_v4()}))
             )
             .status(),
             403
@@ -532,7 +532,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             .contains(&format!("GET {sibling_path}"))
     );
     assert_eq!(
-        cli(&url, &["show", &reference])["task"],
+        cli(&url, &["show", &reference])["title"],
         "sibling agent edited"
     );
     assert_eq!(cli(&url, &["show", "default/1"]), default_initial);
@@ -543,7 +543,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         command_at(
             &url,
             &[
-                &["--project", name, "issue", "create", "--task", task][..],
+                &["--project", name, "issue", "create", "--title", task][..],
                 flags,
             ]
             .concat(),
@@ -651,7 +651,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     check_actor(&url, EXTERNAL);
     allow_fixed_pair(&url, "default", QUEUE_INITIAL);
     select_fixture_definition(&url, &definition);
-    let own_agent = default_issue_cli(&url, &["create", "--task", "default agent"]);
+    let own_agent = default_issue_cli(&url, &["create", "--title", "default agent"]);
     let restore = restore::restore_copy(&fixture, server);
     let verification = command()
         .args(["backup", "verify"])
@@ -664,7 +664,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(cli(&address, &["show", "default/1"])["issue_id"], root_id);
     assert_eq!(cli(&address, &["show", &reference])["issue_id"], sibling_id);
     assert_eq!(
-        cli(&address, &["show", &reference])["task"],
+        cli(&address, &["show", &reference])["title"],
         "sibling agent edited"
     );
     assert_eq!(create(&address, name, "sibling agent"), sibling);
@@ -775,9 +775,9 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
     let receipt = |response: reqwest::blocking::Response| -> Value {
         response.error_for_status().unwrap().json().unwrap()
     };
-    let task = |text| json!({"task":text,"request_id":Uuid::new_v4()});
+    let task = |text| json!({"title":text,"request_id":Uuid::new_v4()});
 
-    let parent = cli(&url, &["create", "--task", "parent"]);
+    let parent = cli(&url, &["create", "--title", "parent"]);
     let request_id = Uuid::new_v4().to_string();
     let create = |project: &str| {
         command()
@@ -788,7 +788,7 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
                 project,
                 "issue",
                 "create",
-                "--task",
+                "--title",
                 "child",
                 "--request-id",
                 &request_id,
@@ -801,7 +801,7 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
     let explicit_cli = create("default");
     assert!(explicit_cli.status.success(), "{explicit_cli:?}");
     let child: Value = serde_json::from_slice(&explicit_cli.stdout).unwrap();
-    let same = json!({"task":"child","request_id":request_id,"blocked_by":[parent["issue_id"]]});
+    let same = json!({"title":"child","request_id":request_id,"blocked_by":[parent["issue_id"]]});
     assert_eq!(receipt(post(&local, USER, &same)), child);
     assert_eq!(receipt(post(&selected, USER, &same)), child);
 
@@ -859,7 +859,7 @@ fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
     let first = new_issue(&url, "Read protocol notes");
     let second = new_issue(&url, "Repair %_ & + routing");
     select_fixture_definition(&url, &workflow);
-    let third = cli(&url, &["create", "--task", "Repair intake"])["issue_id"]
+    let third = cli(&url, &["create", "--title", "Repair intake"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -876,7 +876,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
     assert_eq!(
         summary,
         json!({"items":[{
-            "issue_id":second, "number":detail["number"], "task":detail["task"],
+            "issue_id":second, "number":detail["number"], "title":detail["title"],
             "version":detail["version"], "workflow_revision":WORKFLOW_REVISION, "workflow_state":starter_done
         }], "next_cursor":null})
     );
@@ -900,7 +900,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         summary["items"]
     );
     // Both states display as Done, but their UUIDs identify separate queues.
-    let imported = json!([{"issue_id":third,"number":3,"task":"Repair intake","version":1,
+    let imported = json!([{"issue_id":third,"number":3,"title":"Repair intake","version":1,
                            "workflow_revision":13,"workflow_state":QUEUE_INITIAL}]);
     assert_eq!(
         cli(&url, &["list", "--json", "--search", "repair"])["items"],
@@ -945,7 +945,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
     let mut lines = human.lines();
     assert_eq!(
         lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
-        ["REFERENCE", "STATE", "TASK"]
+        ["REFERENCE", "STATE", "TITLE"]
     );
     assert_eq!(
         lines.next(),
@@ -974,7 +974,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
     assert_eq!(
         issue_text(&url, &["list", "--limit", "2", "--cursor", cursor]),
         format!(
-            "REFERENCE  {:36}  TASK\ndefault/3  {QUEUE_BUILD}  \"Repair intake\"\n",
+            "REFERENCE  {:36}  TITLE\ndefault/3  {QUEUE_BUILD}  \"Repair intake\"\n",
             "STATE"
         )
     );
@@ -1018,7 +1018,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     assert_eq!(
         display,
         format!(
-            "REFERENCE  {:36}  TASK\ndefault/1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
+            "REFERENCE  {:36}  TITLE\ndefault/1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
             "STATE"
         )
     );
@@ -1045,7 +1045,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
         .unwrap();
     assert_eq!(page, response);
     assert_eq!(page["items"][0]["issue_id"], id);
-    assert_eq!(page["items"][0]["task"], task);
+    assert_eq!(page["items"][0]["title"], task);
     let help = issue_text(&url, &["list", "--help"]);
     assert!(help.contains("--json") && help.contains("Print the page as JSON"));
     assert!(help.contains("--cursor") && help.contains("using the same filters"));
@@ -1070,7 +1070,7 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
         let task = if i == 129 { "rare word" } else { "ordinary" };
         api.post(&path)
             .bearer_auth(USER)
-            .json(&json!({"task":task, "request_id":Uuid::new_v4()}))
+            .json(&json!({"title":task, "request_id":Uuid::new_v4()}))
             .send()
             .unwrap()
             .error_for_status()
@@ -1121,7 +1121,7 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     let proposed: Value = quarantine::post(
         &quarantine::proposal_path(&url, run),
         key,
-        json!({"task":"proposed issue","execution_id":execution,"request_id":Uuid::new_v4()}),
+        json!({"title":"proposed issue","execution_id":execution,"request_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap()
@@ -1144,7 +1144,7 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     assert!(unentered["items"][0]["workflow_state"].is_null());
     assert_eq!(
         issue_text(&url, &["list", "--number", "130"]),
-        "  REFERENCE  STATE  TASK\ndefault/130  -      \"proposed issue\"\n"
+        "  REFERENCE  STATE  TITLE\ndefault/130  -      \"proposed issue\"\n"
     );
     for key in [
         None,

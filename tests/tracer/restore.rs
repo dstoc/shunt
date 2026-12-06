@@ -123,7 +123,7 @@ fn held_restore_rejects_an_admitted_runs_first_completion_but_allows_settlement(
     let issue = new_issue(&url, "prerequisite");
     let dependent = cli(
         &url,
-        &["create", "--task", "dependent", "--blocked-by", &issue],
+        &["create", "--title", "dependent", "--blocked-by", &issue],
     );
     let dependent = dependent["issue_id"].as_str().unwrap();
     let mut stream = BufReader::new(

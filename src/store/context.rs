@@ -1387,7 +1387,8 @@ mod tests {
                 None,
                 CreateIssue {
                     request_id: Uuid::new_v4(),
-                    task: "cutoff test".into(),
+                    title: "cutoff test".into(),
+                    description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,

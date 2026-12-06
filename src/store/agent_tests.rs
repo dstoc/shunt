@@ -102,7 +102,8 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
                 project,
                 CreateIssue {
                     request_id: Uuid::new_v4(),
-                    task: task.into(),
+                    title: task.into(),
+                    description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,
@@ -167,7 +168,7 @@ fn run_key_issue_reads_follow_the_admitted_project_on_every_page() -> anyhow::Re
     assert_eq!(
         serde_json::to_value(&first.items[0])?,
         json!({
-            "issue_id": target, "number": 1, "task": "agent project issue one",
+            "issue_id": target, "number": 1, "title": "agent project issue one",
             "version": version, "workflow_revision": WORKFLOW_REVISION,
             "workflow_state": WorkflowStateId::IMPLEMENT.as_str(),
         })
@@ -535,7 +536,8 @@ fn owner_review_keeps_its_target_scope_and_updates_open_blocker_dependents() {
                 ProposeIssue {
                     execution_id: execution,
                     request_id: Uuid::new_v4(),
-                    task: "review fixture".into(),
+                    title: "review fixture".into(),
+                    description: None,
                     blocked_by: Default::default(),
                     blocks: if blocks_parent {
                         [parent.to_string()].into()
@@ -1873,7 +1875,9 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
         execution_id: execution,
         request_id: Uuid::new_v4(),
 
-        task: "review after restore".into(),
+        title: "review after restore".into(),
+
+        description: None,
         blocked_by: Default::default(),
         blocks: if blocks_parent {
             [id.to_string()].into()
@@ -1928,7 +1932,9 @@ fn restored_agent_claims_reconcile_while_held_and_terminal_anchor_survives_backu
                 execution_id: execution,
                 request_id: Uuid::new_v4(),
 
-                task: "held proposal".into(),
+                title: "held proposal".into(),
+
+                description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
             }
@@ -2394,7 +2400,8 @@ fn qualified_move_rolls_back_recovery_on_refusal_and_expires_before_success() ->
         .create_in_project(
             SIBLING,
             CreateIssue {
-                task: "sibling issue".into(),
+                title: "sibling issue".into(),
+                description: None,
                 request_id: Uuid::new_v4(),
 
                 blocked_by: Default::default(),
@@ -2630,7 +2637,7 @@ fn pause_first_archive_checks_all_run_phases_and_exact_stop() -> anyhow::Result<
         store.set_project_pickup(owner, None, pause(false, 4)),
         Err(Error::Conflict("project is archived"))
     ));
-    assert_eq!(store.show(owner, first)?["task"], "verify recovery");
+    assert_eq!(store.show(owner, first)?["title"], "verify recovery");
     assert!(
         !store
             .finish(run, &key, execution, finish_report())?
@@ -2688,7 +2695,8 @@ fn pause_first_archive_is_read_only_after_restore_and_leaves_sibling_open() -> a
     tx.commit()?;
     let create = || CreateIssue {
         request_id: Uuid::new_v4(),
-        task: "sibling task".into(),
+        title: "sibling task".into(),
+        description: None,
         blocked_by: Default::default(),
         blocks: Default::default(),
         duplicate_of: None,
@@ -2805,7 +2813,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
         original.name,
     );
     let unchanged = store.show(owner, first)?;
-    for field in ["task", "version", "workflow_state", "state_entry_version"] {
+    for field in ["title", "version", "workflow_state", "state_entry_version"] {
         assert_eq!(unchanged[field], archived_issue[field]);
     }
     assert!(store.next_destination("default")?.is_none());
@@ -2827,7 +2835,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
     assert!(project_archive::archived(&restored.db, "default")?);
     assert!(restored.project_pickup(owner, None)?.paused);
     assert!(!project_archive::archived(&restored.db, "ops")?);
-    assert_eq!(restored.show(owner, first)?["task"], "verify recovery");
+    assert_eq!(restored.show(owner, first)?["title"], "verify recovery");
     let state = Uuid::parse_str(WorkflowStateId::IMPLEMENT.as_str())?;
     assert_eq!(
         serde_json::to_value(restored.agent_setting(owner, "default", state)?)?,
@@ -2948,7 +2956,8 @@ fn pause_first_archive_rejects_impossible_archived_intervals() -> anyhow::Result
             "cold",
             CreateIssue {
                 request_id: Uuid::new_v4(),
-                task: "retain this issue".into(),
+                title: "retain this issue".into(),
+                description: None,
                 blocked_by: Default::default(),
                 blocks: Default::default(),
                 duplicate_of: None,

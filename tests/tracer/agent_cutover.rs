@@ -6,11 +6,11 @@ fn real_runner_selects_second_issue_and_releases_exact_claim() {
     let fixture = Fixture::new();
     let (server, url) = fixture.server("state agent fixture");
     declare_fixture_repository(&url, &fixture.repo, "main", "source");
-    let first = cli(&url, &["create", "--task", "first candidate"])["issue_id"]
+    let first = cli(&url, &["create", "--title", "first candidate"])["issue_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let second = cli(&url, &["create", "--task", "second candidate"])["issue_id"]
+    let second = cli(&url, &["create", "--title", "second candidate"])["issue_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -294,7 +294,7 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
 fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_version() {
     let fixture = Fixture::new();
     let (_server, url) = fixture.server("");
-    let issue = cli(&url, &["create", "--task", "actor route fixture"])["issue_id"]
+    let issue = cli(&url, &["create", "--title", "actor route fixture"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();

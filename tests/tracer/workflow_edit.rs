@@ -45,7 +45,7 @@ fn owner_edit_checks_head_and_invalidates_only_its_workflow() {
     let (server, url) = activation::installed(&f);
     install_routing_policy(&url, ROUTING);
     let create = |task| {
-        cli(&url, &["create", "--task", task])["issue_id"]
+        cli(&url, &["create", "--title", task])["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -255,7 +255,7 @@ fn publication_failure_rolls_back_the_head_and_route_before_cli_retry() {
     let f = Fixture::new();
     let (server, url) = f.server("");
     install_routing_policy(&url, ROUTING);
-    let issue = cli(&url, &["create", "--task", "actor"])["issue_id"]
+    let issue = cli(&url, &["create", "--title", "actor"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1120,7 +1120,7 @@ fn state_removal_checks_current_issues_in_a_sibling_project() {
     let sibling: Value = quarantine::post(
         &format!("{url}/v1/projects/ops/issues"),
         USER,
-        json!({"task":"Sibling issue","request_id":Uuid::new_v4()}),
+        json!({"title":"Sibling issue","request_id":Uuid::new_v4()}),
     )
     .error_for_status()
     .unwrap()
@@ -1193,7 +1193,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         &quarantine::proposal_path(&url, agent.id()),
         agent.key(),
         json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
-            "task":"Pending issue"}),
+            "title":"Pending issue"}),
     )
     .error_for_status()
     .unwrap()
@@ -1420,7 +1420,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
         &quarantine::proposal_path(&url, agent.id()),
         agent.key(),
         json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
-            "task":"Removed destination","requested_state":target}),
+            "title":"Removed destination","requested_state":target}),
     );
     assert_eq!(denied.status(), 422);
     let denied = http()

@@ -423,7 +423,8 @@ mod tests {
                     project.unwrap_or(agent_work::PROJECT),
                     CreateIssue {
                         request_id: Uuid::new_v4(),
-                        task: "Evidence fixture".into(),
+                        title: "Evidence fixture".into(),
+                        description: None,
                         blocked_by: Default::default(),
                         blocks: Default::default(),
                         duplicate_of: None,

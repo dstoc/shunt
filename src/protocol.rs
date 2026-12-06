@@ -28,11 +28,15 @@ pub struct ReplacePolicy {
     pub source: String,
 }
 
+/// Maximum UTF-8 bytes in an issue description.
+pub const ISSUE_DESCRIPTION_LIMIT: usize = 8192;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateIssue {
     pub request_id: Uuid,
-    pub task: String,
+    pub title: String,
+    pub description: Option<String>,
     #[serde(default)]
     pub blocked_by: BTreeSet<Uuid>,
     #[serde(default)]
@@ -58,7 +62,8 @@ pub struct Created {
 pub struct ProposeIssue {
     pub execution_id: Uuid,
     pub request_id: Uuid,
-    pub task: String,
+    pub title: String,
+    pub description: Option<String>,
     #[serde(default)]
     pub blocked_by: BTreeSet<String>,
     #[serde(default)]

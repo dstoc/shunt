@@ -5,7 +5,7 @@ use crate::client;
 use crate::issue_reference::{ConfiguredProject, IssueReference};
 use crate::project_pause::ProjectRecord;
 
-const TASK_SUMMARY_CHARS: usize = 80;
+const TITLE_SUMMARY_CHARS: usize = 80;
 
 #[derive(clap::Args)]
 pub(crate) struct Options {
@@ -26,7 +26,7 @@ pub(crate) struct IssueList {
     /// Find an exact issue number in the selected project.
     #[arg(long)]
     pub number: Option<i64>,
-    /// Find literal text in the task. ASCII letters match without regard to case.
+    /// Find literal text in the issue title. ASCII letters match without regard to case.
     #[arg(long)]
     pub search: Option<String>,
     /// Filter by exact workflow state ID.
@@ -53,7 +53,7 @@ pub(crate) struct IssuePage {
 pub(crate) struct IssueSummary {
     pub issue_id: String,
     pub number: i64,
-    pub task: String,
+    pub title: String,
     pub version: i64,
     pub workflow_revision: u32,
     pub workflow_state: Option<String>,
@@ -107,7 +107,7 @@ impl Options {
                 .unwrap_or_default()
                 .max("STATE".len());
             println!(
-                "{heading:>reference_width$}  {:<state_width$}  TASK",
+                "{heading:>reference_width$}  {:<state_width$}  TITLE",
                 "STATE"
             );
             for (item, reference) in items.into_iter().zip(references) {
@@ -119,7 +119,7 @@ impl Options {
                     .to_string();
                 println!(
                     "{reference:>reference_width$}  {state:<state_width$}  {}",
-                    task_summary(&item.task)
+                    title_summary(&item.title)
                 );
             }
         }
@@ -142,9 +142,9 @@ fn display_project(project: &ProjectRecord) -> &str {
     if literal { name } else { &project.id }
 }
 
-fn task_summary(task: &str) -> String {
-    let line = task.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((end, _)) = line.char_indices().nth(TASK_SUMMARY_CHARS) {
+fn title_summary(title: &str) -> String {
+    let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = line.char_indices().nth(TITLE_SUMMARY_CHARS) {
         format!("{:?}…", &line[..end])
     } else {
         format!("{line:?}")

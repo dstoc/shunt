@@ -221,7 +221,8 @@ mod tests {
                 None,
                 CreateIssue {
                     request_id: Uuid::new_v4(),
-                    task: "fixture".into(),
+                    title: "fixture".into(),
+                    description: None,
                     blocked_by: Default::default(),
                     blocks: Default::default(),
                     duplicate_of: None,

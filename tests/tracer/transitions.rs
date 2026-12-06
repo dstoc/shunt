@@ -75,7 +75,7 @@ const ACTOR: &str =
     "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"}";
 
 fn create(url: &str, task: &str) -> String {
-    cli(url, &["create", "--task", task])["issue_id"]
+    cli(url, &["create", "--title", task])["issue_id"]
         .as_str()
         .unwrap()
         .into()
@@ -214,7 +214,7 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
     let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
     install_routing_policy(&url, ACTOR);
     select_fixture_definition(&url, &definition);
-    let created = cli(&url, &["create", "--task", "routed work"]);
+    let created = cli(&url, &["create", "--title", "routed work"]);
     let issue = created["issue_id"].as_str().unwrap();
     let active = observed(&url, issue);
     assert_eq!(active["available_actions"], json!(["complete"]));
@@ -624,7 +624,7 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
         post(
             &format!("{url}/v1/issues"),
             EXTERNAL,
-            json!({"task":"denied","request_id":Uuid::new_v4()})
+            json!({"title":"denied","request_id":Uuid::new_v4()})
         )
         .status(),
         403

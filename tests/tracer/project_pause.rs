@@ -134,7 +134,7 @@ fn owner_controls_selected_project_pickup_without_enabling_sibling_dispatch() {
     );
     assert_eq!(project(&url, &["show"]), default);
 
-    let created = scoped(&url, name, &["issue", "create", "--task", "sibling work"]);
+    let created = scoped(&url, name, &["issue", "create", "--title", "sibling work"]);
     let sibling = cli(&url, &["show", "ops-7/1"]);
     assert_eq!(sibling["issue_id"], created["issue_id"]);
     assert_eq!(sibling["hold_reason"], "project_pickup_paused");
@@ -507,7 +507,7 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
     let create = [
         "issue",
         "create",
-        "--task",
+        "--title",
         "existing sibling issue",
         "--request-id",
         &request,
@@ -557,7 +557,7 @@ fn owner_changes_only_the_selected_projects_default_workflow() {
     scoped(
         &url,
         "ops-7",
-        &["issue", "create", "--task", "new sibling issue"],
+        &["issue", "create", "--title", "new sibling issue"],
     );
     let second = cli(&url, &["show", "ops-7/2"]);
     assert_eq!(second["workflow_state"], activity::QUEUE_INITIAL);
@@ -618,7 +618,7 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     let request = Uuid::new_v4().to_string();
     let create = [
         "create",
-        "--task",
+        "--title",
         "original task",
         "--request-id",
         &request,
@@ -687,7 +687,7 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
     let retired_selector = post(
         &format!("{url}/v1/issues"),
         USER,
-        json!({"task":"choose the old workflow","request_id":Uuid::new_v4(),"workflow_revision":2}),
+        json!({"title":"choose the old workflow","request_id":Uuid::new_v4(),"workflow_revision":2}),
     );
     assert_eq!(retired_selector.status(), 422);
     let third = new_issue(&url, "also uses the new default");
@@ -720,12 +720,12 @@ fn default_workflow_changes_only_fresh_creates_and_preserves_original_receipts()
             .unwrap()
             .success()
     );
-    assert_eq!(cli(&url, &["show", issue])["task"], "edited task");
+    assert_eq!(cli(&url, &["show", issue])["title"], "edited task");
     let check_replay = |url: &str| {
         assert_eq!(cli(url, &create), original);
-        let body = json!({"request_id":request,"task":"original task"});
+        let body = json!({"request_id":request,"title":"original task"});
         for (field, value) in [
-            ("task", json!("different task")),
+            ("title", json!("different task")),
             ("blocked_by", json!([new])),
         ] {
             let mut changed_request = body.clone();
@@ -862,7 +862,7 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let sibling_issue = scoped(&["issue", "create", "--task", "live sibling claim"]);
+    let sibling_issue = scoped(&["issue", "create", "--title", "live sibling claim"]);
     let repository = http().put(format!("{url}/v1/projects/ops/context/items/{}", Uuid::new_v4()))
         .bearer_auth(USER)
         .json(&json!({"base_revision":0,"item":{
@@ -968,12 +968,12 @@ fn project_archive_requires_verified_stop_and_unarchive_keeps_pickup_paused() {
     assert_eq!(declined.status(), 409);
     assert_eq!(declined.text().unwrap(), "project is archived");
     assert_eq!(read_pairs(), pairs);
-    assert_eq!(cli(&url, &["show", &first])["task"], "archive fixture");
+    assert_eq!(cli(&url, &["show", &first])["title"], "archive fixture");
     assert_eq!(
         post(
             &format!("{url}/v1/issues"),
             USER,
-            json!({"task":"must be refused","request_id":Uuid::new_v4()})
+            json!({"title":"must be refused","request_id":Uuid::new_v4()})
         )
         .status(),
         409

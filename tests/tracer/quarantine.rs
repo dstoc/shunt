@@ -154,7 +154,7 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let foreign: Value = post(
         &format!("{url}/v1/projects/sibling/issues"),
         USER,
-        json!({"request_id":Uuid::new_v4(),"task":"another project"}),
+        json!({"request_id":Uuid::new_v4(),"title":"another project"}),
     )
     .error_for_status()
     .unwrap()
@@ -165,7 +165,9 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let key = agent["run_key"].as_str().unwrap();
     let endpoint = proposal_path(&url, run);
     let request_id = Uuid::new_v4();
-    let body = json!({"request_id":request_id,"execution_id":execution,"task":"new issue",
+    let description = "  **Prerequisite** 📝\r\n\n";
+    let body = json!({"request_id":request_id,"execution_id":execution,"title":"new issue",
+                      "description":description,
                       "blocks":[dependent],"blocked_by":[prerequisite]});
     for role in [USER, RUNNER, EXTERNAL] {
         assert_eq!(post(&endpoint, role, body.clone()).status(), 403);
@@ -193,8 +195,10 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let submit = || {
         ok(proposal_command(&url, key, run, &execution.to_string())
             .args([
-                "--task",
+                "--title",
                 "new issue",
+                "--description",
+                description,
                 "--request-id",
                 &request_id.to_string(),
                 "--blocks",
@@ -209,6 +213,17 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
     let child = created["issue_id"].as_str().unwrap();
     let held = cli(&url, &["show", child]);
     assert_eq!(held["status"], "quarantined");
+    assert_eq!(held["description"], description);
+    let run_view = ok(command()
+        .env("SHUNT_API_KEY", key)
+        .env("SHUNT_AGENT_RUN", run)
+        .env("SHUNT_AGENT_EXECUTION", execution.to_string())
+        .env("SHUNT_SERVER", &url)
+        .args(["issue", "show", child])
+        .output()
+        .unwrap());
+    assert_eq!(run_view["title"], "new issue");
+    assert_eq!(run_view["description"], description);
     assert!(held["state_entry_version"].is_null());
     assert_eq!(held["blocks"], json!([dependent]));
     assert_eq!(held["blockers"][0]["issue_id"], prerequisite);
@@ -225,6 +240,9 @@ fn quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim()
         assert_eq!(edge["actor"], "run");
         assert!(edge["run_id"].is_null());
     }
+    let mut different = body.clone();
+    different["description"] = json!("different Markdown");
+    assert_eq!(post(&endpoint, key, different).status(), 409);
     let mut different = body.clone();
     different["blocked_by"] = json!([]);
     assert_eq!(post(&endpoint, key, different).status(), 409);
@@ -281,7 +299,7 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
     let child = post(
         &proposal_path(&url, run),
         key,
-        json!({"execution_id":owner,"request_id":Uuid::new_v4(),"task":"child","blocks":[parent]}),
+        json!({"execution_id":owner,"request_id":Uuid::new_v4(),"title":"child","blocks":[parent]}),
     )
     .error_for_status()
     .unwrap()
@@ -299,7 +317,7 @@ fn rejecting_a_proposal_withdraws_only_affected_duplicate_routes() {
         &url,
         &[
             "create",
-            "--task",
+            "--title",
             "observer",
             "--blocked-by",
             &alias,
@@ -412,7 +430,7 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
     let created: Value = post(
         &format!("{url}/v1/projects/ops/issues"),
         USER,
-        json!({"request_id":Uuid::new_v4(),"task":"parent"}),
+        json!({"request_id":Uuid::new_v4(),"title":"parent"}),
     )
     .error_for_status()
     .unwrap()
@@ -452,7 +470,7 @@ fn owner_reviews_sibling_proposals_by_qualified_issue_number() {
             &proposal_path(&url, run),
             key,
             json!({"execution_id":execution,"request_id":Uuid::new_v4(),
-                "task":"proposed child","blocks":if blocks_parent { vec![parent] } else { vec![] }}),
+                "title":"proposed child","blocks":if blocks_parent { vec![parent] } else { vec![] }}),
         )
         .error_for_status()
         .unwrap()
@@ -585,7 +603,7 @@ fn free_agent_skips_quarantined_child_until_owner_approves_initial_state() {
     let key = agent["run_key"].as_str().unwrap();
     let run = agent["run_id"].as_str().unwrap();
     let body =
-        json!({"execution_id":execution,"request_id":Uuid::new_v4(),"task":"await supervisor"});
+        json!({"execution_id":execution,"request_id":Uuid::new_v4(),"title":"await supervisor"});
     let created = post(&proposal_path(&url, run), key, body)
         .error_for_status()
         .unwrap()
@@ -666,7 +684,7 @@ fn proposal_uses_the_runs_configured_workflow_without_a_claim() {
         &proposal_path(&url, run),
         key,
         json!({
-            "execution_id":execution,"request_id":Uuid::new_v4(),"task":"imported prerequisite"
+            "execution_id":execution,"request_id":Uuid::new_v4(),"title":"imported prerequisite"
         }),
     )
     .error_for_status()
@@ -710,7 +728,7 @@ fn failed_parent_activity_rolls_back_proposal_and_link() {
     let proposal_suffix = proposal_path("", run);
     let request_id = Uuid::new_v4();
     let body = json!({"execution_id":execution,"request_id":request_id,
-        "task":"transactional proposal","blocks":[parent]});
+        "title":"transactional proposal","blocks":[parent]});
     let before = cli(&url, &["show", &parent]);
     assert_eq!(
         post(&format!("{url}{proposal_suffix}"), key, body.clone()).status(),
@@ -811,10 +829,10 @@ fn foreign_handoff_filters_claim_view_and_replay_but_keeps_owner_proof() {
             .unwrap()
     };
     let canonical = create(json!({
-        "request_id":Uuid::new_v4(), "task":"foreign canonical task"
+        "request_id":Uuid::new_v4(), "title":"foreign canonical task"
     }));
     let alias = create(json!({
-        "request_id":Uuid::new_v4(), "task":"foreign alias task",
+        "request_id":Uuid::new_v4(), "title":"foreign alias task",
         "duplicate_of":canonical["issue_id"]
     }));
     let foreign = alias["issue_id"].as_str().unwrap();

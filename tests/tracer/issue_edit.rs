@@ -149,7 +149,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
             .contains(&format!("GET /v1/issues/{issue}"))
     );
     let after = cli(&url, &["show", &issue]);
-    assert_eq!(after["task"], winner);
+    assert_eq!(after["title"], winner);
     assert_eq!(after["version"], version + 1);
     assert_eq!(after["state_entry_version"], before["state_entry_version"]);
     assert!(after["claim"].is_null());
@@ -191,7 +191,7 @@ fn owner_edits_compete_at_one_version_and_invalidate_stale_claim_candidates() {
     .unwrap();
     stop(&url, run, &Uuid::new_v4().to_string());
     let settled = cli(&url, &["show", &issue]);
-    assert_eq!(settled["task"], winner);
+    assert_eq!(settled["title"], winner);
     assert_eq!(agent_history(&url, run)["stop_pending"], true);
     assert!(cli(&url, &["show", &queued])["claim"].is_null());
     stop(&url, run, &owner.to_string());
@@ -230,7 +230,7 @@ fn task_edit_rolls_back_when_activity_insert_fails() {
     let (_server, url) = fixture.server("");
     assert_eq!(edit(&url, &issue, USER, body).status(), 204);
     let after = cli(&url, &["show", &issue]);
-    assert_eq!(after["task"], "replacement");
+    assert_eq!(after["title"], "replacement");
     assert_eq!(after["version"], 2);
     assert_eq!(
         issue_activity(&url, &issue, 0).last().unwrap()["kind"],

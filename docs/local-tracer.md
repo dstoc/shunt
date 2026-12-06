@@ -111,7 +111,7 @@ jq -n --arg source "$work/repo" '{
     --header @<(printf 'Authorization: Bearer %s\n' "$user_key") \
     --request PUT --header 'Content-Type: application/json' --data-binary @- \
     "$url/v1/projects/default/context/items/$repo_item" > /dev/null
-id=$(issue create --task 'Verify the fixture checkout' | jq -er .issue_id)
+id=$(issue create --title 'Verify the fixture checkout' | jq -er .issue_id)
 
 SHUNT_API_KEY="$runner_key" SHUNT_SERVER="$url" "$bin" runner -- /bin/sh -ec '
     cat >/dev/null
@@ -180,29 +180,37 @@ issue list --search 'review checklist' --state "$state" --workflow-revision 2 --
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue list --number 1 --json
 ```
 
-Search matches a literal substring of the task with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Select the owner project using the top-level `--project` flag, then `SHUNT_PROJECT`, then the sole accessible project. The HTTP form is `GET /v1/projects/{project_id}/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
+Search matches a literal substring of the title with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Select the owner project using the top-level `--project` flag, then `SHUNT_PROJECT`, then the sole accessible project. The HTTP form is `GET /v1/projects/{project_id}/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
 
 Pages return up to 32 items in ascending issue-number order. For smaller pages, set a limit between 1 and 32. Each request examines at most 128 issue records with one lookahead. Pass the printed cursor, or `next_cursor` in JSON, to `--cursor` with the same filters to continue. An empty page can still have a cursor. If the list prints no cursor or returns a null `next_cursor`, the scan has ended. The first request fixes the largest issue number in the scan. Later pages read the current values of those issues, so edits or transitions can change which records match.
 
 ## Create an issue
 
 ```sh
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue create --task 'Review the checklist'
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue create --title 'Review the checklist'
 ```
+
+Supply a title and, optionally, a Markdown description of at most 8,192 bytes. Pass literal text with `--description` or read exact UTF-8 text from standard input with `--description -`, for example:
+
+```sh
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue create --title 'Review the checklist' --description - < checklist.md
+```
+
+The same flags apply to issues created by runs. `issue show` exposes both fields; `issue list` shows the title only.
 
 The same project selection applies to `issue create`. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A request ID replays the same create within its project. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
 
 For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to the project where the issue is created. Qualified numbers and issue UUIDs must identify issues in that same project.
 
-## Edit an issue's task
+## Edit an issue title
 
-Read the current issue version with `issue show`. Use the direct user key to replace the task at that version.
+Read the current issue version with `issue show`. Use the direct user key to replace the title at that version. The description is unchanged.
 
 ```sh
 SHUNT_SERVER="$url" "$bin" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
 ```
 
-The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current task and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
+The HTTP equivalent is `PATCH /v1/issues/{id}` with JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
 
 ## Add and read issue comments
 
@@ -362,7 +370,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 60 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+Initialize schema 61 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
 
 ## Pause runner pickup
 
@@ -532,7 +540,7 @@ The trusted executor-side client uses the run key in `SHUNT_API_KEY` and the inj
 
 ```bash
 SHUNT_SERVER="$url" "$bin" issue create --request-id "$request_id" \
-    --task 'Review this proposed prerequisite' --blocks "$issue_uuid"
+    --title 'Review this proposed prerequisite' --blocks "$issue_uuid"
 ```
 
 Save the returned issue ID. Use `--blocked-by` for an existing prerequisite, or omit both flags for a standalone issue. Both flags accept an issue UUID, a bare number in the run’s project, or `PROJECT/NUMBER` in that same project. Neither requires a claim. Retry with the same request ID and fields to recover the original issue while the run remains authorized.

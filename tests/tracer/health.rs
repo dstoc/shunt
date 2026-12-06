@@ -27,7 +27,7 @@ fn probes_report_api_availability_with_no_runner_or_resolvable_source() {
     let (mut server, url) = f.server("private-fixture-guidance");
     check(&url, "healthz", 200);
     wait_until(|| status(&url, "readyz") == (200, "no-store".into(), String::new()));
-    let issue = cli(&url, &["create", "--task", "disposable private task"]);
+    let issue = cli(&url, &["create", "--title", "disposable private task"]);
     let id = issue["issue_id"].as_str().unwrap();
     let held = cli(&url, &["show", id]);
     assert_eq!(held["status"], "ready");
