@@ -1,43 +1,88 @@
 # First-release acceptance runbook
 
-Use one owner, one configured project, disposable data, and a local fixture repository. Run the [locked checks](verification.md#executable-checks), then [build and install Shunt from source](installed-server.md#build-from-source) at the commit under test. Record the Shunt commit and the fixture repository commit. Start with a fresh schema 62 database. Shunt provides no migration from earlier schemas. Use the matching binary for backup, verification, and restore, including inspection of older evidence.
+Use one owner, one configured project, synthetic credentials, loopback networking, and disposable data. Run the [locked checks](verification.md#executable-checks) and the rehearsals below on the exact candidate. Use a fresh database initialized by that candidate, not one from an older Shunt build. Shunt provides no pre-1.0 database migrations. Use the matching binary to inspect historical evidence, backups, and databases.
 
 ## First-release controls
 
-The direct owner can use [`shunt issue move`](local-tracer.md#move-an-issue-directly) between distinct active states in the issue's current workflow. The move records a new state entry and revokes the live claim atomically. Without a direct-move grant, external actors take only configured actions on issues routed to them. The owner can [pause project pickup](local-tracer.md#pause-project-pickup), [revoke a claim or cancel an agent](local-tracer.md#cancel-an-agent-or-revoke-a-claim), and inspect verified process stop. Scoped external direct moves, per-runner pause, and execution-access withdrawal are [later delivery gates](proposal.md#later-delivery-gates), not first-release acceptance requirements. The [runner controls](local-tracer.md#pause-runner-pickup) and [manual issue parking](local-tracer.md#park-and-resume-an-issue) cover the current single configured runner only.
+The owner can [move an issue directly](local-tracer.md#move-an-issue-directly) between distinct active states in its workflow. The move records a state entry and revokes the live claim atomically. Without a direct-move grant, external actors use configured actions on issues routed to them. The owner can also [pause project pickup](local-tracer.md#pause-project-pickup), [revoke a claim or cancel an agent](local-tracer.md#cancel-an-agent-or-revoke-a-claim), and inspect verified process stop. Scoped direct moves by external actors, per-runner pause, and execution-access withdrawal are [later delivery gates](proposal.md#later-delivery-gates).
 
 ## Run the installed command check
 
-From the source checkout used to install Shunt, run this opt-in tracer test. It uses the installed executable for all Shunt processes, a temporary Git repository and database, and synthetic keys.
+Run the following blocks in Bash. Start in a clean local Git checkout at the exact candidate commit. Use Linux with procfs, pidfd support, Git, `jq`, the pinned Rust toolchain, and a native build toolchain. The fixtures look for Git and `jq` in `/usr/bin` or `/bin`. Set up the [locked dependency cache](verification.md#offline-verification) first if running offline.
 
-```sh
-SHUNT_ACCEPTANCE_BIN="$prefix/bin/shunt" cargo test --locked --all-features --test tracer \
-  installed_acceptance::installed_command_acceptance -- --ignored --exact --nocapture
+After the locked checks, install the candidate without replacing any existing Shunt installation:
+
+```bash
+set -euo pipefail
+test -z "$(git status --porcelain)"
+git rev-parse HEAD
+work=$(mktemp -d)
+prefix="$work/install"
+cargo install --locked --path . --root "$prefix"
+"$prefix/bin/shunt" --version
+sha256sum "$prefix/bin/shunt"
 ```
 
-Expect one passing test and an `Installed command executor:` summary covering the queue and evidence, comment replay, cancellation and a fresh claim, the usage window, verified stop, and held restore with fresh completion. To check failure reporting, repeat with `SHUNT_ACCEPTANCE_EXPECTED_FIXTURE="deliberate mismatch"` and require a nonzero exit with `installed checkout fixture failed before it reached the ready gate`.
+### Run the fixture
 
-## Verified installed Shunt flow
+Run the [installed fixture](../tests/tracer/installed_acceptance.rs) from that same checkout. Supply the installed binary by its absolute path. The fixture creates its own repository and database. It uses a deterministic local command, the real installed Shunt server, CLI, and executor, and a fixture that supervises launch and supplies stop reports.
 
-Use the [installed fixture](../tests/tracer/installed_acceptance.rs) as the executable recipe. The [local tracer](local-tracer.md#build-and-prepare-the-fixture) covers setup and disposable credentials.
+```bash
+env -u SHUNT_ACCEPTANCE_EXPECTED_FIXTURE TMPDIR="$work" \
+    SHUNT_ACCEPTANCE_BIN="$prefix/bin/shunt" \
+    cargo test --locked --all-features --test tracer \
+    installed_acceptance::installed_command_acceptance -- --ignored --exact --nocapture \
+    2>&1 | tee "$work/installed-command.log"
+```
 
-1. Start the server on loopback with `--workflow-definition PATH` and the fixture's canonical revision 13 definition. It uses UUIDs for the definition, states, and transitions, sets `initial_state_id` to Work, and declares two actions. The agent's `submit` leads to Check. The external actor `tracer` can take `accept` from Check to Accepted with a file artifact named `verification`. Use the owner key to configure `local-command/fixed` for Work in the `default` project with `base_revision: 0`. Install the fixture's destination policy, then create the issue and a dependent blocked by it. [Configure project agent pairs](local-tracer.md#configure-project-agent-pairs)
-2. Declare one `local-command/fixed` slot, read the Work availability observation, and register a launch. Availability and registration leave issue selection to the agent. Start the installed `execute` command for the registered run and let it validate the committed checkout. The trusted agent client sets `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and `SHUNT_API_KEY` for the admitted execution. Read `issue queue`, send the full observed candidate to `issue claim --candidate`, and read the issue version and workflow revision with `issue actions "$issue_uuid"`. Run `issue transition "$issue_uuid" submit --base-version "$base" --workflow-revision "$revision"` using that observation. [Launch and claim sequence](local-tracer.md#declare-capacity-and-launch-an-agent)
-3. With the owner key, upload `verification` at the current issue version and retain its exact version UUID. Wait for Check to re-enter the actor queue at the version returned by upload. Under the external key, read `issue actions` and use that observation for `issue transition "$id" accept --base-version "$version" --workflow-revision "$revision" --evidence-version "$proof"`. The fixture matches the queue exit with the durable transition and verifies that replacing the artifact leaves the original evidence pin intact. [Routed actor commands](local-tracer.md#take-a-workflow-action)
-4. Release the local command. Use `agent history` to check the claim, process exit, checkout revision, log marker, and stop hold. Check the fixture's raw usage, including the reported zero, with `usage export`. A mismatched stop report leaves the slot held. The fixture's supervisor supplies the matching run and execution after the child exits. The fixture then cancels a registered agent before admission, restarts the server, and launches a fresh agent that claims the dependent. [Recovery and stop](local-tracer.md#recover-an-agent-run)
-5. Create an eligible witness issue on the source while the dependent agent's stop hold is outstanding. Shut down the source, then create and restore the backup with the matching schema 62 binary. Start the isolated copy and verify the original evidence bytes, comment replay, and usage. Check that `restore activate "$restore_id" --original-fenced` conflicts while stop is unresolved. Submit the retained matching stop report and check that the restored witness has no claim and the runner receives no work offer. [Offline backup and restore](offline-backup.md)
-6. Fence the source and activate the restored copy with the owner key. Register a fresh local-command run on the restored copy. Verify that it checks out the fixture revision, claims the witness by its original issue ID, and completes it. Check the successful process result and confirm the matching stop.
+Require exactly one passing test and the `Installed command executor:` summary. The fixture checks issue creation and checkout, claim and submission, the external actor's acceptance with exact artifact evidence, comment replay, verified stop, cancellation and a fresh claim, usage, and held restore. The restored witness stays unassigned after matching stop clears the process hold. Only fenced owner activation allows a fresh run to claim and complete it. The backup and restore reports in the transcript identify the exercised schema.
 
-The installed fixture uses a deterministic local command and a supervising fixture for stop reports.
+### Run the source-built self-development rehearsal
 
-## Acceptance status and recovery evidence
+Next, run the [self-development rehearsal](self-development-acceptance.md) from the same candidate checkout. It launches Cargo-built Shunt processes, **not** the installed executable. It independently checks the stock runner and local-command harness against a disposable copy of Shunt itself.
 
-The planned installed Codex rehearsal was skipped by owner decision. It remains unverified, and [first-release acceptance](proposal.md#first-release-acceptance) remains open.
+```bash
+TMPDIR="$work" cargo test --locked --all-features --test tracer \
+    self_development::accepts_a_checked_shunt_documentation_commit -- --ignored --exact \
+    2>&1 | tee "$work/self-development.log"
+test -z "$(git status --porcelain)"
+```
+
+Require exactly one passing test and an unchanged candidate checkout. Together these runs cover the installed path and the repository edit and acceptance path. Neither uses a live provider or GitHub as fixture input. The default checks compile these two opt-ins but do not run them.
+
+## Smoke-test a published release asset
+
+If an archive has already been published, test it separately. Use a clean local checkout of the **release tag**, which can differ from the earlier candidate commit. The [release workflow](../.github/workflows/release-please.yml) builds a locked release binary for x86-64 Linux with glibc and packages one file, `shunt`. Compare the archive to the digest recorded for that asset in the published release metadata. Do not derive the expected digest from the downloaded file. Fail the check if the digest is missing or differs.
+
+In Bash set `tag` to the release tag, `archive` to the absolute path of `shunt-TAG-x86_64-unknown-linux-gnu.tar.gz`, and `expected_sha256` to its recorded SHA-256 hex digest (without the `sha256:` prefix). From the tag's matching source checkout:
+
+```bash
+set -euo pipefail
+test -z "$(git status --porcelain)"
+test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "refs/tags/$tag^{commit}")"
+git rev-parse HEAD
+test "$(basename -- "$archive")" = "shunt-$tag-x86_64-unknown-linux-gnu.tar.gz"
+printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum --check --strict
+test "$(tar -tzf "$archive")" = shunt
+work=$(mktemp -d)
+prefix="$work/install"
+mkdir -p "$prefix/bin"
+tar -xzf "$archive" -C "$prefix/bin" shunt
+test "$("$prefix/bin/shunt" --version)" = "shunt ${tag#v}"
+sha256sum "$prefix/bin/shunt"
+```
+
+Repeat the [installed fixture invocation](#run-the-fixture) with this `work` and `prefix`, **without** reinstalling from source. Require the same claim, acceptance, stop, and held-restore checks from the extracted executable. Record the release tag, archive and executable digests, platform, and result separately. Archive validation alone does not establish that the executable works, and this smoke test does not publish or deploy anything.
+
+## Recorded evidence
+
+These are earlier results, not sign-off for another candidate. The planned installed Codex rehearsal was skipped. The historical App Server experiment below is not a substitute for a current installed Codex or live-provider check.
 
 - A local harness exit with three live claims produced one run settlement and one stalled outcome, one matching activity event, and one strike per claim. Exact finish replay returned the same receipt. [#97](https://github.com/dstoc/shunt/pull/97)
 - A surviving runner handled the loss of its supervised executor with three live claims. The fixture verifies per-claim settlement, matching stop replay, and slot reuse. [#98](https://github.com/dstoc/shunt/pull/98)
 - A deterministic store fixture covers owner revocation during offline grace, renewal before the deadline, and expiry without strikes when ownership is not renewed. Real network reconnect is outside this fixture. [#99](https://github.com/dstoc/shunt/pull/99)
 - The optimized installed local-command fixture passed the held-restore check. Matching stop proof cleared the stop hold while restore still withheld work offers. After fenced owner activation, a fresh run claimed the backed-up witness and completed it with exit code 0 and matching stop proof. [#104](https://github.com/dstoc/shunt/pull/104)
+- The source-built self-development rehearsal passed with a local-command runner and disposable checkouts. It proved independent verification and acceptance of the exact patch, not an installed-binary or release-asset pass. [#270](https://github.com/dstoc/shunt/pull/270)
 
 ## Historical linked App Server rehearsal
 
@@ -58,4 +103,4 @@ The trusted client performed the edit requested by real Codex App Server. Built-
 
 ## Record the outcome
 
-For each check, record pass, fail, skipped, or pending, with the exact invocation or test selector. Keep the fixture revision, issue and run IDs, state entry and issue versions, actor event or cursor, artifact ID and hash, process outcome and reported usage, stop disposition, and backup digest and restore status. Redact bearer values and keep disposable data out of release artifacts. The [proposal](proposal.md#first-release-acceptance) defines the acceptance gates.
+Record pass, fail, skipped, or pending against the exact commit, schema, binary digest, and invocation. Keep the transcripts and any reported fixture revision, issue and run IDs, evidence digest, process outcome, usage, verified stop, and backup or restore result. Record a failing assertion rather than marking the entire gate passed. Redact bearer values and keep disposable data out of release artifacts. The [proposal](proposal.md#first-release-acceptance) defines the acceptance gates; their component tests are mapped in [Verification](verification.md).

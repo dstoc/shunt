@@ -6,7 +6,7 @@ From the repository root, install the pinned Rust toolchain with rustfmt and Cli
 
 ```sh
 rustup toolchain install
-scripts/all-checks.sh
+RUST_TEST_THREADS=1 scripts/all-checks.sh
 ```
 
 To run only the tracer process and checkout tests:
@@ -15,9 +15,9 @@ To run only the tracer process and checkout tests:
 cargo test --locked --test tracer --test tracer_checkout
 ```
 
-These tests exercise CLI creation and readback, real executor processes, replay, transaction rollback, server restart, and fresh Git checkouts. For a manual round trip, follow the [local tracer guide](local-tracer.md). The later delivery gates remain pending. The [proposal](proposal.md#implementation-and-acceptance) defines their scope.
+These tests exercise CLI creation and readback, real executor processes, replay, transaction rollback, server restart, and fresh Git checkouts. They run on loopback with synthetic credentials and local repositories.
 
-The [first-release runbook](first-release-acceptance.md) covers the installed command check, historical schema 20 evidence, and the remaining first-release gates.
+The [first-release runbook](first-release-acceptance.md) separates component evidence, the source-installed release candidate, and the published archive. The checks workflow compiles but does not run the ignored installed-command or self-development rehearsals. An earlier pass, or a green checks run, is not a pass for either opt-in on a new candidate.
 
 ### Offline verification
 
@@ -30,12 +30,12 @@ cargo fetch --locked
 With that toolchain and cache installed, run the following command on Linux with Bash, Git and a native C build toolchain. The tracer tests use loopback connections and local Git repositories.
 
 ```sh
-CARGO_NET_OFFLINE=true scripts/all-checks.sh
+CARGO_NET_OFFLINE=true RUST_TEST_THREADS=1 scripts/all-checks.sh
 ```
 
 ## First end-to-end milestone
 
-For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh schema 62 database, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. This schema has no migration from earlier databases.
+For a manual run, use the [local tracer](local-tracer.md#run-one-issue), a fresh database initialized by the candidate, synthetic credentials, and a disposable Git repository. Record the checkout commit and check the marker, claim, and process result with `agent history`. Restart the server on the same database and read the same run again. Use the matching binary to verify and restore a backup. Shunt does not migrate pre-1.0 databases. Record the schema from the backup verification output.
 
 The [installed command check](first-release-acceptance.md#run-the-installed-command-check) adds a canonical startup graph, a claimed agent action, external acceptance at an observed route and workflow revision, exact evidence, and held restore. The regular tracer suite tests these failure boundaries against local processes and SQLite:
 
@@ -50,37 +50,35 @@ For additional fault checks, use a fresh database for each run and bounded waits
 
 Record the tested commit, invocation or selector, fixture inputs, and observed result for each gate. Include the failing assertion for an incomplete gate. Redact bearer values from transcripts and diagnostics.
 
+## First-release component evidence
+
+The [proposal](proposal.md#first-release-acceptance) defines the gates. The following tests cover their main boundaries; they do not form one combined run on the candidate. Run a named tracer with `cargo test --locked --test tracer TEST_NAME -- --exact`. Use the [runbook](first-release-acceptance.md) for the ignored tests and the installed executable.
+
+| Gate | Executable evidence |
+| --- | --- |
+| Workflow and execution | `quarantine::claim_handoff::admitted_agent_advances_one_live_claim_and_hands_off_the_other` exercises sibling claims. `comments::admitted_agent_reads_and_comments_with_exact_authority` and `quarantine::quarantine_guards_creation_and_accepts_both_link_directions_without_a_claim` cover agent read, comment, and creation authority. |
+| Destination routing | `policy::replace_policy_routes_each_ready_issue_and_preserves_the_claim_through_restart` checks rerouting and an existing claim. `activity::actor_queue_replays_route_withdrawal_at_the_same_issue_version` checks withdrawal; `issue_parking::manual_park_withdraws_external_work_until_resume_routes_it_again` checks a parked issue does not reach the actor. |
+| Scoped actor and evidence | [Integration and recovery acceptance](integration-recovery-acceptance.md) covers disconnect and evidence replacement. `activation::mixed_artifact_gates_require_the_exact_set_for_all_callers_and_survive_restore` checks the required evidence set. |
+| Owner direct move | `reentry::owner_direct_move_revokes_one_claim_and_preserves_audited_entries` checks revocation, audited history, and denial of the old claim after returning the issue to its original state. |
+| Revocation and recovery | [Integration and recovery acceptance](integration-recovery-acceptance.md) covers lost replies, process replacement, and expiry in distinct fixtures. `agent_cutover::harness_exit_settles_three_live_claims_once` checks settlement with three live claims. |
+| Execution controls | `project_pause::project_pause_fences_fresh_operations_and_preserves_exact_replay` checks pause; `agent_daemon_cancel::canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns` checks cancellation, verified stop, and capacity. |
+| Held restore | `restore::connected_runner_waits_through_two_restored_boots_until_fenced_owner_activation` checks that the hold survives restarts; the installed fixture separately checks exact stop and fresh completion after activation. |
+
 ## Later delivery gates
 
-### Controlled repository work
+These are component and rehearsal results, not an acceptance run across a shared deployment.
 
-Run an actual harness on a small fixture repository change. Save the requested and observed Git revisions, diff, launch prompt snapshot, log, evidence version and reported usage. Change guidance after launch and check that the executor still reads the snapshot. Move the issue after launch and check that its run's journal contribution remains anchored to the launch state. Attempt a stale edit and a write after key revocation. Compare the issue version and contents before and after each denied write. Use synthetic credentials for these tests. [Pinned Tines journal tests](https://github.com/tbuckley/tines/blob/264c86dcd2577924be4fa5e50ca231be18f036c4/apps/web/src/lib/server/api/journal.test.ts#L91-L108)
-
-### Parallel and delegated work
-
-Use two users, a shared instance, a separate private instance and two prerequisite issues with different model requirements. Compare initial consent for a nonterminal issue created with a direct-user key and one created with an integration key. Have a run create the prerequisites. Verify quarantine before dispatch, then approve both and supply missing personal consent. Record which user's runner and model execute each prerequisite. Try reading the private instance and the other user's private log as the shared member. Both reads must fail.
-
-In a separate run, create a single proposed blocker and confirm the parent's handoff. Subscribe to parent changes. Reject the child before the parent finishes. Repeat with the parent finishing first. In both cases require a parent notification on unblocking, an advanced parent version, no remaining effective blocker and progress on settlement. As a control, let another actor transition the parent during a run that has no confirmed handoff or transition of its own. Require a stall. Save the parent events and run outcomes.
-
-### Programmable routing
-
-Install a destination program and verify ready issues enter the agent or external actor queue indicated by the program. Before installation and on invalid output, inspect the hold and verify there is no pickup fallback. Change a routing input and check the affected queue exits and entries. Attempt to claim or take a routed action with the stale observation while the issue version is otherwise unchanged. Verify that the accepted launch retains its registered model and effort and that an existing live claim stays fenced to its admitted agent.
-
-Exercise equally acceptable model and effort choices and an unavailable pair. Use two eligible agents to race a claim for one issue and require one live claim. Exercise [manual issue parking](local-tracer.md#park-and-resume-an-issue) before reservation, during admission, and with multiple live claims on one run. Verify manual parking revokes only the target claim without a strike, resume requires a fresh claim, that neither queue dispatches a parked issue, and that both backup verification and restored pickup honor the recorded choice. Broader deployments also need instance-isolation checks, including two instances contending for one runner slot. Record the committed claim and the durable reservation count before and after restart.
-
-### Integration and recovery
-
-Have a CI actor snapshot its query, disconnect and change the issue's PR reference. Attempt the transition using the inspected issue version, workflow revision, and route decision. Require a conflict. Resume from the saved cursor, read the new PR and submit a fresh decision. Save the cursor, version conflict, transition and query exit. Repeat with an expired cursor. Require an error, then a current snapshot and a gap-free tail from its high-water sequence.
-
-Kill the runner after registration and before start admission. Advance a controlled clock to the five-minute deadline. Require launch failure and runner backoff.
-
-In a separate run, keep an admitted, quiet agent connected and owned for more than five minutes. Its claim must survive. Terminate the runner after execution starts and leave the fixture worker alive. Sweep just before the offline grace period expires and verify the claim is live. Sweep again at expiry. Require settlement, run-key revocation and no issue strike. With the runner still disconnected, verify the server has received no local stop acknowledgement. Restart the runner and require the server to return the settled ID during reconciliation. Observe the surviving fixture worker stop before accepting the local acknowledgement. Also cancel an owned agent whose harness has a child process and observe both processes exit. [Pinned runner cancellation test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_cancellation.rs#L361-L431) · [Pinned runner failed-finish retry test](https://github.com/dstoc/tines-runner-rs/blob/5e94dbc870378c1de3d73659789b1d7130f483f0/tests/assignment_execution.rs#L368-L370)
-
-Race an ordinary finish against the offline sweep for a started run with no workflow progress. Exercise both commit orders. After restart, expect one terminal result and one matching terminal event. If finish wins, the stall adds one strike and the supplied usage counts once. If the sweep wins, the interruption preserves the prior strike count. The late finish receives no receipt and contributes no usage.
-
-### Self-development
-
-Drive one small Shunt change through Shunt. From the issue, recover the run, commit, check results and accepted evidence versions. Replace a logical artifact and verify the acceptance record still resolves its original bytes. Record the accepting actor and transition.
+| Gate | Evidence and limits |
+| --- | --- |
+| Scoped external direct moves | `reentry::scoped_external_move_preserves_source_claim_and_authorization_through_restore` covers a scoped move, authorization, and event attribution through restore. |
+| Identity and execution access | `runner_pickup::runner_pause_holds_fresh_work_but_preserves_exact_retries_and_completion` covers an owned runner's pause. `member_access::membership_keeps_personal_pickup_private_and_preserves_held_stops` covers membership and consent. `runner_registry::rotation_retires_runner_authority_without_losing_stop_proof_on_restore` covers retired credentials and exact stop. |
+| Controlled repository work | [Self-development acceptance](self-development-acceptance.md) exercises a real local-command harness, pinned checkout and guidance, evidence, and stale-write rejection. It does not test live inference. |
+| Parallel and delegated work | [Parallel and delegated work acceptance](parallel-delegated-acceptance.md) covers shared issues, distinct users and agent pairs, execution consent, and private activity. Isolation across multiple instances in one deployment is pending. |
+| State agent configuration | [State agent configuration acceptance](state-agent-configuration-acceptance.md) covers concurrent claims, pair withdrawal, and admission and capacity limits. |
+| Integration and recovery | [Integration and recovery acceptance](integration-recovery-acceptance.md) covers the CI actor protocol with a fixture PR reference, lost replies, process replacement, and expiry. It does not call a PR provider or show a hard kill during the same in-flight acknowledgement. |
+| Self-development | The [opt-in rehearsal](self-development-acceptance.md) proves independent verification and durable acceptance of a local Shunt documentation change. It does not publish or deploy the new binary. |
+| Multi-project workflows | See the [multi-project workflow rehearsals](#multi-project-workflow-rehearsals) below. |
+| Multi-project and instance restore | `two_project_pickup::one_local_slot_runs_two_explicit_projects_and_restores_exact_stop_hold` covers two projects sharing one database. Backup and restore of a shared registry and separate instance databases, with both workflows resuming independently, are pending. |
 
 ### Multi-project workflow rehearsals
 
@@ -95,8 +93,8 @@ Run the following tracer tests with a fresh fixture per test. Use `cargo test --
 | Decompose a parent, explicitly activate the backlog work, and let the configured external actor assess and accept it. | `activation::local_command_decomposes_then_owner_activates_and_actor_accepts` |
 | Build, Check, and Review get distinct state-agent claims on each pass. Rework requires fresh claims; old review evidence cannot satisfy Merge, and the accepted evidence version is pinned. | `reentry::state_agents_check_review_and_merge_after_rework` |
 
-### Cutover
+### Multi-instance restore and cutover
 
-Rehearse in isolation with scheduling and dispatch paused. Restore an offline backup with the real binary. Compare registry and instance records, reservations, access, cursors and referenced blob hashes against the manifest and source reads. Repeat with a missing or damaged blob and require validation to fail before activation.
+The multi-instance gate needs one shared deployment, not two independent servers. Exercise global runner capacity, isolation of instance activity and authority, and restart and restore with durable reservations. Restore the registry and instance data in isolation with dispatch held. Compare access, cursors, reservations, and referenced blob hashes. Reject an invalid bundle before activation. Reconcile outstanding stops, fence the source, and resume both restored workflows independently.
 
-For future bulk transfer tooling, trial-import the selected projects and their dependency and context closure. Reconcile source IDs, counts, links, workflow state, effective context, evidence hashes and historical usage. Record gaps and confirm imported runs remain historical. For the final rehearsal, freeze the fixture source, reconcile credentials and outstanding claims, then repeat both workflows with only Shunt scheduling the projects. Record who controls the scheduler during rollback and how to reconcile external effects already performed.
+[Bulk transfer and cutover tooling](proposal.md#bulk-transfer-and-cutover-tooling) is deferred. It is not part of the current release rehearsal.

@@ -2,7 +2,7 @@
 
 Create an issue, execute a command in a fresh Git checkout, and read its result after a server restart. This tracer runs on loopback with one runner, one slot, and a fixed model and effort. Use a trusted local command. A live executor retries reports across server outages. A surviving runner stops and reaps the children it adopted after its executor exits. It checks ownership through Linux process file descriptors (pidfds) and verifies that it has no children left before it launches another executor. This proof applies to that daemon's own execution tree. After start admission, the server keeps the runner slot reserved until it accepts the supervising daemon’s matching stop acknowledgement.
 
-Run the blocks in order through [Reopen the result](#reopen-the-result) in a fresh Bash shell. Start in the Shunt repository root for a source build, or set `SHUNT_TRACER_BIN` to the absolute path of an installed binary from this checkout. Run the daemon on Linux with procfs mounted at `/proc` and kernel support for `pidfd_open`, `pidfd_send_signal`, and `waitid(P_PIDFD)`. Start it under a separate init process and with no inherited children. The daemon refuses to run as PID 1. The fixture needs Git, OpenSSL, curl, and jq. A source build also needs the pinned Rust toolchain. The fixture uses a temporary directory and an automatically assigned port.
+Run the blocks in order through [Reopen the result](#reopen-the-result) in a fresh Bash shell. Start in the Shunt repository root for a source build, or set `SHUNT_TRACER_BIN` to the absolute path of an installed binary matching this guide. Use a fresh database initialized by that binary; the setup below creates one in a disposable directory. Run the daemon on Linux with procfs mounted at `/proc` and kernel support for `pidfd_open`, `pidfd_send_signal`, and `waitid(P_PIDFD)`. Start it under a separate init process and with no inherited children. The daemon refuses to run as PID 1. The fixture needs Git, OpenSSL, curl, and jq. A source build also needs the pinned Rust toolchain. The fixture uses a temporary directory and an automatically assigned port.
 
 To install a binary and operate it outside the checkout, see [Run an installed server](installed-server.md).
 
@@ -122,7 +122,7 @@ jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination :
     '{base_revision: $base, source: $source}' |
     policy --request PUT --header 'Content-Type: application/json' --data-binary @- > /dev/null
 
-issue() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue "$@"; }
+issue() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" SHUNT_PROJECT=default "$bin" issue "$@"; }
 history_for() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent history "$1"; }
 repo_item=$(cat /proc/sys/kernel/random/uuid)
 jq -n --arg source "$work/repo" '{
@@ -403,7 +403,7 @@ On server restart, the same admitted execution has a persisted five-minute windo
 
 Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-Initialize schema 65 at a fresh database path. Keep the binary that created any earlier database or backup for inspection and recovery. This checkpoint provides no schema migration. [Offline database maintenance](offline-backup.md)
+For older databases and backups, keep their matching binaries. See [Offline database maintenance](offline-backup.md).
 
 ## Pause runner pickup
 
