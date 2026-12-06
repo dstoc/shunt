@@ -909,10 +909,11 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
             "UPDATE restore_control SET restore_id=?",
             [Uuid::new_v4().to_string()],
         )?;
+        // A hold invalidates all integration credentials before issue lookup.
         for outside in [sibling, Uuid::nil()] {
             assert!(matches!(
                 store.actor_action(outside, EXTERNAL, "complete", routed()),
-                Err(Error::Missing)
+                Err(Error::Unauthorized)
             ));
             assert!(matches!(
                 store.lifecycle_action(outside, USER, "reopen", lifecycle()),
@@ -921,7 +922,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#
         }
         assert!(matches!(
             store.actor_action(local, EXTERNAL, "complete", routed()),
-            Err(Error::Conflict("dispatch held after restore"))
+            Err(Error::Unauthorized)
         ));
         assert!(matches!(
             store.lifecycle_action(local, USER, "reopen", lifecycle()),
