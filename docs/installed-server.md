@@ -2,7 +2,7 @@
 
 ## Select a binary
 
-This guide follows the state-agent cutover checkpoint. [Build from source](#build-from-source) to run its fixture. To reinstall an earlier release on x86-64 Linux with glibc, download the asset whose name ends in `x86_64-unknown-linux-gnu.tar.gz` from the [release you need](https://github.com/dstoc/shunt/releases). Set `archive` to the path of the downloaded file. Check its SHA-256 against the digest for that named asset in that release’s GitHub metadata. Check that the archive contains only `shunt`.
+[Build from source](#build-from-source) to run the local tracer with this checkout’s CLI and schema. To install a published release on x86-64 Linux with glibc, download the corresponding archive from the [release you need](https://github.com/dstoc/shunt/releases) and use the documentation from that release’s source tag. Set `archive` to the path of the downloaded file. Check its SHA-256 against the digest for that named asset in that release’s GitHub metadata. Check that the archive contains only `shunt`.
 
 ```bash
 sha256sum "$archive"
@@ -27,11 +27,11 @@ Run the [local tracer](local-tracer.md) in the same Bash session. Point it at th
 export SHUNT_TRACER_BIN="$prefix/bin/shunt"
 ```
 
-The tracer creates a disposable repository and fresh database, installs a destination policy, and starts the runner. The command claims one issue, verifies its Git checkout, and takes the configured action. The tracer checks the run’s settlement and verified stop, then reads the same agent history after a server restart. The stopped database remains at `$work/shunt.db`.
+The tracer creates a disposable repository and fresh database, installs a destination policy, and starts the runner. The command claims one issue, verifies its Git checkout, and takes the configured action. The tracer checks the run’s settlement and verified stop, then reads the same agent history after a server restart. The stopped database remains at `$work/shunt.db`. For release sign-off, use the [acceptance runbook](first-release-acceptance.md) instead of this introductory tracer alone.
 
 For a server you start in the foreground, set `SHUNT_SERVER` to its printed URL for client commands, including `runner` and `execute`. HTTP 200 from `/readyz` confirms a read from the live store at that instant. Press Ctrl-C and wait for the server to exit before backing up its database. Keep the repository available to the runner and retain the owner key, runner key, and server seed privately across restarts.
 
-If your database uses an older schema, start this checkpoint with a fresh database. Keep the matching earlier binary for older databases and backups. Before 1.0, Shunt does not provide schema migrations.
+If your database uses an older schema, start the new binary with a fresh database. Keep the matching earlier binary for older databases and backups. Before 1.0, Shunt does not provide schema migrations.
 
 ## Inspect client settings
 
