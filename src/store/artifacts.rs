@@ -413,7 +413,7 @@ mod tests {
 
         assert_eq!(store.artifact_content(USER, None, local, file)?, b"local");
         assert_eq!(
-            store.folder_member(USER, local, folder, MEMBER.into())?,
+            store.folder_member(USER, None, local, folder, MEMBER.into())?,
             b"local"
         );
 
@@ -534,16 +534,20 @@ mod tests {
                 ),
                 (
                     "current folder",
-                    store.folder_current(USER, issue, NAME.into()).map(drop),
+                    store
+                        .folder_current(USER, None, issue, NAME.into())
+                        .map(drop),
                 ),
                 (
                     "folder manifest",
-                    store.folder_manifest(USER, issue, foreign_folder).map(drop),
+                    store
+                        .folder_manifest(USER, None, issue, foreign_folder)
+                        .map(drop),
                 ),
                 (
                     "folder member",
                     store
-                        .folder_member(USER, issue, foreign_folder, MEMBER.into())
+                        .folder_member(USER, None, issue, foreign_folder, MEMBER.into())
                         .map(drop),
                 ),
             ] {
@@ -555,14 +559,35 @@ mod tests {
         }
         for result in [
             store
+                .folder_current(USER, Some("sibling"), foreign, NAME.into())
+                .map(drop),
+            store
+                .folder_manifest(USER, Some("sibling"), foreign, foreign_folder)
+                .map(drop),
+            store
+                .folder_member(
+                    USER,
+                    Some("sibling"),
+                    foreign,
+                    foreign_folder,
+                    MEMBER.into(),
+                )
+                .map(drop),
+        ] {
+            assert!(matches!(result, Err(Error::Missing)), "{result:?}");
+        }
+        for result in [
+            store
                 .find_artifact_version(USER, None, local, NAME, Some(foreign_file))
                 .map(drop),
             store
                 .artifact_content(USER, None, local, foreign_file)
                 .map(drop),
-            store.folder_manifest(USER, local, foreign_folder).map(drop),
             store
-                .folder_member(USER, local, foreign_folder, MEMBER.into())
+                .folder_manifest(USER, None, local, foreign_folder)
+                .map(drop),
+            store
+                .folder_member(USER, None, local, foreign_folder, MEMBER.into())
                 .map(drop),
         ] {
             assert!(matches!(result, Err(Error::MissingArtifact)), "{result:?}");

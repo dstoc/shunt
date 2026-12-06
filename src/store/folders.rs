@@ -88,12 +88,16 @@ impl Store {
         })
     }
 
-    pub fn folder_current(&self, key: &str, issue: Uuid, name: String) -> Result<Receipt> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+    pub fn folder_current(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        name: String,
+    ) -> Result<Receipt> {
+        let project = self.owner_issue_project(key, project)?;
         let issue = issue.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project, &issue)?;
         self.db
             .query_row(
                 "SELECT id,base_version+1 FROM artifact_folders WHERE issue=? AND name=?
@@ -110,12 +114,16 @@ impl Store {
             .ok_or(Error::MissingArtifact)
     }
 
-    pub fn folder_manifest(&self, key: &str, issue: Uuid, id: Uuid) -> Result<Vec<Entry>> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+    pub fn folder_manifest(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        id: Uuid,
+    ) -> Result<Vec<Entry>> {
+        let project = self.owner_issue_project(key, project)?;
         let issue = issue.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project, &issue)?;
         let version = id.to_string();
         let expected: Vec<u8> = self
             .db
@@ -131,12 +139,17 @@ impl Store {
         Ok(entries)
     }
 
-    pub fn folder_member(&self, key: &str, issue: Uuid, id: Uuid, path: String) -> Result<Vec<u8>> {
-        if !self.keys.user(key) {
-            return Err(Error::Unauthorized);
-        }
+    pub fn folder_member(
+        &self,
+        key: &str,
+        project: Option<&str>,
+        issue: Uuid,
+        id: Uuid,
+        path: String,
+    ) -> Result<Vec<u8>> {
+        let project = self.owner_issue_project(key, project)?;
         let issue = issue.to_string();
-        issues::require_project_issue(&self.db, agent_work::PROJECT, &issue)?;
+        issues::require_project_issue(&self.db, project, &issue)?;
         self.db
             .query_row(
                 "SELECT b.content FROM artifact_folders f
