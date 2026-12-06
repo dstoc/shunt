@@ -1412,7 +1412,7 @@ async fn runner_pickup(
     State(app): State<App>,
     Path(runner): Path<Uuid>,
     headers: HeaderMap,
-) -> Result<Json<crate::runner_pickup::Pickup>, ApiError> {
+) -> Result<Json<crate::runner_pickup::PickupStatus>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
         app.db(move |db| db.runner_pickup(&key, runner)).await?,

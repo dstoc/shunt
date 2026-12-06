@@ -52,7 +52,10 @@ fn set(url: &str, paused: bool, revision: &str, expected: i64) {
 fn runner_pause_holds_fresh_work_but_preserves_exact_retries_and_completion() {
     let f = Fixture::new();
     let (_server, url) = f.server("");
-    assert_eq!(owner(&url, &["show"]), json!({"paused":false,"revision":1}));
+    assert_eq!(
+        owner(&url, &["show"]),
+        json!({"paused":false,"revision":1,"backoff_until":null})
+    );
     for key in [EXTERNAL, RUNNER] {
         assert_eq!(pickup(&url, key, None).status(), StatusCode::FORBIDDEN);
         assert_eq!(
@@ -223,11 +226,17 @@ fn runner_pause_survives_restart_and_backup_without_releasing_restore_hold() {
     stop_server(server);
 
     let (server, url) = f.server("");
-    assert_eq!(owner(&url, &["show"]), json!({"paused":true,"revision":2}));
+    assert_eq!(
+        owner(&url, &["show"]),
+        json!({"paused":true,"revision":2,"backoff_until":null})
+    );
     let restored = restore_copy(&f, server);
     f.db = restored.join("shunt.sqlite");
     let (_server, url) = f.server("");
-    assert_eq!(owner(&url, &["show"]), json!({"paused":true,"revision":2}));
+    assert_eq!(
+        owner(&url, &["show"]),
+        json!({"paused":true,"revision":2,"backoff_until":null})
+    );
     let hold = || -> Value {
         http()
             .get(format!("{url}/v1/restore"))

@@ -19,7 +19,7 @@ use crate::{
     issue_list::IssuePage,
     owner_context::Item,
     project_pause::{ProjectPage, ProjectRecord, ProjectView},
-    runner_pickup::Pickup,
+    runner_pickup::{Pickup, PickupStatus},
     server::{AgentCommentPage, activity::Frame as WatchFrame},
     store::{
         IssueRunHistory, IssueUsage, OwnerIssueDetail,
@@ -592,7 +592,12 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                     None,
                 ),
                 (_, "activity") => verb.hide(true),
-                (Owner, "show" | "pause" | "resume") => typed_help::<Pickup>(
+                (Owner, "show") => typed_help::<PickupStatus>(
+                    verb,
+                    "JSON Output\nRevision changes only when pickup changes. backoff_until is the active cooldown deadline in UTC Unix seconds, or null.",
+                    None,
+                ),
+                (Owner, "pause" | "resume") => typed_help::<Pickup>(
                     verb,
                     "JSON Output\nRevision changes only when pickup changes.",
                     None,

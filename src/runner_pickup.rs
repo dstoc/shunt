@@ -16,6 +16,23 @@ pub(crate) struct Pickup {
     pub(crate) revision: i64,
 }
 
+#[derive(Serialize, ts_rs::TS)]
+pub(crate) struct PickupStatus {
+    pub(crate) paused: bool,
+    pub(crate) revision: i64,
+    pub(crate) backoff_until: Option<i64>,
+}
+
+impl Pickup {
+    pub(crate) fn with_backoff(self, backoff_until: Option<i64>) -> PickupStatus {
+        PickupStatus {
+            paused: self.paused,
+            revision: self.revision,
+            backoff_until,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetPickup {
@@ -60,7 +77,7 @@ pub(crate) enum Command {
         #[arg(long)]
         after: Option<String>,
     },
-    /// Show whether runner pickup is paused.
+    /// Show runner pickup and any active cooldown.
     Show {
         /// Runner ID.
         runner: Uuid,

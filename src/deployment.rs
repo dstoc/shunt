@@ -830,6 +830,24 @@ mod tests {
         let credential = registry.authenticate_runner(&keys, &key)?;
         registry.note_runner_connected(credential, false, Some(20), 1000)?;
         registry.note_runner_connected(credential, false, None, 1011)?;
+        assert_eq!(
+            registry
+                .runner_pickup(&keys, &owner_bearer, runner, 1019)?
+                .backoff_until,
+            Some(1020)
+        );
+        assert_eq!(
+            registry
+                .runner_pickup(&keys, &owner_bearer, runner, 1020)?
+                .backoff_until,
+            None
+        );
+        assert_eq!(
+            registry
+                .runner_pickup(&keys, &owner_bearer, runner, 1019)?
+                .backoff_until,
+            Some(1020)
+        );
         drop(registry);
 
         let bundle = dir.path().join("bundle");
@@ -838,6 +856,11 @@ mod tests {
         maintenance::restore(&bundle, &restored, keys.fingerprint())?;
         let mut copy = Registry::open(&restored, keys.fingerprint())?;
         assert!(!copy.observe_runner_backoff(runner, 1006)?);
+        assert_eq!(
+            copy.runner_pickup(&keys, &owner_bearer, runner, 1006)?
+                .backoff_until,
+            None
+        );
         for instance in copy.instances()? {
             let connection = Registry::database(&copy.instance_file(&instance))?;
             Boundary {
@@ -936,6 +959,21 @@ mod tests {
         assert!(reopened.observe_runner_backoff(runner, 1031)?);
         assert!(!reopened.observe_runner_backoff(runner, 1040)?);
         assert!(!reopened.observe_runner_backoff(runner, 1031)?);
+        reopened.note_runner_connected(credential, false, Some(10), 1050)?;
+        assert_eq!(
+            reopened
+                .runner_pickup(&keys, &owner_bearer, runner, 1051)?
+                .backoff_until,
+            Some(1060)
+        );
+        let replacement = format!("sk-shn-{}", "be".repeat(32));
+        reopened.change_runner_key(&keys, &owner_bearer, runner, 1, Some(&replacement))?;
+        assert_eq!(
+            reopened
+                .runner_pickup(&keys, &owner_bearer, runner, 1051)?
+                .backoff_until,
+            None
+        );
         Ok(())
     }
 
@@ -1265,7 +1303,7 @@ destination := {"kind":"agent"}"#
                 )
                 .is_err()
         );
-        assert!(!registry.runner_pickup(&keys, &owner, runner)?.paused);
+        assert!(!registry.runner_pickup(&keys, &owner, runner, 0)?.paused);
         Ok(())
     }
 

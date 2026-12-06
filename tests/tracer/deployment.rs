@@ -535,7 +535,7 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
     };
     assert_eq!(
         json_response(get(&format!("{url}/v1/runners/{runner}/pickup"), owner)),
-        json!({"paused":false,"revision":3})
+        json!({"paused":false,"revision":3,"backoff_until":null})
     );
 
     // The old credential loses its stream, reservations and agent authority
@@ -745,6 +745,55 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
         ),
         json!(["lab", "work"])
     );
+
+    let runner = json_response(post(
+        &format!("{url}/v1/runners"),
+        &alice,
+        json!({"name":"Alice's cooldown runner","bearer":RUNNER}),
+    ));
+    let runner = runner["id"].as_str().unwrap();
+    let pickup = format!("{url}/v1/runners/{runner}/pickup");
+    assert_eq!(
+        json_response(get(&pickup, &alice)),
+        json!({"paused":false,"revision":1,"backoff_until":null})
+    );
+    let project = json_response(get(
+        &format!("{url}/instances/work/v1/projects/default/pickup"),
+        &alice,
+    ));
+    let mut declaration =
+        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+    declaration["enabled_agents"] = json!([{
+        "instance_id":"work","project_id":"default",
+        "workflow":project["default_workflow_id"],"state":WorkflowStateId::IMPLEMENT.as_str()
+    }]);
+    let stream = connect_work(&url, RUNNER, &declaration, WAIT)
+        .error_for_status()
+        .unwrap();
+    declaration["sequence"] = json!(2);
+    declaration["backoff_seconds"] = json!(3600);
+    assert_eq!(
+        super::declarations::replace(
+            &url,
+            RUNNER,
+            super::declarations::generation(&stream),
+            &declaration
+        ),
+        204
+    );
+    let visible = success(
+        command()
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_API_KEY", &alice)
+            .args(["runner", "show", runner]),
+    );
+    assert_eq!(visible["paused"], false);
+    assert_eq!(visible["revision"], 1);
+    assert!(visible["backoff_until"].as_i64().unwrap() > 0);
+    assert_eq!(get(&pickup, &bob).status(), StatusCode::NOT_FOUND);
+    assert_eq!(get(&pickup, RUNNER).status(), StatusCode::FORBIDDEN);
+    drop(stream);
+
     post(
         &format!("{url}/instances/work/v1/members/carol/revoke"),
         &alice,

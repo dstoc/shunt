@@ -3859,6 +3859,7 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
     let mut copy = f.open_path(&restored_db);
     assert!(copy.restore_status("test-user")?.restore_id.is_some());
     assert!(!runner_backoff::active(&copy.db, runner, 1005)?);
+    assert_eq!(copy.runner_pickup("test-user", runner)?.backoff_until, None);
     let restored_stream = copy.declare(RUNNER, None, declaration(1, None)?)?;
     assert!(matches!(
         copy.declare(RUNNER, Some(restored_stream), declaration(2, Some(20))?),
@@ -3889,7 +3890,24 @@ fn reported_runner_backoff_holds_fresh_state_agent_launches_until_server_expiry(
         runner,
         store.runner_backoff_now()
     )?);
+    assert_eq!(
+        store.runner_pickup("test-user", runner)?.backoff_until,
+        Some(1020)
+    );
     f.at(18);
+    assert_eq!(
+        store.runner_pickup("test-user", runner)?.backoff_until,
+        None
+    );
+    // Showing an elapsed deadline must not delete it or replace the scheduler tick.
+    assert_eq!(
+        store.db.query_row(
+            "SELECT until FROM runner_backoff WHERE runner=?",
+            [runner.to_string()],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1020
+    );
     assert!(store.tick()?.dispatch_changed);
     assert!(!runner_backoff::active(
         &store.db,

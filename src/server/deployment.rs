@@ -228,10 +228,11 @@ async fn pickup(
     State(app): State<Deployment>,
     Path(runner): Path<Uuid>,
     headers: HeaderMap,
-) -> Result<Json<crate::runner_pickup::Pickup>, ApiError> {
+) -> Result<Json<crate::runner_pickup::PickupStatus>, ApiError> {
     let key = bearer(&headers)?;
+    let clock = app.backoff_clock;
     Ok(Json(
-        app.registry(move |db, keys| db.runner_pickup(keys, &key, runner))
+        app.registry(move |db, keys| db.runner_pickup(keys, &key, runner, clock.now()))
             .await?,
     ))
 }

@@ -152,7 +152,10 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
             .send()
             .unwrap(),
     );
-    assert_eq!(other, json!({"paused":false,"revision":1}));
+    assert_eq!(
+        other,
+        json!({"paused":false,"revision":1,"backoff_until":null})
+    );
     let holds = |url: &str, key: &str| {
         received(
             http()
@@ -215,7 +218,7 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
                 .send()
                 .unwrap()
         ),
-        setting
+        json!({"paused":true,"revision":2,"backoff_until":null})
     );
 }
 
