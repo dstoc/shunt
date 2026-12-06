@@ -165,12 +165,17 @@ pub struct TakeClaimAction {
     pub workflow_revision: u32,
 }
 
+/// Conflict detail shared by the server and the CLI's bounded allowlist.
+pub const STALE_ISSUE_MOVE: &str =
+    "stale issue version; refresh the observed issue version before retrying";
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectMove {
     pub state: Uuid,
     pub base_version: i64,
-    pub workflow_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<Uuid>,
 }
 
 #[derive(Deserialize, Serialize)]

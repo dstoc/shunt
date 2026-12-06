@@ -80,7 +80,7 @@ fn owner_manages_named_integration_grant_with_observed_version() {
     assert!(Uuid::parse_str(binding).is_ok());
     assert_eq!(
         empty,
-        json!({"scope":"none","project_ids":[],"version":{"generation":0,"grant_id":null,"binding":binding}})
+        json!({"scope":"none","project_ids":[],"direct_move":false,"version":{"generation":0,"grant_id":null,"binding":binding}})
     );
     for key in [
         RUNNER,
@@ -188,7 +188,7 @@ fn owner_manages_named_integration_grant_with_observed_version() {
     assert!(Uuid::parse_str(id).is_ok());
     assert_eq!(
         selected,
-        json!({"scope":"selected","project_ids":["default","ops"],"version":one})
+        json!({"scope":"selected","project_ids":["default","ops"],"direct_move":false,"version":one})
     );
     assert_eq!(read(get(USER)), selected);
     assert_eq!(qualified_access("ops"), 200);
@@ -220,7 +220,10 @@ fn owner_manages_named_integration_grant_with_observed_version() {
     let two = &all["version"];
     let id = two["grant_id"].as_str().unwrap();
     assert_eq!(two["generation"], 2);
-    assert_eq!(all, json!({"scope":"all","project_ids":[],"version":two}));
+    assert_eq!(
+        all,
+        json!({"scope":"all","project_ids":[],"direct_move":false,"version":two})
+    );
     assert_eq!(read(put(USER, two, json!({"scope":"all"}))), all);
     create("future", "Future");
     assert_eq!(qualified_access("future"), 200);
@@ -238,7 +241,7 @@ fn owner_manages_named_integration_grant_with_observed_version() {
     assert_eq!(three["generation"], 3);
     assert_eq!(
         revoked,
-        json!({"scope":"revoked","project_ids":[],"version":three})
+        json!({"scope":"revoked","project_ids":[],"direct_move":false,"version":three})
     );
     assert_eq!(put(USER, two, json!({"scope":"revoked"})).status(), 409);
     assert_eq!(read(put(USER, three, json!({"scope":"revoked"}))), revoked);

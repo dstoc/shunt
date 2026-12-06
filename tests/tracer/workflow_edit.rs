@@ -1263,8 +1263,7 @@ fn state_removal_keeps_rejected_proposal_and_context_history_through_held_restor
             &format!("{url}/v1/issues/{parent}/move"),
             USER,
             json!({
-                "state":state, "base_version":observed["version"],
-                "workflow_revision":observed["workflow_revision"]
+                "state":state, "base_version":observed["version"]
             }),
         )
         .error_for_status()

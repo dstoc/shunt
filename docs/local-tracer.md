@@ -340,15 +340,18 @@ Workflow states use UUIDs. The fixture above uses the checked-in default workflo
 
 ## Move an issue directly
 
-The direct owner can move an issue between two distinct active states of its current workflow. Use a project-qualified reference or select the project with `SHUNT_PROJECT` and pass a bare number. A bare UUID uses the configured-project endpoint. Read `version` and `workflow_revision` from `issue show`, and choose the destination UUID from the workflow definition.
+Direct members and explicitly authorized external actors can move an issue between distinct active states. A move may also change the issue's workflow. Read the issue's current version and choose the destination state UUID from the workflow definition.
 
 ```bash
-issue move "$reference" --state "$destination" --base-version "$version" --workflow-revision "$revision"
+shunt issue move ops/42 --state "$destination" --base-version "$version"
+shunt issue move ops/42 --state "$destination" --base-version "$version" --workflow-id "$target_workflow"
 ```
 
-Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and `workflow_revision`. The configured-project form is `POST /v1/issues/{id}/move`. A successful move starts a new state entry and records `issue_directly_moved` with the source, destination, and workflow revision. This action bypasses normal artifact gates. Earlier transition evidence remains historical. Any current claim on the moved issue ends without a strike. The move does not revoke other claims, clear blockers or strikes, or release the runner's stop obligation. Shunt reevaluates ordinary routing for the new entry.
+Use a project-qualified reference, or select the project with `--project` or `SHUNT_PROJECT`. An external actor must name an authorized project. A direct member with a bare UUID can pass `--project` explicitly or use the configured-project endpoint. An external actor may use `SHUNT_PROJECT` for either a bare UUID or a bare number.
 
-On a stale qualified move, fetch the current issue from `GET /v1/projects/{project}/issues/{id}` and check the destination definition before retrying. A restore hold, an archived project, or an issue without an approved active entry prevents the move. Rejected qualified moves do not commit recovery changes. If the live claim has already passed its deadline, a successful move records its expiry before the move instead of revoking it.
+Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and optional `workflow_id`. The member-only configured-project form is `POST /v1/issues/{id}/move`. Omitting the workflow ID keeps the current workflow. Shunt validates both endpoints against the current definitions. The move records the graph revisions and authorization at the time of the change. It starts a new state entry without applying a configured action or artifact gate. An earlier evidence pin remains historical. Any live claim on the issue ends without a strike. Other claims, blockers, strikes, and the runner's stop obligation are unchanged. Routing is evaluated again for the new entry.
+
+On a stale move, refresh the observed issue version and check the destination definition before retrying. A restore hold, an archived project, or an issue without an approved active entry prevents the move. Rejected qualified moves do not commit recovery changes. If the live claim has already passed its deadline, a successful move records its expiry before the move instead of revoking it.
 
 ## Create a shared workflow
 
@@ -711,13 +714,15 @@ a change. A replacement grant fences existing streams. Reconnect with a fresh
 snapshot.
 
 An explicit list grants only the selected project IDs, including `default`
-only when listed. `--all` includes projects created later. Revocation ends
-all project access for that actor without changing the credential. Restore
-withdraws every grant.
+only when listed. `--all` includes projects created later. Add `--direct-move`
+only if the actor should be able to bypass workflow actions and directly move
+issues in that scope. Replacing the grant without the flag removes that
+capability. Revocation ends all project access without changing the credential.
+Restore withdraws every grant.
 
 `GET /v1/integrations/{actor}/grant` returns the current scope, sorted project
 IDs, and version. Use that version as `expected` in the matching `PUT`. Supply
-scope `selected` with project IDs, or scope `all` or `revoked` without project IDs.
+scope `selected` with project IDs, or scope `all` or `revoked` without project IDs. For an active scope, `direct_move` defaults to false.
 
 ## Pause project pickup
 

@@ -210,38 +210,86 @@ impl Store {
         id: impl Into<issues::OwnerIssueOperand<'a>>,
         body: DirectMove,
     ) -> Result<()> {
-        let principal = execution_access::direct_principal(&self.db, &self.keys, key)?;
         let now = (self.clock)();
         let qualified = project.is_some();
         if !qualified {
+            execution_access::direct_principal(&self.db, &self.keys, key)?;
             self.sweep_at(now)?;
         }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let project_id = project.unwrap_or(agent_work::PROJECT);
+        let (actor, member_credential, member_key_through, external_credential, grant) =
+            if self.keys.user(key) {
+                ("user".to_owned(), None, None, None, None)
+            } else {
+                match member_keys::actor(&tx, &self.keys, key) {
+                    Ok((member, credential)) => {
+                        let through: i64 = tx.query_row(
+                            "SELECT coalesce(max(sequence),0) FROM member_key_events",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        (member, Some(credential), Some(through), None, None)
+                    }
+                    Err(Error::Unauthorized) if qualified => {
+                        let principal = integration_keys::authorize(
+                            &tx,
+                            &self.keys,
+                            integration_keys::Proof::Bearer(key),
+                        )?;
+                        let scope =
+                            external_project_grants::project_grant_for(&tx, principal, project_id)?
+                                .filter(|scope| scope.grant.direct_move)
+                                .ok_or(Error::Unauthorized)?;
+                        let name = integration_keys::actor_name(&tx, principal.integration)?;
+                        (
+                            format!("external:{name}"),
+                            None,
+                            None,
+                            Some(principal.credential.to_string()),
+                            Some(scope.grant.grant_id.to_string()),
+                        )
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
         let issue = id.into().resolve(&tx, project)?;
-        let project = project.unwrap_or(agent_work::PROJECT);
-        issues::require_project_issue(&tx, project, &issue)?;
+        issues::require_project_issue(&tx, project_id, &issue)?;
         restore::allow_work(&tx)?;
-        project_archive::allow_write(&tx, project)?;
+        project_archive::allow_write(&tx, project_id)?;
         let current = workflow(&tx, &issue, Actor::User)?;
-        check_versions(&current, body.workflow_revision, body.base_version)?;
+        if current.version != body.base_version {
+            return Err(Error::Conflict(shunt::protocol::STALE_ISSUE_MOVE));
+        }
         let entry = current
             .entry
             .into_option()
             .ok_or(Error::Conflict("issue has no approved workflow entry"))?;
         let destination = body.state.to_string();
-        let valid: bool = tx.query_row(
-            "SELECT count(*)=2 FROM workflow_states
-             WHERE revision=? AND kind='active' AND id IN (?,?)",
-            params![current.workflow_revision, entry.state.as_str(), destination],
-            |row| row.get(0),
-        )?;
-        if !valid {
-            return Err(Error::Conflict(
-                "direct move requires two distinct active states in the current workflow",
-            ));
-        }
+        let target_workflow = body.workflow_id.map(|id| id.to_string());
+        let target_revision = tx
+            .query_row(
+                "SELECT h.revision FROM issues i JOIN active_workflow_heads h
+                   ON h.id=coalesce(?2,i.workflow_id)
+                 JOIN workflow_states source
+                   ON (source.revision,source.id)=(?3,i.workflow_state) AND source.kind='active'
+                 JOIN workflow_states target
+                   ON (target.revision,target.id)=(h.revision,?4) AND target.kind='active'
+                 WHERE i.id=?1 AND (i.workflow_id<>h.id OR i.workflow_state<>target.id)",
+                params![
+                    issue,
+                    target_workflow,
+                    current.workflow_revision,
+                    destination
+                ],
+                |r| r.get::<_, u32>(0),
+            )
+            .optional()?
+            .ok_or(Error::Conflict(
+                "direct move requires distinct active source and destination",
+            ))?;
         let next = StateEntry {
             state: WorkflowStateId::from(destination),
             entry_version: current
@@ -266,6 +314,7 @@ impl Store {
             &next,
             body.base_version,
             current.workflow_revision,
+            target_workflow.as_deref(),
         )?;
         tx.execute(
             "INSERT INTO activity(kind,issue_id,actor,workflow_state,issue_version,
@@ -273,16 +322,31 @@ impl Store {
              VALUES('issue_directly_moved',?,?,?,?,?,?,?)",
             params![
                 issue,
-                principal.id(),
+                actor,
                 next.state.as_str(),
                 next.entry_version,
                 entry.state.as_str(),
                 entry.entry_version,
-                current.workflow_revision
+                target_revision,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO direct_move_audit(sequence,issue_id,source_revision,revoked_claim,
+                external_credential,external_grant,member_credential,member_key_through)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                tx.last_insert_rowid(),
+                issue,
+                current.workflow_revision,
+                claim,
+                external_credential,
+                grant,
+                member_credential,
+                member_key_through
             ],
         )?;
         if let Some(claim) = claim {
-            super::agent_controls::revoke_as(&tx, &claim, principal.id())?;
+            super::agent_controls::revoke_as(&tx, &claim, &actor)?;
         }
         tx.commit()?;
         self.dispatch_changed |= recovered;
@@ -595,6 +659,7 @@ pub(super) fn change_state(
         &next,
         body.base_version,
         current.workflow_revision,
+        None,
     )?;
     let (route_actor, route_project, route_grant, credential) = match author {
         ActionAuthor::QualifiedExternal {
@@ -674,9 +739,11 @@ fn write_entry(
     next: &StateEntry,
     base_version: i64,
     workflow_revision: u32,
+    target_workflow: Option<&str>,
 ) -> Result<()> {
     let changed = tx.execute(
-        "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1
+        "UPDATE issues SET version=?1,workflow_state=?2,state_entry_version=?1,
+                workflow_id=coalesce(?8,workflow_id)
          WHERE id=?3 AND version=?4 AND workflow_state=?5 AND state_entry_version=?6
          AND EXISTS(SELECT 1 FROM workflow_heads h WHERE h.id=issues.workflow_id AND h.revision=?7)",
         params![
@@ -686,7 +753,8 @@ fn write_entry(
             base_version,
             entry.state.as_str(),
             entry.entry_version,
-            workflow_revision
+            workflow_revision,
+            target_workflow
         ],
     )?;
     if changed != 1 {

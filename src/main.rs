@@ -303,19 +303,19 @@ enum Issue {
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
-    /// Move an issue to another active state in its workflow.
+    /// Move an issue to another active state or workflow.
     Move {
         /// Issue UUID, project/number, or number in the selected project.
         id: IssueReference,
-        /// Destination workflow state UUID.
+        /// Destination state UUID.
         #[arg(long)]
         state: Uuid,
-        /// Issue version from issue show.
+        /// Observed issue version.
         #[arg(long)]
         base_version: i64,
-        /// Workflow revision from issue show.
+        /// Destination workflow UUID. Omit to use the current workflow.
         #[arg(long)]
-        workflow_revision: u32,
+        workflow_id: Option<Uuid>,
     },
     /// Park an issue to stop dispatch.
     Park {
@@ -519,6 +519,7 @@ fn main() -> Result<()> {
                     | Command::Issue {
                         command: Issue::List(_)
                             | Issue::Create { .. }
+                            | Issue::Move { .. }
                             | Issue::Show { run: None, .. }
                     }
                     | Command::Project {
@@ -532,7 +533,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, usage export, issue list/create/show, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, usage export, issue list/create/show/move, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     let configured_server = std::env::var_os(client::SERVER_ENV);
     let server = || {
@@ -844,26 +845,27 @@ fn main() -> Result<()> {
                     id,
                     state,
                     base_version,
-                    workflow_revision,
+                    workflow_id,
                 } => {
-                    let path = project.owner_show_path(&id, None)?;
-                    client::request(api.post(
+                    let selected = if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
+                        let explicit = match &id {
+                            IssueReference::Number { project, .. } => project.as_deref(),
+                            IssueReference::Id(_) => None,
+                        };
+                        Some(project.resolve_owner_project(explicit.or(cli.project.as_deref()))?)
+                    } else {
+                        cli.project.clone()
+                    };
+                    let path = project.owner_show_path(&id, selected.as_deref())?;
+                    client::request_issue_move(api.post(
                         &format!("{path}/move"),
                         &key,
                         &DirectMove {
                             state,
                             base_version,
-                            workflow_revision,
+                            workflow_id,
                         },
-                    ))
-                    .with_context(|| {
-                        match path.strip_prefix("/v1/issues/") {
-                            Some(id) => {
-                                format!("move failed. Inspect with `shunt issue show {id}`")
-                            }
-                            None => format!("move failed. Fetch the current issue with GET {path}"),
-                        }
-                    })?;
+                    ))?;
                     return Ok(());
                 }
                 Issue::Consent(options) => {

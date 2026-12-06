@@ -506,6 +506,7 @@ CREATE TABLE external_project_grants (
     sequence INTEGER NOT NULL UNIQUE REFERENCES activity(sequence),
     key_audit_id TEXT NOT NULL REFERENCES integration_key(id),
     scope TEXT NOT NULL CHECK(scope IN ('selected','all','revoked')),
+    direct_move INTEGER NOT NULL DEFAULT 0 CHECK(direct_move IN (0,1) AND (scope<>'revoked' OR NOT direct_move)),
     PRIMARY KEY(integration_id,generation)
 ) STRICT;
 
@@ -514,6 +515,23 @@ CREATE TABLE external_project_grant_members (
     project_id TEXT NOT NULL REFERENCES projects(id),
     PRIMARY KEY(grant_id,project_id)
 ) STRICT;
+
+-- A direct override is not a routing action. Record its actual source graph
+-- and immutable authorization separately from the normal transition fields.
+CREATE TABLE direct_move_audit (
+    sequence INTEGER PRIMARY KEY REFERENCES activity(sequence),
+    issue_id TEXT NOT NULL REFERENCES issues(id),
+    source_revision INTEGER NOT NULL REFERENCES workflow_definitions(revision),
+    revoked_claim TEXT UNIQUE REFERENCES claims(id),
+    external_credential TEXT REFERENCES integration_key_history(credential_id),
+    external_grant TEXT REFERENCES external_project_grants(grant_id),
+    member_credential BLOB REFERENCES member_credentials(locator),
+    member_key_through INTEGER CHECK(member_key_through>=0),
+    CHECK((external_credential IS NULL) = (external_grant IS NULL)),
+    CHECK((member_credential IS NULL) = (member_key_through IS NULL)),
+    CHECK(external_credential IS NULL OR member_credential IS NULL)
+) STRICT;
+CREATE INDEX direct_move_issue_history ON direct_move_audit(issue_id,sequence);
 
 CREATE UNIQUE INDEX project_archive_activity ON activity(project_id,project_archive_revision)
     WHERE project_archive_revision IS NOT NULL;
@@ -526,6 +544,8 @@ CREATE UNIQUE INDEX project_default_workflow_activity ON activity(project_id,pro
 
 CREATE INDEX direct_claim_revocation ON activity(claim_id,actor)
     WHERE kind='claim_revoked';
+
+CREATE INDEX activity_claim_start ON activity(claim_id) WHERE kind='issue_claimed';
 
 CREATE UNIQUE INDEX workflow_definition_publication ON activity(definition_revision)
     WHERE kind='workflow_definition_published';
@@ -556,7 +576,7 @@ CREATE INDEX usage_settlement_time ON runs(agent_project,runner_user,settlement_
 
 CREATE TRIGGER capture_activity_definition
 AFTER INSERT ON activity
-WHEN NEW.issue_id IS NOT NULL
+WHEN NEW.issue_id IS NOT NULL AND NOT (NEW.kind='route_exited' AND NEW.definition_revision IS NOT NULL)
 BEGIN
     UPDATE activity SET definition_revision=
         (SELECT h.revision FROM issues i JOIN workflow_heads h ON h.id=i.workflow_id WHERE i.id=NEW.issue_id)

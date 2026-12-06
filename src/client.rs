@@ -109,6 +109,14 @@ fn reject_action(response: Response) -> anyhow::Error {
     anyhow::anyhow!("Shunt request rejected (HTTP 409)")
 }
 
+pub(crate) fn request_issue_move(request: RequestBuilder) -> Result<Vec<u8>> {
+    send(request, Some(4), None, |response| {
+        reject_conflict_detail(response, 128, |reason| {
+            reason == shunt::protocol::STALE_ISSUE_MOVE
+        })
+    })
+}
+
 pub(crate) fn request_project_archive(request: RequestBuilder) -> Result<Vec<u8>> {
     send(request, Some(4), None, |response| {
         reject_conflict_detail(response, 128, |reason| {

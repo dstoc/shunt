@@ -10,8 +10,12 @@ WHEN (OLD.version,OLD.task,OLD.workflow_id,OLD.workflow_state,OLD.state_entry_ve
      OR NOT EXISTS(SELECT 1 FROM agent_routes WHERE issue_id=NEW.id AND issue_version=NEW.version)
   )
 BEGIN
-    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor)
-    SELECT 'route_exited','server',NEW.id,OLD.workflow_state,NEW.version, CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN '*' END FROM agent_routes
+    INSERT INTO activity(kind,actor,issue_id,workflow_state,issue_version,route_actor,definition_revision)
+    SELECT 'route_exited','server',NEW.id,OLD.workflow_state,NEW.version,
+           CASE outcome WHEN 'external_actor' THEN target WHEN 'any_actor' THEN '*' END,
+           -- Exits describe the source graph even after an issue changes workflow.
+           (SELECT revision FROM workflow_heads WHERE id=OLD.workflow_id)
+    FROM agent_routes
     WHERE issue_id=NEW.id AND outcome IN ('agent','external_actor','user','any_user','any_actor');
     DELETE FROM agent_routes WHERE issue_id=NEW.id;
 END;

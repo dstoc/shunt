@@ -79,7 +79,11 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
            LEFT JOIN workflow_definitions d ON d.revision=h.definition_revision
            LEFT JOIN workflow_states s ON (s.revision,s.id)=(h.definition_revision,h.workflow_state)
            WHERE i.id IS NULL OR h.valid_subject IS NOT 1 OR h.issue_version>i.version
-              OR d.workflow_id IS NOT i.workflow_id
+              OR d.workflow_id IS NOT coalesce((
+                SELECT source.workflow_id FROM direct_move_audit move
+                JOIN workflow_definitions source ON source.revision=move.source_revision
+                WHERE move.issue_id=h.issue_id AND move.sequence>h.sequence
+                ORDER BY move.sequence LIMIT 1),i.workflow_id)
               OR h.previous_version IS NULL OR h.issue_version<=h.previous_version
               OR h.kind=h.previous_kind OR (s.kind IN ('backlog','active')) IS NOT TRUE
          ) OR EXISTS (
