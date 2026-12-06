@@ -226,7 +226,7 @@ original receipt. The HTTP equivalent is
 `POST /v1/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
 `source_version`, `base_version`, and `request_id`.
 
-For an owner reaffirming a file, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The corresponding HTTP route is `POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with the stable project ID and issue UUID. The qualified route accepts files in selected projects. In the configured project, folders can use either the qualified or legacy route. Bare UUIDs use the legacy route.
+To reaffirm a file or folder in a selected project, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The HTTP route is `POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with the stable project ID and issue UUID. Bare UUIDs use the configured-project route. An archived project allows exact retries, but not new reaffirmations.
 
 ## Follow qualified project activity
 
@@ -570,7 +570,7 @@ If the response is lost, retry with the same issue, name, base version, request 
 
 Use the direct-user key to send a single JSON body to `POST /v1/projects/{project}/issues/{issue_id}/folders` for a selected project or `POST /v1/issues/{issue_id}/folders` for a bare issue UUID. Supply `name`, `base_version` and `request_id` as query parameters. The body contains a `files` array. Each file has an `entry` object with `path`, `bytes` and lowercase `sha256`, and a `content_base64` string with standard padded Base64. The server sorts paths and validates the entire payload before publishing it. Paths are case-sensitive relative names with ASCII letters, digits, underscores, hyphens and periods in each slash-separated component. The limits are 16 files, 64 KiB per file, 256 KiB decoded content and 512 KiB on the wire.
 
-Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version receipt. Use `GET /v1/issues/{issue_id}/folders/{version_id}` to read the exact sorted manifest. Add `/member?path=...` to download one member as an opaque attachment. Numbered issue references use `/v1/projects/{project}/issues/{issue_id}/folders` for upload and current, with the same version and member suffixes for reads. Bare UUIDs keep the unqualified paths. Folder operations still require owner access to an issue in the configured project. File and folder names and request IDs have separate namespaces. Both publication operations use the issue's current version.
+Use `GET /v1/issues/{issue_id}/folders?name=...` to get the current version receipt. Use `GET /v1/issues/{issue_id}/folders/{version_id}` to read the exact sorted manifest. Add `/member?path=...` to download one member as an opaque attachment. Numbered issue references use `/v1/projects/{project}/issues/{issue_id}/folders` for upload and current, with the same version and member suffixes for reads. Bare UUIDs keep the unqualified paths. Folder operations require the owner key and an issue in the selected project. Bare UUIDs remain limited to the configured project. File and folder names and request IDs have separate namespaces. Both publication operations use the issue's current version.
 
 A failed upload leaves the prior folder version current. Replaying a matching request returns its original version receipt even after replacement. Offline backup verifies the manifest hash and member lengths in addition to the referenced file digests.
 
@@ -601,7 +601,7 @@ Set `SHUNT_PROJECT` to an exact project ID or name. An exact ID wins over a name
 
 For owner issue show, edit, comment, comments, workflow inspection for activation, activate, approve, reject, move, block and unblock, and file artifact upload, download, list, show, current, get, and reaffirm, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Bare numbers use the shell default or the sole accessible project. UUIDs skip project lookup. Blocker operands can name separate projects.
 
-Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits and folder operations follow the same project rules. Duplicate edits and folder operations remain limited to the configured project. UUID handling is unchanged.
+Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits, and folder operations follow the same project rules. Duplicate edits remain limited to the configured project. UUID handling is unchanged.
 
 Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
 

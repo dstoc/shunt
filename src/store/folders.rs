@@ -11,7 +11,7 @@ impl Store {
         publish: Publish,
         folder: CheckedFolder,
     ) -> Result<Receipt> {
-        let project = self.owner_issue_project(key, project)?;
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         let hash = folder.digest();
         let tx = self.db.transaction()?;
         let issue = issue.to_string();
@@ -94,7 +94,7 @@ impl Store {
         issue: Uuid,
         name: String,
     ) -> Result<Receipt> {
-        let project = self.owner_issue_project(key, project)?;
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         let issue = issue.to_string();
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db
@@ -120,7 +120,7 @@ impl Store {
         issue: Uuid,
         id: Uuid,
     ) -> Result<Vec<Entry>> {
-        let project = self.owner_issue_project(key, project)?;
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         let issue = issue.to_string();
         issues::require_project_issue(&self.db, project, &issue)?;
         let version = id.to_string();
@@ -146,7 +146,7 @@ impl Store {
         id: Uuid,
         path: String,
     ) -> Result<Vec<u8>> {
-        let project = self.owner_issue_project(key, project)?;
+        let project = self.owner_registry_project(key, project.unwrap_or(agent_work::PROJECT))?;
         let issue = issue.to_string();
         issues::require_project_issue(&self.db, project, &issue)?;
         self.db
