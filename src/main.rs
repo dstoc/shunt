@@ -30,7 +30,7 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use issue_reference::{ConfiguredProject, IssueReference, resolve_agent_issue};
+use issue_reference::{ConfiguredProject, IssueReference};
 use shunt::protocol::{
     ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue,
     Review, ReviewDecision, TakeClaimAction,
@@ -582,15 +582,20 @@ fn main() -> Result<()> {
         } => {
             let api = client::Api::new(server()?)?;
             let (run, execution_id, key) = agent_issue_credentials()?;
-            let issue = resolve_agent_issue(&api, &key, (run, execution_id), &issue)?;
-            print_json(&client::request_action(api.post(
+            let (issue, project) = issue.relation_path_operand();
+            let request = api.post(
                 &format!("/v1/agents/{run}/issues/{issue}/handoff"),
                 &key,
                 &ConfirmHandoff {
                     execution_id,
                     base_version,
                 },
-            ))?)
+            );
+            let request = match project {
+                Some(project) => request.query(&[("project", project)]),
+                None => request,
+            };
+            print_json(&client::request_action(request)?)
         }
         Command::Issue { command } => {
             let api = client::Api::new(server()?)?;

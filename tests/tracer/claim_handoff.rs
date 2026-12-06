@@ -107,7 +107,18 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
     }
     assert_eq!(cli(&url, &["show", &first]), first_before);
-    let reference = format!("default/{}", first_before["number"]);
+    let number = first_before["number"].to_string();
+    assert_eq!(
+        post(
+            &format!("{url}/v1/agents/{run}/issues/{number}/handoff?project=other"),
+            key,
+            json!({"execution_id":execution,"base_version":first_before["version"]}),
+        )
+        .status(),
+        404
+    );
+    assert_eq!(cli(&url, &["show", &first]), first_before);
+    let reference = format!("default/{number}");
     let first_receipt = handoff_cli(&url, key, run, &execution_text, &reference, &first_version);
     assert_eq!(
         first_receipt["blockers"],
@@ -169,6 +180,10 @@ fn sibling_claims_record_distinct_handoffs_and_clear_independently() {
             .unwrap()
             .json::<Value>()
             .unwrap(),
+        first_receipt
+    );
+    assert_eq!(
+        handoff_cli(&url, key, run, &execution_text, &number, &first_version),
         first_receipt
     );
     assert_eq!(

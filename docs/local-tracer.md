@@ -564,13 +564,13 @@ For a selected project, use `PROJECT/NUMBER` as the child reference. The HTTP fo
 
 Approval enters the requested state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field continues to describe the canonical workflow. Review records the local direct owner as `user`. The tracer operates in one never-shared instance. Review does not change execution consent.
 
-To hand work off, inspect the current parent version through `issue actions "$issue_uuid"`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish.
+To hand work off, inspect the current parent version through `issue actions "$issue_uuid"`. The `has_effective_blocker` field includes blockers in other projects. The `effective_blockers` list shows only blockers whose declared and canonical issues are both in the run’s project. Confirm before finish. A bare issue number uses the run’s project; a qualified number must name that same project. Numbered handoff sends one request.
 
 ```bash
 SHUNT_SERVER="$url" "$bin" issue handoff "$issue_uuid" --base-version "$parent_version"
 ```
 
-Use the issue UUID and version you observed. The command reads `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and a run key in `SHUNT_API_KEY` from the agent environment. The HTTP equivalent is `POST /v1/agents/{run}/issues/{issue}/handoff` with `execution_id` and `base_version`.
+Use the issue reference and version you observed. The command reads `SHUNT_AGENT_RUN`, `SHUNT_AGENT_EXECUTION`, and a run key in `SHUNT_API_KEY` from the agent environment. The HTTP equivalent is `POST /v1/agents/{run}/issues/{issue}/handoff` with `execution_id` and `base_version`. The path takes a UUID or bare number, with an optional `project` query parameter naming the run’s project.
 
 A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
