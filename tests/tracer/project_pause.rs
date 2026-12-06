@@ -10,7 +10,7 @@ use std::io::Read;
 
 fn set(url: &str, key: &str, base: i64, paused: bool) -> reqwest::blocking::Response {
     http()
-        .put(format!("{url}/v1/project/pickup"))
+        .put(format!("{url}/v1/projects/default/pickup"))
         .bearer_auth(key)
         .json(&json!({"base_revision":base,"paused":paused}))
         .send()
@@ -202,6 +202,24 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
     assert_eq!(control["project_id"], "default");
     assert_eq!(control["paused"], false);
     assert_eq!(control["revision"], 1);
+    let configured_path = format!("{url}/v1/project/pickup");
+    let retired = http()
+        .put(&configured_path)
+        .bearer_auth(USER)
+        .json(&json!({"base_revision":1,"paused":true}))
+        .send()
+        .unwrap();
+    assert_eq!(retired.status(), 405);
+    let configured: Value = http()
+        .get(&configured_path)
+        .bearer_auth(USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(configured, control);
     for denied in [RUNNER, EXTERNAL] {
         assert_eq!(set(&url, denied, 1, true).status(), 403);
         assert_eq!(
@@ -230,7 +248,9 @@ fn project_pause_fences_fresh_operations_and_preserves_exact_replay() {
     assert_eq!(actor_observation(&url, &actor), actor_before);
     assert_eq!(actor_complete(&url, &actor, &actor_before).status(), 200);
 
-    project(&url, &["resume", "--base-revision", "2"]);
+    let resumed = project(&url, &["resume", "--base-revision", "2"]);
+    assert_eq!(resumed["revision"], 3);
+    assert_eq!(resumed["paused"], false);
     let assignment: Value = register(&registration)
         .error_for_status()
         .unwrap()

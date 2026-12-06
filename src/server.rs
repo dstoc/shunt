@@ -165,10 +165,7 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
             get(journals::history),
         )
         .route("/v1/journals/{revision}/{state}", get(guidance::owner))
-        .route(
-            crate::project_pause::PATH,
-            get(project_pickup).put(set_project_pickup),
-        )
+        .route(crate::project_pause::PATH, get(project_pickup))
         .route(
             "/v1/projects/{project}/states/{state}/agent-pairs",
             get(agent_pairs)
@@ -784,16 +781,15 @@ async fn project_pickup(
 
 async fn set_project_pickup(
     State(app): State<App>,
-    project: Option<Path<String>>,
+    Path(project): Path<String>,
     h: HeaderMap,
     Json(body): Json<crate::project_pause::SetPickup>,
 ) -> Result<Json<crate::project_pause::ProjectView>, ApiError> {
     let key = bearer(&h)?;
-    let project = project.map(|Path(project)| project);
     let wake = app.wake.clone();
     Ok(Json(
         app.db(move |db| {
-            let (control, changed) = db.set_project_pickup(&key, project.as_deref(), body)?;
+            let (control, changed) = db.set_project_pickup(&key, Some(&project), body)?;
             if changed && control.agent_pickup_supported {
                 wake.send_replace(());
             }
