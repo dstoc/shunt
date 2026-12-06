@@ -189,6 +189,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             let observed = observed.clone();
             async move {
                 observed.send((method.clone(), uri.to_string())).unwrap();
+                if uri.path() == format!("/v1/agents/{ISSUE}/issues/42/handoff") {
+                    assert_eq!(method, Method::POST);
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body, json!({"execution_id":FOREIGN,"base_version":2}));
+                }
                 match uri.path() {
                     "/v1/projects/ops-7/issues/42"
                         if headers
@@ -434,6 +439,18 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             &format!("/v1/agents/{ISSUE}/issues/42/{suffix}?{query}"),
         )]);
     }
+    let mut handoff = owner();
+    handoff
+        .env("SHUNT_API_KEY", "sk-shr-fixture-only")
+        .env("SHUNT_AGENT_RUN", ISSUE)
+        .env("SHUNT_AGENT_EXECUTION", FOREIGN)
+        .env("SHUNT_PROJECT", "ignored")
+        .args(["issue", "handoff", "ops-7/42", "--base-version", "2"]);
+    parse_report(bounded_output(handoff).await);
+    expect(&[(
+        Method::POST,
+        &format!("/v1/agents/{ISSUE}/issues/42/handoff?project=ops-7"),
+    )]);
     let mut actions = owner();
     actions
         .env("SHUNT_PROJECT", "missing")

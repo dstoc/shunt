@@ -225,6 +225,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn confirm_handoff(
         &mut self,
         id: Uuid,
@@ -232,9 +233,26 @@ impl Store {
         issue: Uuid,
         body: ConfirmHandoff,
     ) -> Result<AgentHandoff> {
+        self.confirm_handoff_reference(id, key, (&issue.to_string(), None), body)
+    }
+
+    pub(crate) fn confirm_handoff_reference(
+        &mut self,
+        id: Uuid,
+        key: &str,
+        (reference, selected): (&str, Option<&str>),
+        body: ConfirmHandoff,
+    ) -> Result<AgentHandoff> {
         self.agent_transaction(id, key, body.execution_id, |tx, run| {
-            let issue = issue.to_string();
             let (project, _) = agents::agent_scope(tx, run)?;
+            if selected.is_some_and(|selected| selected != project && selected != AUTO_PROJECT_ID) {
+                return Err(Error::Missing);
+            }
+            // Keep UUID handoff authorization and receipts on the existing claim queries.
+            let issue = match Uuid::parse_str(reference) {
+                Ok(id) => id,
+                Err(_) => issues::resolve_project_path_issue(tx, &project, reference)?,
+            }.to_string();
             let prior = {
                 // The run/issue prefix and state-entry upper bound narrow the
                 // history scan. A second exact row indicates inconsistent history.

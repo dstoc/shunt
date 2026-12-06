@@ -701,14 +701,17 @@ async fn resolve_agent_issue(
 
 async fn confirm_handoff(
     State(app): State<App>,
-    Path((id, issue)): Path<(Uuid, Uuid)>,
+    Path((id, issue)): Path<(Uuid, String)>,
     h: HeaderMap,
+    Query(query): Query<AgentIssueProjectQuery>,
     Json(req): Json<ConfirmHandoff>,
 ) -> Result<Json<AgentHandoff>, ApiError> {
     let key = bearer(&h)?;
     Ok(Json(
-        app.change(move |db| db.confirm_handoff(id, &key, issue, req))
-            .await?,
+        app.change(move |db| {
+            db.confirm_handoff_reference(id, &key, (&issue, query.project.as_deref()), req)
+        })
+        .await?,
     ))
 }
 
@@ -1233,7 +1236,7 @@ struct AgentIssueWorkflowQuery {
 }
 
 #[derive(serde::Deserialize)]
-struct AgentIssueActionQuery {
+struct AgentIssueProjectQuery {
     project: Option<String>,
 }
 
@@ -1261,7 +1264,7 @@ async fn agent_issue_action(
     State(app): State<App>,
     Path((run, issue)): Path<(Uuid, String)>,
     headers: HeaderMap,
-    Query(query): Query<AgentIssueActionQuery>,
+    Query(query): Query<AgentIssueProjectQuery>,
     Json(body): Json<Act>,
 ) -> Result<Json<ActionReceipt>, ApiError> {
     let key = bearer(&headers)?;
