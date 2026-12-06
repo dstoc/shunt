@@ -17,36 +17,13 @@ impl Principal {
     }
 }
 
-pub(crate) fn fingerprint(bearer: &str) -> Option<[u8; 32]> {
-    let payload = bearer.strip_prefix(crate::api_key::Kind::Owner.prefix())?;
-    if payload.len() != 64
-        || !payload
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(b"shunt/member-fingerprint/v1\0");
-    digest.update(bearer.as_bytes());
-    digest.finish().as_ref().try_into().ok()
-}
+pub(crate) use crate::auth::member_fingerprint as fingerprint;
 
 pub(crate) fn direct_principal(db: &Connection, keys: &Keys, bearer: &str) -> Result<Principal> {
     if keys.user(bearer) {
         return Ok(Principal::Owner);
     }
-    let proof = fingerprint(bearer).ok_or(Error::Unauthorized)?;
-    let locator = keys.member_locator(&proof);
-    db.query_row(
-        "SELECT u.id FROM member_credentials c JOIN instance_users u ON u.id=c.user_id
-         WHERE c.locator=? AND u.active=1",
-        [locator.as_ref()],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()?
-    .map(Principal::Member)
-    .ok_or(Error::Unauthorized)
+    member_keys::actor(db, keys, bearer).map(|(user, _)| Principal::Member(user))
 }
 
 pub(super) fn initialize_issue(
@@ -303,6 +280,11 @@ impl Store {
             .ok()
             .and_then(|proof| <[u8; 32]>::try_from(proof).ok())
             .ok_or(Error::Invalid("invalid member fingerprint"))?;
+        if self.keys.bootstrap_fingerprint(&proof) {
+            return Err(Error::Conflict(
+                "bootstrap key cannot be enrolled as a member key",
+            ));
+        }
         let locator = self.keys.member_locator(&proof);
         let tx = self
             .db
@@ -310,8 +292,8 @@ impl Store {
         restore::allow_work(&tx)?;
         let already: Option<(bool, bool)> = tx
             .query_row(
-                "SELECT u.active,c.locator=?2 FROM instance_users u
-             JOIN member_credentials c ON c.user_id=u.id WHERE u.id=?1",
+                "SELECT u.active,c.locator=?2 AND c.retired=0 FROM instance_users u
+             JOIN member_credentials c ON c.user_id=u.id AND c.name='default' AND c.generation=1 WHERE u.id=?1",
                 params![id, locator.as_ref()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -433,11 +415,12 @@ pub(crate) fn verify(db: &Connection) -> anyhow::Result<()> {
         "missing or inconsistent workflow activity provenance"
     );
 
+    member_keys::verify(db)?;
     let valid = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id='user' AND active=1)
          AND NOT EXISTS(
             SELECT 1 FROM instance_users u
-            LEFT JOIN member_credentials c ON c.user_id=u.id
+            LEFT JOIN member_credentials c ON c.user_id=u.id AND c.name='default' AND c.generation=1
             LEFT JOIN activity g ON g.sequence=u.grant_sequence
             LEFT JOIN activity r ON r.sequence=u.revoke_sequence
             WHERE u.id<>'user' AND (c.locator IS NULL

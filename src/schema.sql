@@ -86,12 +86,34 @@ CREATE TABLE instance_users (
           AND (revoke_sequence IS NULL OR revoke_sequence>grant_sequence)))
 ) STRICT;
 
+-- A credential belongs to a named slot within an account. Keep retired
+-- generations so historical identity does not change when a key is replaced.
 -- The locator is server-keyed. Neither the bearer nor its fingerprint is stored.
 CREATE TABLE member_credentials (
     locator BLOB PRIMARY KEY CHECK(length(locator)=32),
     seed_id TEXT NOT NULL CHECK(length(seed_id)=64),
-    user_id TEXT NOT NULL UNIQUE REFERENCES instance_users(id) CHECK(user_id!='user')
+    user_id TEXT NOT NULL REFERENCES instance_users(id) CHECK(user_id!='user'),
+    name TEXT NOT NULL DEFAULT 'default' CHECK(length(name) BETWEEN 1 AND 64),
+    generation INTEGER NOT NULL DEFAULT 1 CHECK(generation>0),
+    retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0,1)),
+    UNIQUE(user_id,name,generation)
 ) STRICT;
+CREATE UNIQUE INDEX active_member_credential_slot ON member_credentials(user_id,name) WHERE retired=0;
+
+-- Immutable key lifecycle provenance. The initial default key is attributed
+-- to the account grant; later changes identify the member credential used.
+CREATE TABLE member_key_events (
+    sequence INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('add','rotate','revoke')),
+    actor BLOB NOT NULL REFERENCES member_credentials(locator),
+    target BLOB NOT NULL REFERENCES member_credentials(locator),
+    previous BLOB REFERENCES member_credentials(locator),
+    CHECK ((kind='rotate')=(previous IS NOT NULL))
+) STRICT;
+CREATE UNIQUE INDEX member_key_issuance ON member_key_events(target) WHERE kind IN ('add','rotate');
+CREATE UNIQUE INDEX member_key_revocation ON member_key_events(target) WHERE kind='revoke';
+CREATE UNIQUE INDEX member_key_replacement ON member_key_events(previous) WHERE kind='rotate';
+
 
 CREATE TABLE issues (
     number INTEGER NOT NULL CHECK(number>0),

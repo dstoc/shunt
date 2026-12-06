@@ -115,3 +115,25 @@ their stops. Its old key cannot get new work; it can only confirm stops
 for the exact executions that key admitted. A replacement key cannot
 confirm those stops, and the occupied slots remain held until confirmation.
 If you lose the old key or the execution record, the slot stays held.
+
+### Manage member keys
+
+Members can add, rotate, and revoke their own named keys. These commands do
+not change membership, runners, or issue consent. The owner still manages
+membership grants and configures the bootstrap key separately.
+
+```sh
+shunt member keys list
+shunt member keys add laptop --key-file laptop.key
+shunt member keys rotate laptop --generation 1 --key-file replacement.key
+shunt member keys revoke laptop --generation 2
+```
+
+The list shows active keys and their current generations. The enrollment key
+is named `default`. The CLI saves a new key in a private file and sends only
+its fingerprint. Use a different file from the key you intend to replace.
+The replaced key stops working immediately. If a rotation response is lost,
+use the replacement key or another active key to retry with the same file
+and generation. Shunt will not revoke the account's last active key.
+Revoked keys no longer appear in the list, but their names remain reserved.
+Use a new name when you add another key.

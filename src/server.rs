@@ -147,6 +147,14 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
                 .layer(DefaultBodyLimit::max(1024)),
         )
         .route("/v1/members/{id}/revoke", post(revoke_member))
+        .route(crate::member_enrollment::KEYS_PATH, get(list_member_keys))
+        .route(
+            crate::member_enrollment::KEY_PATH,
+            post(add_member_key)
+                .put(rotate_member_key)
+                .delete(revoke_member_key)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/v1/workflows",
             post(create_workflow).layer(DefaultBodyLimit::max(MAX_WORKFLOW_EDIT_BYTES)),
@@ -1123,6 +1131,82 @@ async fn revoke_member(
     let key = bearer(&headers)?;
     Ok(Json(
         app.change(move |db| db.revoke_member(&key, id)).await?,
+    ))
+}
+
+async fn list_member_keys(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<crate::member_enrollment::KeyView>>, ApiError> {
+    let key = bearer(&headers)?;
+    Ok(Json(app.db(move |db| db.member_keys(&key)).await?))
+}
+
+async fn add_member_key(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<crate::member_enrollment::Fingerprint>,
+) -> Result<Json<crate::member_enrollment::KeyView>, ApiError> {
+    let key = bearer(&headers)?;
+    let name = crate::member_enrollment::KeyName::new(name)
+        .map_err(|e| ApiError::Domain(Error::Invalid(e)))?;
+    Ok(Json(
+        app.db(move |db| {
+            db.change_member_key(
+                &key,
+                name,
+                crate::store::member_keys::Mutation::Add(&body.fingerprint),
+            )
+        })
+        .await?,
+    ))
+}
+
+async fn rotate_member_key(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<crate::member_enrollment::Rotate>,
+) -> Result<Json<crate::member_enrollment::KeyView>, ApiError> {
+    let key = bearer(&headers)?;
+    let name = crate::member_enrollment::KeyName::new(name)
+        .map_err(|e| ApiError::Domain(Error::Invalid(e)))?;
+    Ok(Json(
+        app.change(move |db| {
+            db.change_member_key(
+                &key,
+                name,
+                crate::store::member_keys::Mutation::Rotate {
+                    generation: body.generation,
+                    proof: &body.fingerprint,
+                },
+            )
+        })
+        .await?,
+    ))
+}
+
+async fn revoke_member_key(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<crate::member_enrollment::Revoke>,
+) -> Result<Json<crate::member_enrollment::KeyView>, ApiError> {
+    let key = bearer(&headers)?;
+    let name = crate::member_enrollment::KeyName::new(name)
+        .map_err(|e| ApiError::Domain(Error::Invalid(e)))?;
+    Ok(Json(
+        app.change(move |db| {
+            db.change_member_key(
+                &key,
+                name,
+                crate::store::member_keys::Mutation::Revoke {
+                    generation: body.generation,
+                },
+            )
+        })
+        .await?,
     ))
 }
 

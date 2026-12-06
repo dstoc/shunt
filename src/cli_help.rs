@@ -78,6 +78,13 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
         .mut_subcommand("member", |member| {
             member.mut_subcommands(|command| match command.get_name() {
                 "key" => typed_help::<crate::member_enrollment::Fingerprint>(command, "JSON Output", None),
+                "keys" => command.mut_subcommands(|sub| {
+                    if sub.get_name() == "list" {
+                        typed_help::<Vec<crate::member_enrollment::KeyView>>(sub, "JSON Output", None)
+                    } else {
+                        typed_help::<crate::member_enrollment::KeyView>(sub, "JSON Output", None)
+                    }
+                }),
                 "list" => typed_help::<Vec<crate::store::execution_access::Member>>(command, "JSON Output", Some("Members")),
                 "grant" | "revoke" => typed_help::<crate::store::execution_access::Member>(command, "JSON Output", None),
                 _ => command,

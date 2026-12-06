@@ -12,7 +12,8 @@ pub struct Subscription {
 }
 
 enum FeedPrincipal {
-    Direct(execution_access::Principal),
+    Owner,
+    Member { id: String, locator: Vec<u8> },
     Integration(integration_keys::Principal),
 }
 
@@ -40,19 +41,25 @@ pub(super) fn record_instance_event(tx: &Transaction<'_>, kind: &str, actor: &st
 impl Store {
     pub fn open_activity(&mut self, key: &str, query: IssueQuery) -> Result<Subscription> {
         let tx = self.db.transaction()?;
-        let principal = match execution_access::direct_principal(&tx, &self.keys, key) {
-            Ok(owner) => FeedPrincipal::Direct(owner),
-            Err(Error::Unauthorized) => FeedPrincipal::Integration(integration_keys::authorize(
-                &tx,
-                &self.keys,
-                integration_keys::Proof::Bearer(key),
-            )?),
-            Err(error) => return Err(error),
+        let principal = if self.keys.user(key) {
+            FeedPrincipal::Owner
+        } else {
+            match member_keys::actor(&tx, &self.keys, key) {
+                Ok((id, locator)) => FeedPrincipal::Member { id, locator },
+                Err(Error::Unauthorized) => {
+                    FeedPrincipal::Integration(integration_keys::authorize(
+                        &tx,
+                        &self.keys,
+                        integration_keys::Proof::Bearer(key),
+                    )?)
+                }
+                Err(error) => return Err(error),
+            }
         };
         let issue_id = query.issue_id.to_string();
         issues::require_project_issue(&tx, agent_work::PROJECT, &issue_id)?;
         let role = match principal {
-            FeedPrincipal::Direct(_) => shunt::workflow::Actor::User,
+            FeedPrincipal::Owner | FeedPrincipal::Member { .. } => shunt::workflow::Actor::User,
             FeedPrincipal::Integration(_) => shunt::workflow::Actor::External,
         };
         let mut view = transitions::workflow(&tx, &issue_id, role)?;
@@ -77,13 +84,9 @@ impl Store {
             FeedPrincipal::Integration(principal) => {
                 self.check_integration_subscription(*principal)
             }
-            FeedPrincipal::Direct(owner) => {
-                let active: bool = self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM instance_users WHERE id=? AND active=1)",
-                    [owner.id()],
-                    |r| r.get(0),
-                )?;
-                if active {
+            FeedPrincipal::Owner => Ok(()),
+            FeedPrincipal::Member { id, locator } => {
+                if member_keys::active_account(&self.db, locator)? == *id {
                     Ok(())
                 } else {
                     Err(Error::Unauthorized)
@@ -120,7 +123,8 @@ impl Store {
         self.check_issue_subscription(subscription)?;
         let query = &subscription.query;
         let viewer = match &subscription.principal {
-            FeedPrincipal::Direct(owner) => Some(owner.id()),
+            FeedPrincipal::Owner => Some("user"),
+            FeedPrincipal::Member { id, .. } => Some(id.as_str()),
             FeedPrincipal::Integration(_) => None,
         };
         let through = self.activity_page_end(after, ceiling)?;
