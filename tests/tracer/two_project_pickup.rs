@@ -1102,13 +1102,15 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         assert!(!download(key, reference, version, &absent).status.success());
         assert!(!absent.exists());
     }
+    let configured_bytes = b"evidence for the configured project";
+    fs::write(&file, configured_bytes).unwrap();
     let configured = owner(
         &url,
         &[
             "artifact",
             "upload",
             "1",
-            "local-proof",
+            "proof",
             file.to_str().unwrap(),
             "--base-version",
             "1",
@@ -1121,7 +1123,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         &absent,
     );
     assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(fs::read(&absent).unwrap(), replacement);
+    assert_eq!(fs::read(&absent).unwrap(), configured_bytes);
 
     let sibling_names = owner(&url, &["artifact", "list", "Ops Team/1", "--json"]);
     assert_eq!(
@@ -1130,7 +1132,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
     );
     assert_eq!(
         owner(&url, &["artifact", "list", "1", "--json"]),
-        json!({"items":[{"name":"local-proof","version_id":configured["version_id"],"issue_version":configured["issue_version"]}],"next_after":null})
+        json!({"items":[{"name":"proof","version_id":configured["version_id"],"issue_version":configured["issue_version"]}],"next_after":null})
     );
     let versions = command()
         .env("SHUNT_API_KEY", USER)
@@ -1150,7 +1152,7 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         held
     );
     assert_eq!(
-        owner(&url, &["artifact", "current", default_id, "local-proof"]),
+        owner(&url, &["artifact", "current", default_id, "proof"]),
         configured
     );
 
@@ -1190,6 +1192,40 @@ fn owner_uploads_file_evidence_by_qualified_issue_number() {
         metadata("ops", issue, "/versions?name=proof&before=0", USER).status(),
         422
     );
+
+    let get = |ambient: &str, reference: &str, name: &str, version: Option<&str>, out: &Path| {
+        let mut cli = command();
+        cli.env("SHUNT_API_KEY", USER)
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_PROJECT", ambient)
+            .args(["artifact", "get", reference, name, "--out"])
+            .arg(out);
+        if let Some(version) = version {
+            cli.args(["--version", version]);
+        }
+        cli.output().unwrap()
+    };
+    for (ambient, reference, version, expected) in [
+        ("default", "Ops Team/1", None, replacement.as_slice()),
+        ("default", "1", None, configured_bytes.as_slice()),
+        ("Ops Team", "1", Some(pinned), bytes.as_slice()),
+        ("Ops Team", default_id, None, configured_bytes.as_slice()),
+    ] {
+        let out = fixture.root.path().join(format!("get-{}", Uuid::new_v4()));
+        let result = get(ambient, reference, "proof", version, &out);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(fs::read(out).unwrap(), expected);
+    }
+    let refused = fixture.root.path().join("refused-get");
+    for (reference, name) in [("ops/1", "wrong-name"), ("default/1", "proof")] {
+        let result = get("ops", reference, name, Some(pinned), &refused);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
+        assert!(!refused.exists());
+    }
+    let result = get("default", "ops/1", "proof", Some(pinned), &absent);
+    assert!(!result.status.success(), "{result:?}");
+    assert_eq!(fs::read(&absent).unwrap(), configured_bytes);
 
     stop_activity_server(restored);
     let db = Connection::open(&fixture.db).unwrap();
