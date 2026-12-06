@@ -1663,3 +1663,6 @@ fn server_rejects_untyped_or_wrong_kind_provisioning_without_echoing_keys() {
         assert!(!fixture.db.exists());
     }
 }
+
+#[path = "tracer/integration_maintenance.rs"]
+mod integration_maintenance;

@@ -36,6 +36,8 @@ pub(crate) struct GrantView {
     pub direct_move: bool,
     pub create_issue: bool,
     pub review_proposals: bool,
+    pub edit_context: bool,
+    pub edit_journal: bool,
     pub version: GrantVersion,
 }
 
@@ -57,6 +59,10 @@ pub(crate) enum DesiredGrant {
         create_issue: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         review_proposals: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        edit_context: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        edit_journal: bool,
     },
     All {
         #[serde(default, skip_serializing_if = "is_false")]
@@ -65,6 +71,10 @@ pub(crate) enum DesiredGrant {
         create_issue: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         review_proposals: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        edit_context: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        edit_journal: bool,
     },
     Revoked {},
 }
@@ -113,6 +123,12 @@ pub(crate) enum Grant {
         /// Allow approval and rejection of quarantined issues.
         #[arg(long)]
         review_proposals: bool,
+        /// Allow reading and editing context in the granted projects.
+        #[arg(long)]
+        edit_context: bool,
+        /// Allow reading and editing journals in the granted projects.
+        #[arg(long)]
+        edit_journal: bool,
         #[command(flatten)]
         base: Observed,
     },
@@ -178,6 +194,8 @@ impl Command {
                 direct_move,
                 create_issue,
                 review_proposals,
+                edit_context,
+                edit_journal,
                 base,
             } => {
                 let grant = if all {
@@ -185,6 +203,8 @@ impl Command {
                         direct_move,
                         create_issue,
                         review_proposals,
+                        edit_context,
+                        edit_journal,
                     }
                 } else {
                     for id in &projects {
@@ -196,6 +216,8 @@ impl Command {
                         direct_move,
                         create_issue,
                         review_proposals,
+                        edit_context,
+                        edit_journal,
                     }
                 };
                 (

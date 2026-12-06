@@ -529,7 +529,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
                 "backup" | "config" | "help" => true,
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
-                "workflow" => matches!(kind, Owner | Integration),
+                "workflow" | "context" | "journal" => matches!(kind, Owner | Integration),
                 "artifact" => matches!(kind, Owner | Run),
                 "runner" => matches!(kind, Owner | Runner),
                 _ => kind == Owner,
