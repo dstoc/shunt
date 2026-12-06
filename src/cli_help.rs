@@ -658,9 +658,8 @@ fn for_kind(command: Command, kind: Kind) -> Command {
             .mut_subcommand("create", |sub| {
                 sub.mut_args(|arg| {
                     let hidden = match arg.get_id().as_str() {
-                        "duplicate_of" => {
-                            kind == Run
-                        }
+                        "duplicate_of" => kind == Run,
+                        "workflow_id" => kind != Owner,
                         _ => false,
                     };
                     arg.hide(hidden)

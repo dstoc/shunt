@@ -324,6 +324,7 @@ mod tests {
                 .create_in_project(
                     project.unwrap_or(agent_work::PROJECT),
                     CreateIssue {
+                        workflow_id: None,
                         request_id: Uuid::new_v4(),
                         title: "Evidence fixture".into(),
                         description: None,

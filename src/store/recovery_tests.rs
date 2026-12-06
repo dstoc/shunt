@@ -131,6 +131,7 @@ pub(super) fn issue(s: &mut Store) -> Uuid {
         USER,
         None,
         CreateIssue {
+            workflow_id: None,
             request_id: Uuid::new_v4(),
             title: "verify recovery".into(),
             description: None,
@@ -165,6 +166,7 @@ pub(crate) fn project_backup_source(path: &Path) -> anyhow::Result<(Uuid, Uuid, 
         .create_in_project(
             "ops",
             CreateIssue {
+                workflow_id: None,
                 request_id: Uuid::new_v4(),
                 title: "check operations".into(),
                 description: None,
@@ -862,6 +864,7 @@ fn replayed_duplicate_and_create_leave_expiry_to_the_next_real_write_or_tick() {
     let dependent = issue(&mut s);
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
+        workflow_id: None,
         request_id,
         title: "alias".into(),
         description: None,
@@ -1270,6 +1273,7 @@ fn replayed_and_failed_blocker_writes_leave_recovery_to_the_next_real_write() {
     let dependent = issue(&mut s);
     let request_id = Uuid::new_v4();
     let create = || CreateIssue {
+        workflow_id: None,
         request_id,
         title: "prerequisite".into(),
         description: None,
@@ -1457,6 +1461,7 @@ fn revision_install_create_replay_and_late_activation_failure_are_atomic() {
         )
         .unwrap();
     let create = || CreateIssue {
+        workflow_id: None,
         request_id: request,
         title: "held".into(),
         description: None,

@@ -226,7 +226,7 @@ SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue cre
 
 The same flags apply to issues created by runs. `issue show` exposes both fields; `issue list` shows the title only.
 
-The same project selection applies to `issue create`. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A request ID replays the same create within its project. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
+The same project selection applies to `issue create`. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A direct member can pass `--workflow-id UUID` (JSON `workflow_id`) to start an issue in another active workflow in the instance. Omit it to use the project default. Creation uses the initial state of the current definition; it does not accept a revision override. An exact retry returns the original issue even if the default or definition changes. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
 
 For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to the project where the issue is created. Qualified numbers and issue UUIDs must identify issues in that same project.
 

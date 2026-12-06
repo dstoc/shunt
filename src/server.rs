@@ -1795,6 +1795,7 @@ mod tests {
         store.create_in_project(
             "ops",
             CreateIssue {
+                workflow_id: None,
                 title: "new sibling".into(),
                 description: None,
                 request_id: Uuid::new_v4(),
@@ -1871,6 +1872,7 @@ destination := {"kind":"external_actor","actor":"tracer"}
             GrantRequest::Selected(&["ops".into()]),
         )?;
         let issue = || CreateIssue {
+            workflow_id: None,
             title: "routing fixture".into(),
             description: None,
             request_id: Uuid::new_v4(),
@@ -1981,6 +1983,7 @@ destination := {"kind":"external_actor","actor":"tracer"} if input.project.id ==
                 .create_in_project(
                     project,
                     CreateIssue {
+                        workflow_id: None,
                         title: task.into(),
                         description: None,
                         request_id: Uuid::new_v4(),

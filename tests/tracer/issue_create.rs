@@ -152,3 +152,150 @@ fn issue_create_rejects_invalid_or_oversized_description_and_requires_title() {
         1
     );
 }
+
+#[test]
+fn member_selects_live_workflow_once_and_retries_original_intent() {
+    let fixture = Fixture::new();
+    let (_server, url) = fixture.server("");
+    let ok = |response: reqwest::blocking::Response| {
+        response
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .unwrap()
+    };
+    let register = |name| {
+        let id = Uuid::new_v4();
+        let initial = Uuid::new_v4();
+        ok(post(
+            &format!("{url}/v1/workflows"),
+            USER,
+            json!({
+                "id":id,"name":name,"initial_state_id":initial,
+                "states":[{"id":initial,"name":"Intake","category":"active","position":0}],
+                "transitions":[]
+            }),
+        ))
+    };
+    let mut live = register("Alternate workflow");
+    let retired = register("Retired workflow");
+    let selected = live["id"].as_str().unwrap().to_owned();
+    let retired_id = retired["id"].as_str().unwrap();
+    let starter = ok(http()
+        .get(format!("{url}/v1/projects/default/pickup"))
+        .bearer_auth(USER)
+        .send()
+        .unwrap())["default_workflow_id"]
+        .clone();
+    http()
+        .delete(format!("{url}/v1/workflows/{retired_id}"))
+        .bearer_auth(USER)
+        .query(&[("base_revision", retired["revision"].as_u64().unwrap())])
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let key_file = fixture.root.path().join("workflow-member.key");
+    let key = command()
+        .args(["member", "key", "--key-file"])
+        .arg(&key_file)
+        .output()
+        .unwrap();
+    assert!(key.status.success(), "{key:?}");
+    let key: Value = serde_json::from_slice(&key.stdout).unwrap();
+    ok(post(
+        &format!("{url}/v1/members"),
+        USER,
+        json!({"id":"workflow-editor","fingerprint":key["fingerprint"]}),
+    ));
+    let member = fs::read_to_string(key_file).unwrap();
+    let member = member.trim();
+
+    let collection = format!("{url}/v1/projects/default/issues");
+    let create = |request| post(&collection, member, request);
+    let body = |title: &str| json!({"title":title,"request_id":Uuid::new_v4()});
+    for (selector, status) in [
+        (json!("not-a-uuid"), 422),
+        (json!(Uuid::new_v4()), 404),
+        (json!(retired_id), 404),
+    ] {
+        let mut bad = body("Should not be numbered");
+        bad["workflow_id"] = selector;
+        assert_eq!(create(bad).status(), status);
+    }
+    let mut explicit = body("Explicit workflow");
+    explicit["workflow_id"] = json!(selected);
+    let result = command()
+        .env("SHUNT_API_KEY", member)
+        .env("SHUNT_SERVER", &url)
+        .args([
+            "issue",
+            "create",
+            "--workflow-id",
+            &selected,
+            "--title",
+            explicit["title"].as_str().unwrap(),
+            "--request-id",
+            explicit["request_id"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let one: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let show = |number: &str| cli(&url, &["show", number]);
+    assert_eq!(show("1")["issue_id"], one["issue_id"]);
+    assert_eq!(show("1")["workflow_state"], live["initial_state_id"]);
+    assert_eq!(show("1")["workflow_revision"], live["revision"]);
+
+    let implicit = body("Default workflow");
+    let two = ok(create(implicit.clone()));
+    assert_eq!(show("2")["issue_id"], two["issue_id"]);
+    assert_eq!(
+        show("2")["workflow_revision"],
+        shunt::workflow::WORKFLOW_REVISION
+    );
+
+    live["description"] = json!("Published after the first issue");
+    let newer = ok(http()
+        .put(format!("{url}/v1/workflows/{selected}"))
+        .bearer_auth(USER)
+        .json(&live)
+        .send()
+        .unwrap());
+    assert_ne!(newer["revision"], live["revision"]);
+    http()
+        .put(format!("{url}/v1/projects/default/default-workflow"))
+        .bearer_auth(USER)
+        .json(&json!({"workflow_id":selected,"base_revision":1}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    assert_eq!(ok(create(explicit.clone())), one);
+    assert_eq!(ok(create(implicit.clone())), two);
+    for change in [json!(null), starter] {
+        let mut bad = explicit.clone();
+        bad["workflow_id"] = change;
+        assert_eq!(create(bad).status(), 409);
+    }
+    let mut was_default = implicit;
+    was_default["workflow_id"] = json!(selected);
+    assert_eq!(create(was_default).status(), 409);
+    assert_eq!(
+        show("2")["workflow_revision"],
+        shunt::workflow::WORKFLOW_REVISION
+    );
+    let three = ok(create(body("New default workflow")));
+    assert_eq!(show("3")["issue_id"], three["issue_id"]);
+    assert_eq!(show("3")["workflow_state"], newer["initial_state_id"]);
+    assert_eq!(show("3")["workflow_revision"], newer["revision"]);
+    assert_eq!(
+        cli(&url, &["list", "--json"])["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

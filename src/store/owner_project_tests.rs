@@ -34,6 +34,7 @@ fn create(
     store.create_in_project(
         &project,
         CreateIssue {
+            workflow_id: None,
             request_id: request,
             title: task.into(),
             description: None,

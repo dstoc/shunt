@@ -512,6 +512,9 @@ impl Store {
     ) -> Result<Created> {
         let tx = self.db.transaction()?;
         let creator = authorize(&tx, &self.keys)?;
+        if request.workflow_id.is_some() && creator.direct_user().is_none() {
+            return Err(Error::Unauthorized);
+        }
         if !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
             [project],
@@ -525,6 +528,7 @@ impl Store {
         let direct_user = creator.direct_user();
         let integration = creator.integration();
         let request = CreateIssue {
+            workflow_id: request.workflow_id,
             request_id: request.request_id,
             title: request.title,
             description: request.description,
@@ -543,8 +547,14 @@ impl Store {
                 .map(|item| resolve(&tx, item))
                 .transpose()?,
         };
-        let intention =
-            serde_json::to_string(&(&request.blocked_by, &request.blocks, request.duplicate_of))?;
+        // Persist the requested selector, not the resolved project default or head.
+        // An exact retry returns the receipt even after either one changes.
+        let (blocked_by, blocks, duplicate_of) =
+            (&request.blocked_by, &request.blocks, request.duplicate_of);
+        let intention = match request.workflow_id {
+            Some(workflow) => serde_json::to_string(&(blocked_by, blocks, duplicate_of, workflow))?,
+            None => serde_json::to_string(&(blocked_by, blocks, duplicate_of))?,
+        };
         let existing = tx
             .query_row(
                 "SELECT id,create_task,create_description,initial_links,create_actor,create_integration FROM issues WHERE project_id=? AND request_id=?",
@@ -570,14 +580,17 @@ impl Store {
         let (workflow, initial): (String, String) = tx
             .query_row(
                 "SELECT h.id,d.initial FROM projects p
-                 JOIN active_workflow_heads h ON h.id=p.default_workflow_id
+                 JOIN active_workflow_heads h ON h.id=COALESCE(?2,p.default_workflow_id)
                  JOIN workflow_definitions d ON d.revision=h.revision
-                 WHERE p.id=?",
-                [project],
+                 WHERE p.id=?1",
+                params![project, request.workflow_id.map(|id| id.to_string())],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
-            .ok_or(Error::Invalid("project has no active default workflow"))?;
+            .ok_or(match request.workflow_id {
+                Some(_) => Error::MissingWorkflow,
+                None => Error::Invalid("project has no active default workflow"),
+            })?;
         let expired = !request.blocks.is_empty() && recovery::expire(&tx, (self.clock)())?;
         let issue_id = Uuid::new_v4();
         let issue = issue_id.to_string();
@@ -1017,6 +1030,7 @@ mod tests {
                 .create_in_project(
                     SIBLING,
                     CreateIssue {
+                        workflow_id: None,
                         request_id: Uuid::new_v4(),
                         title: "Sibling fixture".into(),
                         description: None,

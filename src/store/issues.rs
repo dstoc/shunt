@@ -673,6 +673,7 @@ mod tests {
         let create = |store: &mut Store, project, label: &str| {
             let request = Uuid::new_v4();
             let body = || CreateIssue {
+                workflow_id: None,
                 request_id: request,
                 title: label.into(),
                 description: None,
