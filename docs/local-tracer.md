@@ -358,14 +358,14 @@ The issue keeps its workflow entry, and the agent keeps its other claims. The AP
 
 An issue parks after three consecutive stalls and stays out of both the agent and external actor queues. An accepted finish adds a strike to each outstanding claim still on its current entry. A verified exit or crash of the matching active executor before an accepted finish also adds a strike. Lease expiry, owner cancellation, and claim revocation leave existing strikes unchanged. An agent transition or confirmed blocker handoff clears the issue's strikes.
 
-Use the direct owner key and the version you observed in `issue show`. The example assumes `id` identifies a parked issue in the configured project.
+Use the direct owner key and the version you observed in `issue show`. Set `id` to a project-qualified issue reference such as `ops/42`, or use a number with `SHUNT_PROJECT` set. A bare UUID still uses the configured project.
 
 ```bash
 version=$(SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue show "$id" | jq -er .version)
 SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue resume "$id" --base-version "$version"
 ```
 
-Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. A stale version or a restore hold returns HTTP 409. After a lost response, read the current issue and its activity before attempting another resume.
+Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. Resume uses `POST /v1/projects/{project}/issues/{id}/resume` for selected projects. A stale version or a restore hold returns HTTP 409. A stale version on the project-qualified path tells you where to fetch that exact issue. After a lost response, read the current issue and its activity before attempting another resume.
 
 ## Configure project agent pairs
 
