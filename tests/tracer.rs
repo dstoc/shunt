@@ -28,6 +28,8 @@ mod installed_acceptance;
 mod integration_grant;
 #[path = "tracer/integration_key.rs"]
 mod integration_key;
+#[path = "tracer/integration_recovery_gate.rs"]
+mod integration_recovery_gate;
 #[path = "tracer/issue_create.rs"]
 mod issue_create;
 #[path = "tracer/issue_edit.rs"]
