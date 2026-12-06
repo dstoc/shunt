@@ -12,7 +12,7 @@ pub(super) fn routes() -> Router<App> {
 #[derive(serde::Deserialize)]
 struct ActionPath {
     project: Option<String>,
-    id: Uuid,
+    id: String,
     action: String,
 }
 
@@ -28,7 +28,9 @@ async fn take(
 ) -> Result<Json<WorkflowView>, ApiError> {
     let key = bearer(&headers)?;
     Ok(Json(
-        app.change(move |db| db.activate_backlog(id, &key, project.as_deref(), &action, body))
-            .await?,
+        app.change(move |db| {
+            db.activate_backlog_reference(&id, &key, project.as_deref(), &action, body)
+        })
+        .await?,
     ))
 }

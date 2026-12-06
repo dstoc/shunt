@@ -338,6 +338,17 @@ pub(crate) struct ActionReceipt {
     version: i64,
 }
 
+fn claimed_workflow_issue(
+    db: &Connection,
+    project: &str,
+    (reference, selected): (&str, Option<&str>),
+) -> Result<String> {
+    if selected.is_some_and(|selected| selected != project && selected != AUTO_PROJECT_ID) {
+        return Err(Error::Missing);
+    }
+    Ok(issues::resolve_project_path_issue(db, project, reference)?.to_string())
+}
+
 impl Store {
     pub(super) fn repository_hold(
         &self,
@@ -661,6 +672,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn issue_claim_action(
         &mut self,
         run: Uuid,
@@ -670,9 +682,28 @@ impl Store {
         action: &str,
         body: TakeClaimAction,
     ) -> Result<ActionReceipt> {
+        self.issue_claim_action_reference(
+            run,
+            key,
+            execution,
+            (&issue.to_string(), None),
+            action,
+            body,
+        )
+    }
+
+    pub(crate) fn issue_claim_action_reference(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        reference: (&str, Option<&str>),
+        action: &str,
+        body: TakeClaimAction,
+    ) -> Result<ActionReceipt> {
         self.agent_transaction(run, key, execution, |tx, run| {
-            let issue = issue.to_string();
-            issues::require_agent_issue(tx, run, &issue)?;
+            let (project, _) = agent_scope(tx, run)?;
+            let issue = claimed_workflow_issue(tx, &project, reference)?;
             let claim = match transition_claim_at_version(tx, run, &issue, body.base_version)? {
                 Some(claim) => claim,
                 None => live_claim_for_issue(tx, run, &issue)?,
@@ -696,6 +727,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn issue_claim_workflow(
         &mut self,
         run: Uuid,
@@ -703,10 +735,19 @@ impl Store {
         execution: Uuid,
         issue: Uuid,
     ) -> Result<ClaimWorkflow> {
+        self.issue_claim_workflow_reference(run, key, execution, (&issue.to_string(), None))
+    }
+
+    pub(crate) fn issue_claim_workflow_reference(
+        &mut self,
+        run: Uuid,
+        key: &str,
+        execution: Uuid,
+        reference: (&str, Option<&str>),
+    ) -> Result<ClaimWorkflow> {
         self.agent_transaction(run, key, execution, |tx, run| {
-            let issue = issue.to_string();
             let (project, _) = agent_scope(tx, run)?;
-            issues::require_project_issue(tx, &project, &issue)?;
+            let issue = claimed_workflow_issue(tx, &project, reference)?;
             live_claim_for_issue(tx, run, &issue)?;
             inspect_claim_issue(tx, &project, &issue)
         })

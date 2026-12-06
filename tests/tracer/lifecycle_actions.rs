@@ -462,6 +462,22 @@ fn owner_explicitly_activates_the_qualified_sibling_backlog_issue() {
         )
     };
     assert_eq!(request(&url, &path, EXTERNAL, slug, &current).status(), 403);
+    assert_eq!(
+        request(&url, "/v1/issues/1/activation", USER, slug, &current).status(),
+        422
+    );
+    assert_eq!(
+        request(
+            &url,
+            "/v1/projects/auto/issues/1/activation",
+            USER,
+            slug,
+            &current
+        )
+        .status(),
+        404
+    );
+    assert_eq!(inspect(&url), current);
     let get = |path: &str, key: &str| {
         http()
             .get(format!("{url}{path}"))
