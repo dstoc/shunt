@@ -1,0 +1,120 @@
+# Issues and workflows
+
+An issue belongs to a project and follows a workflow. A workflow defines the states an issue can enter, the actions that connect them, and the evidence required by each action. The routing policy decides who can act on ready work. The examples below use a member's key and the `work/default` project from [server setup](installed-server.md). Replace those IDs with yours.
+
+## Find and create issues
+
+```sh
+export SHUNT_PROJECT=work/default
+shunt issue create --title 'Review the checklist' --description 'Confirm the release steps.'
+shunt issue list
+shunt issue list --search checklist --json
+shunt issue show work/default/1
+shunt issue show 1
+```
+
+These examples assume a fresh project, where the first issue is number 1. Otherwise, use the number from `issue list`.
+
+Use `INSTANCE/PROJECT/NUMBER` to identify an issue without relying on shell settings. Use IDs, not display names. In a selected project, you can use a number or UUID alone. Set `SHUNT_PROJECT` for your shell or pass `shunt --project INSTANCE/PROJECT` for one command. An agent run uses its admitted project; a qualified reference must match it.
+
+List searches match literal title text. In JSON, pass a non-null `next_cursor` to `--cursor` with the same filters to get the next page. A page can be empty and still have a cursor. Use `show` to read the full description, current version, and state.
+
+Pass `--description - < description.md` to read Markdown from stdin. The new issue uses the project’s default workflow unless you pass `--workflow-id UUID` as a member. It starts in the current initial state. An issue created by an agent stays outside the workflow until a member or authorized integration approves it. Use `issue approve ISSUE --base-version VERSION` or `issue reject ISSUE --base-version VERSION`. Approval starts the first state visit. Rejection keeps the issue in history and removes its effect as a blocker.
+
+Where a write takes a base version, use the version you observed. If Shunt reports that it changed, read the issue again before deciding whether the write is still appropriate. Where a command accepts a request ID, save it before sending a write you may need to retry. If the response is lost, reuse that ID with the same inputs.
+
+## Understand an issue's status
+
+In `issue show`, `workflow_state` is the workflow state UUID. `effective_status` describes whether the issue is ready, blocked, parked, or otherwise outside normal pickup. `route` shows the current destination, or why routing is held or ineligible. `pickup_hold_reason` can report a separate operational hold, such as a paused project or unavailable repository. A ready issue is not necessarily assigned to an agent.
+
+Use `issue park ISSUE --base-version VERSION` to prevent pickup, and `issue resume ISSUE --base-version VERSION` to resume either a manually parked issue or one parked after repeated stalls. A parked issue leaves both the agent and external actor queues. Manual parking revokes any claim on that issue without adding a strike. It does not change the workflow state or cancel the rest of the run. Resume does not bypass blockers, routing, or project pause. See [project and runner controls](runner-activity.md#control-pickup-and-stop-work) to stop work already in progress.
+
+## Comment, label, and link work
+
+Create a second issue to try the relation commands. Use the `version` returned by `issue label list` for the label write.
+
+```sh
+shunt issue comment 1 --body 'Checklist drafted.' --blind
+shunt issue comments 1
+shunt issue label list 1
+shunt issue label add 1 manual-check --base-version "$version"
+shunt issue block 1 2
+shunt issue unblock 1 2
+shunt issue duplicate add 2 1
+```
+
+Use `--body -` to read a comment from stdin. Use `--base-version VERSION` instead of `--blind` if the comment depends on the issue you just read. Members can edit their own comments with `issue comment-edit ISSUE COMMENT --base-revision REVISION --body TEXT`. Take the original `issue_version` as the comment ID and the current `revision` from `issue comments`. Use `issue comment-history ISSUE COMMENT` to read the retained revisions. Use `issue edit ISSUE --task TITLE --base-version VERSION` to change an issue title without changing its description.
+
+Labels are exact, case-sensitive names. Use the version from `issue label list` when adding or removing one. A label can change the published route if the instance policy reads it; it does not end a live claim.
+
+`issue block PREREQUISITE DEPENDENT` prevents new pickup of the dependent while the prerequisite is open. A prerequisite that is a duplicate resolves to its canonical issue. To set links while creating an issue, pass repeatable `--blocked-by ISSUE` or `--blocks ISSUE`, or pass `--duplicate-of ISSUE`. These links stay within the new issue's project. A run can set either blocker relation on create without claiming the existing issue, but cannot use `--duplicate-of` on create. To edit a blocker between existing issues, an agent must hold a live claim on at least one endpoint, and both issues must be in its project.
+
+A duplicate keeps its own history and links, but does not enter the agent queue. Use `issue duplicate move ALIAS OLD_TARGET NEW_TARGET` to retarget it or `issue duplicate remove ALIAS TARGET` to remove the link. Duplicate links stay within one project. A run can add or remove one if it claims either endpoint. Retargeting requires a live claim on the alias or on both direct targets.
+
+## Inspect and take a workflow action
+
+For this example, select an issue routed to a member and a workflow action
+that a member may take. The quickstart's agent-only policy can leave
+`available_actions` empty for your member key. An agent uses its run key on a
+claimed issue instead.
+
+```sh
+shunt issue actions work/default/1
+shunt issue transition work/default/1 "$action" \
+    --base-version "$version" --workflow-revision "$revision"
+```
+
+Set `action`, `version`, and `revision` from the same `issue actions` response: an exact name in `available_actions`, plus `version` and `workflow_revision`. Use the current observation rather than choosing an older workflow definition. A stale observation or a change to the route can stop the action; inspect again before retrying.
+
+Members can take eligible actions on work routed to them. Integration actions require both a current project grant and a matching route. An agent needs a live claim for that state visit. Backlog activation and terminal reopening use configured actions too, but do not require a route. An archived project or restore hold prevents new actions.
+
+`issue move ISSUE --state STATE_UUID --base-version VERSION` is a direct move between active states, not a workflow action. Only members and integrations explicitly granted `direct-move` can use it. It bypasses action gates, starts a new state visit, and releases any claim on that issue. Add `--workflow-id UUID` to move into a different workflow.
+
+### Claim work during an agent run
+
+Within an admitted run, pass an item from `issue queue` unchanged as JSON to `issue claim --candidate JSON`. Listing an issue does not reserve it. Re-read the queue if the candidate is no longer available. Use `issue list --claimed` to see outstanding claims. A state-changing action releases the claim. If a prerequisite blocks progress, `issue handoff ISSUE --base-version VERSION` releases the claim without changing the workflow state and records why.
+
+## Attach and use evidence
+
+Read the current `version` from `issue show` before attaching.
+
+```sh
+shunt artifact attach 1 checklist --file ./checklist.md \
+    --content-type text/markdown --base-version "$version"
+shunt artifact list 1
+shunt artifact show 1 checklist
+shunt artifact get 1 checklist --version 1 --out ./saved-checklist.md
+```
+
+Choose one source: `--file PATH`, `--folder DIR`, `--text` (UTF-8 on stdin), `--link URL`, or `--pull-request URL`. Link artifacts use absolute HTTP(S) URLs and pull request artifacts use HTTPS. Shunt stores URLs without fetching them. Agents with a live claim can attach evidence other than folders. Folders are member-managed snapshots of up to 16 regular files; they do not follow symlinks. Use an unused output path for `artifact get`. Omit `--version` to get the current version.
+
+Version numbers start at 1 for each case-sensitive name on each issue. Use the number to download a specific version and the immutable `version_id` for a workflow gate. A gate checks the latest version of the named artifact published during the current state visit. That version must satisfy the configured kind and any required media-type prefix. A newer mismatch does not fall back to an older version.
+
+Read `artifact_gates` from `issue actions`. For a gated transition, pass one `--evidence-version UUID` per satisfied gate, in definition order. Shunt pins the accepted versions to the action. If the issue returns to the same state, publish or reaffirm the evidence during that new visit. To reaffirm, use `artifact reaffirm ISSUE NAME CURRENT_VERSION_UUID --base-version VERSION --request-id UUID`. Shunt creates a new version that refers to the same content.
+
+## Manage workflow definitions
+
+Workflow definitions are shared within an instance. Export the definition used by a project with a direct member key authorized to manage it:
+
+```sh
+shunt --project work/default project show
+shunt --instance work workflow definition show "$workflow_id" > workflow.json
+shunt --instance work workflow definition edit "$workflow_id" workflow.json
+```
+
+Set `workflow_id` from `default_workflow_id`. Edit the file before submitting it, preserving its ID, observed revision, and the IDs of retained states. A state ID cannot change category. Edits publish a new revision without moving issues out of their current state. Use `definition show ID --revision N` to read an earlier revision. To create a separate workflow, use `workflow definition create FILE` with a new workflow UUID, unique name, its own state and transition IDs, and no `revision` field.
+
+To change the workflow used for future issues, read `default_workflow_revision` from `project show`, then use `project set-default-workflow WORKFLOW_ID --base-revision REVISION` in the selected project. It does not move existing issues.
+
+## Grant an integration access
+
+An instance owner registers a key for a named integration with `shunt --instance work integration key register ACTOR --key-out PATH`. Use a new private path and give the credential only to the integration.
+
+An instance owner can grant a named integration access to selected project IDs or to all projects in the instance, including those created later. Read the opaque `version` with `shunt --instance work integration grant show ci` before a change. For example, to let a registered `ci` integration create issues in `default`:
+
+```sh
+shunt --instance work integration grant set ci default \
+    --capability create-issue --base-version "$grant_version"
+```
+
+A grant replaces both the project selection and the capability set. Add only capabilities the integration needs. A project grant does not give it unrestricted workflow access. An integration cannot claim work as an agent. See [activity streams](issue-activity.md#follow-an-integration-queue) for how to follow routed work and [context and journals](guidance-and-journals.md) for scoped access to those resources.

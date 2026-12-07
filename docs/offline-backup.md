@@ -1,48 +1,64 @@
-# Offline deployment maintenance
+# Back up and restore a deployment
 
-Back up the whole deployment, including the registry and every named instance. Installations with one instance use the same commands.
+An offline backup includes the deployment registry and every named instance. It includes all database-stored artifact versions and their bytes. It does not include the server seed, key files, or Git repositories. Back those up separately. Restrict access to the bundle: databases can contain task text, comments, logs, policy, and execution history.
 
-Stop the server before taking a backup. Use directories owned by the operator for the source, destination parent, and temporary files. Keep those paths stable for the entire command. Other processes with write access could replace a path between checks. Use a fresh destination name for each backup and restore.
+## Create and verify a backup
 
-The bundle contains `manifest.json`, `registry.sqlite3`, and the `instances/` directory. The databases can contain sensitive task text, comments, logs, routing policy, and execution history. Restrict access to the bundle. Back up the server seed, credentials, and Git repositories separately. The SHA-256 digest detects changes relative to the manifest. The operator must establish the provenance of the manifest.
+Stop the server and wait for it to exit. Use private operator-controlled directories for the deployment, the backup's parent, and temporary files. Keep those paths stable during maintenance. Use an unused destination for each backup or restore.
 
-Backup creation, verification, and restore require the current schema. Before 1.0.0, Shunt does not migrate older databases. Keep the original database and backup bundle if the current build cannot use them.
-
-Verification checks the manifest, SQLite integrity, foreign keys, artifact numbering and hashes, and folder manifests. It checks transition evidence against the action requirement recorded at the time. Primary and related activity retain the definition revision of the issue they describe. Verification checks each revision against the issue’s workflow when the event occurred. It also validates settlements, comments, cancellation, and resume. Direct moves retain the source and destination revisions, the exact revoked claim when present, and the acting key and grant at the time of the move. Integration-created issues retain their creation actor, credential, grant, and initial consent. Integration proposal decisions retain the reviewer, credential, and grant used at the time.
-
-Restore sets a fresh dispatch hold in a private staged copy, retires the snapshot’s integration credential and any active explicit grant, validates it, and publishes the directory. Neither the restored snapshot bearer nor any later source bearer is accepted by the copy. Activating the copy does not restore integration access. Register a fresh credential and grant only the needed scope after activation. Restore leaves the source deployment and backup unchanged. The restored deployment includes `restore-manifest.json`. For each instance, it records the snapshot and restored database digests, schema, restore ID, live claims, and outstanding stop holds.
-
-A restored server accepts connections and exact recovery reports. It withholds new claims, assignment replay, start admission, execution launch and run-authored workflow completion. Recovery deadlines continue to apply. An outstanding process stop hold requires exact stop evidence. Restarting the restored deployment preserves its dispatch holds. Ordinary restarts preserve the existing dispatch posture.
-
-If publication succeeds but syncing the destination parent fails, the command exits with an error and the destination may already be visible. Its durability after a crash is unknown. Verify the source bundle and check the destination database against the restored digest before starting it.
-
-Set `SHUNT_SERVER_SEED` to the deployment seed. Use two unused destination paths.
+Set `SHUNT_SERVER_SEED` to the deployment seed. These examples assume the deployment is at `/srv/shunt/deployment`.
 
 ```sh
 shunt instance backup --deployment /srv/shunt/deployment /srv/backups/shunt-001
 shunt instance verify /srv/backups/shunt-001
-shunt instance restore /srv/backups/shunt-001 /srv/restore/shunt-001
-shunt serve --deployment /srv/restore/shunt-001
 ```
 
-After starting the restored server, inspect each instance’s hold with its owner key. Replace `work` with the instance ID. Fence the original deployment and reconcile its reservations and outstanding local stops. Set `restore_id` to the ID in the status response. Only then confirm fencing and release that hold.
+Verification checks the bundle manifest, database integrity, stored artifacts, and application records such as evidence and execution history. The hashes detect changes relative to the manifest; keep the manifest somewhere you trust. Use a build that supports the bundle's schema.
+
+## Restore in isolation
+
+```sh
+shunt instance restore /srv/backups/shunt-001 /srv/restore/shunt-001
+shunt serve --deployment /srv/restore/shunt-001 --listen 127.0.0.1:3001
+```
+
+Restore validates the copy and gives each instance its own dispatch hold. It leaves the source deployment and backup unchanged. In the restored directory, `restore-manifest.json` records each instance’s restore ID, database digests, live claims, and pending stop obligations.
+
+Keep the restored server on an isolated, trusted connection first. Set
+`SHUNT_SERVER` to the address printed by the **restored** server before you
+inspect or change access. For the example above:
+
+```sh
+export SHUNT_SERVER=http://127.0.0.1:3001
+```
+
+Member access reflects the snapshot, not any changes since it was taken. Review `shunt --instance work member list` and revoke stale grants before exposing the server or releasing the hold. The hold does not block reads by credentials that were active in the snapshot.
+
+Restore retires the snapshot’s integration credentials and withdraws its grants. Source integration credentials do not work on the restored server, including ones issued after the backup. If an integration still needs access, register a fresh credential and grant
+only the necessary scope after activation. To re-register an existing
+integration name, read its current `version` with
+`shunt --instance work integration key show ACTOR` and pass the token to
+`integration key register` with `--base-version`. A new name does not need that
+token.
+
+## Reconcile and resume
+
+With the instance owner's key, inspect each instance's hold on the restored server:
 
 ```sh
 shunt --instance work restore status
+```
+
+Prevent the original deployment from serving or dispatching. Reconcile its reservations and obtain required stop confirmation for the exact execution from the runner supervising it. A replacement runner cannot certify that the original execution stopped. If you cannot verify a required stop, leave dispatch held.
+
+After fencing and reconciliation, set `restore_id` to the ID from the status response:
+
+```sh
 shunt --instance work restore activate "$restore_id" --original-fenced
 ```
 
-Activation checks for unresolved live claims and stop holds in the same transaction as release. If activation reports a stale restore ID, run `restore status` against the same instance. Check the current restore ID before retrying.
+Activation requires all runs and reservations to be resolved and all required stops to be verified, even for a run that never claimed an issue. An old restore ID is not valid for another restore; read the current status before retrying. Releasing one hold does not release another instance’s hold or free its occupied slots.
 
-If activation reports unresolved reservations or outstanding stop proof, reconcile the reservations and obtain any required verified stop from the supervising runner. A replacement runner cannot certify the previous runner's execution tree. Keep dispatch held when stop proof is unavailable. [Local stop recovery](local-tracer.md#recover-a-local-attempt)
+A held server accepts connections and authorized recovery reports. It does not start or reassign agent work. Restarting the restored server does not remove the hold. Recovery deadlines still apply.
 
-Scheduling and manual triggers are outside the current tracer.
-
-
-### Reconcile membership before exposing a restored copy
-
-Member grants in a backup reflect the snapshot, not any later withdrawals.
-Start the restored server on an isolated, trusted connection. Review
-`shunt --instance work member list` and revoke stale grants before you expose the server or
-release its restore hold. The hold blocks dispatch, not reads by credentials
-that were active in the snapshot.
+If the command reports a final sync failure, the new directory may already be visible but may not survive a crash. Verify the source bundle and check the restored databases against the recorded digests before starting the copy.

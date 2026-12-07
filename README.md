@@ -1,42 +1,18 @@
 # Shunt
 
-Shunt is a self-hosted work orchestrator in Rust. It moves issues through workflows shared by people, external programs, and agent runners.
+Shunt is a self-hosted issue and workflow system for people, integrations, and agent runners. A workflow defines which actions can move an issue to another state and what evidence each action requires. Routing decides who can take the next step.
 
-[Run an issue locally](docs/local-tracer.md). Start the loopback server and runner, execute a trusted command in a fresh Git checkout, then restart the server and read the result from SQLite with `shunt issue show`.
+[Install Shunt and run your first issue](docs/installed-server.md). The guide starts one named instance on Linux, registers a runner, and runs a trusted local command without a model provider.
 
-For one trusted command, the Linux runner uses one slot and the `local-command/fixed` model and effort pair. Use [runner TOML](docs/local-tracer.md#declare-capacity-and-launch-an-agent) to configure multiple harness profiles, their project scopes, and their shared daemon capacity.
+## User guides
 
-Live Codex execution and provider behavior remain unverified. The [Codex transport test](tests/fixtures/codex_transport/README.md) uses a synthetic peer.
+- [Issues and workflows](docs/issues-and-workflows.md): create issues, find available actions, manage prerequisites, and attach evidence.
+- [Deployments](docs/local-deployment.md): provision named instances, manage access, and select projects.
+- [Runners](docs/runners.md): configure harness profiles, slot limits, and executor wrappers.
+- [Context and journals](docs/guidance-and-journals.md): give agents instructions, workspace inputs, and shared notes.
+- [Issue activity](docs/issue-activity.md) and [runner activity](docs/runner-activity.md): follow changes and review operational events.
+- [Backup and restore](docs/offline-backup.md): protect deployment data and safely resume work after a restore.
 
-## Operator guide
+## Contributing
 
-- [Install and run Shunt](docs/installed-server.md).
-- [Find issues](docs/local-tracer.md#find-issues) by number, task text or workflow state.
-- [Start with a configured workflow](docs/first-release-acceptance.md#run-the-installed-command-check) and follow an agent claim through external acceptance.
-- [Publish a file as workflow evidence](docs/local-tracer.md#attach-issue-evidence) from an admitted agent or with the owner key.
-- [Configure Rego routing](docs/local-tracer.md#instance-routing-policy). Read or replace the instance policy and inspect why an issue is waiting.
-- [Follow issue activity](docs/issue-activity.md). Stream changes for one issue and resume from a saved checkpoint after a disconnect.
-- Manage prerequisites with [direct blockers](docs/local-tracer.md#direct-blockers) and resolve [duplicate issues](docs/local-tracer.md#duplicate-issues). A blocker clears when its canonical issue enters its terminal state.
-- [Review quarantined work and inspect a handoff](docs/local-tracer.md#propose-work-review-it-and-confirm-a-handoff). After reassignment, use the direct user key with `shunt issue show work/ops/42 --run RUN_ID` to read the earlier attempt’s logs and result.
-- [Stop the server cleanly](docs/local-tracer.md#reopen-the-result) and wait for it to exit before you [create, verify or restore an offline backup](docs/offline-backup.md).
-
-With a Shunt installation that includes generated JSON help, run this command in the same shell where you set `prefix` to see the `ConfigReport` type used by `shunt config --json`.
-
-```sh
-"$prefix/bin/shunt" config --help
-```
-
-## Development
-
-- [Proposal and implementation milestones](docs/proposal.md)
-- [Manifesto](manifesto.md)
-- [Contributor guidelines](AGENTS.md)
-
-From the repository root, use rustup to install the pinned toolchain, including rustfmt and Clippy. Then run the same checks as GitHub Actions.
-
-```sh
-rustup toolchain install
-scripts/all-checks.sh
-```
-
-For builds with cached dependencies, see [offline verification](docs/verification.md#offline-verification).
+Read the [contributor guidelines](AGENTS.md) and [design proposal](docs/proposal.md). Run `rustup toolchain install` and `scripts/all-checks.sh` from the repository root. See [verification](docs/verification.md) for test prerequisites and offline checks.
