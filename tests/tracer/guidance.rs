@@ -121,7 +121,8 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
     instance.configure_fixed_runner();
     let issue = named_new_issue(&instance, "first");
     let (stream, assignment) = instance.launch_default_agent();
-    assert_eq!(assignment.as_object().unwrap().len(), 4);
+    assert_eq!(assignment["project"], "work/default");
+    assert_eq!(assignment["profile"], "local");
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();

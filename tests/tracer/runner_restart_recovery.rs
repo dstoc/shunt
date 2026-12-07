@@ -1,6 +1,5 @@
 use std::os::unix::process::ExitStatusExt as _;
 
-use super::declarations::declaration;
 use super::deployment::NamedInstance;
 use super::proxy::{Proxy, RestartAt};
 use super::*;
@@ -22,22 +21,20 @@ fn restart_at(checkpoint: RestartAt) {
 
     // Use a separate per-run supervisor that survives the daemon, but give
     // this model pair only one slot so the old and new runs cannot overlap.
-    let mut profile = declaration(1, "fixture", &[("local-command", "fixed")]);
-    profile["total_slots"] = json!(2);
-    profile["enabled_agents"] = json!([instance.default_scope()]);
-    let profile_path = root.path().join("declaration.json");
-    fs::write(&profile_path, serde_json::to_vec(&profile).unwrap()).unwrap();
     let invoked = root.path().join("invoked");
     let acknowledged = root.path().join("acknowledged");
     let (proxy, control) = Proxy::pause_for_restart(instance.origin.clone(), checkpoint);
     let runner = |endpoint: &str| {
-        Process(
-            runner_command(endpoint)
-                .arg("--declaration")
-                .arg(&profile_path)
-                .args([
-                    "--", "/bin/sh", "-ec",
-                    r#"
+        let profile = RunnerFixtureProfile {
+            name: "fixture",
+            slots: 1,
+            harness: "local-command",
+            scopes: &["work/default"],
+            pairs: &[("local-command", "fixed")],
+            command: &[
+                "/bin/sh",
+                "-ec",
+                r#"
                         cat >/dev/null
                         printf '%s\n' "$SHUNT_AGENT_RUN" >> "$1"
                         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
@@ -47,9 +44,13 @@ fn restart_at(checkpoint: RestartAt) {
                         version=$(printf '%s' "$candidate" | jq -er .version)
                         "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
                     "#,
-                    "fixture",
-                ])
-                .args([&invoked, &acknowledged])
+                "fixture",
+                invoked.to_str().unwrap(),
+                acknowledged.to_str().unwrap(),
+            ],
+        };
+        Process(
+            runner_config_command(root.path(), endpoint, 2, &[profile])
                 .spawn()
                 .unwrap(),
         )

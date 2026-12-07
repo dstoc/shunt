@@ -141,6 +141,13 @@ pub struct Assignment {
     pub run_key: String,
     pub model: String,
     pub effort: String,
+    /// Frozen profile identity selected by the server.
+    pub profile: String,
+    /// Canonical instance/project reference.
+    pub project: String,
+    /// Names from the frozen workflow definition, not UUIDs.
+    pub workflow: String,
+    pub state: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, ts_rs::TS)]

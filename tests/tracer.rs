@@ -92,6 +92,8 @@ mod runner_multiple;
 mod runner_pickup;
 #[path = "tracer/runner_registry.rs"]
 mod runner_registry;
+#[path = "tracer/runner_wrapper_profiles.rs"]
+mod runner_wrapper_profiles;
 #[path = "tracer/self_development.rs"]
 mod self_development;
 #[path = "tracer/shutdown.rs"]
@@ -283,6 +285,67 @@ fn runner_command(url: &str) -> Command {
         .env("SHUNT_API_KEY", RUNNER)
         .env("SHUNT_SERVER", url)
         .args(["runner"]);
+    cmd
+}
+
+struct RunnerFixtureProfile<'a> {
+    name: &'a str,
+    slots: u16,
+    harness: &'a str,
+    scopes: &'a [&'a str],
+    pairs: &'a [(&'a str, &'a str)],
+    command: &'a [&'a str],
+}
+
+fn runner_config_command(
+    dir: &Path,
+    origin: &str,
+    slots: u16,
+    profiles: &[RunnerFixtureProfile<'_>],
+) -> Command {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    writeln!(
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dir.join("runner.key"))
+            .unwrap(),
+        "{RUNNER}"
+    )
+    .unwrap();
+    let mut config = format!(
+        "[server]\nurl = {origin:?}\n[runner]\nkey_file = \"runner.key\"\nslots = {slots}\n"
+    );
+    for profile in profiles {
+        let pairs = profile
+            .pairs
+            .iter()
+            .map(|(model, effort)| format!("{{ model = {model:?}, effort = {effort:?} }}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            config,
+            "\n[profiles.{}]\nslots = {}\nharness = {:?}\nenabled_agents = {}\nmodels = [{pairs}]\ncommand = {}\n",
+            profile.name,
+            profile.slots,
+            profile.harness,
+            json!(profile.scopes),
+            json!(profile.command),
+        )
+        .unwrap();
+    }
+    let path = dir.join("runner.toml");
+    fs::write(&path, config).unwrap();
+    let mut cmd = runner_command(origin);
+    cmd.env_remove("SHUNT_SERVER")
+        .env_remove("SHUNT_API_KEY")
+        .arg("--config")
+        .arg(path);
     cmd
 }
 

@@ -169,6 +169,14 @@ pub(super) fn assert_no_offer(stream: BufReader<reqwest::blocking::Response>) {
     );
 }
 
+pub(super) fn executor_input(assignment: &Value) -> Value {
+    json!({
+        "run_id": assignment["run_id"],
+        "model": assignment["model"],
+        "effort": assignment["effort"],
+    })
+}
+
 pub(super) fn run_executor(
     url: &str,
     assignment: &Value,
@@ -176,7 +184,10 @@ pub(super) fn run_executor(
     paths: &[&Path],
 ) -> Process {
     let mut executor = command();
-    executor.env("SHUNT_SERVER", url).args(["execute"]);
+    executor
+        .env("SHUNT_SERVER", url)
+        .env("SHUNT_API_KEY", assignment["run_key"].as_str().unwrap())
+        .args(["execute"]);
     let mut child = Process(
         executor
             .args(["--", "/bin/sh", "-ec", script, "fixture"])
@@ -186,7 +197,7 @@ pub(super) fn run_executor(
             .spawn()
             .unwrap(),
     );
-    serde_json::to_writer(child.0.stdin.take().unwrap(), assignment).unwrap();
+    serde_json::to_writer(child.0.stdin.take().unwrap(), &executor_input(assignment)).unwrap();
     child
 }
 

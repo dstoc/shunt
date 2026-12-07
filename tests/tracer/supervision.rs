@@ -472,20 +472,6 @@ fn two_local_profiles(failure: Failure) {
             .unwrap();
     };
     set_pairs(1, vec![a.clone(), b.clone()]);
-    let declaration = root.path().join("parallel.json");
-    fs::write(
-        &declaration,
-        serde_json::to_vec(&json!({
-            "version":1, "sequence":1, "total_slots":2,
-            "enabled_agents":[instance.default_scope()],
-            "groups":[
-                {"id":"a","slots":1,"pairs":[{"model":a["model"],"effort":a["effort"],"harness":"local-command"}]},
-                {"id":"b","slots":1,"pairs":[{"model":b["model"],"effort":b["effort"],"harness":"local-command"}]}
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
     let issues: Vec<_> = (1..=3)
         .map(|n| named_new_issue(&instance, &format!("parallel issue {n}")))
         .collect();
@@ -510,13 +496,35 @@ fn two_local_profiles(failure: Failure) {
         while test ! -e "$1/release-$model"; do sleep 0.02; done
         "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
     "#;
+
+    let command = [
+        "/bin/sh",
+        "-ec",
+        claim_one,
+        "fixture",
+        root.to_str().unwrap(),
+    ];
+    let profiles = [
+        RunnerFixtureProfile {
+            name: "a",
+            slots: 1,
+            harness: "local-command",
+            scopes: &["work/default"],
+            pairs: &[("fixture-a", "high")],
+            command: &command,
+        },
+        RunnerFixtureProfile {
+            name: "b",
+            slots: 1,
+            harness: "local-command",
+            scopes: &["work/default"],
+            pairs: &[("fixture-b", "low")],
+            command: &command,
+        },
+    ];
     let runner = Group(Process(
-        runner_command(&instance.origin)
+        runner_config_command(root, &instance.origin, 2, &profiles)
             .process_group(0)
-            .arg("--declaration")
-            .arg(&declaration)
-            .args(["--", "/bin/sh", "-ec", claim_one, "fixture"])
-            .arg(root)
             .spawn()
             .unwrap(),
     ));

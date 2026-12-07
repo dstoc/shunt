@@ -139,13 +139,8 @@ jq -n --arg source "$work/repo" '{
     --request PUT --header 'Content-Type: application/json' --data-binary @- \
     "$instance_url/v1/projects/default/context/items/$repo_item" > /dev/null
 id=$(issue create --title 'Verify the fixture checkout' | jq -er .issue_id)
-state=$(issue show "$id" | jq -er .workflow_state)
-workflow=$(curl --silent --show-error --fail-with-body \
-    --header @<(printf 'Authorization: Bearer %s\n' "$user_key") \
-    "$instance_url/v1/projects/default/pickup" | jq -er .default_workflow_id)
-
 SHUNT_API_KEY="$runner_key" SHUNT_SERVER="$url" "$bin" runner \
-    --enable-agent "work/default/$workflow/$state" -- /bin/sh -ec '
+    --enable-agent work/default -- /bin/sh -ec '
     cat >/dev/null
     test "$(cat source/fixture.txt)" = shunt-fixture
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
@@ -515,7 +510,7 @@ Resume clears that issue's strikes, advances its version once, and records `issu
 
 ## Configure project agent pairs
 
-A fresh named instance enables `local-command` with effort `fixed` for the `default` project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. Without a declaration file, the local command runner offers only the fixed pair.
+A fresh named instance enables `local-command` with effort `fixed` for the `default` project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. Without a TOML configuration file, the local command runner offers only the fixed pair.
 
 Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt --instance work workflow definition show "$workflow_id"`. Set `project` to an `instance/project` reference such as `work/ops`. If you omit `--project`, set `SHUNT_PROJECT`. This example starts with an unconfigured state.
 
@@ -533,34 +528,43 @@ A stale revision returns HTTP 409. Read the setting again before retrying a chan
 
 ## Declare capacity and launch an agent
 
-The daemon uses its runner key to open `POST /v1/work-availability` with its declaration. To run more than one local command at once, use `shunt runner --declaration PATH -- COMMAND`. The JSON file supplies a runner-wide slot limit and group limits. Each group lists the model and effort pairs that the trusted command can handle. For example:
+For multiple commands, start one daemon with `shunt runner --config runner.toml`. Each profile declares the harness and the model and effort pairs its command can run. The daemon uses one registered runner key and one connection. Example:
 
-```json
-{
-  "version": 1,
-  "sequence": 1,
-  "total_slots": 2,
-  "groups": [
-    {"id":"a","slots":1,"pairs":[{"model":"fixture-a","effort":"high","harness":"local-command"}]},
-    {"id":"b","slots":1,"pairs":[{"model":"fixture-b","effort":"low","harness":"local-command"}]}
-  ],
-  "enabled_agents": [{
-    "instance_id": "work",
-    "project_id": "default",
-    "workflow": "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
-    "state": "b27b9e16-41d0-486a-90cf-b0681f9a0056"
-  }]
-}
+```toml
+[server]
+url = "http://127.0.0.1:3000"
+
+[runner]
+key_file = "runner.key"
+slots = 2
+
+[profiles.a]
+slots = 1
+harness = "local-command"
+enabled_agents = ["work/default"]
+models = [{ model = "fixture-a", effort = "high" }]
+command = ["/absolute/path/to/harness-a"]
+
+[profiles.b]
+slots = 1
+harness = "local-command"
+enabled_agents = ["work/ops"]
+models = [{ model = "fixture-b", effort = "low" }]
+command = ["/absolute/path/to/harness-b"]
 ```
 
-Configure the same pairs for the project state. Shunt passes the selected pair to the command in the launch JSON; it does not install or discover a model for the command. A file-based declaration must include the `enabled_agents` list with an `instance_id`, `project_id`, `workflow`, and `state` per scope. Do not also pass `--enable-agent`. Without a file, the daemon uses one slot and the fixed `local-command` pair.
+Set the server URL and register the key before starting the daemon. Relative key paths resolve from the TOML file, and command executables must have absolute paths. Configure matching pairs for each eligible project state. Shunt passes the selected pair to the command in the launch JSON; it does not install or discover models for the command. Restart the daemon to reload the file. Each profile's encoded command configuration must fit in 32 KiB.
 
-The response header `Shunt-Runner-Generation` identifies the active connection. A new connection with the same runner key supersedes it without affecting other runners. Use that runner's key and `PUT /v1/runner/declarations/{generation}` to replace the declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. A group with a reservation must retain its ID even if its pairs are withdrawn.
+To wrap the executor, add an optional `executor = ["/absolute/path/to/wrapper"]` to a profile. Shunt appends the absolute path to its executable, `execute --`, and the profile's command arguments. The wrapper runs before workspace preparation. It receives the run-scoped `SHUNT_API_KEY`, the assigned `SHUNT_PROJECT` (for example, `work/ops`), and the exact names in `SHUNT_WORKFLOW` and `SHUNT_STATE`. It does not receive the registered runner key. Preserve stdin and stdout and finish with `exec "$@"` in a shell wrapper. Use stderr for diagnostics. The executor must consume the input and announce its execution ID within 10 seconds. The profile's `command` runs afterward in the prepared workspace.
 
-Use `shunt runner --enable-agent INSTANCE_ID/PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND` to enable an exact scope without a declaration file. Repeat it to enable more scopes within the 4 KiB limit. Use canonical IDs and select at least one scope to get work. The slot budget is shared across every enabled instance and project. A declaration replacement with an empty list withdraws all tuples. Withdrawing a tuple holds new launches and claims for it. Existing claims can finish, and the runner slot remains reserved until the existing recovery or verified-stop path releases it.
+Without a TOML file, `shunt runner --enable-agent work/default -- COMMAND` uses one slot and the `local-command/fixed` pair. Repeat `--enable-agent` to include other projects or instances. A selector such as `work` includes every eligible project in that instance, including projects added later. A selector such as `work/ops` includes only that project. Shunt still checks access, consent, routing, and state settings.
+
+The daemon opens `POST /v1/work-availability` with its declaration. The response header `Shunt-Runner-Generation` identifies the active connection. A new connection with the same runner key supersedes it without affecting other runners. Shunt counts both pending and admitted reservations against the selected profile and the daemon, and frees a stopped execution's slot only after the runner verifies the stop.
+
+The internal runner protocol supports declaration replacement with `PUT /v1/runner/declarations/{generation}` and a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. Changing a declaration does not transfer live capacity to a renamed profile. The JSON declaration and exact workflow/state tuple fixtures are protocol-level test paths, not runner CLI configuration formats.
 
 1. Each availability frame identifies a generation and an instance, project, workflow, and state. An offer reserves no issue.
-2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration uses a permitted model and effort pair with room in both its group and the runner, reserves one slot, and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
+2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration uses a permitted model and effort pair with room in both the profile and the daemon, reserves one slot, and returns the run key, selected profile, and assignment metadata. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
 3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
 4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim --candidate`. A candidate contains the issue UUID, issue number, and version. The server checks the observed version and current route and eligibility when committing the claim. It records the state entry itself. A route change alone leaves the candidate usable if the issue becomes eligible for that agent again at the same version. Re-entry advances the issue version, so an earlier candidate is stale. Use the same request ID and candidate to retry a claim after a lost response. An agent can hold multiple claims on its slot.
 

@@ -77,20 +77,94 @@ impl std::str::FromStr for EnabledAgent {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+/// Scope of one named harness profile. An instance scope includes its future projects.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Group {
-    id: String,
-    slots: u16,
-    pairs: Vec<Pair>,
+pub struct PickupScope {
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+impl PickupScope {
+    fn valid(&self) -> bool {
+        (1..=64).contains(&self.instance_id.len())
+            && self.instance_id.as_bytes()[0].is_ascii_alphanumeric()
+            && self
+                .instance_id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && self.project_id.as_deref().is_none_or(|project| {
+                crate::context::validate_id(project, "invalid project ID").is_ok()
+            })
+    }
+
+    fn matches(&self, project: &str) -> bool {
+        self.project_id.as_deref().is_none_or(|id| id == project)
+    }
+}
+
+impl std::str::FromStr for PickupScope {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (instance, project) = value
+            .split_once('/')
+            .map_or((value, None), |(instance, project)| {
+                (instance, Some(project.to_owned()))
+            });
+        let scope = Self {
+            instance_id: instance.into(),
+            project_id: project,
+        };
+        scope
+            .valid()
+            .then_some(scope)
+            .ok_or("expected INSTANCE_ID or INSTANCE_ID/PROJECT_ID using canonical IDs")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Pair {
-    model: String,
-    effort: String,
-    harness: String,
+pub struct Group {
+    id: String,
+    slots: u16,
+    pairs: Vec<Pair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scopes: Option<Vec<PickupScope>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pair {
+    pub model: String,
+    pub effort: String,
+    pub harness: String,
+}
+
+impl Group {
+    pub fn profile(id: String, slots: u16, pairs: Vec<Pair>, scopes: Vec<PickupScope>) -> Self {
+        Self {
+            id,
+            slots,
+            pairs,
+            scopes: Some(scopes),
+        }
+    }
+
+    fn permits_project(&self, project: &str) -> bool {
+        self.scopes
+            .as_ref()
+            .is_none_or(|scopes| scopes.iter().any(|scope| scope.matches(project)))
+    }
+}
+
+/// A concrete advertised profile and model/effort pair, not a dispatch decision.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct Capability<'a> {
+    pub profile: &'a str,
+    pub pair: ModelEffort<'a>,
+    pub harness: &'a str,
 }
 
 impl Pair {
@@ -141,6 +215,7 @@ impl Declaration {
             groups: vec![Group {
                 id: "local".into(),
                 slots: 1,
+                scopes: None,
                 pairs: vec![Pair {
                     model: choice.model.into(),
                     effort: choice.effort.into(),
@@ -149,6 +224,67 @@ impl Declaration {
             }],
         }
     }
+    pub fn profiles(total_slots: u16, groups: Vec<Group>) -> Result<Self, Rejected> {
+        let d = Self {
+            version: 1,
+            sequence: 1,
+            total_slots,
+            groups,
+            enabled_agents: None,
+            backoff_seconds: None,
+        };
+        d.validate(&[])?;
+        if d.total_slots == 0
+            || d.groups.is_empty()
+            || d.groups.iter().any(|g| {
+                g.slots == 0 || g.pairs.is_empty() || g.scopes.as_ref().is_none_or(Vec::is_empty)
+            })
+        {
+            return Err(Rejected::InvalidGroup);
+        }
+        Ok(d)
+    }
+
+    pub fn has_profiles(&self) -> bool {
+        self.groups.iter().any(|g| g.scopes.is_some())
+    }
+
+    pub fn profile_scopes(&self) -> impl Iterator<Item = &PickupScope> {
+        self.groups
+            .iter()
+            .filter_map(|g| g.scopes.as_deref())
+            .flatten()
+    }
+
+    pub fn instance_ids(&self) -> impl Iterator<Item = &str> {
+        self.profile_scopes()
+            .map(|scope| scope.instance_id.as_str())
+            .chain(
+                self.enabled_agents()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|scope| scope.instance_id.as_deref()),
+            )
+    }
+
+    pub fn permits_profile(
+        &self,
+        profile: &str,
+        pair: ModelEffort<'_>,
+        harness: &str,
+        project: &str,
+    ) -> bool {
+        self.total_slots > 0
+            && self.groups.iter().any(|g| {
+                g.id == profile
+                    && g.slots > 0
+                    && g.permits_project(project)
+                    && g.pairs
+                        .iter()
+                        .any(|p| p.as_pair() == pair && p.harness == harness)
+            })
+    }
+
     pub fn backoff_seconds(&self) -> Option<u16> {
         self.backoff_seconds
     }
@@ -166,6 +302,12 @@ impl Declaration {
     }
 
     pub fn permits_agent(&self, project: &str, workflow: &str, state: &str) -> bool {
+        if self.has_profiles() {
+            return self
+                .groups
+                .iter()
+                .any(|group| group.permits_project(project));
+        }
         self.enabled_agents().is_none_or(|scopes| {
             scopes.iter().any(|scope| {
                 scope.project_id == project && scope.workflow == workflow && scope.state == state
@@ -177,23 +319,14 @@ impl Declaration {
             .iter()
             .flat_map(|g| g.pairs.iter().map(Pair::as_pair))
     }
-    pub fn harness_for(&self, pair: ModelEffort<'_>) -> Option<&str> {
-        self.groups
-            .iter()
-            .flat_map(|group| &group.pairs)
-            .find(|candidate| candidate.as_pair() == pair)
-            .map(|candidate| candidate.harness.as_str())
-    }
-
-    fn group_for(&self, pair: ModelEffort<'_>) -> Option<&Group> {
-        self.groups
-            .iter()
-            .find(|g| g.pairs.iter().any(|p| p.as_pair() == pair))
-    }
-
     /// Compare scheduling-visible declarations, not heartbeat sequence or list order.
     pub fn same_advertised_capabilities(&self, other: &Self) -> bool {
-        type GroupShape<'a> = (&'a str, u16, Vec<(ModelEffort<'a>, &'a str)>);
+        type GroupShape<'a> = (
+            &'a str,
+            u16,
+            Vec<(ModelEffort<'a>, &'a str)>,
+            Option<BTreeSet<&'a PickupScope>>,
+        );
         fn shape(d: &Declaration) -> (u16, Vec<GroupShape<'_>>) {
             let mut groups = d
                 .groups
@@ -206,7 +339,12 @@ impl Declaration {
                         .map(|p| (p.as_pair(), p.harness.as_str()))
                         .collect();
                     pairs.sort_unstable();
-                    (g.id.as_str(), g.slots, pairs)
+                    (
+                        g.id.as_str(),
+                        g.slots,
+                        pairs,
+                        g.scopes.as_ref().map(|scopes| scopes.iter().collect()),
+                    )
                 })
                 .collect::<Vec<_>>();
             groups.sort_unstable();
@@ -256,11 +394,27 @@ impl Declaration {
             }
         }
         let mut groups = BTreeSet::new();
-        let mut pairs = BTreeMap::new();
+        let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
+        let profiles = self.has_profiles();
+        if profiles && self.enabled_agents.is_some() {
+            return Err(Rejected::InvalidEnabledAgents);
+        }
         for g in &self.groups {
-            if g.id.trim().is_empty() || !groups.insert(g.id.as_str()) {
+            if !valid_harness(&g.id) || !groups.insert(g.id.as_str()) {
                 return Err(Rejected::InvalidGroup);
             }
+            if let Some(scopes) = &g.scopes {
+                let mut unique = BTreeSet::new();
+                if scopes
+                    .iter()
+                    .any(|scope| !scope.valid() || !unique.insert(scope))
+                {
+                    return Err(Rejected::InvalidEnabledAgents);
+                }
+            } else if profiles {
+                return Err(Rejected::InvalidEnabledAgents);
+            }
+            let mut profile_pairs = BTreeSet::new();
             for p in &g.pairs {
                 if p.model.trim().is_empty()
                     || p.effort.trim().is_empty()
@@ -268,17 +422,20 @@ impl Declaration {
                 {
                     return Err(Rejected::InvalidPair);
                 }
-                if pairs.insert(p.as_pair(), g.id.as_str()).is_some() {
+                let owners = owners.entry(p.as_pair()).or_default();
+                if !profile_pairs.insert(p.as_pair()) || (!profiles && !owners.is_empty()) {
                     return Err(Rejected::DuplicatePair);
                 }
+                owners.insert(g.id.as_str());
             }
         }
         for charge in charges {
             // An empty group can retain its identity through capability withdrawal.
             if !groups.contains(charge.group)
-                || pairs
-                    .get(&charge.pair)
-                    .is_some_and(|&group| group != charge.group)
+                || (!profiles
+                    && owners
+                        .get(&charge.pair)
+                        .is_some_and(|groups| !groups.contains(charge.group)))
             {
                 return Err(Rejected::ChargedGroupChanged);
             }
@@ -286,18 +443,27 @@ impl Declaration {
         Ok(())
     }
 
+    fn has_capacity<'a>(
+        &self,
+        group: &Group,
+        used: impl Iterator<Item = Charge<'a>> + Clone,
+    ) -> bool {
+        used.clone().count() < usize::from(self.total_slots)
+            && used.filter(|c| c.group == group.id).count() < usize::from(group.slots)
+    }
+
     fn available_group<'a>(
         &self,
         pair: ModelEffort<'_>,
         used: impl Iterator<Item = Charge<'a>> + Clone,
     ) -> Option<&str> {
-        let group = self.group_for(pair)?;
-        if used.clone().count() >= usize::from(self.total_slots)
-            || used.filter(|c| c.group == group.id).count() >= usize::from(group.slots)
-        {
-            return None;
-        }
-        Some(&group.id)
+        self.groups
+            .iter()
+            .find(|group| {
+                group.pairs.iter().any(|p| p.as_pair() == pair)
+                    && self.has_capacity(group, used.clone())
+            })
+            .map(|g| g.id.as_str())
     }
 }
 
@@ -367,19 +533,68 @@ impl RunnerConnection {
         declaration.available_group(pair, charges.iter().copied())
     }
 
+    /// Declared capacity that could serve at least one project in this
+    /// instance. Check this before querying or enumerating projects.
+    pub fn has_available_capacity(&self, charges: &[Charge<'_>]) -> bool {
+        self.declaration().is_some_and(|declaration| {
+            declaration.groups.iter().any(|group| {
+                !group.pairs.is_empty()
+                    && group
+                        .scopes
+                        .as_ref()
+                        .is_none_or(|scopes| !scopes.is_empty())
+                    && declaration.has_capacity(group, charges.iter().copied())
+            })
+        })
+    }
+
+    /// Capacity-qualified capabilities in the instance projection. A scope here
+    /// narrows the declaration; the Store still authorizes the registered owner.
+    pub fn available_for_project(
+        &self,
+        project: &str,
+        charges: &[Charge<'_>],
+    ) -> impl Iterator<Item = Capability<'_>> {
+        self.declaration().into_iter().flat_map(move |declaration| {
+            declaration
+                .groups
+                .iter()
+                .filter(move |group| {
+                    group.permits_project(project)
+                        && declaration.has_capacity(group, charges.iter().copied())
+                })
+                .flat_map(|group| {
+                    group.pairs.iter().map(|pair| Capability {
+                        profile: &group.id,
+                        pair: pair.as_pair(),
+                        harness: &pair.harness,
+                    })
+                })
+        })
+    }
+
     /// Keep one authenticated global generation but expose only this store's scopes.
     pub fn for_instance(&self, instance: &str) -> Option<Self> {
         let (generation, declaration) = self.current.as_ref()?;
         let mut declaration = Declaration::clone(declaration);
-        let mut scopes = declaration.enabled_agents.take()?;
-        scopes.retain(|scope| scope.instance_id.as_deref() == Some(instance));
-        if scopes.is_empty() {
-            return None;
+        if declaration.has_profiles() {
+            for group in &mut declaration.groups {
+                if let Some(scopes) = &mut group.scopes {
+                    scopes.retain(|scope| scope.instance_id == instance);
+                }
+            }
+            declaration.profile_scopes().next()?;
+        } else {
+            let mut scopes = declaration.enabled_agents.take()?;
+            scopes.retain(|scope| scope.instance_id.as_deref() == Some(instance));
+            if scopes.is_empty() {
+                return None;
+            }
+            for scope in &mut scopes {
+                scope.instance_id = None;
+            }
+            declaration.enabled_agents = Some(scopes);
         }
-        for scope in &mut scopes {
-            scope.instance_id = None;
-        }
-        declaration.enabled_agents = Some(scopes);
         Some(Self {
             current: Some((*generation, Arc::new(declaration))),
         })
@@ -394,7 +609,11 @@ impl RunnerConnection {
             .filter(|c| c.state == ReservationState::Admitted);
         frozen.state == ReservationState::Pending
             && self.current.as_ref().is_some_and(|(_, declaration)| {
-                declaration.available_group(frozen.pair, admitted) == Some(frozen.group)
+                declaration.groups.iter().any(|group| {
+                    group.id == frozen.group
+                        && group.pairs.iter().any(|pair| pair.as_pair() == frozen.pair)
+                        && declaration.has_capacity(group, admitted.clone())
+                })
             })
     }
 }
@@ -474,7 +693,7 @@ mod tests {
             v["groups"][0]["pairs"][0]["harness"] = json!("other-harness")
         });
         assert!(!renamed.same_advertised_capabilities(state.declaration().unwrap()));
-        assert_eq!(renamed.harness_for(LOCAL), Some("other-harness"));
+        assert!(renamed.permits_profile("local", LOCAL, "other-harness", "default"));
         let bad = update(ONE, 2, |v| v["version"] = json!(2));
         assert_eq!(
             state.replace(g, bad, &[]),
@@ -526,6 +745,59 @@ mod tests {
         assert_eq!(state.claim_group(B, &charges), Some("b"));
         charges.extend([pending(B, "b"); 2]);
         assert_eq!(state.claim_group(B, &charges), None);
+    }
+
+    #[test]
+    fn projected_profiles_keep_identical_pairs_separate_and_share_the_daemon_cap() {
+        let profile = |id: &str, scope: &str, slots| {
+            Group::profile(
+                id.into(),
+                slots,
+                vec![Pair {
+                    model: LOCAL.model.into(),
+                    effort: LOCAL.effort.into(),
+                    harness: id.into(),
+                }],
+                vec![scope.parse().unwrap()],
+            )
+        };
+        let declaration = Declaration::profiles(
+            2,
+            vec![
+                profile("a", "work/default", 1),
+                profile("b", "work", 2),
+                profile("c", "lab", 2),
+            ],
+        )
+        .unwrap();
+        let mut connection = RunnerConnection::default();
+        connection.open(declaration, &[]).unwrap();
+        let work = connection.for_instance("work").unwrap();
+        let lab = connection.for_instance("lab").unwrap();
+        assert!(connection.for_instance("other").is_none());
+
+        let eligible = |conn: &RunnerConnection, project: &str, charges: &[Charge<'_>]| {
+            conn.available_for_project(project, charges)
+                .map(|target| {
+                    assert_eq!(target.pair, LOCAL);
+                    assert_eq!(target.profile, target.harness);
+                    target.profile.to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(eligible(&work, "default", &[]), ["a", "b"]);
+        assert_eq!(eligible(&work, "created-later", &[]), ["b"]);
+        assert_eq!(eligible(&lab, "default", &[]), ["c"]);
+        let held_a = Charge {
+            state: ReservationState::Admitted,
+            ..pending(LOCAL, "a")
+        };
+        let b = pending(LOCAL, "b");
+        assert!(work.has_available_capacity(&[held_a]));
+        assert_eq!(eligible(&work, "default", &[held_a]), ["b"]);
+        assert!(eligible(&lab, "default", &[held_a, b]).is_empty());
+        assert!(!lab.has_available_capacity(&[held_a, b]));
+        assert_eq!(eligible(&lab, "default", &[b]), ["c"]);
     }
 
     #[test]

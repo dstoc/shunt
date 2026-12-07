@@ -573,11 +573,24 @@ impl Store {
             return Ok(Delivery::Pending(None));
         };
         let run_id = parse_id(&r.id)?;
+        let (project, state, definition): (String, String, u32) = self.db.query_row(
+            "SELECT i.project_id,json_extract(r.launch,'$.workflow_state'),
+                    json_extract(r.launch,'$.workflow_revision')
+             FROM runs r JOIN issues i ON i.id=r.issue_id WHERE r.id=?",
+            [&r.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let (project, workflow, state) =
+            agents::assignment_names(&self.db, &project, &state, definition)?;
         Ok(Delivery::Pending(Some(Assignment {
             run_id,
             run_key: self.keys.issue(run_id),
             model: r.model.clone(),
             effort: r.effort.clone(),
+            profile: r.group.clone(),
+            project,
+            workflow,
+            state,
         })))
     }
 }

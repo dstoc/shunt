@@ -1461,7 +1461,7 @@ fn nested_help_describes_operands_without_key_instructions() {
         (
             "shn",
             &["execute"],
-            &["JSON Input (stdin)", "type Assignment"],
+            &["JSON Input (stdin)", "type ExecutorInput"],
         ),
         (
             "shu",
@@ -1803,6 +1803,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
                 .any(|line| line.split_whitespace().next() == Some(name))
         };
         assert!(entry(visible));
+        assert!(!entry("execute"));
         if !hidden.is_empty() {
             assert!(!entry(hidden));
         }
@@ -1813,7 +1814,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             assert!(entry("runner"));
         }
         if key.is_some_and(|key| key.starts_with("sk-shn-")) {
-            for name in ["issue", "workflow", "agent", "run", "serve", "execute"] {
+            for name in ["issue", "workflow", "agent", "run", "serve"] {
                 assert!(!entry(name));
             }
             assert!(!entry("backup") && entry("config"));
@@ -2244,7 +2245,7 @@ async fn typed_placeholders_are_forwarded_verbatim() {
         ),
         (
             "sk-shn-synthetic-runner!?",
-            &["runner", "--", "/bin/true"],
+            &["runner", "--enable-agent", "lab/ops", "--", "/bin/true"],
             "/v1/runner/holds".into(),
         ),
         (
@@ -2415,9 +2416,11 @@ fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
     );
     assert!(!help(runner, &["runner", "register", "--help"]).contains("JSON Output"));
     assert!(!controls.contains("--enable-agent"), "{controls}");
+    assert!(!controls.contains("--config"), "{controls}");
     let daemon = help(runner, &["runner", "--help"]);
     assert!(daemon.contains("--enable-agent"), "{daemon}");
-    assert!(daemon.contains("Trusted local command"), "{daemon}");
+    assert!(daemon.contains("Trusted local harness command"), "{daemon}");
+    assert!(daemon.contains("--config") && !daemon.contains("--declaration"));
     assert!(!daemon.contains("Pause new work"), "{daemon}");
     assert!(!daemon.contains("Register the runner"), "{daemon}");
     assert!(!daemon.contains("Read private activity"), "{daemon}");
@@ -2441,6 +2444,35 @@ fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
         assert!(command.contains("revision: number"), "{command}");
         assert!(!help(runner, &["runner", verb, "--help"]).contains("JSON Output"));
     }
+}
+
+#[test]
+fn runner_cli_rejects_legacy_or_missing_scope_before_network() {
+    let command = |args: &[&str]| {
+        cli()
+            .env_remove("SHUNT_SERVER")
+            .env("SHUNT_API_KEY", "sk-shn-synthetic-runner")
+            .arg("runner")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let exact = command(&[
+        "--enable-agent",
+        "work/default/00000000-0000-0000-0000-000000000061/00000000-0000-0000-0000-000000000064",
+        "--",
+        "/bin/true",
+    ]);
+    assert!(!exact.status.success());
+    assert!(String::from_utf8_lossy(&exact.stderr).contains("INSTANCE_ID"));
+    let omitted = command(&["--", "/bin/true"]);
+    assert!(!omitted.status.success());
+    assert!(String::from_utf8_lossy(&omitted.stderr).contains("--enable-agent"));
+    let legacy = command(&["--declaration", "unused.json", "--", "/bin/true"]);
+    assert!(!legacy.status.success());
+    assert!(
+        String::from_utf8_lossy(&legacy.stderr).contains("unexpected argument '--declaration'")
+    );
 }
 
 #[test]
@@ -2491,9 +2523,8 @@ fn utility_json_help_uses_config_restore_usage_and_assignment_types() {
             &["execute"],
             &[
                 "JSON Input (stdin)",
-                "type Assignment",
+                "type ExecutorInput",
                 "run_id: string",
-                "run_key: string",
                 "model: string",
                 "effort: string",
                 "plain text",
@@ -2507,7 +2538,61 @@ fn utility_json_help_uses_config_restore_usage_and_assignment_types() {
         let short = render(args, "-h");
         assert!(!short.contains("JSON Input") && !short.contains("JSON Output"));
     }
-    assert!(!render(&["execute"], "--help").contains("JSON Output"));
+    let executor_help = render(&["execute"], "--help");
+    assert!(!executor_help.contains("JSON Output"));
+    assert!(!executor_help.contains("run_key"));
+}
+
+#[test]
+fn execute_requires_a_run_key_and_rejects_keys_in_stdin() {
+    use std::process::Stdio;
+
+    let input = json!({
+        "run_id": "5dfad185-68e4-4a37-9ded-f2996f309838",
+        "model": "local-command",
+        "effort": "fixed",
+        "run_key": "sk-shr-synthetic-stdin-secret",
+    });
+    for (key, input, error) in [
+        (None, &input, "configure SHUNT_API_KEY"),
+        (
+            Some("sk-shn-synthetic-runner-secret"),
+            &input,
+            "must be a run key",
+        ),
+        (
+            Some("sk-shr-synthetic-env-secret"),
+            &input,
+            "invalid executor input",
+        ),
+        (
+            Some("sk-shr-synthetic-env-secret"),
+            &json!("sk-shr-synthetic-stdin-secret"),
+            "invalid executor input",
+        ),
+    ] {
+        let mut command = cli();
+        command
+            .args(["execute", "--", "/bin/false"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(key) = key {
+            command.env("SHUNT_API_KEY", key);
+        }
+        let mut child = command.spawn().unwrap();
+        // Missing/wrong kind exits before it needs to consume the input.
+        let sent = serde_json::to_writer(child.stdin.take().unwrap(), input);
+        if key.is_some_and(|key| key.starts_with("sk-shr-")) {
+            sent.unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "must not write an execution ID");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{stderr}");
+        assert!(!stderr.contains("synthetic-"), "{stderr}");
+    }
 }
 
 #[tokio::test]

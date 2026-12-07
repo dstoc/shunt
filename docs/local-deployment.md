@@ -25,7 +25,9 @@ Use `instance/project` for project operations. For example, `shunt issue show wo
 
 ## Runners and activity
 
-Use `shunt runner register` once per runner. Registry-level runner commands use the server origin without an instance selector. Use `--enable-agent` with `INSTANCE_ID/PROJECT_ID/WORKFLOW_UUID/STATE_UUID` when running against a deployment. The runner has one authenticated stream and one slot budget across all those scopes. The owner must be eligible to run work in each declared instance.
+Use `shunt runner register NAME --key-file runner.key` once per runner. Registry-level runner commands use the server origin without an instance selector. Start the daemon with `shunt runner --config runner.toml` to configure several named harness profiles under the same runner key. Each profile has its own command and slot limit, within the daemon's shared limit. See the [runner configuration example](local-tracer.md#declare-capacity-and-launch-an-agent).
+
+A profile selects an instance (`work`) or one project (`work/ops`). An instance selector includes eligible projects created later. Without a configuration file, use repeatable `--enable-agent` flags with the same selector forms and supply the command after `--`. The owner must be eligible to run work in every declared instance.
 
 Pausing a runner stops new reservations and claims across its instances without stopping existing work. Rotating or revoking its credential fences the retired generation immediately. An admitted execution continues to count against the slot budget until its runner proves that the exact execution stopped. The retired credential cannot take new work; it can reconcile its own outstanding stops.
 

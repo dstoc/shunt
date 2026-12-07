@@ -521,7 +521,7 @@ impl App {
         wake: &mut watch::Receiver<()>,
     ) -> Result<bool, ApiError> {
         let mut worked = false;
-        for project in self.db(|db| Ok(db.dispatch_projects())).await? {
+        for project in self.db(|db| db.dispatch_projects()).await? {
             if self.stopped.is_stopped() {
                 return Ok(false);
             }
@@ -1838,7 +1838,10 @@ destination := {"kind":"external_actor","actor":"tracer"}
         )
         .await?
         .map_err(|_| anyhow::anyhow!("dispatch rejected the grant"))?;
-        assert_eq!(app.store.lock().unwrap().dispatch_projects(), ["default"]);
+        assert_eq!(
+            app.store.lock().unwrap().dispatch_projects().unwrap(),
+            ["default"]
+        );
         drop(app);
         let route: (String, String, String) = rusqlite::Connection::open(db)?.query_row(
             "SELECT project_id,route_actor,grant_id FROM actor_route_projection",

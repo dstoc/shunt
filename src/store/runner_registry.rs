@@ -445,15 +445,23 @@ impl Store {
         let declaration = connection
             .declaration()
             .ok_or(Error::CapabilityUnavailable)?;
-        if let Some(scopes) = declaration.enabled_agents() {
-            let mut knows =
-                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")?;
-            for scope in scopes {
-                if !knows.query_row([&scope.project_id], |row| row.get::<_, bool>(0))? {
-                    return Err(Error::Invalid("enabled agent project is unknown"));
-                }
+        let mut knows = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")?;
+        for project in declaration
+            .profile_scopes()
+            .filter_map(|scope| scope.project_id.as_deref())
+            .chain(
+                declaration
+                    .enabled_agents()
+                    .into_iter()
+                    .flatten()
+                    .map(|scope| scope.project_id.as_str()),
+            )
+        {
+            if !knows.query_row([project], |row| row.get::<_, bool>(0))? {
+                return Err(Error::Invalid("enabled agent project is unknown"));
             }
         }
+        drop(knows);
         let id = runner.runner.to_string();
         tx.execute(
             "INSERT INTO main.runners(id,name,owner,seed_id)

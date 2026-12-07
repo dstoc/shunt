@@ -23,6 +23,7 @@ mod owner_journal;
 mod project_pause;
 mod recovery;
 mod restore;
+mod runner_config;
 mod runner_pickup;
 mod runner_registration;
 mod server;
@@ -114,7 +115,8 @@ enum Command {
     },
     /// Run a local runner or control its pickup.
     Runner(client::RunnerConfig),
-    /// Receive one assignment on stdin and execute it.
+    /// Receive one launch input on stdin and execute it.
+    #[command(hide = true)]
     Execute(executor::CommandConfig),
     /// Follow workflow activity or manage workflow definitions.
     Workflow {
@@ -545,9 +547,7 @@ fn main() -> Result<()> {
         .nth(1)
         .is_some_and(|arg| arg == client::SUPERVISE_RUN)
     {
-        return client::supervise_local_run(executor::CommandConfig {
-            command: std::env::args_os().skip(2).collect(),
-        });
+        return client::supervise_local_run();
     }
     let mut matches = cli_help::matches(Cli::command());
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
@@ -654,7 +654,7 @@ fn main() -> Result<()> {
         } => member_enrollment::generate(&key_file),
         Command::Member { command } => command.run(server()?),
         Command::Project { command } => command.run(server()?, cli.project.as_deref()),
-        Command::Runner(config) => config.run(server()?),
+        Command::Runner(config) => config.run(server),
         Command::Execute(config) => executor::execute(server()?, config),
         Command::Workflow {
             command: Workflow::Definition { command },

@@ -108,6 +108,20 @@ fn open_key(parent: &File, name: &OsStr) -> Result<File, Errno> {
     .map(File::from)
 }
 
+/// Read an existing registered credential. A daemon must not generate or register
+/// a credential as a side effect of opening its configuration.
+pub(crate) fn read_registered_key(path: &Path) -> Result<String> {
+    let file = File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("open registered runner key file")?,
+    );
+    read_private(&file, PREFIX, "runner")
+}
+
 fn publish_key(parent: &File, name: &OsStr, prefix: &str, kind: &str) -> Result<File> {
     let mut bytes = [0u8; 32];
     SystemRandom::new()

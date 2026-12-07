@@ -305,9 +305,9 @@ destination := {"kind":"any_actor"} if input.issue.task == "actor-observation"
         runner_command(origin)
             .args([
                 "--enable-agent",
-                &default_scope,
+                "work/default",
                 "--enable-agent",
-                &sibling_scope,
+                "work/ops",
                 "--",
                 "/usr/bin/python3",
             ])
