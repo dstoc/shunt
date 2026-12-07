@@ -1,0 +1,156 @@
+# Configure a runner
+
+A runner daemon watches for eligible work and starts local commands to act on
+it. Register the daemon once; its profiles share the same key. Use separate
+profiles when commands, harness labels, model and effort pairs, eligible
+projects, or slot limits differ. A slot holds one agent run, which may claim
+more than one issue.
+
+## Register and configure
+
+Use your member credential and set `SHUNT_SERVER` to the deployment's loopback
+HTTP URL. Run this in a private directory:
+
+```sh
+umask 077
+shunt runner register workstation --key-file runner.key
+```
+
+Save this example as `runner.toml` alongside the key and replace the URL and
+command paths. The first and second profiles can run different harnesses.
+
+```toml
+[server]
+url = "http://127.0.0.1:3000"
+
+[runner]
+key_file = "runner.key"
+slots = 2
+
+[profiles.implement]
+slots = 2
+harness = "implementation"
+enabled_agents = ["work/default"]
+models = [{ model = "local-command", effort = "fixed" }]
+command = ["/opt/shunt/bin/implement"]
+
+[profiles.check]
+slots = 1
+harness = "checking"
+enabled_agents = ["work/ops"]
+models = [{ model = "local-command", effort = "fixed" }]
+command = ["/opt/shunt/bin/check", "--brief"]
+```
+
+```sh
+shunt runner --config runner.toml
+```
+
+- A relative `key_file` is relative to the TOML file. The first argument in
+  `command` and `executor` must be an absolute executable path.
+- `runner.slots` caps concurrent runs across all profiles. `profiles.check`
+  can use at most one slot, and neither profile can run when both shared slots
+  are occupied.
+- `work/default` selects one project by ID. `work` selects every eligible
+  project in that instance, including projects added later. List more selectors
+  for other projects or instances. Selectors don't grant access or bypass
+  issue consent, routing, or project state settings.
+- The project's agent state must allow at least one pair from `models`.
+  `harness` names what executed the run in history; it does not select or
+  install a harness. The command is responsible for applying the chosen model
+  and effort.
+
+Restart the daemon to load a changed TOML file. For a single command with one
+slot and the `local-command/fixed` pair, see the
+[quickstart](installed-server.md#run-one-issue).
+
+## Configure model and effort pairs
+
+Use your member credential, not the runner key. Find the workflow with
+`shunt --project work/ops project show` and the state ID with
+`shunt --instance work workflow definition show WORKFLOW_ID`. Then inspect
+its current setting. Use the returned revision when you replace it:
+
+```sh
+shunt --project work/ops project agent-pairs STATE_ID
+shunt --project work/ops project set-agent-pairs STATE_ID --base-revision 0 \
+  --pair local-command fixed
+```
+
+Revision `0` means no setting exists. Repeat `--pair MODEL EFFORT` to allow
+several pairs, or use `--clear` to make the state ineligible for new agent runs.
+Existing claims can finish.
+
+## Wrap the executor
+
+By default the runner starts `shunt execute`, which prepares the workspace and
+starts the profile's `command`. To wrap that step, add this to a profile:
+
+```toml
+executor = ["/opt/shunt/bin/wrap-executor"]
+```
+
+The runner invokes the wrapper with the absolute Shunt executable, `execute`,
+`--`, and the profile's command arguments appended. The wrapper runs before the
+workspace exists. It receives:
+
+| Variable | Value |
+| --- | --- |
+| `SHUNT_API_KEY` | Temporary run key, not the registered runner key |
+| `SHUNT_PROJECT` | Qualified instance/project ID, such as `work/ops` |
+| `SHUNT_WORKFLOW` | Exact workflow name |
+| `SHUNT_STATE` | Exact state name |
+
+Treat the wrapper as trusted code. Preserve stdin and stdout for the executor,
+send diagnostics to stderr, and end a shell wrapper with `exec "$@"` so the
+runner supervises the executor itself. Avoid slow wrapper setup: the executor
+must announce its execution ID within 10 seconds. A wrapper that only logs
+the assignment could look like this:
+
+```sh
+#!/bin/sh
+printf 'Starting %s / %s (%s)\n' "$SHUNT_WORKFLOW" "$SHUNT_STATE" "$SHUNT_PROJECT" >&2
+exec "$@"
+```
+
+## Write a harness command
+
+The profile command starts at the workspace root. If the run has repository
+context, its pinned repositories are checked out into their configured
+subdirectories. A run without repositories still gets a workspace. Read the
+launch JSON from stdin to get the run's selected model and effort and its
+context. The command also gets the run key and `SHUNT_AGENT_CLI`, which
+identifies the Shunt executable it can use for issue operations. Don't assume
+the daemon's shell environment carries over to the command.
+
+Shunt collects stdout and stderr as run logs. Printing a status or exiting
+successfully doesn't transition an issue: use the run credential to claim
+work and take an action through Shunt. A command can optionally write a usage
+report to the path in `SHUNT_USAGE_FILE`. A model CLI belongs behind your
+command adapter if it needs a prompt rendered from the launch JSON. Don't
+print the run key or pass it to untrusted subprocesses.
+
+## Pause or stop a runner
+
+Use `shunt runner list` and `shunt runner show RUNNER_ID` with your member
+credential. Pause with `shunt runner pause RUNNER_ID --base-revision N` and
+resume with the current revision. Pausing prevents new pickup without killing
+admitted work. If `backoff_until` is set, it reports a separate cooldown
+deadline in UTC Unix seconds.
+
+To shut down the daemon, pause pickup first. Let admitted runs finish, or
+cancel them and wait for their run history to show `phase: "settled"` and
+`stop_pending: false`. Stop the idle daemon before stopping the server. A
+restart with the same key does not prove that a previous process stopped.
+
+For credential rotation or revocation, use the generation from
+`shunt runner list`:
+
+```sh
+shunt runner rotate-key RUNNER_ID --generation N --key-file replacement.key
+shunt runner revoke-key RUNNER_ID --generation N
+```
+
+Rotation and revocation stop the old key from taking work and cancel its
+admitted work. Keep its daemon supervising those executions until it can
+report their stops. A replacement key cannot report them on its behalf.

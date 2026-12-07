@@ -1,15 +1,52 @@
-# Private runner activity
+# Runner activity and pickup controls
 
-Run `shunt runner activity` to read your own runner activity, oldest first. The server derives the owner from the authenticated direct-user key. Neither sharing an instance nor holding its owner key lets you read another runner owner's log. Runner, run, and integration keys cannot read it.
+## Control pickup and stop work
 
-The command makes one request to `GET /v1/runners/activity` and returns up to 100 events. Each event has a per-user `sequence`, Unix-second `timestamp`, `runner_id`, and `kind`:
+Pause the smallest scope you need. A project pause stops new pickup in one project, while a runner pause stops new pickup by that runner across all its configured projects. Neither stops currently admitted work.
 
-- `connected` and `disconnected` record when a runner connection opens or closes. A server restart records any connections left open by the old process as disconnected. A current connection replacing another without an offline interval does not count as a disconnect.
-- `pickup_paused` and `pickup_resumed` record actual changes to runner pickup, not project pause or a repeated request.
-- `capabilities_changed` records a change in what an already connected runner advertises: model and effort pairs, capacity limits, or agent restrictions. Heartbeats, declaration sequence increments, reordered entries, and changing reservations do not add this event.
+### Pause or archive a project
 
-Timestamps never go backwards within an account’s log, even if the server clock does.
+Use the project’s `revision` from `project show` for a pause or resume:
 
-The response also contains `next_cursor` and `more`. Pass the cursor to `shunt runner activity --after CURSOR` (API query parameter `after`) to continue. If `more` is false, save the cursor and reuse it later. An empty page still returns a cursor. Save it after consuming the events; rerunning an older cursor can replay them. Do not compare positions across accounts or with instance activity.
+```sh
+shunt --project work/ops project show
+shunt --project work/ops project pause --base-revision "$pickup_revision"
+```
 
-The cursor survives a process restart, but it belongs to one account and database incarnation. Restoring a backup preserves its event history but changes the incarnation. An invalid cursor returns HTTP 422; omit `--after` and read from the beginning. This interface has no streaming mode. Events contain no keys or declaration payloads and are not projected into instance activity.
+Existing claims can finish. Authorized actors can still take workflow actions until the project is archived. To stop an active run, cancel it separately. Then wait for its supervising runner to verify that it stopped.
+
+Archive requires paused pickup and no pending reservations, live claims, active runs, or unverified stops for that project. Use the current `archive_revision` from `project show`:
+
+```sh
+shunt --project work/ops project archive --base-revision "$archive_revision"
+```
+
+Archived projects remain readable and reject new writes. To restore writes, run `project unarchive --base-revision REVISION` with the current archive revision. Pickup stays paused. Read the pickup revision again and use `project resume --base-revision REVISION` to resume. Active work in another project does not prevent archive.
+
+### Pause a runner or cancel a run
+
+```sh
+shunt runner show "$runner_id"
+shunt runner pause "$runner_id" --base-revision "$runner_revision"
+shunt runner resume "$runner_id" --base-revision "$runner_revision"
+shunt --instance work agent list
+shunt --instance work agent history "$run_id"
+shunt --instance work agent cancel "$run_id"
+```
+
+Use the runner owner's key for runner controls. Get the runner ID from `runner list`. Use the current revision from `runner show` for each update. Run IDs are scoped to an instance. Inspect the run before cancelling. A run that never started does not need a process stop; an admitted run keeps its slot until the runner confirms the exact process tree stopped. Cancelling does not clear other runners’ work. To release just one claim rather than cancel its run, a member can use `issue revoke ISSUE --claim CLAIM_UUID`.
+
+## Read your runner activity
+
+`shunt runner activity` reads your own runner activity, oldest first. Another user’s runner log stays private even if you own an instance they work in. Runner, run, and integration keys cannot read this log.
+
+Each page reports connections, disconnections, pickup pauses and resumes, and changes to advertised runner capabilities such as model or slot limits. Routine heartbeats do not add events. A server restart records previously open connections as disconnected. A replacement connection with no offline interval does not.
+
+```sh
+shunt runner activity
+shunt runner activity --after "$cursor"
+```
+
+Save `next_cursor` after processing the page, even when it contains no events. If `more` is false, use the same cursor when you check again later. This command does not stream. An older cursor can replay events.
+
+Cursors are private to your account and deployment. They survive a server restart, not a restore. A restore preserves the recorded events; omit `--after` to start from the beginning with a fresh cursor. Runner activity is separate from [issue activity](issue-activity.md).
