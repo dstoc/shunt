@@ -1,4 +1,6 @@
-use super::restore::restore_copy;
+use super::deployment::NamedInstance;
+use super::integration_key::register_actor_with;
+use super::restore::stop_server;
 use super::*;
 use reqwest::blocking::Response;
 
@@ -33,10 +35,9 @@ fn record(response: Response) -> Value {
     response.error_for_status().unwrap().json().unwrap()
 }
 
-fn context_command(url: &str, selector: &str, args: &[&str]) -> Value {
-    let output = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
+fn context_command(instance: &NamedInstance, selector: &str, args: &[&str]) -> Value {
+    let output = instance
+        .cli()
         .args(["--project", selector, "context"])
         .args(args)
         .output()
@@ -51,8 +52,10 @@ fn context_command(url: &str, selector: &str, args: &[&str]) -> Value {
 
 #[test]
 fn unqualified_context_items_are_read_only() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
     let id = Uuid::from_u128(1);
     let local = |body: &str| {
         item(
@@ -65,7 +68,7 @@ fn unqualified_context_items_are_read_only() {
         record(
             http()
                 .get(format!("{url}{collection}/{id}"))
-                .bearer_auth(USER)
+                .bearer_auth(owner)
                 .query(query)
                 .send()
                 .unwrap(),
@@ -75,18 +78,18 @@ fn unqualified_context_items_are_read_only() {
         record(
             http()
                 .get(format!("{url}{collection}"))
-                .bearer_auth(USER)
+                .bearer_auth(owner)
                 .send()
                 .unwrap(),
         )
     };
 
     assert_eq!(
-        put(&url, UNQUALIFIED, id, USER, 0, &local("initial")).status(),
+        put(url, UNQUALIFIED, id, owner, 0, &local("initial")).status(),
         405
     );
     assert_eq!(list(UNQUALIFIED)["items"], json!([]));
-    record(put(&url, CONFIGURED, id, USER, 0, &local("initial")));
+    record(put(url, CONFIGURED, id, owner, 0, &local("initial")));
 
     let original = read(CONFIGURED, &[]);
     assert_eq!(original["revision"], 1);
@@ -94,13 +97,13 @@ fn unqualified_context_items_are_read_only() {
     assert_eq!(read(UNQUALIFIED, &[]), original);
     assert_eq!(list(UNQUALIFIED), list(CONFIGURED));
     assert_eq!(
-        put(&url, UNQUALIFIED, id, USER, 1, &local("replacement")).status(),
+        put(url, UNQUALIFIED, id, owner, 1, &local("replacement")).status(),
         405
     );
-    assert_eq!(remove(&url, UNQUALIFIED, id, USER, 1).status(), 405);
+    assert_eq!(remove(url, UNQUALIFIED, id, owner, 1).status(), 405);
     assert_eq!(read(UNQUALIFIED, &[]), original);
 
-    let deleted = record(remove(&url, CONFIGURED, id, USER, 1));
+    let deleted = record(remove(url, CONFIGURED, id, owner, 1));
     assert_eq!(deleted["revision"], 2);
     assert_eq!(deleted["deleted"], true);
     assert_eq!(read(UNQUALIFIED, &[]), read(CONFIGURED, &[]));
@@ -109,19 +112,30 @@ fn unqualified_context_items_are_read_only() {
 
 #[test]
 fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
-    let mut fixture = Fixture::new();
-    let (server, url) = fixture.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let repo_path = root.path().join("repo");
+    fixture_repository(&repo_path);
+    let (_, integration) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration.key"),
+    );
     let configured = record(
         http()
             .get(format!("{url}/v1/projects/default/pickup"))
-            .bearer_auth(USER)
+            .bearer_auth(owner)
             .send()
             .unwrap(),
     );
     record(
         http()
             .post(format!("{url}/v1/projects"))
-            .bearer_auth(USER)
+            .bearer_auth(owner)
             .json(&json!({"id":"ops","name":SELECTOR,
             "workflow_id":configured["default_workflow_id"],
             "workflow_revision":shunt::workflow::WORKFLOW_REVISION}))
@@ -147,18 +161,18 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
             scope,
             "work",
             json!({
-                "kind":"repository","source":fixture.repo.to_str().unwrap(),"reference":"main","checkout_dir":"work/repo"
+                "kind":"repository","source":repo_path.to_str().unwrap(),"reference":"main","checkout_dir":"work/repo"
             }),
         )
     };
 
-    record(put(&url, CONFIGURED, shared, USER, 0, &global));
-    record(put(&url, CONFIGURED, local, USER, 0, &default));
-    let file = fixture.root.path().join("context-item.json");
+    record(put(url, CONFIGURED, shared, owner, 0, &global));
+    record(put(url, CONFIGURED, local, owner, 0, &default));
+    let file = root.path().join("context-item.json");
     fs::write(&file, repository(scoped.clone()).to_string()).unwrap();
     let first = context_command(
-        &url,
-        "ops",
+        &instance,
+        "work/ops",
         &[
             "put",
             &repo.to_string(),
@@ -170,61 +184,57 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     );
     assert_eq!(first["scope"], scoped);
     let second = record(put(
-        &url,
+        url,
         SIBLING,
         repo,
-        USER,
+        owner,
         1,
         &repository(state_scope.clone()),
     ));
     assert_eq!(second["scope"], state_scope);
-    let historical = context_command(&url, "ops", &["show", &repo.to_string(), "--revision", "1"]);
+    let historical = context_command(
+        &instance,
+        "work/ops",
+        &["show", &repo.to_string(), "--revision", "1"],
+    );
     assert_eq!(historical["scope"], scoped);
     assert_eq!(historical["payload"]["kind"], "repository");
     assert_eq!(
-        context_command(&url, "ops", &["show", &repo.to_string()])["revision"],
+        context_command(&instance, "work/ops", &["show", &repo.to_string()])["revision"],
         2
     );
 
     let get =
         |path: &str, id: Uuid, key: &str| http().get(format!("{url}{path}/{id}")).bearer_auth(key);
     assert_eq!(
-        get(UNQUALIFIED, repo, USER)
+        get(UNQUALIFIED, repo, owner)
             .query(&[("revision", 1)])
             .send()
             .unwrap()
             .status(),
         404
     );
-    assert_eq!(get(SIBLING, local, USER).send().unwrap().status(), 404);
-    assert_eq!(get(SIBLING, shared, USER).send().unwrap().status(), 200);
-    for key in [RUNNER, EXTERNAL] {
+    assert_eq!(get(SIBLING, local, owner).send().unwrap().status(), 404);
+    assert_eq!(get(SIBLING, shared, owner).send().unwrap().status(), 200);
+    for key in [RUNNER, integration.as_str()] {
         assert_eq!(get(SIBLING, repo, key).send().unwrap().status(), 403);
         assert_eq!(
-            put(
-                &url,
-                SIBLING,
-                repo,
-                key,
-                2,
-                &repository(state_scope.clone())
-            )
-            .status(),
+            put(url, SIBLING, repo, key, 2, &repository(state_scope.clone())).status(),
             403
         );
-        assert_eq!(remove(&url, SIBLING, repo, key, 2).status(), 403);
+        assert_eq!(remove(url, SIBLING, repo, key, 2).status(), 403);
     }
     let missing = Uuid::from_u128(6);
-    assert_eq!(put(&url, SIBLING, missing, USER, 0, &default).status(), 422);
-    assert_eq!(put(&url, SIBLING, missing, USER, 0, &global).status(), 422);
-    assert_eq!(put(&url, SIBLING, shared, USER, 1, &sibling).status(), 404);
-    assert_eq!(put(&url, SIBLING, local, USER, 0, &sibling).status(), 404);
+    assert_eq!(put(url, SIBLING, missing, owner, 0, &default).status(), 422);
+    assert_eq!(put(url, SIBLING, missing, owner, 0, &global).status(), 422);
+    assert_eq!(put(url, SIBLING, shared, owner, 1, &sibling).status(), 404);
+    assert_eq!(put(url, SIBLING, local, owner, 0, &sibling).status(), 404);
     assert_eq!(
         put(
-            &url,
+            url,
             CONFIGURED,
             repo,
-            USER,
+            owner,
             2,
             &repository(state_scope.clone())
         )
@@ -233,20 +243,20 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     );
     assert_eq!(
         put(
-            &url,
+            url,
             SIBLING,
             repo,
-            USER,
+            owner,
             2,
             &repository(json!({"scope":"global"}))
         )
         .status(),
         422
     );
-    assert_eq!(remove(&url, CONFIGURED, repo, USER, 2).status(), 404);
-    assert_eq!(remove(&url, SIBLING, shared, USER, 1).status(), 404);
+    assert_eq!(remove(url, CONFIGURED, repo, owner, 2).status(), 404);
+    assert_eq!(remove(url, SIBLING, shared, owner, 1).status(), 404);
     assert_eq!(
-        get(UNQUALIFIED, shared, USER)
+        get(UNQUALIFIED, shared, owner)
             .send()
             .unwrap()
             .json::<Value>()
@@ -255,9 +265,9 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
     );
 
     for id in 10..=40 {
-        record(put(&url, SIBLING, Uuid::from_u128(id), USER, 0, &sibling));
+        record(put(url, SIBLING, Uuid::from_u128(id), owner, 0, &sibling));
     }
-    let page = context_command(&url, "ops", &["list"]);
+    let page = context_command(&instance, "work/ops", &["list"]);
     let ids = |page: &Value| {
         page["items"]
             .as_array()
@@ -279,7 +289,7 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
         assert_eq!(
             http()
                 .get(format!("{url}{UNQUALIFIED}"))
-                .bearer_auth(USER)
+                .bearer_auth(owner)
                 .query(&[("cursor", cursor)])
                 .send()
                 .unwrap()
@@ -288,8 +298,8 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
         );
     }
     let deleted = context_command(
-        &url,
-        "ops",
+        &instance,
+        "work/ops",
         &[
             "delete",
             &Uuid::from_u128(40).to_string(),
@@ -298,36 +308,47 @@ fn owner_selects_project_context_without_crossing_revision_or_write_scope() {
         ],
     );
     assert_eq!(deleted["deleted"], true);
-    let continued = context_command(&url, "ops", &["list", "--cursor", cursor]);
+    let continued = context_command(&instance, "work/ops", &["list", "--cursor", cursor]);
     assert_eq!(ids(&continued), [Uuid::from_u128(40)]);
     assert_eq!(continued["items"][0]["revision"], 1);
     assert_eq!(continued["items"][0]["deleted"], false);
     let default_page = record(
         http()
             .get(format!("{url}{UNQUALIFIED}"))
-            .bearer_auth(USER)
+            .bearer_auth(owner)
             .send()
             .unwrap(),
     );
     assert_eq!(ids(&default_page), [shared, local]);
 
-    fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
-    let (_server, restored) = fixture.server("");
+    stop_server(server);
+    let destination = root.path().join("restored");
+    instance.restore_copy(&root.path().join("bundle"), &destination);
+    let (_server, restored) = NamedInstance::open(destination, "work", instance.owner);
+    let owner = &restored.owner;
     assert_eq!(
         context_command(
             &restored,
-            "ops",
+            "work/ops",
             &["show", &repo.to_string(), "--revision", "1"]
         ),
         historical
     );
     assert_eq!(
-        context_command(&restored, "ops", &["list", "--cursor", cursor]),
+        context_command(&restored, "work/ops", &["list", "--cursor", cursor]),
         continued
     );
     assert_eq!(
-        put(&restored, SIBLING, repo, USER, 2, &repository(state_scope)).status(),
+        put(
+            &restored.url,
+            SIBLING,
+            repo,
+            owner,
+            2,
+            &repository(state_scope)
+        )
+        .status(),
         409
     );
-    assert_eq!(remove(&restored, SIBLING, repo, USER, 2).status(), 409);
+    assert_eq!(remove(&restored.url, SIBLING, repo, owner, 2).status(), 409);
 }

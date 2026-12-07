@@ -1,8 +1,8 @@
-use super::blockers::{issue_activity, new_issue};
-use super::declarations::{
-    agent_history, claim_fixture, install_agent_policy, install_routing_policy, launch_fixture,
-};
+use super::blockers::named_new_issue;
+use super::declarations::claim_fixture;
+use super::deployment::NamedInstance;
 use super::quarantine::stop;
+use super::restore::stop_server;
 use super::*;
 use reqwest::blocking::{RequestBuilder, Response};
 
@@ -47,27 +47,80 @@ fn finish_agent(url: &str, run: &str, key: &str, execution: Uuid) -> Value {
     ))
 }
 
+fn named_fixture() -> (TempDir, Process, NamedInstance) {
+    let root = TempDir::new().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    (root, server, instance)
+}
+
+fn named_context_item(instance: &NamedInstance, item: Uuid) -> String {
+    format!("{}/v1/projects/default/context/items/{item}", instance.url)
+}
+
+fn put_named_prompt(
+    instance: &NamedInstance,
+    item: Uuid,
+    base_revision: i64,
+    state: Option<&str>,
+    position: i64,
+    body: &str,
+) -> Value {
+    put_project_prompt(
+        instance,
+        "default",
+        item,
+        base_revision,
+        state,
+        position,
+        body,
+    )
+}
+
+fn put_project_prompt(
+    instance: &NamedInstance,
+    project: &str,
+    item: Uuid,
+    base_revision: i64,
+    state: Option<&str>,
+    position: i64,
+    body: &str,
+) -> Value {
+    let scope = match state {
+        Some(state) => json!({"scope":"project_state","project_id":project,"state_id":state}),
+        None => json!({"scope":"project","project_id":project}),
+    };
+    ok(http()
+        .put(format!(
+            "{}/v1/projects/{project}/context/items/{item}",
+            instance.url
+        ))
+        .bearer_auth(&instance.owner)
+        .json(&json!({"base_revision":base_revision,"item":{
+            "scope":scope,"position":position,"name":"fixture",
+            "payload":{"kind":"prompt","body":body,"required":true}
+        }})))
+}
+
+fn delete_named_prompt(instance: &NamedInstance, item: Uuid, base_revision: i64) -> Value {
+    ok(http()
+        .delete(named_context_item(instance, item))
+        .bearer_auth(&instance.owner)
+        .query(&[("base_revision", base_revision)]))
+}
+
 #[test]
 fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_restore() {
-    let mut f = Fixture::new();
-    let (server, _) = f.server("base");
-    drop(server);
+    let (root, server, instance) = named_fixture();
+    let url = &instance.origin;
+    let actor = super::activation::named_actor(&instance, root.path());
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
-    write_scoped_prompt(
-        &f.db,
-        &Uuid::new_v4().to_string(),
-        1,
-        Some("default"),
-        None,
-        0,
-        Some("broad"),
-    );
-    let scoped = Uuid::new_v4().to_string();
-    write_canonical_prompt(&f.db, &scoped, 1, "default", state.as_str(), "state one");
-    let (server, url) = f.server("base");
-    install_agent_policy(&url);
-    let issue = new_issue(&url, "first");
-    let (stream, assignment) = launch_fixture(&url);
+    instance.write_prompt(Uuid::new_v4(), 0, "base");
+    put_named_prompt(&instance, Uuid::new_v4(), 0, None, 10, "broad");
+    let scoped = Uuid::new_v4();
+    put_named_prompt(&instance, scoped, 0, Some(state.as_str()), 0, "state one");
+    instance.configure_fixed_runner();
+    let issue = named_new_issue(&instance, "first");
+    let (stream, assignment) = instance.launch_default_agent();
     assert_eq!(assignment.as_object().unwrap().len(), 4);
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
@@ -78,18 +131,21 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
     let one = request("first contender");
     let two = request("second contender");
     assert_eq!(post(&journal, key, &one).send().unwrap().status(), 403);
-    start_agent(&url, run, key, execution)
+    start_agent(url, run, key, execution)
         .error_for_status()
         .unwrap();
-    let launch = ok(launch_inputs(&url, run, key, execution));
+    let launch = ok(launch_inputs(url, run, key, execution));
     assert_eq!(
         launch["context"]["instructions"],
         "base\n\nbroad\n\nstate one"
     );
-    assert_eq!(launch["context"]["prompts"][1]["source"]["item_id"], scoped);
-    let claim = claim_fixture(&url, run, key, execution);
-    let before = cli(&url, &["show", &issue]);
-    let activity_before = issue_activity(&url, &issue, 0);
+    assert_eq!(
+        launch["context"]["prompts"][2]["source"]["item_id"],
+        json!(scoped)
+    );
+    let claim = claim_fixture(url, run, key, execution);
+    let before = instance.issue(&["show", &issue]);
+    let activity_before = super::blockers::named_activity(&instance, &issue, 0);
     let mut wrong_scope = one.clone();
     wrong_scope["state_id"] = json!(shunt::workflow::WorkflowStateId::DONE);
     assert_eq!(
@@ -100,15 +156,15 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
     let mut wrong_execution = one.clone();
     wrong_execution["execution_id"] = json!(wrong);
     assert_journal_denied(&journal, key, wrong);
-    for (credential, body) in [
-        (key, &wrong_execution),
-        (RUNNER, &one),
-        (EXTERNAL, &one),
-        (USER, &one),
+    for (credential, body, status) in [
+        (key, &wrong_execution, 403),
+        (RUNNER, &one, 404),
+        (actor.as_str(), &one, 404),
+        (instance.owner.as_str(), &one, 404),
     ] {
         assert_eq!(
             post(&journal, credential, body).send().unwrap().status(),
-            403
+            status
         );
     }
     let barrier = std::sync::Barrier::new(2);
@@ -147,8 +203,14 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
             .unwrap()
             .ends_with("lost acknowledgement")
     );
-    assert_eq!(cli(&url, &["show", &issue])["version"], before["version"]);
-    assert_eq!(issue_activity(&url, &issue, 0), activity_before);
+    assert_eq!(
+        instance.issue(&["show", &issue])["version"],
+        before["version"]
+    );
+    assert_eq!(
+        super::blockers::named_activity(&instance, &issue, 0),
+        activity_before
+    );
     assert!(
         !json!(activity_before)
             .to_string()
@@ -168,9 +230,13 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         ))["version"],
         4
     );
-    let mut follower = super::activity::stream(&format!(
-        "{url}/v1/issues/{issue}/activity?snapshot=true&after=0"
-    ));
+    let mut follower = super::activity::stream_as(
+        &format!(
+            "{}/v1/issues/{issue}/activity?snapshot=true&after=0",
+            instance.url
+        ),
+        &actor,
+    );
     let assert_private = |packet: &Value| {
         let encoded = packet.to_string();
         for (label, value) in [
@@ -223,9 +289,11 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
     drop(follower);
     drop(proxy);
     drop(stream);
-    let restored = super::restore::restore_copy(&f, server);
-    f.db = restored.join("shunt.sqlite");
-    let db = Connection::open(&f.db).unwrap();
+    stop_server(server);
+    let snapshot = super::named_backup::Snapshot::new(root.path(), &instance).unwrap();
+    let restored = root.path().join("restored-journal");
+    let database = snapshot.verify_and_restore(&restored);
+    let db = Connection::open(database).unwrap();
     let versions = db
         .prepare("SELECT version FROM journal_versions WHERE state_id=? ORDER BY version")
         .unwrap()
@@ -235,14 +303,12 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         .unwrap();
     assert_eq!(versions, [1, 2, 3, 4]);
     drop(db);
-    let (_server, url) = f.server("base");
+    let (_server, instance) = NamedInstance::open(restored, "work", instance.owner);
+    let url = &instance.origin;
     let journal = format!("{url}/v1/agents/{run}/journal");
+    assert_eq!(instance.history(run)["launch_context"], launch["context"]);
     assert_eq!(
-        agent_history(&url, run)["launch_context"],
-        launch["context"]
-    );
-    assert_eq!(
-        launch_inputs(&url, run, key, execution)
+        launch_inputs(url, run, key, execution)
             .send()
             .unwrap()
             .status(),
@@ -257,30 +323,40 @@ fn frozen_guidance_and_live_journal_survive_transition_retries_and_offline_resto
         409
     );
     assert_eq!(post(&journal, key, &third).send().unwrap().status(), 409);
-    let finish = finish_agent(&url, run, key, execution);
+    let finish = finish_agent(url, run, key, execution);
     assert_eq!(finish["outcome"], "progress");
-    assert_eq!(finish_agent(&url, run, key, execution), finish);
-    assert_eq!(post(&journal, key, &third).send().unwrap().status(), 403);
-    assert_journal_denied(&journal, key, execution);
-    stop(&url, run, &execution.to_string());
+    assert_eq!(finish_agent(url, run, key, execution), finish);
+    // Settlement does not release the deployment restore hold.
+    assert_eq!(post(&journal, key, &third).send().unwrap().status(), 409);
+    assert_eq!(
+        get(&journal, key)
+            .query(&[("execution_id", execution)])
+            .send()
+            .unwrap()
+            .status(),
+        409
+    );
+    stop(url, run, &execution.to_string());
 
-    let restore = format!("{url}/v1/restore");
-    let hold = ok(get(&restore, USER));
+    let restore = format!("{}/v1/restore", instance.url);
+    let hold = ok(get(&restore, &instance.owner));
     ok(post(
         &restore,
-        USER,
+        &instance.owner,
         &json!({"restore_id":hold["restore_id"],"original_fenced":true}),
     ));
-    new_issue(&url, "fresh work after restore");
-    let (_stream, next) = launch_fixture(&url);
+    assert_eq!(post(&journal, key, &third).send().unwrap().status(), 403);
+    assert_journal_denied(&journal, key, execution);
+    named_new_issue(&instance, "fresh work after restore");
+    let (_stream, next) = instance.launch_default_agent();
     let next_run = next["run_id"].as_str().unwrap();
     let next_key = next["run_key"].as_str().unwrap();
     let next_execution = Uuid::new_v4();
     assert_ne!(next_run, run);
-    start_agent(&url, next_run, next_key, next_execution)
+    start_agent(url, next_run, next_key, next_execution)
         .error_for_status()
         .unwrap();
-    let next_launch = ok(launch_inputs(&url, next_run, next_key, next_execution));
+    let next_launch = ok(launch_inputs(url, next_run, next_key, next_execution));
     assert_eq!(
         next_launch["context"]["activity_sequence"],
         next_launch["activity_cutoff"]
@@ -318,15 +394,15 @@ fn assert_journal_denied(route: &str, key: &str, execution: Uuid) {
 
 #[test]
 fn expired_agent_cannot_read_its_former_live_journal() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    new_issue(&url, "journal expiry");
-    let (stream, agent) = launch_fixture(&url);
+    let (_root, server, instance) = named_fixture();
+    let url = &instance.origin;
+    instance.configure_fixed_runner();
+    named_new_issue(&instance, "journal expiry");
+    let (stream, agent) = instance.launch_default_agent();
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
-    start_agent(&url, run, key, execution)
+    start_agent(url, run, key, execution)
         .error_for_status()
         .unwrap();
     let journal = format!("{url}/v1/agents/{run}/journal");
@@ -341,94 +417,77 @@ fn expired_agent_cannot_read_its_former_live_journal() {
         entry
     );
     drop(stream);
-    drop(server);
+    stop_server(server);
 
     // Place the real persisted deadline in the past without sleeping through the grace period.
-    let db = Connection::open(&f.db).unwrap();
+    let db = Connection::open(instance.database()).unwrap();
     assert_eq!(
         db.execute("UPDATE runs SET reconcile_deadline=1 WHERE id=?", [run])
             .unwrap(),
         1
     );
     drop(db);
-    let (_server, url) = f.server("");
+    let (_server, instance) = instance.reopen_on_same_origin();
+    let url = &instance.origin;
     let journal = format!("{url}/v1/agents/{run}/journal");
     assert_journal_denied(&journal, key, execution);
-    let history = agent_history(&url, run);
+    let history = instance.history(run);
     assert_eq!(history["recovery"], "interrupted");
     assert_eq!(history["stop_pending"], true);
-    stop(&url, run, &execution.to_string());
+    stop(url, run, &execution.to_string());
 }
 
 #[test]
 fn required_text_holds_then_releases_after_prompt_retirement() {
-    let f = Fixture::new();
-    let (server, _) = f.server("");
-    drop(server);
+    let (_root, _server, instance) = named_fixture();
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
     let exact = "é".repeat(4096);
-    write_scoped_prompt(
-        &f.db,
-        &Uuid::new_v4().to_string(),
-        1,
-        Some("default"),
-        None,
-        0,
-        Some(&exact),
-    );
-    let excess = Uuid::new_v4().to_string();
-    write_canonical_prompt(&f.db, &excess, 1, "default", state.as_str(), "x");
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    new_issue(&url, "oversize");
-    let (stream, agent) = launch_fixture(&url);
+    let broad = Uuid::new_v4();
+    put_named_prompt(&instance, broad, 0, None, 0, &exact);
+    let excess = Uuid::new_v4();
+    put_named_prompt(&instance, excess, 0, Some(state.as_str()), 0, "x");
+    let url = &instance.origin;
+    instance.configure_fixed_runner();
+    named_new_issue(&instance, "oversize");
+    let (_stream, agent) = instance.launch_default_agent();
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
-    let rejected = start_agent(&url, run, key, execution);
+    let rejected = start_agent(url, run, key, execution);
     assert_eq!(rejected.status(), 409);
     assert!(rejected.text().unwrap().contains("required launch context"));
-    assert!(agent_history(&url, run)["activity_cutoff"].is_null());
+    assert!(instance.history(run)["activity_cutoff"].is_null());
     assert_eq!(
-        launch_inputs(&url, run, key, execution)
+        launch_inputs(url, run, key, execution)
             .send()
             .unwrap()
             .status(),
         403
     );
-    drop(stream);
-    drop(server);
-    let retirement = write_scoped_prompt(
-        &f.db,
-        &excess,
-        2,
-        Some("default"),
-        Some(state.as_str()),
-        0,
-        None,
-    );
-    let (_server, url) = f.server("");
-    let _stream = super::declarations::availability_stream(&url, WAIT);
-    start_agent(&url, run, key, execution)
+    let retirement = delete_named_prompt(&instance, excess, 1);
+    start_agent(url, run, key, execution)
         .error_for_status()
         .unwrap();
-    let launch = ok(launch_inputs(&url, run, key, execution));
+    let launch = ok(launch_inputs(url, run, key, execution));
     assert_eq!(launch["context"]["instructions"], exact);
     assert_eq!(launch["context"]["prompts"].as_array().unwrap().len(), 1);
-    assert!(launch["activity_cutoff"].as_i64().unwrap() >= retirement);
+    assert!(
+        launch["activity_cutoff"].as_i64().unwrap()
+            >= retirement["activity_sequence"].as_i64().unwrap()
+    );
 }
 
 #[test]
 fn live_journal_limits_writes_and_preserves_exact_version_receipts() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    let issue = new_issue(&url, "contribute");
-    let (stream, agent) = launch_fixture(&url);
+    let (_root, server, instance) = named_fixture();
+    let url = &instance.origin;
+    instance.configure_fixed_runner();
+    let issue = named_new_issue(&instance, "contribute");
+    let (stream, agent) = instance.launch_default_agent();
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
-    start_agent(&url, run, key, execution)
+    start_agent(url, run, key, execution)
         .error_for_status()
         .unwrap();
     let journal = format!("{url}/v1/agents/{run}/journal");
@@ -443,7 +502,7 @@ fn live_journal_limits_writes_and_preserves_exact_version_receipts() {
     let rejected = append(&"é".repeat(4097)).send().unwrap();
     assert_eq!(rejected.status(), 422);
     assert!(!rejected.text().unwrap().contains('é'));
-    let before = cli(&url, &["show", &issue]);
+    let before = instance.issue(&["show", &issue]);
     let exact = "é".repeat(4096);
     for version in 1..=7 {
         assert_eq!(ok(append(&exact))["version"], version);
@@ -464,7 +523,7 @@ fn live_journal_limits_writes_and_preserves_exact_version_receipts() {
     assert_eq!(receipt["version"], 8);
     assert_eq!(ok(rewrite(&compact)), receipt);
     assert_eq!(ok(read())["body"], body);
-    assert_eq!(cli(&url, &["show", &issue]), before);
+    assert_eq!(instance.issue(&["show", &issue]), before);
     assert!(
         read()
             .query(&[("after", 1)])
@@ -474,8 +533,8 @@ fn live_journal_limits_writes_and_preserves_exact_version_receipts() {
             .is_client_error()
     );
     drop(stream);
-    drop(server);
-    let db = Connection::open(&f.db).unwrap();
+    stop_server(server);
+    let db = Connection::open(instance.database()).unwrap();
     let history = db
         .prepare("SELECT version,operation,base_version FROM journal_versions ORDER BY version")
         .unwrap()
@@ -498,13 +557,14 @@ fn live_journal_limits_writes_and_preserves_exact_version_receipts() {
 
 #[test]
 fn editing_a_state_prompt_requires_explicit_scope() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let (_root, _server, instance) = named_fixture();
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
     let route = format!("{url}/v1/prompts/{}", Uuid::new_v4());
     let state = shunt::workflow::WorkflowStateId::DONE;
     prompt(
         &route,
-        USER,
+        owner,
         0,
         Some(state.as_str()),
         Some("handover checklist"),
@@ -513,7 +573,7 @@ fn editing_a_state_prompt_requires_explicit_scope() {
     .unwrap();
     let oversized = prompt(
         &route,
-        USER,
+        owner,
         1,
         Some(state.as_str()),
         Some(&"é".repeat(4097)),
@@ -522,13 +582,13 @@ fn editing_a_state_prompt_requires_explicit_scope() {
     assert!(!oversized.text().unwrap().contains('é'));
     let missing_scope = http()
         .put(&route)
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .json(&json!({
             "base_revision":1,"name":"same","body":"edited handover checklist"
         }))
         .send()
         .unwrap();
-    let stored = ok(get(&route, USER));
+    let stored = ok(get(&route, owner));
     assert_eq!(
         (
             missing_scope.status().as_u16(),
@@ -541,12 +601,13 @@ fn editing_a_state_prompt_requires_explicit_scope() {
 
 #[test]
 fn prompt_input_errors_keep_submitted_text_out_of_diagnostics() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let (_root, _server, instance) = named_fixture();
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
     let marker = "synthetic packing checklist";
     let response = http()
         .put(format!("{url}/v1/prompts/{}", Uuid::new_v4()))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .json(&json!({"base_revision":marker,"state":null,"name":"example","body":"example"}))
         .send()
         .unwrap();
@@ -559,48 +620,30 @@ fn prompt_input_errors_keep_submitted_text_out_of_diagnostics() {
 
 #[test]
 fn equal_prompt_names_keep_scope_and_position_order_after_edits_and_retirement() {
-    let f = Fixture::new();
-    let (server, _) = f.server("");
-    drop(server);
+    let (_root, _server, instance) = named_fixture();
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
-    let ids: [String; 4] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let ids: [Uuid; 4] = std::array::from_fn(|_| Uuid::new_v4());
     for (index, scope, position, text) in [
         (0, Some(state.as_str()), 0, "state"),
         (1, None, 10, "project first"),
         (2, None, 20, "retired"),
         (3, None, 30, "project last"),
     ] {
-        write_scoped_prompt(
-            &f.db,
-            &ids[index],
-            1,
-            Some("default"),
-            scope,
-            position,
-            Some(text),
-        );
+        put_named_prompt(&instance, ids[index], 0, scope, position, text);
     }
-    write_scoped_prompt(
-        &f.db,
-        &ids[1],
-        2,
-        Some("default"),
-        None,
-        10,
-        Some("project edited"),
-    );
-    write_scoped_prompt(&f.db, &ids[2], 2, Some("default"), None, 20, None);
-    let (_server, url) = f.server("");
-    install_agent_policy(&url);
-    new_issue(&url, "check order");
-    let (_stream, agent) = launch_fixture(&url);
+    put_named_prompt(&instance, ids[1], 1, None, 10, "project edited");
+    delete_named_prompt(&instance, ids[2], 1);
+    let url = &instance.origin;
+    instance.configure_fixed_runner();
+    named_new_issue(&instance, "check order");
+    let (_stream, agent) = instance.launch_default_agent();
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
-    start_agent(&url, run, key, execution)
+    start_agent(url, run, key, execution)
         .error_for_status()
         .unwrap();
-    let inputs = ok(launch_inputs(&url, run, key, execution));
+    let inputs = ok(launch_inputs(url, run, key, execution));
     assert_eq!(
         inputs["context"]["instructions"],
         "project edited
@@ -627,15 +670,16 @@ state"
 #[test]
 fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_named_states() {
     use super::quarantine::proposal_command;
-    use super::transitions::{actor_write, observed};
 
-    let f = Fixture::new();
+    let (root, server, instance) = named_fixture();
+    let actor = super::activation::named_actor(&instance, root.path());
+    let url = &instance.origin;
     let workflow = Uuid::new_v4();
     let intake = Uuid::new_v4();
     let implement = Uuid::new_v4();
     let shipped = Uuid::new_v4();
-    let definition = f.root.path().join("workflow.json");
-    fs::write(&definition, json!({
+    let starter = instance.default_scope().workflow;
+    instance.install_default_workflow(json!({
         "id":workflow, "name":"Imported guidance", "description":null, "revision":13,
         "initial_state_id":intake,
         "states":[
@@ -649,79 +693,67 @@ fn imported_activation_and_handoff_freeze_distinct_attempts_and_isolate_same_nam
             {"id":Uuid::new_v4(),"action":"complete","source_state_id":implement,
              "destination_state_id":shipped,"actors":[{"kind":"agent"}],"requirements":[]}
         ]
-    }).to_string()).unwrap();
-    let (server, _) = f.server_with_workflow("base", "127.0.0.1:0", Some(&definition));
-    drop(server);
-    let item = Uuid::new_v4().to_string();
-    write_scoped_prompt(
-        &f.db,
-        &Uuid::new_v4().to_string(),
-        1,
-        Some("default"),
-        None,
+    }));
+    let item = Uuid::new_v4();
+    instance.write_prompt(Uuid::new_v4(), 0, "base");
+    put_named_prompt(&instance, Uuid::new_v4(), 0, None, 10, "shared context");
+    put_named_prompt(
+        &instance,
+        item,
         0,
-        Some("shared context"),
-    );
-    write_canonical_prompt(
-        &f.db,
-        &item,
-        1,
-        "default",
-        &implement.to_string(),
+        Some(&implement.to_string()),
+        0,
         "imported A",
     );
-    write_canonical_prompt(
-        &f.db,
-        &Uuid::new_v4().to_string(),
-        1,
-        "default",
-        shunt::workflow::WorkflowStateId::IMPLEMENT.as_str(),
+    put_named_prompt(
+        &instance,
+        Uuid::new_v4(),
+        0,
+        Some(shunt::workflow::WorkflowStateId::IMPLEMENT.as_str()),
+        0,
         "starter only",
     );
-
-    let (server, url) = f.server("base");
-    select_fixture_definition(&url, &definition);
-    allow_fixed_pair(&url, "default", &implement.to_string());
-    install_routing_policy(
-        &url,
+    enable_named_pair(&instance, &implement.to_string());
+    register_fixture_runner_as(url, &instance.owner, RUNNER).unwrap();
+    instance.set_policy(
+        1,
         &format!(
             r#"package shunt.routing
 destination := {{"kind":"external_actor","actor":"tracer"}} if input.state.id == "{intake}"
 destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         ),
     );
-    let created = cli(&url, &["create", "--title", "imported"]);
+    let created = instance.issue(&["create", "--title", "imported"]);
     let issue = created["issue_id"].as_str().unwrap();
-    let ready = observed(&url, issue);
-    assert_eq!(cli(&url, &["show", issue])["workflow_state"], json!(intake));
-    let active = actor_write(
-        &url,
-        issue,
-        "activate",
-        EXTERNAL,
-        &ready,
-        json!({"base_version":ready["version"]}),
-    )
-    .error_for_status()
-    .unwrap()
-    .json::<Value>()
-    .unwrap();
+    let ready = super::activation::named_observation(&instance, &actor, issue);
+    assert_eq!(
+        instance.issue(&["show", issue])["workflow_state"],
+        json!(intake)
+    );
+    let active = ok(post(
+        &format!(
+            "{}/v1/integration/projects/default/issues/{issue}/transition/activate",
+            instance.url
+        ),
+        &actor,
+        &json!({"base_version":ready["version"],"workflow_revision":ready["workflow_revision"]}),
+    ));
     assert_eq!(active["workflow_state"], json!(implement));
 
-    let (stream, first) = launch_fixture(&url);
+    let (stream, first) = launch_named_at(&instance, &workflow.to_string(), &implement.to_string());
     let run = first["run_id"].as_str().unwrap();
     let key = first["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     let execution_text = execution.to_string();
-    start_agent(&url, run, key, execution)
+    start_agent(url, run, key, execution)
         .error_for_status()
         .unwrap();
-    let first_launch = ok(launch_inputs(&url, run, key, execution));
+    let first_launch = ok(launch_inputs(url, run, key, execution));
     assert_eq!(
         first_launch["context"]["instructions"],
         "base\n\nshared context\n\nimported A"
     );
-    claim_fixture(&url, run, key, execution);
+    claim_fixture(url, run, key, execution);
     let journal = format!("{url}/v1/agents/{run}/journal");
     assert_eq!(
         ok(post(
@@ -731,7 +763,7 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         ))["version"],
         1
     );
-    let output = proposal_command(&url, key, run, &execution_text)
+    let output = proposal_command(url, key, run, &execution_text)
         .args(["--title", "proposed prerequisite", "--blocks", issue])
         .output()
         .unwrap();
@@ -742,9 +774,9 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
     );
     let child: Value = serde_json::from_slice(&output.stdout).unwrap();
     let child = child["issue_id"].as_str().unwrap();
-    let parent = cli(&url, &["show", issue]);
+    let parent = instance.issue(&["show", issue]);
     let receipt = super::quarantine::handoff_cli(
-        &url,
+        url,
         key,
         run,
         &execution_text,
@@ -755,51 +787,54 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         receipt["blockers"],
         json!([{"issue_id":child,"canonical_issue_id":child}])
     );
-    let blocked = cli(&url, &["show", issue]);
+    let blocked = instance.issue(&["show", issue]);
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(
         blocked["state_entry_version"],
         active["state_entry_version"]
     );
-    finish_agent(&url, run, key, execution);
-    stop(&url, run, &execution_text);
+    finish_agent(url, run, key, execution);
+    stop(url, run, &execution_text);
     drop(stream);
-    drop(server);
-
-    let cutoff = write_canonical_prompt(
-        &f.db,
-        &item,
-        2,
-        "default",
-        &implement.to_string(),
+    let cutoff = put_named_prompt(
+        &instance,
+        item,
+        1,
+        Some(&implement.to_string()),
+        0,
         "imported B",
-    );
-    let (_server, url) = f.server("base");
+    )["activity_sequence"]
+        .as_i64()
+        .unwrap();
+    stop_server(server);
+    let (_server, instance) = instance.reopen_on_same_origin();
+    let url = &instance.origin;
     post(
-        &format!("{url}/v1/issues/{child}/review"),
-        USER,
+        &format!("{}/v1/projects/default/issues/{child}/review", instance.url),
+        &instance.owner,
         &json!({"base_version":1,"decision":"reject"}),
     )
     .send()
     .unwrap()
     .error_for_status()
     .unwrap();
-    let (stream, second) = launch_fixture(&url);
+    let (stream, second) =
+        launch_named_at(&instance, &workflow.to_string(), &implement.to_string());
     let next = second["run_id"].as_str().unwrap();
     let next_key = second["run_key"].as_str().unwrap();
     let next_execution = Uuid::new_v4();
     assert_ne!(run, next);
-    start_agent(&url, next, next_key, next_execution)
+    start_agent(url, next, next_key, next_execution)
         .error_for_status()
         .unwrap();
-    let second_launch = ok(launch_inputs(&url, next, next_key, next_execution));
+    let second_launch = ok(launch_inputs(url, next, next_key, next_execution));
     assert!(second_launch["activity_cutoff"].as_i64().unwrap() >= cutoff);
     assert_eq!(
         second_launch["context"]["instructions"],
         "base\n\nshared context\n\nimported B"
     );
     assert_eq!(
-        agent_history(&url, run)["launch_context"],
+        instance.history(run)["launch_context"],
         first_launch["context"]
     );
     assert_eq!(
@@ -807,8 +842,8 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
             .query(&[("execution_id", next_execution)]))["body"],
         "remember handoff"
     );
-    let claim = claim_fixture(&url, next, next_key, next_execution);
-    let current = cli(&url, &["show", issue]);
+    let claim = claim_fixture(url, next, next_key, next_execution);
+    let current = instance.issue(&["show", issue]);
     assert_eq!(
         current["state_entry_version"],
         active["state_entry_version"]
@@ -818,21 +853,21 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
         next_key,
         &json!({"execution_id":next_execution,"action":"complete","body":{"base_version":current["version"],"workflow_revision":current["workflow_revision"]}}),
     ));
-    finish_agent(&url, next, next_key, next_execution);
-    stop(&url, next, &next_execution.to_string());
+    finish_agent(url, next, next_key, next_execution);
+    stop(url, next, &next_execution.to_string());
     drop(stream);
 
-    select_fixture_workflow(&url, "default", "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d");
-    new_issue(&url, "starter");
-    let (_stream, starter) = launch_fixture(&url);
+    select_fixture_workflow_as(&instance.url, &instance.owner, "default", &starter);
+    named_new_issue(&instance, "starter");
+    let (_stream, starter) = instance.launch_default_agent();
     let starter_run = starter["run_id"].as_str().unwrap();
     let starter_key = starter["run_key"].as_str().unwrap();
     let starter_execution = Uuid::new_v4();
-    start_agent(&url, starter_run, starter_key, starter_execution)
+    start_agent(url, starter_run, starter_key, starter_execution)
         .error_for_status()
         .unwrap();
     let starter_launch = ok(launch_inputs(
-        &url,
+        url,
         starter_run,
         starter_key,
         starter_execution,
@@ -853,11 +888,13 @@ destination := {{"kind":"agent"}} if input.state.id != "{intake}""#
 
 #[test]
 fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let (root, _server, instance) = named_fixture();
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
+    let actor = super::activation::named_actor(&instance, root.path());
     let index = format!("{url}/v1/prompts");
     assert_eq!(
-        ok(get(&index, USER)),
+        ok(get(&index, owner)),
         json!({"next_cursor":null,"items":[]})
     );
 
@@ -866,28 +903,28 @@ fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
     let path = |item: Uuid| format!("{index}/{item}");
     for (i, item) in ids.iter().enumerate() {
         let state = (i >= 32).then_some(state_id.as_str());
-        prompt(&path(*item), USER, 0, state, Some("private prompt text"))
+        prompt(&path(*item), owner, 0, state, Some("private prompt text"))
             .error_for_status()
             .unwrap();
     }
-    prompt(&path(ids[33]), USER, 1, Some(state_id.as_str()), None)
+    prompt(&path(ids[33]), owner, 1, Some(state_id.as_str()), None)
         .error_for_status()
         .unwrap();
-    install_agent_policy(&url);
-    new_issue(&url, "prompt discovery");
-    let (_stream, assignment) = launch_fixture(&url);
+    instance.configure_fixed_runner();
+    named_new_issue(&instance, "prompt discovery");
+    let (_stream, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
-    start_agent(&url, run, key, execution)
+    start_agent(&instance.origin, run, key, execution)
         .error_for_status()
         .unwrap();
 
     assert_eq!(http().get(&index).send().unwrap().status(), 403);
-    for actor in [RUNNER, EXTERNAL, key] {
+    for actor in [RUNNER, &actor, key] {
         assert_eq!(get(&index, actor).send().unwrap().status(), 403);
     }
-    let first = ok(get(&index, USER));
+    let first = ok(get(&index, owner));
     let items = first["items"].as_array().unwrap();
     assert_eq!(
         items
@@ -903,16 +940,16 @@ fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
     );
 
     let added = Uuid::new_v4();
-    prompt(&path(ids[32]), USER, 1, None, Some("new project scope"))
+    prompt(&path(ids[32]), owner, 1, None, Some("new project scope"))
         .error_for_status()
         .unwrap();
-    prompt(&path(added), USER, 0, None, Some("new item"))
+    prompt(&path(added), owner, 0, None, Some("new item"))
         .error_for_status()
         .unwrap();
 
     let cursor = first["next_cursor"].as_str().unwrap();
     let next = format!("{index}?cursor={cursor}");
-    let second = ok(get(&next, USER));
+    let second = ok(get(&next, owner));
     assert_eq!(
         second,
         json!({"next_cursor":null,"items":[
@@ -920,11 +957,11 @@ fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
             {"item":ids[33],"revision":2,"workflow_revision":2,"state":state_id,"name":"same","retired":true}
         ]})
     );
-    let fresh = ok(get(&index, USER));
+    let fresh = ok(get(&index, owner));
     let fresh_cursor = fresh["next_cursor"].as_str().unwrap();
     assert_ne!(cursor, fresh_cursor);
     let next = format!("{index}?cursor={fresh_cursor}");
-    let second = ok(get(&next, USER));
+    let second = ok(get(&next, owner));
     assert_eq!(
         second,
         json!({"next_cursor":null,"items":[
@@ -945,144 +982,125 @@ fn owner_discovers_latest_prompt_metadata_in_stable_pages() {
         "cursor=1.100",
     ] {
         assert_eq!(
-            get(&format!("{index}?{suffix}"), USER)
+            get(&format!("{index}?{suffix}"), owner)
                 .send()
                 .unwrap()
                 .status(),
             422
         );
     }
-    assert_eq!(ok(get(&path(ids[32]), USER))["body"], "new project scope");
+    assert_eq!(ok(get(&path(ids[32]), owner))["body"], "new project scope");
     assert_eq!(
-        ok(get(&format!("{}?revision=1", path(ids[32])), USER))["body"],
+        ok(get(&format!("{}?revision=1", path(ids[32])), owner))["body"],
         "private prompt text"
     );
 }
 
-// Canonical context has no operator writer on this checkpoint. Seed the same
-// version and activity rows the canonical store writer commits atomically.
-fn write_canonical_prompt(
-    db_path: &Path,
-    id: &str,
-    revision: i64,
-    project: &str,
-    state: &str,
-    body: &str,
-) -> i64 {
-    write_scoped_prompt(
-        db_path,
-        id,
-        revision,
-        Some(project),
-        Some(state),
-        0,
-        Some(body),
-    )
-}
-
-fn write_scoped_prompt(
-    db_path: &Path,
-    id: &str,
-    revision: i64,
-    project: Option<&str>,
-    state: Option<&str>,
-    position: i64,
-    body: Option<&str>,
-) -> i64 {
-    let mut db = Connection::open(db_path).unwrap();
-    let tx = db.transaction().unwrap();
-    if revision == 1 {
-        tx.execute("INSERT INTO context_items VALUES (?,'prompt')", [id])
-            .unwrap();
-    }
-    let kind = if body.is_some() {
-        "context_item_updated"
-    } else {
-        "context_item_deleted"
-    };
-    tx.execute("INSERT INTO activity(kind,actor) VALUES(?,'user')", [kind])
+fn rename_named_state(instance: &NamedInstance, workflow: &str, state: &str) -> Value {
+    let endpoint = format!("{}/v1/workflows/{workflow}", instance.url);
+    let mut definition = ok(get(&endpoint, &instance.owner));
+    let state = definition["states"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["id"] == state)
         .unwrap();
-    let sequence = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO context_item_versions(item_id,revision,activity_sequence,project_id,state_id,
-                                             position,name,required,content_bytes,payload)
-         VALUES(?,?,?,?,?,?,'fixture',1,?,?)",
-        rusqlite::params![
-            id,
-            revision,
-            sequence,
-            project,
-            state,
-            position,
-            body.map(str::len),
-            body.map(|body| json!({"body":body,"required":true}).to_string())
-        ],
-    )
-    .unwrap();
-    tx.commit().unwrap();
-    sequence
+    state["name"] = json!("Build");
+    ok(http()
+        .put(endpoint)
+        .bearer_auth(&instance.owner)
+        .json(&definition))
 }
 
-fn rename_canonical_state(db_path: &Path) {
-    Connection::open(db_path).unwrap().execute_batch(
-        "BEGIN;
-        INSERT INTO workflow_states(revision,id,kind,name,position)
-        SELECT 3,id,kind,CASE kind WHEN 'active' THEN 'Build' ELSE name END,position FROM workflow_states WHERE revision=2;
-        INSERT INTO workflow_definitions(revision,initial,workflow_id,name,description)
-        SELECT 3,initial,workflow_id,name,description FROM workflow_definitions WHERE revision=2;
-        INSERT INTO workflow_edges(revision,source,action,destination,id,actors_unrestricted,run,external,user_action)
-        SELECT 3,source,action,destination,id,actors_unrestricted,run,external,user_action
-        FROM workflow_edges WHERE revision=2;
-        UPDATE workflow_heads SET revision=3 WHERE revision=2;
-        INSERT INTO activity(kind,actor,definition_revision) VALUES('workflow_definition_published','user',3);
-        COMMIT;",
-    ).unwrap();
-}
-
-#[test]
-fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() {
-    use super::declarations::{agent_history, availability_stream, install_agent_policy, register};
-    use super::quarantine::stop;
-
-    let mut f = Fixture::new();
-    let (server, _) = f.server("base");
-    drop(server);
-    let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
-    let state = state.as_str();
-    let other_state = shunt::workflow::WorkflowStateId::DONE;
-    let item = Uuid::new_v4().to_string();
-    let sequence_a = write_canonical_prompt(&f.db, &item, 1, "default", state, "context A");
-    write_canonical_prompt(
-        &f.db,
-        &Uuid::new_v4().to_string(),
-        1,
-        "other",
-        state,
-        "other project",
+fn launch_named_at(
+    instance: &NamedInstance,
+    workflow: &str,
+    state: &str,
+) -> (BufReader<Response>, Value) {
+    let scope = shunt::runner_declaration::EnabledAgent {
+        instance_id: Some("work".to_string()),
+        project_id: "default".to_string(),
+        workflow: workflow.to_string(),
+        state: state.to_string(),
+    };
+    let declaration = shunt::runner_declaration::Declaration::local_command()
+        .with_enabled_agents(Some(vec![scope]));
+    let mut stream = BufReader::new(
+        super::declarations::connect_work(&instance.origin, RUNNER, &json!(declaration), WAIT)
+            .error_for_status()
+            .unwrap(),
     );
-    write_canonical_prompt(
-        &f.db,
-        &Uuid::new_v4().to_string(),
-        1,
-        "default",
-        other_state.as_str(),
-        "other state",
-    );
-
-    let (server, url) = f.server("base");
-    install_agent_policy(&url);
-    let issue = new_issue(&url, "canonical context fixture");
-    let initial = cli(&url, &["show", &issue]);
-    assert_eq!(initial["workflow_state"], state);
-    assert_eq!(initial["workflow_state_name"], "Implement");
-    let mut stream = availability_stream(&url, WAIT);
     let offer = frame(&mut stream);
+    assert_eq!(offer["workflow"], workflow);
     assert_eq!(offer["state"], state);
-    let first: Value = register(&url, Uuid::new_v4(), &offer)
+    let registration = super::declarations::register(&instance.origin, Uuid::new_v4(), &offer)
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
+    (stream, registration)
+}
+
+fn enable_named_pair(instance: &NamedInstance, state: &str) {
+    http()
+        .put(format!(
+            "{}/v1/projects/default/states/{state}/agent-pairs",
+            instance.url
+        ))
+        .bearer_auth(&instance.owner)
+        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+#[test]
+fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() {
+    let (root, server, instance) = named_fixture();
+    let url = &instance.origin;
+    instance.configure_fixed_runner();
+    let workflow = instance.default_scope().workflow;
+    let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
+    let state = state.as_str();
+    let other_state = shunt::workflow::WorkflowStateId::DONE;
+    let item = Uuid::new_v4();
+    let sequence_a =
+        put_named_prompt(&instance, item, 0, Some(state), 0, "context A")["activity_sequence"]
+            .as_i64()
+            .unwrap();
+    let graph = ok(get(
+        &format!("{}/v1/workflows/{workflow}", instance.url),
+        &instance.owner,
+    ));
+    ok(post(
+        &format!("{}/v1/projects", instance.url),
+        &instance.owner,
+        &json!({"id":"other","name":"Other","workflow_id":workflow,"workflow_revision":graph["revision"]}),
+    ));
+    put_project_prompt(
+        &instance,
+        "other",
+        Uuid::new_v4(),
+        0,
+        Some(state),
+        0,
+        "other project",
+    );
+    put_named_prompt(
+        &instance,
+        Uuid::new_v4(),
+        0,
+        Some(other_state.as_str()),
+        0,
+        "other state",
+    );
+
+    let issue = named_new_issue(&instance, "canonical context fixture");
+    let initial = instance.issue(&["show", &issue]);
+    assert_eq!(initial["workflow_state"], state);
+    assert_eq!(initial["workflow_state_name"], "Implement");
+    let (stream, first) = instance.launch_default_agent();
     let run = first["run_id"].as_str().unwrap();
     let key = first["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
@@ -1104,8 +1122,8 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
     let journal = |url: &str, run: &str, key: &str, execution| {
         ok(get(&journal_url(url, run), key).query(&[("execution_id", execution)]))
     };
-    start(&url, run, key, execution);
-    let a = launch(&url, run, key, execution);
+    start(url, run, key, execution);
+    let a = launch(url, run, key, execution);
     assert_eq!(a["context"]["state_id"], state);
     assert_eq!(a["context"]["project_id"], "default");
     assert!(a["activity_cutoff"].as_i64().unwrap() >= sequence_a);
@@ -1117,45 +1135,49 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
     );
     assert!(!a.to_string().contains("other project"));
     assert!(!a.to_string().contains("other state"));
-    assert_eq!(journal(&url, run, key, execution)["version"], 0);
+    assert_eq!(journal(url, run, key, execution)["version"], 0);
     let journal_write =
         json!({"execution_id":execution,"request_id":Uuid::new_v4(),"entry":"new live journal"});
     let mut wrong_scope = journal_write.clone();
     wrong_scope["state_id"] = json!(other_state.as_str());
     assert!(
-        post(&journal_url(&url, run), key, &wrong_scope)
+        post(&journal_url(url, run), key, &wrong_scope)
             .send()
             .unwrap()
             .status()
             .is_client_error()
     );
     assert_eq!(
-        post(&journal_url(&url, run), RUNNER, &journal_write)
+        post(&journal_url(url, run), RUNNER, &journal_write)
             .send()
             .unwrap()
             .status(),
-        403
+        404
     );
     assert_eq!(
-        ok(post(&journal_url(&url, run), key, &journal_write))["version"],
+        ok(post(&journal_url(url, run), key, &journal_write))["version"],
         1
     );
     assert_eq!(
-        journal(&url, run, key, execution)["body"],
+        journal(url, run, key, execution)["body"],
         "new live journal"
     );
 
-    drop(stream);
-    drop(server);
-    let sequence_b = write_canonical_prompt(&f.db, &item, 2, "default", state, "context B");
+    let sequence_b =
+        put_named_prompt(&instance, item, 1, Some(state), 0, "context B")["activity_sequence"]
+            .as_i64()
+            .unwrap();
     assert!(sequence_b > a["activity_cutoff"].as_i64().unwrap());
-    rename_canonical_state(&f.db);
+    let edited = rename_named_state(&instance, &workflow, state);
+    drop(stream);
+    stop_server(server);
 
-    let (server, url) = f.server("base");
-    let renamed = cli(&url, &["show", &issue]);
+    let (server, instance) = instance.reopen_on_same_origin();
+    let url = &instance.origin;
+    let renamed = instance.issue(&["show", &issue]);
     assert_eq!(renamed["workflow_state"], state);
     assert_eq!(renamed["workflow_state_name"], "Build");
-    let stream = availability_stream(&url, WAIT);
+    let stream = instance.availability(RUNNER, WAIT);
     post(
         &format!("{url}/v1/runs/{run}/ownership"),
         RUNNER,
@@ -1165,26 +1187,26 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
     .unwrap()
     .error_for_status()
     .unwrap();
-    start(&url, run, key, execution);
-    assert_eq!(launch(&url, run, key, execution), a);
+    start(url, run, key, execution);
+    assert_eq!(launch(url, run, key, execution), a);
     assert_eq!(
-        journal(&url, run, key, execution)["body"],
+        journal(url, run, key, execution)["body"],
         "new live journal"
     );
-    assert_eq!(agent_history(&url, run)["launch_context"], a["context"]);
+    assert_eq!(instance.history(run)["launch_context"], a["context"]);
     post(&format!("{url}/v1/runs/{run}/finish"), key,
         &json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}}))
         .send().unwrap().error_for_status().unwrap();
-    stop(&url, run, &execution.to_string());
+    stop(url, run, &execution.to_string());
     drop(stream);
 
-    let (stream, second) = super::declarations::launch_fixture(&url);
+    let (stream, second) = instance.launch_default_agent();
     let next = second["run_id"].as_str().unwrap();
     let next_key = second["run_key"].as_str().unwrap();
     let next_execution = Uuid::new_v4();
-    start(&url, next, next_key, next_execution);
-    let b = launch(&url, next, next_key, next_execution);
-    assert_eq!(b["launch"]["workflow_revision"], 3);
+    start(url, next, next_key, next_execution);
+    let b = launch(url, next, next_key, next_execution);
+    assert_eq!(b["launch"]["workflow_revision"], edited["revision"]);
     assert_eq!(b["context"]["state_id"], state);
     assert!(
         b["context"]["instructions"]
@@ -1199,18 +1221,20 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
             .contains("context A")
     );
     assert_eq!(
-        journal(&url, next, next_key, next_execution)["body"],
+        journal(url, next, next_key, next_execution)["body"],
         "new live journal"
     );
 
     drop(stream);
-    let restored = super::restore::restore_copy(&f, server);
-    f.db = restored.join("shunt.sqlite");
-    let (_server, url) = f.server("base");
-    assert_eq!(agent_history(&url, run)["launch_context"], a["context"]);
-    assert_eq!(agent_history(&url, next)["launch_context"], b["context"]);
+    stop_server(server);
+    let restored = root.path().join("restored-context");
+    instance.restore_copy(&root.path().join("context-bundle"), &restored);
+    let (_server, instance) = NamedInstance::open(restored, "work", instance.owner);
+    let url = &instance.origin;
+    assert_eq!(instance.history(run)["launch_context"], a["context"]);
+    assert_eq!(instance.history(next)["launch_context"], b["context"]);
     let held = post(
-        &journal_url(&url, next),
+        &journal_url(url, next),
         next_key,
         &json!({"execution_id":next_execution,"request_id":Uuid::new_v4(),"entry":"must be held"}),
     )
@@ -1229,60 +1253,30 @@ fn canonical_agent_inspects_frozen_context_and_the_live_journal_across_rename() 
 
 #[test]
 fn canonical_required_context_holds_admission_before_the_command_can_start() {
-    use super::declarations::{availability_stream, install_agent_policy, register};
-    let f = Fixture::new();
-    let definition = f.root.path().join("canonical.json");
+    let (_root, _server, instance) = named_fixture();
+    let url = &instance.origin;
     let workflow = Uuid::new_v4();
     let state = Uuid::new_v4();
-    fs::write(
-        &definition,
-        json!({
-            "id": workflow,"revision":80,"name":"Fixture graph","description":null,
-            "initial_state_id":state,
-            "states":[{"id":state,"name":"Build fixture","position":0,"category":"active"}],
-            "transitions":[]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let (server, _) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
-    drop(server);
-    {
-        let db = Connection::open(&f.db).unwrap();
-        let body = "x".repeat(5000);
-        let payload = json!({"body":body,"required":true}).to_string();
-        for position in 0..2 {
-            let item = Uuid::new_v4().to_string();
-            db.execute("INSERT INTO context_items VALUES(?,'prompt')", [&item])
-                .unwrap();
-            db.execute(
-                "INSERT INTO activity(kind,actor) VALUES('context_item_updated','user')",
-                [],
-            )
-            .unwrap();
-            let sequence = db.last_insert_rowid();
-            db.execute(
-                "INSERT INTO context_item_versions(item_id,revision,activity_sequence,project_id,state_id,
-                                                  position,name,required,content_bytes,payload)
-                 VALUES(?,1,?,'default',?,?,'required',1,?,?)",
-                rusqlite::params![item,sequence,state.to_string(),position,body.len(),payload],
-            ).unwrap();
-        }
+    instance.install_default_workflow(json!({
+        "id":workflow,"name":"Fixture graph","description":null,
+        "initial_state_id":state,
+        "states":[{"id":state,"name":"Build fixture","position":0,"category":"active"}],
+        "transitions":[]
+    }));
+    enable_named_pair(&instance, &state.to_string());
+    for position in 0..2 {
+        put_named_prompt(
+            &instance,
+            Uuid::new_v4(),
+            0,
+            Some(&state.to_string()),
+            position,
+            &"x".repeat(5000),
+        );
     }
-    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&definition));
-    allow_fixed_pair(&url, "default", &state.to_string());
-    install_agent_policy(&url);
-    select_fixture_definition(&url, &definition);
-    cli(&url, &["create", "--title", "required context bounds"]);
-    let mut stream = availability_stream(&url, WAIT);
-    let offer = frame(&mut stream);
-    assert_eq!(offer["workflow"], workflow.to_string());
-    assert_eq!(offer["state"], state.to_string());
-    let agent: Value = register(&url, Uuid::new_v4(), &offer)
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
+    instance.configure_fixed_runner();
+    named_new_issue(&instance, "required context bounds");
+    let (_stream, agent) = launch_named_at(&instance, &workflow.to_string(), &state.to_string());
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
     let execution_id = Uuid::new_v4();
@@ -1295,7 +1289,7 @@ fn canonical_required_context_holds_admission_before_the_command_can_start() {
     .unwrap();
     assert_eq!(rejected.status(), 409);
     assert!(rejected.text().unwrap().contains("required launch context"));
-    let history = super::declarations::agent_history(&url, run);
+    let history = instance.history(run);
     assert!(history["activity_cutoff"].is_null());
     assert!(history["admitted_at"].is_null());
     assert!(history["launch_context"].is_null());
@@ -1311,35 +1305,34 @@ fn canonical_required_context_holds_admission_before_the_command_can_start() {
 
 #[test]
 fn first_admission_rejects_a_registration_from_an_old_workflow_revision() {
-    use super::declarations::{
-        agent_history, availability_stream, install_agent_policy, launch_fixture,
-    };
-
-    let f = Fixture::new();
-    let (server, _) = f.server("");
-    drop(server);
+    let (_root, server, instance) = named_fixture();
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT;
-    let item = Uuid::new_v4().to_string();
-    write_canonical_prompt(&f.db, &item, 1, "default", state.as_str(), "context A");
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    let issue = new_issue(&url, "reroute the pending agent's issue");
-    let (stream, assignment) = launch_fixture(&url);
+    let item = Uuid::new_v4();
+    put_named_prompt(&instance, item, 0, Some(state.as_str()), 0, "context A");
+    instance.configure_fixed_runner();
+    let workflow = instance.default_scope().workflow;
+    let issue = named_new_issue(&instance, "reroute the pending agent's issue");
+    let (stream, assignment) = instance.launch_default_agent();
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
-    let original = agent_history(&url, run);
-    assert_eq!(original["workflow_revision"], 2);
+    let original = instance.history(run);
+    assert_eq!(
+        original["workflow_revision"],
+        shunt::workflow::WORKFLOW_REVISION
+    );
     assert_eq!(original["phase"], "assigned");
+    let context_b = put_named_prompt(&instance, item, 1, Some(state.as_str()), 0, "context B")
+        ["activity_sequence"].as_i64().unwrap();
+    let edited = rename_named_state(&instance, &workflow, state.as_str());
     drop(stream);
-    drop(server);
+    stop_server(server);
 
-    let context_b = write_canonical_prompt(&f.db, &item, 2, "default", state.as_str(), "context B");
-    rename_canonical_state(&f.db);
-    let (server, url) = f.server("");
-    let stream = availability_stream(&url, WAIT);
+    let (server, instance) = instance.reopen_on_same_origin();
+    let url = &instance.origin;
+    let stream = instance.availability(RUNNER, WAIT);
     wait_until(|| {
-        let view = cli(&url, &["show", &issue]);
-        view["workflow_revision"] == 3 && view["hold_reason"].is_null()
+        let view = instance.issue(&["show", &issue]);
+        view["workflow_revision"] == edited["revision"] && view["hold_reason"].is_null()
     });
     let start = |run: &str, key: &str, execution| {
         post(
@@ -1359,16 +1352,20 @@ fn first_admission_rejects_a_registration_from_an_old_workflow_revision() {
             .unwrap()
             .contains("registered workflow definition changed")
     );
-    let rejected_history = agent_history(&url, run);
+    let rejected_history = instance.history(run);
     assert_eq!(rejected_history, original);
-    post(&format!("{url}/v1/agents/{run}/cancel"), USER, &Value::Null)
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    post(
+        &format!("{}/v1/agents/{run}/cancel", instance.url),
+        &instance.owner,
+        &Value::Null,
+    )
+    .send()
+    .unwrap()
+    .error_for_status()
+    .unwrap();
     drop(stream);
 
-    let (stream, fresh) = launch_fixture(&url);
+    let (stream, fresh) = instance.launch_default_agent();
     let next = fresh["run_id"].as_str().unwrap();
     let next_key = fresh["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
@@ -1376,13 +1373,13 @@ fn first_admission_rejects_a_registration_from_an_old_workflow_revision() {
     start(next, next_key, execution).error_for_status().unwrap();
     let inputs = ok(get(&format!("{url}/v1/runs/{next}/launch"), next_key)
         .query(&[("execution_id", execution)]));
-    assert_eq!(inputs["launch"]["workflow_revision"], 3);
+    assert_eq!(inputs["launch"]["workflow_revision"], edited["revision"]);
     assert_eq!(inputs["context"]["state_id"], state.as_str());
     assert!(inputs["activity_cutoff"].as_i64().unwrap() >= context_b);
     assert_eq!(inputs["context"]["instructions"], "context B");
     drop(stream);
-    drop(server);
-    let db = Connection::open(&f.db).unwrap();
+    stop_server(server);
+    let db = Connection::open(instance.database()).unwrap();
     let starts: i64 = db
         .query_row(
             "SELECT count(*) FROM activity WHERE run_id=? AND kind='agent_started'",

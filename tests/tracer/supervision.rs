@@ -1,7 +1,9 @@
 use super::*;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
-use super::declarations::{agent_history, install_agent_policy};
+use super::blockers::named_new_issue;
+use super::deployment::NamedInstance;
+use super::restore::stop_server;
 
 const CLAIM: &str = r#"
     cat >/dev/null
@@ -17,8 +19,8 @@ const CLAIM: &str = r#"
     mv "$1.$index.tmp" "$1.$index"
 "#;
 
-fn agent_runner(url: &str, shell: &str, paths: &[&Path]) -> Process {
-    run_runner(url, &format!("{CLAIM}\n{shell}"), paths)
+fn agent_runner(instance: &NamedInstance, shell: &str, paths: &[&Path]) -> Process {
+    instance.run_command(&instance.origin, &format!("{CLAIM}\n{shell}"), paths)
 }
 
 fn run_id(marker: &Path, index: i32) -> String {
@@ -39,20 +41,20 @@ fn holds(url: &str) -> Value {
         .unwrap()
 }
 
-fn settled(url: &str, run: &str) -> bool {
-    let view = agent_history(url, run);
+fn settled(instance: &NamedInstance, run: &str) -> bool {
+    let view = instance.history(run);
     view["settlement"].is_object() && view["stop_pending"] == false
 }
 
 #[test]
 fn runner_reaps_the_executor_tree_after_executor_death() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    install_agent_policy(&url);
-    let markers = f.root.path().join("pids");
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let markers = root.path().join("pids");
     let mut unrelated = Process(Command::new("/bin/sleep").arg("60").spawn().unwrap());
     let runner = agent_runner(
-        &url,
+        &instance,
         r#"
         sleep 60 &
         printf '%s %s %s\n' "$PPID" "$$" "$!" > "$1"
@@ -60,7 +62,7 @@ fn runner_reaps_the_executor_tree_after_executor_death() {
     "#,
         &[&markers],
     );
-    cli(&url, &["create", "--title", "observe local stop"]);
+    instance.issue(&["create", "--title", "observe local stop"]);
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
     let ids: Vec<i32> = fs::read_to_string(&markers)
         .unwrap()
@@ -86,12 +88,12 @@ fn runner_reaps_the_executor_tree_after_executor_death() {
 
 #[test]
 fn next_command_starts_after_orphan_from_successful_command_is_reaped() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    install_agent_policy(&url);
-    let marker = f.root.path().join("orphan");
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let marker = root.path().join("orphan");
     let _runner = agent_runner(
-        &url,
+        &instance,
         r#"
         if test -e "$1"; then
             test ! -e "/proc/$(cat "$1")" && echo workspace-clear
@@ -103,37 +105,37 @@ fn next_command_starts_after_orphan_from_successful_command_is_reaped() {
     "#,
         &[&marker],
     );
-    cli(&url, &["create", "--title", "background child"]);
+    instance.issue(&["create", "--title", "background child"]);
     let first_run = run_id(&marker, 0);
-    cli(&url, &["create", "--title", "next command"]);
+    instance.issue(&["create", "--title", "next command"]);
     let second_run = run_id(&marker, -1);
-    wait_until(|| settled(&url, &second_run));
+    wait_until(|| settled(&instance, &second_run));
     assert_eq!(
-        agent_history(&url, &first_run)["settlement"]["process"]["code"],
+        instance.history(&first_run)["settlement"]["process"]["code"],
         0
     );
-    let run = agent_history(&url, &second_run);
+    let run = instance.history(&second_run);
     assert_eq!(run["settlement"]["process"]["code"], 0);
     assert_eq!(run["logs"][0]["text"], "workspace-clear\n");
 }
 
 #[test]
 fn verified_stop_releases_capacity_after_interruption() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    let markers = f.root.path().join("first-execution");
-    let first_capture = f.root.path().join("first-capture");
-    let untouched = f.root.path().join("other-usage.json");
-    let execution_record = f.root.path().join("execution");
-    let release_next = f.root.path().join("release-next");
+    let root = TempDir::new().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let markers = root.path().join("first-execution");
+    let first_capture = root.path().join("first-capture");
+    let untouched = root.path().join("other-usage.json");
+    let execution_record = root.path().join("execution");
+    let release_next = root.path().join("release-next");
     fs::write(&untouched, r#"{"input_tokens":123}"#).unwrap();
-    let issues = ["first claim", "second claim", "third claim"]
-        .map(|task| super::blockers::new_issue(&url, task));
-    let show = |id: &str| cli(&url, &["show", id]);
+    let issues =
+        ["first claim", "second claim", "third claim"].map(|task| named_new_issue(&instance, task));
+    let show = |id: &str| instance.issue(&["show", id]);
     wait_until(|| issues.iter().all(|id| show(id)["hold_reason"].is_null()));
     let runner = agent_runner(
-        &url,
+        &instance,
         r#"
         if test ! -e "$1"; then
             queue=$("$SHUNT_AGENT_CLI" issue queue | jq -ce 'select(length == 2)')
@@ -178,7 +180,7 @@ fn verified_stop_releases_capacity_after_interruption() {
     );
     wait_until(|| fs::read_to_string(&markers).is_ok_and(|s| s.split_whitespace().count() == 3));
     let first_run = run_id(&markers, 0);
-    let live = agent_history(&url, &first_run);
+    let live = instance.history(&first_run);
     assert_eq!(live["claims"].as_array().unwrap().len(), issues.len());
     assert!(live["settlement"].is_null());
     for id in &issues {
@@ -186,7 +188,7 @@ fn verified_stop_releases_capacity_after_interruption() {
         assert_eq!(issue["claim"]["run_id"], first_run);
         assert_eq!(issue["strikes"], 0);
     }
-    let next_id = super::blockers::new_issue(&url, "take released capacity");
+    let next_id = named_new_issue(&instance, "take released capacity");
     wait_until(|| show(&next_id)["hold_reason"].is_null());
     assert!(show(&next_id)["claim"].is_null());
     let ids: Vec<i32> = fs::read_to_string(&markers)
@@ -212,21 +214,14 @@ fn verified_stop_releases_capacity_after_interruption() {
     let second_run = run_id(&markers, -1);
     assert_eq!(show(&next_id)["claim"]["run_id"], second_run);
     // Keep the stalled issues from being claimed again after the successor exits.
-    http()
-        .put(format!("{url}/v1/policy"))
-        .bearer_auth(USER)
-        .json(&json!({
-            "base_revision":2,
-            "source":r#"package shunt.routing
-                destination := {"kind":"external_actor","actor":"tracer"}"#
-        }))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
+    instance.set_policy(
+        2,
+        r#"package shunt.routing
+            destination := {"kind":"external_actor","actor":"tracer"}"#,
+    );
     fs::write(release_next, "").unwrap();
-    wait_until(|| settled(&url, &second_run));
-    let first = agent_history(&url, &first_run);
+    wait_until(|| settled(&instance, &second_run));
+    let first = instance.history(&first_run);
     assert_eq!(first["recovery"], "interrupted");
     assert_eq!(first["stop_pending"], false);
     assert!(first["settlement"]["process"].is_null());
@@ -247,7 +242,7 @@ fn verified_stop_releases_capacity_after_interruption() {
         fs::read_to_string(untouched).unwrap(),
         r#"{"input_tokens":123}"#
     );
-    let second = agent_history(&url, &second_run);
+    let second = instance.history(&second_run);
     assert_eq!(second["claims"][0]["issue_id"], next_id);
     assert_eq!(second["logs"][0]["text"], "recovered-slot\n");
     assert_eq!(second["settlement"]["process"]["code"], 0);
@@ -271,7 +266,7 @@ fn verified_stop_releases_capacity_after_interruption() {
     };
     assert_eq!(
         http()
-            .get(format!("{url}/v1/runs/{first_run}/launch"))
+            .get(format!("{}/v1/runs/{first_run}/launch", instance.origin))
             .query(&[("execution_id", execution)])
             .bearer_auth(key)
             .send()
@@ -279,14 +274,14 @@ fn verified_stop_releases_capacity_after_interruption() {
             .status(),
         403
     );
-    super::quarantine::stop(&url, &first_run, execution);
-    assert_eq!(agent_history(&url, &first_run), first);
+    super::quarantine::stop(&instance.origin, &first_run, execution);
+    assert_eq!(instance.history(&first_run), first);
     for id in &issues {
         assert_eq!(show(id)["strikes"], 1);
     }
     drop(runner);
-    drop(server);
-    let db = Connection::open(f.db).unwrap();
+    stop_server(server);
+    let db = Connection::open(instance.database()).unwrap();
     let count: usize = db
         .query_row(
             "SELECT count(*) FROM activity WHERE run_id=? AND kind='run_finished'",
@@ -323,13 +318,13 @@ fn verified_stop_releases_capacity_after_interruption() {
 
 #[test]
 fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    install_agent_policy(&url);
-    let marker = f.root.path().join("orphan");
-    let gate = f.root.path().join("release");
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let marker = root.path().join("orphan");
+    let gate = root.path().join("release");
     let runner = agent_runner(
-        &url,
+        &instance,
         r#"
         if test ! -e "$1"; then
             sleep 60 </dev/null >/dev/null 2>&1 &
@@ -342,7 +337,7 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
     "#,
         &[&marker, &gate],
     );
-    cli(&url, &["create", "--title", "pause supervisor"]);
+    instance.issue(&["create", "--title", "pause supervisor"]);
     let first_run = run_id(&marker, 0);
     wait_until(|| fs::read_to_string(&marker).is_ok_and(|s| s.trim().parse::<u32>().is_ok()));
     let handle = pidfd_open(Pid::from_child(&runner.0), PidfdFlags::empty()).unwrap();
@@ -354,36 +349,36 @@ fn finished_executor_keeps_server_slot_until_daemon_proves_stop() {
             .any(|l| l.starts_with("State:\tT"))
     });
     fs::write(&gate, "").unwrap();
-    wait_until(|| agent_history(&url, &first_run)["settlement"].is_object());
-    let queued = cli(&url, &["create", "--title", "hold reservation"]);
+    wait_until(|| instance.history(&first_run)["settlement"].is_object());
+    let queued = instance.issue(&["create", "--title", "hold reservation"]);
     let queued_id = queued["issue_id"].as_str().unwrap();
-    assert_eq!(agent_history(&url, &first_run)["stop_pending"], true);
-    assert_eq!(holds(&url), json!([first_run]));
+    assert_eq!(instance.history(&first_run)["stop_pending"], true);
+    assert_eq!(holds(&instance.origin), json!([first_run]));
     let orphan = fs::read_to_string(&marker).unwrap();
     assert!(PathBuf::from(format!("/proc/{}", orphan.trim())).exists());
-    let v = cli(&url, &["show", queued_id]);
+    let v = instance.issue(&["show", queued_id]);
     assert!(v["claim"].is_null());
     assert!(!marker.with_extension("-1").exists());
     pidfd_send_signal(handle, Signal::CONT).unwrap();
     let next_run = run_id(&marker, -1);
-    wait_until(|| settled(&url, &next_run));
-    assert_eq!(agent_history(&url, &first_run)["stop_pending"], false);
-    assert_eq!(holds(&url), json!([]));
+    wait_until(|| settled(&instance, &next_run));
+    assert_eq!(instance.history(&first_run)["stop_pending"], false);
+    assert_eq!(holds(&instance.origin), json!([]));
     assert_eq!(
-        agent_history(&url, &next_run)["logs"][0]["text"],
+        instance.history(&next_run)["logs"][0]["text"],
         "next-issue\n"
     );
 }
 
 #[test]
 fn replacement_daemon_cannot_clear_old_local_stop_hold() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    let active = f.root.path().join("active");
-    let release = f.root.path().join("release");
+    let root = TempDir::new().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let active = root.path().join("active");
+    let release = root.path().join("release");
     let runner = agent_runner(
-        &url,
+        &instance,
         r#"
         touch "$1"
         while test ! -e "$2"; do sleep 0.02; done
@@ -392,23 +387,21 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     "#,
         &[&active, &release],
     );
-    cli(&url, &["create", "--title", "lose daemon"]);
+    instance.issue(&["create", "--title", "lose daemon"]);
     let run = run_id(&active, 0);
     wait_until(|| active.exists());
     drop(runner);
     fs::write(&release, "").unwrap();
-    wait_until(|| agent_history(&url, &run)["settlement"].is_object());
-    let original = agent_history(&url, &run);
+    wait_until(|| instance.history(&run)["settlement"].is_object());
+    let original = instance.history(&run);
     assert_eq!(original["stop_pending"], true);
-    drop(server);
-    let (_server, url) = f.server("");
-    let queued = cli(&url, &["create", "--title", "require old proof"]);
+    let (_server, instance) = instance.restart(server);
+    let queued = instance.issue(&["create", "--title", "require old proof"]);
     let queued_id = queued["issue_id"].as_str().unwrap();
     let mut daemon = Process(
-        command()
-            .env("SHUNT_API_KEY", RUNNER)
-            .env("SHUNT_SERVER", &url)
-            .args(["runner", "--", "/bin/true"])
+        instance
+            .runner(&instance.origin)
+            .args(["--", "/bin/true"])
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -421,10 +414,10 @@ fn replacement_daemon_cannot_clear_old_local_stop_hold() {
     let notice = rx.recv_timeout(WAIT).unwrap().unwrap().unwrap();
     assert!(notice.contains("local stop evidence unavailable"));
     assert!(notice.contains(&run));
-    let queued = cli(&url, &["show", queued_id]);
+    let queued = instance.issue(&["show", queued_id]);
     assert!(queued["claim"].is_null());
-    assert_eq!(holds(&url), json!([run]));
-    assert_eq!(agent_history(&url, &run), original);
+    assert_eq!(holds(&instance.origin), json!([run]));
+    assert_eq!(instance.history(&run), original);
 }
 
 #[test]
@@ -459,18 +452,19 @@ fn two_local_profiles(failure: Failure) {
         }
     }
 
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    install_agent_policy(&url);
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
     let a = json!({"model":"fixture-a","effort":"high"});
     let b = json!({"model":"fixture-b","effort":"low"});
     let set_pairs = |revision, pairs| {
         http()
             .put(format!(
-                "{url}/v1/projects/default/states/{}/agent-pairs",
+                "{}/v1/projects/default/states/{}/agent-pairs",
+                instance.url,
                 WorkflowStateId::IMPLEMENT.as_str()
             ))
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .json(&json!({"base_revision":revision,"pairs":pairs}))
             .send()
             .unwrap()
@@ -478,11 +472,12 @@ fn two_local_profiles(failure: Failure) {
             .unwrap();
     };
     set_pairs(1, vec![a.clone(), b.clone()]);
-    let declaration = f.root.path().join("parallel.json");
+    let declaration = root.path().join("parallel.json");
     fs::write(
         &declaration,
         serde_json::to_vec(&json!({
             "version":1, "sequence":1, "total_slots":2,
+            "enabled_agents":[instance.default_scope()],
             "groups":[
                 {"id":"a","slots":1,"pairs":[{"model":a["model"],"effort":a["effort"],"harness":"local-command"}]},
                 {"id":"b","slots":1,"pairs":[{"model":b["model"],"effort":b["effort"],"harness":"local-command"}]}
@@ -492,9 +487,9 @@ fn two_local_profiles(failure: Failure) {
     )
     .unwrap();
     let issues: Vec<_> = (1..=3)
-        .map(|n| blockers::new_issue(&url, &format!("parallel issue {n}")))
+        .map(|n| named_new_issue(&instance, &format!("parallel issue {n}")))
         .collect();
-    let root = f.root.path();
+    let root = root.path();
     let claim_one = r#"
         model=$(jq -er .launch.model)
         # The siblings may observe the same initial queue. A lost claim race
@@ -516,7 +511,7 @@ fn two_local_profiles(failure: Failure) {
         "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
     "#;
     let runner = Group(Process(
-        runner_command(&url)
+        runner_command(&instance.origin)
             .process_group(0)
             .arg("--declaration")
             .arg(&declaration)
@@ -553,7 +548,7 @@ fn two_local_profiles(failure: Failure) {
         .iter()
         .find(|id| **id != first[2] && **id != second[2])
         .unwrap();
-    assert!(cli(&url, &["show", waiting])["claim"].is_null());
+    assert!(instance.issue(&["show", waiting])["claim"].is_null());
     match failure {
         Failure::Supervisor => {
             let parent = |pid: &str| -> String {
@@ -577,56 +572,61 @@ fn two_local_profiles(failure: Failure) {
                     .into_iter()
                     .all(|pid| !PathBuf::from(format!("/proc/{pid}")).exists())
             });
-            assert_eq!(agent_history(&url, &first[0])["stop_pending"], true);
-            assert_eq!(agent_history(&url, &second[0])["stop_pending"], true);
+            assert_eq!(instance.history(&first[0])["stop_pending"], true);
+            assert_eq!(instance.history(&second[0])["stop_pending"], true);
             assert!(PathBuf::from(format!("/proc/{}", second[3])).exists());
             fs::write(root.join("release-fixture-b"), "").unwrap();
-            wait_until_named("unaffected sibling finished", || settled(&url, &second[0]));
+            wait_until_named("unaffected sibling finished", || {
+                settled(&instance, &second[0])
+            });
             assert_eq!(
-                agent_history(&url, &second[0])["claims"][0]["outcome"],
+                instance.history(&second[0])["claims"][0]["outcome"],
                 "transitioned"
             );
-            assert_eq!(holds(&url), json!([first[0]]));
-            assert!(cli(&url, &["show", waiting])["claim"].is_null());
+            assert_eq!(holds(&instance.origin), json!([first[0]]));
+            assert!(instance.issue(&["show", waiting])["claim"].is_null());
             return;
         }
         Failure::Parent => {
             let daemon = pidfd_open(Pid::from_child(&runner.0.0), PidfdFlags::empty()).unwrap();
             pidfd_send_signal(daemon, Signal::KILL).unwrap();
             wait_until_named("each surviving supervisor verified its own stop", || {
-                holds(&url) == json!([])
+                holds(&instance.origin) == json!([])
             });
             assert!(
                 [&first[3], &second[3]]
                     .into_iter()
                     .all(|pid| !PathBuf::from(format!("/proc/{pid}")).exists())
             );
-            assert_eq!(agent_history(&url, &first[0])["recovery"], "interrupted");
-            assert_eq!(agent_history(&url, &second[0])["recovery"], "interrupted");
+            assert_eq!(instance.history(&first[0])["recovery"], "interrupted");
+            assert_eq!(instance.history(&second[0])["recovery"], "interrupted");
             return;
         }
         Failure::None => (),
     }
 
     let wrong_stop = http()
-        .post(format!("{url}/v1/runs/{}/ownership", second[0]))
+        .post(format!(
+            "{}/v1/runs/{}/ownership",
+            instance.origin, second[0]
+        ))
         .bearer_auth(RUNNER)
         .json(&json!({"execution_id":first[1],"observation":"stopped"}))
         .send()
         .unwrap();
     wrong_stop.error_for_status().unwrap();
-    assert_eq!(agent_history(&url, &second[0])["stop_pending"], true);
+    assert_eq!(instance.history(&second[0])["stop_pending"], true);
 
     set_pairs(2, vec![b]);
     fs::write(root.join("release-fixture-a"), "").unwrap();
     wait_until_named("withdrawn profile finished its old claim", || {
-        settled(&url, &first[0])
+        settled(&instance, &first[0])
     });
-    let finished = agent_history(&url, &first[0]);
+    let finished = instance.history(&first[0]);
     assert_eq!(finished["claims"][0]["outcome"], "transitioned");
-    assert_eq!(agent_history(&url, &second[0])["stop_pending"], true);
+    assert_eq!(instance.history(&second[0])["stop_pending"], true);
     assert!(PathBuf::from(format!("/proc/{}", second[3])).exists());
-    assert!(cli(&url, &["show", waiting])["claim"].is_null());
+    assert!(instance.issue(&["show", waiting])["claim"].is_null());
     assert_eq!(marks("fixture-a-").len(), 1);
 
     fs::write(root.join("release-fixture-b"), "").unwrap();
@@ -639,7 +639,7 @@ fn two_local_profiles(failure: Failure) {
         .unwrap();
     assert_eq!(&next[2], waiting);
     wait_until_named("all three launches settled and stopped", || {
-        settled(&url, &next[0]) && settled(&url, &second[0])
+        settled(&instance, &next[0]) && settled(&instance, &second[0])
     });
-    assert_eq!(holds(&url), json!([]));
+    assert_eq!(holds(&instance.origin), json!([]));
 }

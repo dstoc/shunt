@@ -1,20 +1,19 @@
-use super::activity::{QUEUE_BUILD, QUEUE_INITIAL, install_policy, queue_workflow, take};
-use super::blockers::new_issue;
+use super::activity::{QUEUE_BUILD, QUEUE_INITIAL, queue_definition};
 use super::*;
 use shunt::workflow::{WORKFLOW_REVISION, WorkflowStateId};
 
-fn issue_command(url: &str, args: &[&str]) -> std::process::Output {
-    command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
+fn issue_command(instance: &deployment::NamedInstance, args: &[&str]) -> std::process::Output {
+    instance
+        .cli()
+        .env("SHUNT_PROJECT", "work/default")
         .args(["issue"])
         .args(args)
         .output()
         .unwrap()
 }
 
-fn issue_text(url: &str, args: &[&str]) -> String {
-    let output = issue_command(url, args);
+fn issue_text(instance: &deployment::NamedInstance, args: &[&str]) -> String {
+    let output = issue_command(instance, args);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty());
     String::from_utf8(output.stdout).unwrap()
@@ -22,41 +21,41 @@ fn issue_text(url: &str, args: &[&str]) -> String {
 
 #[test]
 fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
-    let left = Fixture::new();
-    let right = Fixture::new();
-    let (_left, left_url) = left.server("");
-    let (_right, right_url) = right.server("");
-    let left_id = new_issue(&left_url, "first in left project");
-    let right_id = new_issue(&right_url, "first in right project");
-    let left_second = new_issue(&left_url, "only in left project");
+    let left_root = tempfile::tempdir().unwrap();
+    let right_root = tempfile::tempdir().unwrap();
+    let (_left, left) = deployment::NamedInstance::start(left_root.path(), "work");
+    let (_right, right) = deployment::NamedInstance::start(right_root.path(), "work");
+    let left_id = blockers::named_new_issue(&left, "first in left project");
+    let right_id = blockers::named_new_issue(&right, "first in right project");
+    let left_second = blockers::named_new_issue(&left, "only in left project");
     assert_ne!(left_id, right_id);
 
-    for (url, id) in [(&left_url, &left_id), (&right_url, &right_id)] {
-        let expected = cli(url, &["show", id]);
+    for (instance, id) in [(&left, &left_id), (&right, &right_id)] {
+        let expected = instance.issue(&["show", id]);
         assert_eq!(expected["number"], 1);
-        let output = issue_command(url, &["show", "1"]);
+        let output = issue_command(instance, &["show", "1"]);
         assert!(output.status.success(), "{:?}", output);
         assert!(output.stderr.is_empty());
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout).unwrap(),
             expected
         );
-        assert_eq!(cli(url, &["show", "default/1"]), expected);
+        assert_eq!(instance.issue(&["show", "work/default/1"]), expected);
         let simple = id.replace('-', "");
-        assert_eq!(cli(url, &["show", &simple]), expected);
+        assert_eq!(instance.issue(&["show", &simple]), expected);
     }
-    assert_eq!(cli(&left_url, &["show", "2"])["issue_id"], left_second);
-    let missing = issue_command(&right_url, &["show", "2"]);
+    assert_eq!(left.issue(&["show", "2"])["issue_id"], left_second);
+    let missing = issue_command(&right, &["show", "2"]);
     assert!(!missing.status.success() && missing.stdout.is_empty());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("HTTP 404"));
 
     // This valid simple UUID also parses as decimal 1. Keep its UUID meaning.
     let numeric_uuid = "00000000000000000000000000000001";
-    let missing = issue_command(&left_url, &["show", numeric_uuid]);
+    let missing = issue_command(&left, &["show", numeric_uuid]);
     assert!(!missing.status.success() && missing.stdout.is_empty());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("HTTP 404"));
 
-    let wrong_project = issue_command(&left_url, &["show", "other/1"]);
+    let wrong_project = issue_command(&left, &["show", "work/other/1"]);
     assert!(!wrong_project.status.success() && wrong_project.stdout.is_empty());
     assert!(String::from_utf8_lossy(&wrong_project.stderr).contains("HTTP 404"));
 
@@ -65,33 +64,33 @@ fn issue_numbers_use_the_selected_project_and_preserve_uuid_parsing() {
         "9223372036854775808",
         "1%2f2",
         "/1",
-        "default/",
-        "default/0",
-        "default/9223372036854775808",
-        "default/+1",
+        "work/default/",
+        "work/default/0",
+        "work/default/9223372036854775808",
+        "work/default/+1",
     ] {
-        let invalid = issue_command(&left_url, &["show", value]);
+        let invalid = issue_command(&left, &["show", value]);
         assert_eq!(invalid.status.code(), Some(2));
         assert!(
             String::from_utf8_lossy(&invalid.stderr).contains("expected a positive issue number")
         );
     }
-    let help = issue_command(&left_url, &["show", "--help"]);
+    let help = issue_command(&left, &["show", "--help"]);
     assert!(help.status.success());
     assert!(
         String::from_utf8_lossy(&help.stdout)
-            .contains("Issue UUID, project/number, or number in the selected project")
+            .contains("Issue UUID, instance/project/number, or number in the selected project")
     );
 }
 
 #[test]
 fn issue_link_commands_resolve_number_operands_before_writing() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    let prerequisite = new_issue(&url, "prerequisite");
-    let dependent = new_issue(&url, "dependent");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    let prerequisite = blockers::named_new_issue(&instance, "prerequisite");
+    let dependent = blockers::named_new_issue(&instance, "dependent");
     let missing = issue_command(
-        &url,
+        &instance,
         &[
             "create",
             "--title",
@@ -106,7 +105,7 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     let error = String::from_utf8_lossy(&missing.stderr);
     assert!(error.contains("HTTP 404"), "{error}");
     assert_eq!(
-        cli(&url, &["list", "--json"])["items"]
+        instance.issue(&["list", "--json"])["items"]
             .as_array()
             .unwrap()
             .len(),
@@ -114,13 +113,13 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     );
 
     let created = issue_command(
-        &url,
+        &instance,
         &[
             "create",
             "--title",
             "linked issue",
             "--blocked-by",
-            "default/1",
+            "work/default/1",
             "--blocks",
             &dependent,
         ],
@@ -130,63 +129,66 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
     let body: Value = serde_json::from_slice(&created.stdout).unwrap();
     let linked = body["issue_id"].as_str().unwrap();
     assert_eq!(
-        cli(&url, &["show", "3"])["blockers"][0]["issue_id"],
+        instance.issue(&["show", "3"])["blockers"][0]["issue_id"],
         prerequisite
     );
-    assert_eq!(cli(&url, &["show", "2"])["blockers"][0]["issue_id"], linked);
+    assert_eq!(
+        instance.issue(&["show", "2"])["blockers"][0]["issue_id"],
+        linked
+    );
 
     for verb in ["block", "unblock"] {
-        let help = issue_command(&url, &[verb, "--help"]);
+        let help = issue_command(&instance, &[verb, "--help"]);
         assert!(help.status.success());
         let help = String::from_utf8_lossy(&help.stdout);
         assert!(help.contains(&format!("shunt issue {verb} [OPTIONS] <BLOCKER> <BLOCKED>")));
         assert!(help.contains("--instance <INSTANCE>"));
         assert!(help.contains("Prerequisite issue") && help.contains("Dependent issue"));
     }
-    let removed = issue_command(&url, &["unblock", "1", "3"]);
+    let removed = issue_command(&instance, &["unblock", "1", "3"]);
     assert!(
         removed.status.success() && removed.stdout.is_empty(),
         "{:?}",
         removed
     );
     assert!(removed.stderr.is_empty());
-    assert_eq!(cli(&url, &["show", "3"])["blockers"], json!([]));
+    assert_eq!(instance.issue(&["show", "3"])["blockers"], json!([]));
 
-    let added = issue_command(&url, &["block", "1", linked]);
+    let added = issue_command(&instance, &["block", "1", linked]);
     assert!(
         added.status.success() && added.stdout.is_empty(),
         "{added:?}"
     );
-    let blocked = cli(&url, &["show", "3"]);
+    let blocked = instance.issue(&["show", "3"]);
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(blocked["blockers"][0]["issue_id"], prerequisite);
-    assert_eq!(cli(&url, &["show", "1"])["blockers"], json!([]));
-    let retried = issue_command(&url, &["block", &prerequisite, "3"]);
+    assert_eq!(instance.issue(&["show", "1"])["blockers"], json!([]));
+    let retried = issue_command(&instance, &["block", &prerequisite, "3"]);
     assert!(
         retried.status.success() && retried.stdout.is_empty(),
         "{retried:?}"
     );
-    assert_eq!(cli(&url, &["show", "3"]), blocked);
-    let removed = issue_command(&url, &["unblock", &prerequisite, linked]);
+    assert_eq!(instance.issue(&["show", "3"]), blocked);
+    let removed = issue_command(&instance, &["unblock", &prerequisite, linked]);
     assert!(
         removed.status.success() && removed.stdout.is_empty(),
         "{removed:?}"
     );
-    assert_eq!(cli(&url, &["show", "3"])["blockers"], json!([]));
+    assert_eq!(instance.issue(&["show", "3"])["blockers"], json!([]));
 
-    let alias = issue_command(&url, &["duplicate", "add", "3", "1"]);
+    let alias = issue_command(&instance, &["duplicate", "add", "3", "1"]);
     assert!(
         alias.status.success() && alias.stdout.is_empty(),
         "{:?}",
         alias
     );
     assert!(alias.stderr.is_empty());
-    assert_eq!(cli(&url, &["show", "3"])["duplicate_of"], prerequisite);
+    assert_eq!(instance.issue(&["show", "3"])["duplicate_of"], prerequisite);
 
-    for reference in ["3", "default/3"] {
+    for reference in ["3", "work/default/3"] {
         let run_scoped = command()
             .env("SHUNT_API_KEY", "sk-shr-synthetic-run-credential")
-            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_SERVER", &instance.origin)
             .env("SHUNT_AGENT_RUN", Uuid::new_v4().to_string())
             .env("SHUNT_AGENT_EXECUTION", Uuid::new_v4().to_string())
             .args(["issue", "block", &prerequisite, reference])
@@ -195,20 +197,20 @@ fn issue_link_commands_resolve_number_operands_before_writing() {
         assert!(!run_scoped.status.success() && run_scoped.stdout.is_empty());
         assert!(
             String::from_utf8_lossy(&run_scoped.stderr)
-                .contains("Shunt request rejected (HTTP 403)")
+                .contains("Shunt request rejected (HTTP 404)")
         );
     }
 }
 
 #[test]
 fn owner_commands_resolve_issue_arguments_without_changing_results() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    let id = new_issue(&url, "edit by number");
-    let original = cli(&url, &["show", &id]);
-    for reference in ["other/1", "default/0"] {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    let id = blockers::named_new_issue(&instance, "edit by number");
+    let original = instance.issue(&["show", &id]);
+    for reference in ["work/other/1", "work/default/0"] {
         let rejected = issue_command(
-            &url,
+            &instance,
             &[
                 "edit",
                 reference,
@@ -219,12 +221,12 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
             ],
         );
         assert!(!rejected.status.success() && rejected.stdout.is_empty());
-        assert_eq!(cli(&url, &["show", &id]), original);
+        assert_eq!(instance.issue(&["show", &id]), original);
     }
     let agent = command()
         .env("SHUNT_API_KEY", "sk-shr-synthetic-run-credential")
-        .env("SHUNT_SERVER", &url)
-        .args(["issue", "show", "default/1"])
+        .env("SHUNT_SERVER", &instance.origin)
+        .args(["issue", "show", "work/default/1"])
         .output()
         .unwrap();
     assert!(!agent.status.success() && agent.stdout.is_empty());
@@ -234,10 +236,10 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
     );
 
     let changed = issue_command(
-        &url,
+        &instance,
         &[
             "edit",
-            "default/1",
+            "work/default/1",
             "--task",
             "updated",
             "--base-version",
@@ -245,16 +247,19 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
         ],
     );
     assert!(changed.status.success() && changed.stdout.is_empty() && changed.stderr.is_empty());
-    assert_eq!(cli(&url, &["show", &id])["title"], "updated");
-    cli(&url, &["comment", "1", "--body", "owner note", "--blind"]);
-    assert_eq!(cli(&url, &["comments", "1"]), cli(&url, &["comments", &id]));
+    assert_eq!(instance.issue(&["show", &id])["title"], "updated");
+    instance.issue(&["comment", "1", "--body", "owner note", "--blind"]);
+    assert_eq!(
+        instance.issue(&["comments", "1"]),
+        instance.issue(&["comments", &id])
+    );
 
-    let proof = f.root.path().join("proof");
+    let proof = root.path().join("proof");
     fs::write(&proof, "local evidence").unwrap();
     let artifact = |args: &[&str]| {
-        let output = command()
-            .env("SHUNT_API_KEY", USER)
-            .env("SHUNT_SERVER", &url)
+        let output = instance
+            .cli()
+            .env("SHUNT_PROJECT", "work/default")
             .args(["artifact"])
             .args(args)
             .output()
@@ -273,7 +278,7 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
         "3",
     ]);
     assert_eq!(
-        artifact(&["current", "default/1", "proof"]),
+        artifact(&["current", "work/default/1", "proof"]),
         json!({"version_id":receipt["version_id"],"version":receipt["version"],"issue_version":receipt["issue_version"],
             "kind":"file","content_type":null})
     );
@@ -281,32 +286,40 @@ fn owner_commands_resolve_issue_arguments_without_changing_results() {
 
 #[test]
 fn owner_manages_two_projects_through_backup_and_held_restore() {
-    let mut fixture = Fixture::new();
-    let definition = queue_workflow(&fixture);
-    let graph: Value = serde_json::from_slice(&fs::read(&definition).unwrap()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (server, instance) = deployment::NamedInstance::start(temp.path(), "work");
+    let url = &instance.url;
+    let actor_key = activation::named_actor(&instance, temp.path());
+    let starter = instance.default_scope().workflow;
+    let graph = instance.install_default_workflow(queue_definition());
     let workflow = graph["id"].as_str().unwrap();
-    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    let revision = graph["revision"].to_string();
+    select_fixture_workflow_as(url, &instance.owner, "default", &starter);
     let name = "Ops / Night Shift";
-    let reference = "ops-7/1";
-    let command_in = |url: &str, ambient: &str, args: &[&str]| {
-        command()
-            .env("SHUNT_API_KEY", USER)
-            .env("SHUNT_SERVER", url)
-            .env("SHUNT_PROJECT", ambient)
+    let reference = "work/ops-7/1";
+    let command_in = |instance: &deployment::NamedInstance, ambient: &str, args: &[&str]| {
+        let mut cmd = if args.starts_with(&["project", "list"]) || args.starts_with(&["restore"]) {
+            instance.instance_cli()
+        } else {
+            instance.cli()
+        };
+        cmd.env("SHUNT_PROJECT", ambient)
             .args(args)
             .output()
             .unwrap()
     };
-    let command_at = |url: &str, args: &[&str]| command_in(url, "default", args);
-    let read = |url: &str, args: &[&str]| -> Value {
-        let output = command_at(url, args);
+    let command_at = |instance: &deployment::NamedInstance, args: &[&str]| {
+        command_in(instance, "work/default", args)
+    };
+    let read = |instance: &deployment::NamedInstance, args: &[&str]| -> Value {
+        let output = command_at(instance, args);
         assert!(output.status.success(), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
     };
     let request = Uuid::new_v4().to_string();
-    let create = |url: &str, project: &str, task: &str| {
+    let create = |instance: &deployment::NamedInstance, project: &str, task: &str| {
         read(
-            url,
+            instance,
             &[
                 "--project",
                 project,
@@ -320,7 +333,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         )
     };
     let project_body = json!({"id":"ops-7","name":name,
-        "workflow_id":workflow,"workflow_revision":13});
+        "workflow_id":workflow,"workflow_revision":graph["revision"]});
     let sibling_route = "/v1/projects/ops-7/issues";
     let call = |method: reqwest::Method, path: &str, key: &str, body: Option<&Value>| {
         let req = http()
@@ -334,13 +347,13 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     use reqwest::Method;
 
     assert_eq!(
-        read(&url, &["project", "list"])["items"]
+        read(&instance, &["project", "list"])["items"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
-    for key in [RUNNER, EXTERNAL] {
+    for key in [RUNNER, actor_key.as_str()] {
         assert_eq!(
             call(Method::POST, "/v1/projects", key, Some(&project_body)).status(),
             403
@@ -348,36 +361,39 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     }
     assert_eq!(
         read(
-            &url,
+            &instance,
             &[
                 "project",
                 "create",
-                "ops-7",
+                "work/ops-7",
                 "--name",
                 name,
                 "--workflow-id",
                 workflow,
                 "--workflow-revision",
-                "13"
+                &revision
             ]
         )["name"],
         name
     );
     assert_eq!(
-        read(&url, &["project", "list", "--after", "default"])["items"],
+        read(&instance, &["project", "list", "--after", "default"])["items"],
         json!([{"id":"ops-7","name":name,"default_workflow_id":workflow}])
     );
 
-    let root = create(&url, "default", "default actor");
-    let sibling = create(&url, "ops-7", "sibling agent");
+    let root = create(&instance, "work/default", "default actor");
+    let sibling = create(&instance, "work/ops-7", "sibling agent");
     let root_id = root["issue_id"].as_str().unwrap();
     let sibling_id = sibling["issue_id"].as_str().unwrap();
     assert_ne!(root_id, sibling_id);
-    assert_eq!(create(&url, "ops-7", "sibling agent"), sibling);
-    assert_eq!(create(&url, "default", "default actor"), root);
-    assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], root_id);
-    let default_initial = cli(&url, &["show", "default/1"]);
-    let before = cli(&url, &["show", reference]);
+    assert_eq!(create(&instance, "work/ops-7", "sibling agent"), sibling);
+    assert_eq!(create(&instance, "work/default", "default actor"), root);
+    assert_eq!(
+        instance.issue(&["show", "work/default/1"])["issue_id"],
+        root_id
+    );
+    let default_initial = instance.issue(&["show", "work/default/1"]);
+    let before = instance.issue(&["show", reference]);
     assert_eq!(before["number"], 1);
     assert_eq!(before["issue_id"], sibling_id);
     assert_eq!(before["workflow_state"], QUEUE_INITIAL);
@@ -385,10 +401,20 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert!(before["claim"].is_null());
 
     for (ambient, selector, expected_ref, expected_issue, ambient_issue) in [
-        ("ops-7", "default", "default/1", root_id, sibling_id),
-        ("default", "ops-7", reference, sibling_id, root_id),
+        (
+            "work/ops-7",
+            "work/default",
+            "work/default/1",
+            root_id,
+            sibling_id,
+        ),
+        ("work/default", "work/ops-7", reference, sibling_id, root_id),
     ] {
-        let output = command_in(&url, ambient, &["--project", selector, "issue", "list"]);
+        let output = command_in(
+            &instance,
+            ambient,
+            &["--project", selector, "issue", "list"],
+        );
         assert!(
             output.status.success() && output.stderr.is_empty(),
             "{output:?}"
@@ -408,35 +434,44 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             .0;
         assert_eq!(printed, expected_ref);
         let show = |reference: &str| {
-            let output = command_in(&url, ambient, &["issue", "show", "--", reference]);
+            let output = command_in(&instance, ambient, &["issue", "show", "--", reference]);
             assert!(output.status.success(), "{output:?}");
             serde_json::from_slice::<Value>(&output.stdout).unwrap()
         };
         assert_eq!(show("1")["issue_id"], ambient_issue);
         assert_eq!(show(printed)["issue_id"], expected_issue);
     }
-    assert_eq!(cli(&url, &["show", "default/1"])["issue_id"], root_id);
     assert_eq!(
-        read(&url, &["--project", "ops-7", "issue", "list", "--json"]),
-        call(Method::GET, sibling_route, USER, None)
+        instance.issue(&["show", "work/default/1"])["issue_id"],
+        root_id
+    );
+    assert_eq!(
+        read(
+            &instance,
+            &["--project", "work/ops-7", "issue", "list", "--json"]
+        ),
+        call(Method::GET, sibling_route, instance.owner.as_str(), None)
             .error_for_status()
             .unwrap()
             .json::<Value>()
             .unwrap()
     );
-    let configured = command_at(&url, &["--project", "default", "issue", "list"]);
+    let configured = command_at(&instance, &["--project", "work/default", "issue", "list"]);
     assert!(configured.status.success());
     assert_eq!(String::from_utf8(configured.stdout).unwrap(), {
-        let by_environment = command_at(&url, &["issue", "list"]);
+        let by_environment = command_at(&instance, &["issue", "list"]);
         assert!(by_environment.status.success());
         String::from_utf8(by_environment.stdout).unwrap()
     });
 
-    for selector in ["unknown", "ops / Night Shift"] {
-        let missing = command_at(&url, &["--project", selector, "issue", "list", "--json"]);
+    for selector in ["work/unknown", "work/ops / Night Shift"] {
+        let missing = command_at(
+            &instance,
+            &["--project", selector, "issue", "list", "--json"],
+        );
         assert!(!missing.status.success() && missing.stdout.is_empty());
         assert!(
-            String::from_utf8_lossy(&missing.stderr).contains(if selector == "unknown" {
+            String::from_utf8_lossy(&missing.stderr).contains(if selector == "work/unknown" {
                 "HTTP 404"
             } else {
                 "invalid project ID"
@@ -444,14 +479,20 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         );
     }
     assert_eq!(
-        call(Method::GET, &format!("/v1/issues/{sibling_id}"), USER, None).status(),
+        call(
+            Method::GET,
+            &format!("/v1/issues/{sibling_id}"),
+            instance.owner.as_str(),
+            None
+        )
+        .status(),
         404
     );
     assert_eq!(
         call(
             Method::GET,
             &format!("{sibling_route}/{root_id}"),
-            USER,
+            instance.owner.as_str(),
             None
         )
         .status(),
@@ -460,20 +501,35 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let sibling_path = format!("{sibling_route}/{sibling_id}");
     let patch = json!({"base_version":before["version"],"task":"sibling agent edited"});
     let wrong_path = format!("/v1/projects/default/issues/{sibling_id}");
-    assert_eq!(call(Method::GET, &wrong_path, USER, None).status(), 404);
     assert_eq!(
-        call(Method::PATCH, &wrong_path, USER, Some(&patch)).status(),
+        call(Method::GET, &wrong_path, instance.owner.as_str(), None).status(),
         404
     );
     assert_eq!(
-        call(Method::GET, "/v1/projects/unknown/issues", USER, None).status(),
+        call(
+            Method::PATCH,
+            &wrong_path,
+            instance.owner.as_str(),
+            Some(&patch)
+        )
+        .status(),
+        404
+    );
+    assert_eq!(
+        call(
+            Method::GET,
+            "/v1/projects/unknown/issues",
+            instance.owner.as_str(),
+            None
+        )
+        .status(),
         404
     );
     assert_eq!(
         call(
             Method::POST,
-            "/v1/issues",
-            USER,
+            "/v1/projects/default/issues",
+            instance.owner.as_str(),
             Some(&json!({
                 "title":"sibling agent","request_id":request
             }))
@@ -481,7 +537,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         .status(),
         409
     );
-    for key in [RUNNER, EXTERNAL] {
+    for key in [RUNNER, actor_key.as_str()] {
         assert_eq!(call(Method::GET, "/v1/projects", key, None).status(), 403);
         assert_eq!(call(Method::GET, sibling_route, key, None).status(), 403);
         assert_eq!(call(Method::GET, &sibling_path, key, None).status(), 403);
@@ -510,8 +566,13 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         "--base-version",
         &version,
     ];
-    assert!(command_at(&url, &edit).status.success());
-    let stale = call(Method::PATCH, &sibling_path, USER, Some(&patch));
+    assert!(command_at(&instance, &edit).status.success());
+    let stale = call(
+        Method::PATCH,
+        &sibling_path,
+        instance.owner.as_str(),
+        Some(&patch),
+    );
     assert_eq!(stale.status(), 409);
     assert!(
         stale
@@ -520,18 +581,26 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             .contains(&format!("GET {sibling_path}"))
     );
     assert_eq!(
-        cli(&url, &["show", reference])["title"],
+        instance.issue(&["show", reference])["title"],
         "sibling agent edited"
     );
-    assert_eq!(cli(&url, &["show", "default/1"]), default_initial);
+    assert_eq!(instance.issue(&["show", "work/default/1"]), default_initial);
 
-    blockers::routing(&url, &["default actor", "sibling actor"]);
-    blockers::assert_no_available_work(&url);
+    register_fixture_runner_as(&instance.origin, &instance.owner, RUNNER).unwrap();
+    blockers::named_routing(&instance, 1, &["default actor", "sibling actor"]);
+    blockers::assert_no_offer(instance.availability(RUNNER, Duration::from_millis(250)));
     let create_sibling = |task: &str, flags: &[&str]| {
         command_at(
-            &url,
+            &instance,
             &[
-                &["--project", "ops-7", "issue", "create", "--title", task][..],
+                &[
+                    "--project",
+                    "work/ops-7",
+                    "issue",
+                    "create",
+                    "--title",
+                    task,
+                ][..],
                 flags,
             ]
             .concat(),
@@ -541,25 +610,31 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert!(actor_sibling.status.success(), "{actor_sibling:?}");
     let other: Value = serde_json::from_slice(&actor_sibling.stdout).unwrap();
     let other_id = other["issue_id"].as_str().unwrap();
-    let linked = create_sibling("related", &["--blocked-by", "1", "--blocks", "ops-7/2"]);
+    let linked = create_sibling(
+        "related",
+        &["--blocked-by", "1", "--blocks", "work/ops-7/2"],
+    );
     assert!(linked.status.success(), "{linked:?}");
     let linked: Value = serde_json::from_slice(&linked.stdout).unwrap();
     assert_eq!(
-        cli(&url, &["show", "ops-7/3"])["blockers"][0]["issue_id"],
+        instance.issue(&["show", "work/ops-7/3"])["blockers"][0]["issue_id"],
         sibling_id
     );
     assert_eq!(
-        cli(&url, &["show", "ops-7/2"])["blockers"][0]["issue_id"],
+        instance.issue(&["show", "work/ops-7/2"])["blockers"][0]["issue_id"],
         linked["issue_id"]
     );
     let duplicate = create_sibling("duplicate", &["--duplicate-of", reference]);
     assert!(duplicate.status.success(), "{duplicate:?}");
-    assert_eq!(cli(&url, &["show", "ops-7/4"])["duplicate_of"], sibling_id);
-    let default_before = cli(&url, &["show", "default/1"]);
+    assert_eq!(
+        instance.issue(&["show", "work/ops-7/4"])["duplicate_of"],
+        sibling_id
+    );
+    let default_before = instance.issue(&["show", "work/default/1"]);
     for (flag, target) in [
-        ("--blocked-by", "default/1"),
-        ("--blocks", "default/1"),
-        ("--duplicate-of", "default/1"),
+        ("--blocked-by", "work/default/1"),
+        ("--blocks", "work/default/1"),
+        ("--duplicate-of", "work/default/1"),
         ("--blocked-by", root_id),
     ] {
         let result = create_sibling("must not create", &[flag, target]);
@@ -568,15 +643,22 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             "{result:?}"
         );
     }
-    assert_eq!(cli(&url, &["show", "default/1"]), default_before);
-    let list =
-        |url: &str, project: &str| read(url, &["--project", project, "issue", "list", "--json"]);
-    assert_eq!(list(&url, "ops-7")["items"].as_array().unwrap().len(), 4);
+    assert_eq!(instance.issue(&["show", "work/default/1"]), default_before);
+    let list = |instance: &deployment::NamedInstance, project: &str| {
+        read(instance, &["--project", project, "issue", "list", "--json"])
+    };
+    assert_eq!(
+        list(&instance, "work/ops-7")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
     let page = read(
-        &url,
+        &instance,
         &[
             "--project",
-            "ops-7",
+            "work/ops-7",
             "issue",
             "list",
             "--limit",
@@ -589,7 +671,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         call(
             Method::GET,
             &format!("/v1/projects/default/issues?limit=1&cursor={cursor}"),
-            USER,
+            instance.owner.as_str(),
             None
         )
         .status(),
@@ -597,10 +679,10 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     );
     assert_eq!(
         read(
-            &url,
+            &instance,
             &[
                 "--project",
-                "ops-7",
+                "work/ops-7",
                 "issue",
                 "list",
                 "--limit",
@@ -617,7 +699,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert!(actor.status.success(), "{actor:?}");
     let actor: Value = serde_json::from_slice(&actor.stdout).unwrap();
     let actor_id = actor["issue_id"].as_str().unwrap();
-    let actor_issue = cli(&url, &["show", "ops-7/5"]);
+    let actor_issue = instance.issue(&["show", "work/ops-7/5"]);
     assert_eq!(actor_issue["workflow_state"], QUEUE_INITIAL);
     assert_eq!(actor_issue["hold_reason"], "runner_unavailable");
 
@@ -644,34 +726,59 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
             404
         );
     };
-    check_actor(&url, EXTERNAL);
-    allow_fixed_pair(&url, "default", QUEUE_INITIAL);
-    select_fixture_definition(&url, &definition);
-    let own_agent = default_issue_cli(&url, &["create", "--title", "default agent"]);
-    let restore = restore::restore_copy(&fixture, server);
-    let verification = command()
-        .args(["backup", "verify"])
-        .arg(fixture.root.path().join("bundle"))
-        .output()
+    check_actor(url, actor_key.as_str());
+    http()
+        .put(format!(
+            "{url}/v1/projects/default/states/{QUEUE_INITIAL}/agent-pairs"
+        ))
+        .bearer_auth(&instance.owner)
+        .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
+        .send()
+        .unwrap()
+        .error_for_status()
         .unwrap();
-    assert!(verification.status.success(), "{verification:?}");
-    fixture.db = restore.join("shunt.sqlite");
-    let (restored, address) = fixture.server("");
-    assert_eq!(cli(&address, &["show", "default/1"])["issue_id"], root_id);
-    assert_eq!(cli(&address, &["show", reference])["issue_id"], sibling_id);
+    select_fixture_workflow_as(url, &instance.owner, "default", workflow);
+    let own_agent = instance.issue(&["create", "--title", "default agent"]);
+    activity::stop_activity_server(server);
+    let snapshot = named_backup::Snapshot::new(temp.path(), &instance).unwrap();
+    let restored_path = temp.path().join("restored");
+    snapshot.verify_and_restore(&restored_path);
+    let (server, restored) =
+        deployment::NamedInstance::open(restored_path, "work", instance.owner.clone());
     assert_eq!(
-        cli(&address, &["show", reference])["title"],
+        restored.issue(&["show", "work/default/1"])["issue_id"],
+        root_id
+    );
+    assert_eq!(restored.issue(&["show", reference])["issue_id"], sibling_id);
+    assert_eq!(
+        restored.issue(&["show", reference])["title"],
         "sibling agent edited"
     );
-    assert_eq!(create(&address, "ops-7", "sibling agent"), sibling);
+    assert_eq!(create(&restored, "work/ops-7", "sibling agent"), sibling);
 
-    blockers::assert_no_available_work(&address);
-    let hold = read(&address, &["restore", "status"]);
+    let declaration = serde_json::to_value(
+        shunt::runner_declaration::Declaration::local_command().with_enabled_agents(Some(vec![
+            format!("work/default/{workflow}/{QUEUE_INITIAL}")
+                .parse()
+                .unwrap(),
+        ])),
+    )
+    .unwrap();
+    let origin = &restored.origin;
+    let availability = |deadline| {
+        BufReader::new(
+            declarations::connect_work(origin, RUNNER, &declaration, deadline)
+                .error_for_status()
+                .unwrap(),
+        )
+    };
+    blockers::assert_no_offer(availability(Duration::from_millis(250)));
+    let hold = read(&restored, &["restore", "status"]);
     assert!(hold["restore_id"].is_string());
-    let mut stream = declarations::availability_stream(&address, WAIT);
+    let mut stream = availability(WAIT);
     assert!(
         command_at(
-            &address,
+            &restored,
             &[
                 "restore",
                 "activate",
@@ -683,7 +790,7 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
         .success()
     );
     let offer = frame(&mut stream);
-    let run: Value = declarations::register(&address, Uuid::new_v4(), &offer)
+    let run: Value = declarations::register(origin, Uuid::new_v4(), &offer)
         .error_for_status()
         .unwrap()
         .json()
@@ -692,14 +799,14 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     let key = run["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     quarantine::post(
-        &format!("{address}/v1/runs/{run_id}/start"),
+        &format!("{origin}/v1/runs/{run_id}/start"),
         key,
         json!({"execution_id":execution}),
     )
     .error_for_status()
     .unwrap();
     let queue: Value = http()
-        .get(format!("{address}/v1/agents/{run_id}/queue"))
+        .get(format!("{origin}/v1/agents/{run_id}/queue"))
         .bearer_auth(key)
         .query(&[("execution_id", execution)])
         .send()
@@ -711,22 +818,20 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
     assert_eq!(queue.as_array().unwrap().len(), 1);
     assert_eq!(queue[0]["issue"], own_agent["issue_id"]);
     let old = http()
-        .get(format!("{address}/v1/activity?snapshot=true"))
-        .bearer_auth(EXTERNAL)
+        .get(format!("{}/v1/activity?snapshot=true", restored.url))
+        .bearer_auth(actor_key.as_str())
         .send()
         .unwrap();
     assert_eq!(old.status(), 403);
-    let (_, restored_key) = super::integration_key::register(
-        &address,
-        &fixture.root.path().join("restored-integration"),
-    );
-    super::integration_key::grant_projects(&address, &["default"]);
-    check_actor(&address, &restored_key);
+    let actor_root = temp.path().join("new-actor");
+    fs::create_dir(&actor_root).unwrap();
+    let restored_key = activation::named_actor(&restored, &actor_root);
+    check_actor(&restored.url, &restored_key);
 
     drop(stream);
-    drop(restored);
+    activity::stop_activity_server(server);
     let db = rusqlite::Connection::open_with_flags(
-        &fixture.db,
+        restored.database(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -749,19 +854,25 @@ fn owner_manages_two_projects_through_backup_and_held_restore() {
                 WORKFLOW_REVISION,
                 "server".into()
             ),
-            ("ops-7".into(), name.into(), 13, "user".into())
+            (
+                "ops-7".into(),
+                name.into(),
+                graph["revision"].as_u64().unwrap() as u32,
+                "user".into()
+            )
         ]
     );
 }
 
 #[test]
-fn owner_issue_create_shares_receipts_across_collection_paths() {
-    let fixture = Fixture::new();
-    let (server, url) = fixture.server("");
-    let local = format!("{url}/v1/issues");
+fn owner_issue_create_shares_receipts_across_qualified_cli_and_http() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let actor = activation::named_actor(&instance, root.path());
     let selected = format!("{url}/v1/projects/default/issues");
     let other = format!("{url}/v1/projects/other/issues");
-    let post = |path: &str, key, body: &Value| {
+    let post = |path: &str, key: &str, body: &Value| {
         http()
             .post(path)
             .bearer_auth(key)
@@ -774,12 +885,11 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
     };
     let task = |text| json!({"title":text,"request_id":Uuid::new_v4()});
 
-    let parent = cli(&url, &["create", "--title", "parent"]);
+    let parent = instance.issue(&["create", "--title", "parent"]);
     let request_id = Uuid::new_v4().to_string();
     let create = |project: &str, blocked_by: &str| {
-        command()
-            .env("SHUNT_API_KEY", USER)
-            .env("SHUNT_SERVER", &url)
+        instance
+            .cli()
             .args([
                 "--project",
                 project,
@@ -795,81 +905,99 @@ fn owner_issue_create_shares_receipts_across_collection_paths() {
             .output()
             .unwrap()
     };
-    let explicit_cli = create("default", "default/1");
+    let explicit_cli = create("work/default", "work/default/1");
     assert!(explicit_cli.status.success(), "{explicit_cli:?}");
     let child: Value = serde_json::from_slice(&explicit_cli.stdout).unwrap();
     let same = json!({"title":"child","request_id":request_id,"blocked_by":[parent["issue_id"]]});
-    assert_eq!(receipt(post(&local, USER, &same)), child);
-    assert_eq!(receipt(post(&selected, USER, &same)), child);
+    assert_eq!(
+        receipt(post(
+            &selected,
+            &instance.owner,
+            &json!({"title":"child","request_id":request_id,"blocked_by":["1"]})
+        )),
+        child
+    );
+    assert_eq!(receipt(post(&selected, &instance.owner, &same)), child);
 
     let fresh = task("denied fresh issue");
     for body in [&same, &fresh] {
-        assert_eq!(post(&other, USER, body).status(), 404);
-        for key in [RUNNER, EXTERNAL] {
+        assert_eq!(post(&other, &instance.owner, body).status(), 404);
+        for key in [RUNNER, actor.as_str()] {
             assert_eq!(post(&selected, key, body).status(), 403);
             assert_eq!(post(&other, key, body).status(), 403);
         }
     }
-    let wrong_cli = create("other", "1");
+    let wrong_cli = create("work/other", "1");
     assert!(
         !wrong_cli.status.success() && wrong_cli.stdout.is_empty(),
         "{wrong_cli:?}"
     );
     assert!(String::from_utf8_lossy(&wrong_cli.stderr).contains("HTTP 404"));
-    let children = cli(&url, &["list", "--json"]);
+    let children = instance.issue(&["list", "--json"]);
     assert_eq!(children["items"].as_array().unwrap().len(), 2);
-    let detail = cli(&url, &["show", "default/2"]);
+    let detail = instance.issue(&["show", "work/default/2"]);
     assert_eq!(detail["blockers"][0]["issue_id"], parent["issue_id"]);
     assert_eq!(detail["version"], 1);
 
     let scoped_api = task("scoped API issue");
-    let unscoped_api = task("unscoped API issue");
-    let third = receipt(post(&selected, USER, &scoped_api));
-    let fourth = receipt(post(&local, USER, &unscoped_api));
-    assert_eq!(receipt(post(&local, USER, &scoped_api)), third);
-    assert_eq!(receipt(post(&selected, USER, &unscoped_api)), fourth);
-    assert_eq!(cli(&url, &["show", "3"])["issue_id"], third["issue_id"]);
-    assert_eq!(cli(&url, &["show", "4"])["issue_id"], fourth["issue_id"]);
-
-    drop(server);
-    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    let third = receipt(post(&selected, &instance.owner, &scoped_api));
+    let cli_retry = instance.issue(&[
+        "create",
+        "--title",
+        "scoped API issue",
+        "--request-id",
+        scoped_api["request_id"].as_str().unwrap(),
+    ]);
+    assert_eq!(cli_retry, third);
+    assert_eq!(
+        instance.issue(&["show", "3"])["issue_id"],
+        third["issue_id"]
+    );
+    activity::stop_activity_server(server);
+    let db = rusqlite::Connection::open(instance.database()).unwrap();
     let counts: (i64, i64) = db.query_row(
         "SELECT (SELECT count(*) FROM issues), (SELECT count(*) FROM activity WHERE kind='issue_created')",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).unwrap();
-    assert_eq!(counts, (4, 4));
+    assert_eq!(counts, (3, 3));
 }
 
 #[test]
 fn issue_discovery_lists_and_filters_existing_records_through_the_cli() {
-    let f = Fixture::new();
-    let workflow = queue_workflow(&f);
+    let root = tempfile::tempdir().unwrap();
     let starter_done = WorkflowStateId::DONE.as_str();
     let starter_active = WorkflowStateId::IMPLEMENT.as_str();
-    let (_server, url) = f.server_with_workflow("", "127.0.0.1:0", Some(&workflow));
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
     let empty = json!({"items":[], "next_cursor":null});
-    assert_eq!(cli(&url, &["list", "--json"]), empty);
-    assert_eq!(issue_text(&url, &["list"]), "No issues on this page.\n");
-    assert_eq!(cli(&url, &["list", "--json", "--number", "1"]), empty);
+    assert_eq!(instance.issue(&["list", "--json"]), empty);
+    assert_eq!(
+        issue_text(&instance, &["list"]),
+        "No issues on this page.\n"
+    );
+    assert_eq!(instance.issue(&["list", "--json", "--number", "1"]), empty);
 
-    let first = new_issue(&url, "Read protocol notes");
-    let second = new_issue(&url, "Repair %_ & + routing");
-    select_fixture_definition(&url, &workflow);
-    let third = cli(&url, &["create", "--title", "Repair intake"])["issue_id"]
+    let first = blockers::named_new_issue(&instance, "Read protocol notes");
+    let second = blockers::named_new_issue(&instance, "Repair %_ & + routing");
+    let imported_revision = instance.install_default_workflow(queue_definition())["revision"]
+        .as_u64()
+        .unwrap();
+    let imported_revision_arg = imported_revision.to_string();
+    let actor = activation::named_actor(&instance, root.path());
+    let third = instance.issue(&["create", "--title", "Repair intake"])["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    install_policy(
-        &url,
+    instance.set_policy(
+        1,
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"}
 "#,
     );
-    take(&url, &second, "complete");
+    blockers::named_complete(&instance, &actor, &second);
 
-    let summary = cli(&url, &["list", "--json", "--search", "rEPair %_ & +"]);
-    let detail = cli(&url, &["show", &second]);
+    let summary = instance.issue(&["list", "--json", "--search", "rEPair %_ & +"]);
+    let detail = instance.issue(&["show", &second]);
     assert_eq!(
         summary,
         json!({"items":[{
@@ -877,68 +1005,62 @@ destination := {"kind":"external_actor","actor":"tracer"}
             "version":detail["version"], "workflow_revision":WORKFLOW_REVISION, "workflow_state":starter_done
         }], "next_cursor":null})
     );
-    assert_eq!(cli(&url, &["list", "--json", "--number", "2"]), summary);
     assert_eq!(
-        cli(&url, &["list", "--json", "--search", "%_ missing"]),
+        instance.issue(&["list", "--json", "--number", "2"]),
+        summary
+    );
+    assert_eq!(
+        instance.issue(&["list", "--json", "--search", "%_ missing"]),
         empty
     );
     assert_eq!(
-        cli(
-            &url,
-            &[
-                "list",
-                "--json",
-                "--search",
-                "repair",
-                "--state",
-                starter_done
-            ]
-        )["items"],
+        instance.issue(&[
+            "list",
+            "--json",
+            "--search",
+            "repair",
+            "--state",
+            starter_done
+        ])["items"],
         summary["items"]
     );
     // Both states display as Done, but their UUIDs identify separate queues.
     let imported = json!([{"issue_id":third,"number":3,"title":"Repair intake","version":1,
-                           "workflow_revision":13,"workflow_state":QUEUE_INITIAL}]);
+                           "workflow_revision":imported_revision,"workflow_state":QUEUE_INITIAL}]);
     assert_eq!(
-        cli(&url, &["list", "--json", "--search", "repair"])["items"],
+        instance.issue(&["list", "--json", "--search", "repair"])["items"],
         json!([summary["items"][0], imported[0]])
     );
     assert_eq!(
-        cli(
-            &url,
-            &[
-                "list",
-                "--json",
-                "--search",
-                "repair",
-                "--state",
-                QUEUE_INITIAL,
-                "--workflow-revision",
-                "13"
-            ]
-        )["items"],
+        instance.issue(&[
+            "list",
+            "--json",
+            "--search",
+            "repair",
+            "--state",
+            QUEUE_INITIAL,
+            "--workflow-revision",
+            &imported_revision_arg
+        ])["items"],
         imported
     );
     assert_eq!(
-        cli(
-            &url,
-            &[
-                "list",
-                "--json",
-                "--state",
-                starter_done,
-                "--workflow-revision",
-                "13"
-            ]
-        ),
+        instance.issue(&[
+            "list",
+            "--json",
+            "--state",
+            starter_done,
+            "--workflow-revision",
+            &imported_revision_arg
+        ]),
         empty
     );
 
-    let page = cli(&url, &["list", "--json", "--limit", "2"]);
+    let page = instance.issue(&["list", "--json", "--limit", "2"]);
     assert_eq!(page["items"][0]["issue_id"], first);
     assert_eq!(page["items"][1]["issue_id"], second);
     let cursor = page["next_cursor"].as_str().unwrap();
-    let human = issue_text(&url, &["list", "--limit", "2"]);
+    let human = issue_text(&instance, &["list", "--limit", "2"]);
     let mut lines = human.lines();
     assert_eq!(
         lines.next().unwrap().split_whitespace().collect::<Vec<_>>(),
@@ -946,84 +1068,77 @@ destination := {"kind":"external_actor","actor":"tracer"}
     );
     assert_eq!(
         lines.next(),
-        Some(format!("default/1  {starter_active}  \"Read protocol notes\"").as_str())
+        Some(format!("work/default/1  {starter_active}  \"Read protocol notes\"").as_str())
     );
     assert_eq!(
         lines.next(),
-        Some(format!("default/2  {starter_done}  \"Repair %_ & + routing\"").as_str())
+        Some(format!("work/default/2  {starter_done}  \"Repair %_ & + routing\"").as_str())
     );
     assert_eq!(
         lines.next().unwrap(),
         format!("Next --cursor value: {cursor:?}")
     );
     assert_eq!(lines.next(), None);
-    let later = new_issue(&url, "Added after the first page");
-    take(&url, &third, "activate");
-    let tail = cli(
-        &url,
-        &["list", "--json", "--limit", "2", "--cursor", cursor],
-    );
+    let later = blockers::named_new_issue(&instance, "Added after the first page");
+    let observation = activation::named_observation(&instance, &actor, &third);
+    quarantine::post(&format!("{}/v1/integration/projects/default/issues/{third}/transition/activate", instance.url), &actor,
+        json!({"base_version":observation["version"],"workflow_revision":observation["workflow_revision"]})).error_for_status().unwrap();
+    let tail = instance.issue(&["list", "--json", "--limit", "2", "--cursor", cursor]);
     assert_eq!(tail["items"].as_array().unwrap().len(), 1);
     assert_eq!(tail["items"][0]["issue_id"], third);
     assert_eq!(tail["items"][0]["workflow_state"], QUEUE_BUILD);
     assert_eq!(tail["items"][0]["version"], 2);
     assert!(tail["next_cursor"].is_null());
     assert_eq!(
-        issue_text(&url, &["list", "--limit", "2", "--cursor", cursor]),
+        issue_text(&instance, &["list", "--limit", "2", "--cursor", cursor]),
         format!(
-            "REFERENCE  {:36}  TITLE\ndefault/3  {QUEUE_BUILD}  \"Repair intake\"\n",
+            "     REFERENCE  {:36}  TITLE\nwork/default/3  {QUEUE_BUILD}  \"Repair intake\"\n",
             "STATE"
         )
     );
     assert_eq!(
-        cli(
-            &url,
-            &["list", "--json", "--number", "3", "--cursor", cursor]
-        ),
+        instance.issue(&["list", "--json", "--number", "3", "--cursor", cursor]),
         tail
     );
     for number in ["1", "2", "4"] {
         assert_eq!(
-            cli(
-                &url,
-                &["list", "--json", "--number", number, "--cursor", cursor]
-            ),
+            instance.issue(&["list", "--json", "--number", number, "--cursor", cursor]),
             empty
         );
     }
     assert_eq!(
-        cli(&url, &["list", "--json"])["items"][3]["issue_id"],
+        instance.issue(&["list", "--json"])["items"][3]["issue_id"],
         later
     );
-    assert_eq!(cli(&url, &["show", &second]), detail);
+    assert_eq!(instance.issue(&["show", &second]), detail);
 }
 
 #[test]
 fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
     let task = format!(
         "Read\n\tfirst\r\n\u{1b}[2J\u{8}\u{202e} {}",
         "é".repeat(100)
     );
-    let id = new_issue(&url, &task);
+    let id = blockers::named_new_issue(&instance, &task);
 
-    let display = issue_text(&url, &["list"]);
+    let display = issue_text(&instance, &["list"]);
     let prefix = "Read first \u{1b}[2J\u{8}\u{202e} ";
     let suffix = "é".repeat(80 - prefix.chars().count());
     let starter_active = WorkflowStateId::IMPLEMENT.as_str();
     assert_eq!(
         display,
         format!(
-            "REFERENCE  {:36}  TITLE\ndefault/1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
+            "     REFERENCE  {:36}  TITLE\nwork/default/1  {starter_active}  \"Read first \\u{{1b}}[2J\\u{{8}}\\u{{202e}} {suffix}\"…\n",
             "STATE"
         )
     );
-    let page = cli(&url, &["list", "--json"]);
-    let selected = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
-        .args(["--project", "default", "issue", "list", "--json"])
+    let page = instance.issue(&["list", "--json"]);
+    let selected = instance
+        .cli()
+        .args(["--project", "work/default", "issue", "list", "--json"])
         .output()
         .unwrap();
     assert!(selected.status.success(), "{selected:?}");
@@ -1033,7 +1148,7 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     );
     let response: Value = http()
         .get(format!("{url}/v1/projects/default/issues"))
-        .bearer_auth(USER)
+        .bearer_auth(&instance.owner)
         .send()
         .unwrap()
         .error_for_status()
@@ -1043,13 +1158,12 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
     assert_eq!(page, response);
     assert_eq!(page["items"][0]["issue_id"], id);
     assert_eq!(page["items"][0]["title"], task);
-    let help = issue_text(&url, &["list", "--help"]);
+    let help = issue_text(&instance, &["list", "--help"]);
     assert!(help.contains("--json") && help.contains("Print the page as JSON"));
     assert!(help.contains("--cursor") && help.contains("using the same filters"));
-    let wrong = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
-        .args(["--project", "other", "issue", "list"])
+    let wrong = instance
+        .cli()
+        .args(["--project", "work/other", "issue", "list"])
         .output()
         .unwrap();
     assert!(!wrong.status.success());
@@ -1059,36 +1173,36 @@ fn issue_list_shows_a_single_line_preview_and_keeps_the_json_page() {
 
 #[test]
 fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    let path = format!("{url}/v1/issues");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let origin = &instance.origin;
+    let actor = activation::named_actor(&instance, root.path());
+    let path = format!("{url}/v1/projects/default/issues");
     let api = http();
     for i in 1..=129 {
         let task = if i == 129 { "rare word" } else { "ordinary" };
         api.post(&path)
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .json(&json!({"title":task, "request_id":Uuid::new_v4()}))
             .send()
             .unwrap()
             .error_for_status()
             .unwrap();
     }
-    let page = cli(&url, &["list", "--json", "--search", "rare"]);
+    let page = instance.issue(&["list", "--json", "--search", "rare"]);
     assert_eq!(page["items"], json!([]));
     let cursor = page["next_cursor"].as_str().unwrap();
     assert_eq!(
-        issue_text(&url, &["list", "--search", "rare"]),
+        issue_text(&instance, &["list", "--search", "rare"]),
         format!("No issues on this page.\nNext --cursor value: {cursor:?}\n")
     );
-    let tail = cli(
-        &url,
-        &["list", "--json", "--search", "rare", "--cursor", cursor],
-    );
+    let tail = instance.issue(&["list", "--json", "--search", "rare", "--cursor", cursor]);
     assert_eq!(tail["items"].as_array().unwrap().len(), 1);
     assert_eq!(tail["items"][0]["number"], 129);
     assert!(tail["next_cursor"].is_null());
     assert_eq!(
-        cli(&url, &["list", "--json"])["items"]
+        instance.issue(&["list", "--json"])["items"]
             .as_array()
             .unwrap()
             .len(),
@@ -1097,26 +1211,26 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
 
     // The runner credential, an admitted run key and the external
     // workflow actor credential all have narrower authority than the owner.
-    declarations::install_agent_policy(&url);
-    let (work, offer) = declarations::launch_fixture(&url);
+    instance.configure_fixed_runner();
+    let (work, offer) = instance.launch_default_agent();
     let key = offer["run_key"].as_str().unwrap();
     let run = offer["run_id"].as_str().unwrap();
     let execution = Uuid::new_v4();
     quarantine::post(
-        &format!("{url}/v1/runs/{run}/start"),
+        &format!("{origin}/v1/runs/{run}/start"),
         key,
         json!({"execution_id":execution}),
     )
     .error_for_status()
     .unwrap();
-    let parent = cli(&url, &["list", "--json", "--number", "1"])["items"][0]["issue_id"]
+    let parent = instance.issue(&["list", "--json", "--number", "1"])["items"][0]["issue_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    declarations::claim_fixture(&url, run, key, execution);
-    assert!(cli(&url, &["show", &parent])["claim"].is_object());
+    declarations::claim_fixture(origin, run, key, execution);
+    assert!(instance.issue(&["show", &parent])["claim"].is_object());
     let proposed: Value = quarantine::post(
-        &quarantine::proposal_path(&url, run),
+        &quarantine::proposal_path(origin, run),
         key,
         json!({"title":"proposed issue","execution_id":execution,"request_id":Uuid::new_v4()}),
     )
@@ -1129,25 +1243,25 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     let path = format!("{url}/v1/projects/default/issues");
     assert_eq!(
         api.get(format!("{url}/v1/projects/other/issues"))
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .query(&[("cursor", cursor)])
             .send()
             .unwrap()
             .status(),
         404
     );
-    let unentered = cli(&url, &["list", "--json", "--number", "130"]);
+    let unentered = instance.issue(&["list", "--json", "--number", "130"]);
     assert_eq!(unentered["items"][0]["issue_id"], child);
     assert!(unentered["items"][0]["workflow_state"].is_null());
     assert_eq!(
-        issue_text(&url, &["list", "--number", "130"]),
-        "  REFERENCE  STATE  TITLE\ndefault/130  -      \"proposed issue\"\n"
+        issue_text(&instance, &["list", "--number", "130"]),
+        "       REFERENCE  STATE  TITLE\nwork/default/130  -      \"proposed issue\"\n"
     );
     for key in [
         None,
         Some("unknown"),
         Some(RUNNER),
-        Some(EXTERNAL),
+        Some(actor.as_str()),
         Some(key),
     ] {
         let req = api.get(&path).query(&[("search", "rare")]);
@@ -1164,7 +1278,7 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     assert_eq!(
         api.get(&path)
             .query(&[("limit", "malformed")])
-            .bearer_auth(EXTERNAL)
+            .bearer_auth(&actor)
             .send()
             .unwrap()
             .status(),
@@ -1187,7 +1301,7 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
     ] {
         assert_eq!(
             api.get(&path)
-                .bearer_auth(USER)
+                .bearer_auth(&instance.owner)
                 .query(&[(name, value)])
                 .send()
                 .unwrap()
@@ -1200,18 +1314,20 @@ fn issue_discovery_bounds_sparse_pages_and_denies_nonowners() {
 
 #[test]
 fn run_issue_references_use_the_admitted_project_without_extending_access() {
-    use super::declarations::{connect_work, install_agent_policy, register};
+    use super::declarations::{connect_work, register};
     use shunt::runner_declaration::Declaration;
 
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    let origin = &instance.origin;
+    let url = &instance.url;
+    let actor = activation::named_actor(&instance, root.path());
     let project_name = "Ops / Láminas + Night & Day";
-    let default = default_issue_cli(&url, &["create", "--title", "default issue"]);
+    let default = instance.issue(&["create", "--title", "default issue"]);
     let default = default["issue_id"].as_str().unwrap();
-    let owner = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
-        .args(["project", "show"])
+    let owner = instance
+        .cli()
+        .args(["--project", "work/default", "project", "show"])
         .output()
         .unwrap();
     assert!(owner.status.success(), "{owner:?}");
@@ -1222,7 +1338,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let create_project = |id, name| {
         http()
             .post(&project_path)
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .json(&json!({"id":id,"name":name,"workflow_id":workflow,
                 "workflow_revision":WORKFLOW_REVISION}))
             .send()
@@ -1240,34 +1356,44 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert_eq!(create_project("other", "ops").status(), 409);
     http()
         .put(format!("{project_path}/ops/states/{state}/agent-pairs"))
-        .bearer_auth(USER)
+        .bearer_auth(instance.owner.as_str())
         .json(&json!({"base_revision":0,"pairs":[shunt::protocol::FIXED_CHOICE]}))
         .send()
         .unwrap()
         .error_for_status()
         .unwrap();
-    let first = issue_cli(&url, Some("ops"), &["create", "--title", "first ops issue"]);
-    let second = issue_cli(
-        &url,
-        Some("ops"),
-        &["create", "--title", "unclaimed ops issue"],
-    );
+    let first = deployment::success(instance.cli().args([
+        "--project",
+        "work/ops",
+        "issue",
+        "create",
+        "--title",
+        "first ops issue",
+    ]));
+    let second = deployment::success(instance.cli().args([
+        "--project",
+        "work/ops",
+        "issue",
+        "create",
+        "--title",
+        "unclaimed ops issue",
+    ]));
     let first = first["issue_id"].as_str().unwrap();
     let second = second["issue_id"].as_str().unwrap();
-    install_agent_policy(&url);
+    instance.configure_fixed_runner();
     let declaration =
         serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
-            format!("ops/{workflow}/{state}").parse().unwrap(),
+            format!("work/ops/{workflow}/{state}").parse().unwrap(),
         ])))
         .unwrap();
     let mut work = BufReader::new(
-        connect_work(&url, RUNNER, &declaration, WAIT)
+        connect_work(origin, RUNNER, &declaration, WAIT)
             .error_for_status()
             .unwrap(),
     );
     let offer = frame(&mut work);
     assert_eq!(offer["project_id"], "ops");
-    let run: Value = register(&url, Uuid::new_v4(), &offer)
+    let run: Value = register(origin, Uuid::new_v4(), &offer)
         .error_for_status()
         .unwrap()
         .json()
@@ -1282,7 +1408,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         .build()
         .unwrap();
     let detail = |project: &str, reference: &str, bearer: &str, actor: Option<(&str, &str)>| {
-        let mut endpoint = reqwest::Url::parse(&url).unwrap();
+        let mut endpoint = reqwest::Url::parse(url).unwrap();
         endpoint
             .path_segments_mut()
             .unwrap()
@@ -1308,7 +1434,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     };
     assert_eq!(lookup("1", key, &execution).status(), 403);
     quarantine::post(
-        &format!("{url}/v1/runs/{id}/start"),
+        &format!("{origin}/v1/runs/{id}/start"),
         key,
         json!({"execution_id":execution}),
     )
@@ -1320,7 +1446,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
             .error_for_status()
             .unwrap();
         assert_eq!(found.json::<String>().unwrap(), first);
-        for unauthorized in [USER, RUNNER, EXTERNAL] {
+        for unauthorized in [instance.owner.as_str(), RUNNER, actor.as_str()] {
             assert_eq!(lookup(reference, unauthorized, &execution).status(), 403);
         }
         assert_eq!(
@@ -1344,8 +1470,8 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let run_cmd = |args: &[&str]| {
         command()
             .env("SHUNT_API_KEY", key)
-            .env("SHUNT_SERVER", &url)
-            .env("SHUNT_PROJECT", "default")
+            .env("SHUNT_SERVER", origin)
+            .env("SHUNT_PROJECT", "work/default")
             .env("SHUNT_AGENT_RUN", id)
             .env("SHUNT_AGENT_EXECUTION", &execution)
             .args(args)
@@ -1373,7 +1499,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
             .unwrap();
         assert_eq!(explicit, show);
         assert_eq!(detail("default", reference, key, admitted).status(), 404);
-        let owner: Value = detail("ops", reference, USER, None)
+        let owner: Value = detail("ops", reference, instance.owner.as_str(), None)
             .error_for_status()
             .unwrap()
             .json()
@@ -1382,10 +1508,21 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         assert_eq!(owner["title"], "first ops issue");
         assert!(owner["previous_attempts"].is_array());
     }
-    assert_eq!(detail(project_name, "1", USER, None).status(), 404);
-    assert_eq!(detail("auto", "1", USER, None).status(), 403);
+    assert_eq!(
+        detail(project_name, "1", instance.owner.as_str(), None).status(),
+        404
+    );
+    assert_eq!(
+        detail("auto", "1", instance.owner.as_str(), None).status(),
+        403
+    );
     assert_eq!(detail("auto", "1", key, None).status(), 403);
-    for unauthorized in [USER, RUNNER, EXTERNAL, "sk-shr-dummy"] {
+    for unauthorized in [
+        instance.owner.as_str(),
+        RUNNER,
+        actor.as_str(),
+        "sk-shr-dummy",
+    ] {
         assert_eq!(detail("auto", "1", unauthorized, admitted).status(), 403);
     }
     for (bad_run, bad_execution) in [
@@ -1397,15 +1534,27 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
             403
         );
     }
-    assert_eq!(detail("default", first, USER, None).status(), 404);
-    assert_eq!(detail("ops", "9999", USER, None).status(), 404);
+    assert_eq!(
+        detail("default", first, instance.owner.as_str(), None).status(),
+        404
+    );
+    assert_eq!(
+        detail("ops", "9999", instance.owner.as_str(), None).status(),
+        404
+    );
     assert_eq!(detail("auto", default, key, admitted).status(), 404);
     assert_eq!(detail("auto", "9999", key, admitted).status(), 404);
     assert_eq!(detail("ops", "1", key, None).status(), 403);
-    assert_eq!(detail("ops", "1", USER, admitted).status(), 403);
+    assert_eq!(
+        detail("ops", "1", instance.owner.as_str(), admitted).status(),
+        403
+    );
     assert_eq!(detail("default", "1", key, admitted).status(), 404);
-    for invalid in ["0", "-1", "9223372036854775808", "ops/1"] {
-        assert_eq!(detail("ops", invalid, USER, None).status(), 422);
+    for invalid in ["0", "-1", "9223372036854775808", "work/ops/1"] {
+        assert_eq!(
+            detail("ops", invalid, instance.owner.as_str(), None).status(),
+            422
+        );
         assert_eq!(detail("auto", invalid, key, admitted).status(), 422);
     }
 
@@ -1414,10 +1563,10 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     let wrong_project_uuid = run_cmd(&["--project", "default", "issue", "show", first]);
     assert!(!wrong_project_uuid.status.success() && wrong_project_uuid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&wrong_project_uuid.stderr).contains("HTTP 404"));
-    for reference in ["1", "ops/1"] {
+    for reference in ["1", "work/ops/1"] {
         assert_eq!(value(&["issue", "show", reference]), show);
     }
-    for reference in ["default/1", default, "ops/9999"] {
+    for reference in ["work/default/1", default, "work/ops/9999", "missing/ops/1"] {
         let denied = run_cmd(&["issue", "show", reference]);
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
@@ -1428,16 +1577,23 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
             .code(),
         Some(2)
     );
-    declarations::claim_fixture(&url, id, key, execution_id);
-    let actions = value(&["issue", "actions", "ops/1"]);
+    declarations::claim_fixture(origin, id, key, execution_id);
+    let actions = value(&["issue", "actions", "work/ops/1"]);
     assert_eq!(actions["issue_id"], first);
-    let denied_comment = run_cmd(&["issue", "comment", "ops/1", "--body", "denied", "--blind"]);
+    let denied_comment = run_cmd(&[
+        "issue",
+        "comment",
+        "work/ops/1",
+        "--body",
+        "denied",
+        "--blind",
+    ]);
     assert!(!denied_comment.status.success());
     assert!(String::from_utf8_lossy(&denied_comment.stderr).contains("HTTP 409"));
     let note = value(&[
         "issue",
         "comment",
-        "ops/2",
+        "work/ops/2",
         "--body",
         "numbered note",
         "--blind",
@@ -1447,7 +1603,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert_eq!(page["items"][0]["body"], "numbered note");
     assert_eq!(page["items"][0]["issue_version"], note_version);
 
-    for (verb, blocker, blocked) in [("block", "1", "ops/2"), ("unblock", "ops/1", "2")] {
+    for (verb, blocker, blocked) in [("block", "1", "work/ops/2"), ("unblock", "work/ops/1", "2")] {
         let output = run_cmd(&["issue", verb, blocker, blocked]);
         assert!(output.status.success(), "{verb}: {output:?}");
     }
@@ -1473,7 +1629,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
     assert_eq!(value(&["issue", "show", "2"])["issue_id"], second);
     let base_view = value(&["issue", "show", "1"]);
     let base = base_view["version"].to_string();
-    let cross_project = attach("default/1", &base, &request);
+    let cross_project = attach("work/default/1", &base, &request);
     assert!(!cross_project.status.success() && cross_project.stdout.is_empty());
     assert!(String::from_utf8_lossy(&cross_project.stderr).contains("HTTP 404"));
     let payload = b"https://example.invalid/proof";
@@ -1503,11 +1659,15 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         400
     );
     assert_eq!(
-        raw_upload(&format!("/v1/issues/{first}/artifacts"), USER).status(),
+        raw_upload(
+            &format!("/v1/issues/{first}/artifacts"),
+            instance.owner.as_str()
+        )
+        .status(),
         422
     );
     assert_eq!(value(&["issue", "show", "1"]), base_view);
-    let written = attach("ops/1", &base, &request);
+    let written = attach("work/ops/1", &base, &request);
     assert!(written.status.success(), "{written:?}");
     let retry = attach(first, &base, &request);
     assert!(retry.status.success(), "{retry:?}");
@@ -1534,7 +1694,7 @@ fn run_issue_references_use_the_admitted_project_without_extending_access() {
         WorkflowStateId::DONE.as_str()
     );
     quarantine::post(
-        &format!("{url}/v1/runs/{id}/finish"),
+        &format!("{origin}/v1/runs/{id}/finish"),
         key,
         json!({"execution_id":execution,"report":{"process":{"status":"exited","code":0,"checkouts":[]}}}),
     ).error_for_status().unwrap();

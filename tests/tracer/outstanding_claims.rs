@@ -1,24 +1,61 @@
-use super::blockers::{Agent, new_issue};
-use super::declarations::install_agent_policy;
+use super::deployment::NamedInstance;
+use super::integration_key::register_actor_with;
 use super::quarantine::post;
+use super::transitions::Agent;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 #[test]
 fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
-    let unclaimed = new_issue(&url, "Unclaimed");
-    let revoked = new_issue(&url, "Revoke this claim");
-    let held = new_issue(&url, "Keep this claim");
-    let later = new_issue(&url, "Claim after the first page");
-    install_agent_policy(&url);
-    let agent = Agent::start(&url);
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let url = &instance.url;
+    let origin = &instance.origin;
+    let owner = &instance.owner;
+    let (_, integration) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration.key"),
+    );
+    let create = |title: &str| {
+        instance.issue(&["create", "--title", title])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let unclaimed = create("Unclaimed");
+    let revoked = create("Revoke this claim");
+    let held = create("Keep this claim");
+    let later = create("Claim after the first page");
+    let begin = || {
+        let (stream, assignment) = instance.launch_default_agent();
+        let agent = Agent::registered(&assignment);
+        agent.start(origin).error_for_status().unwrap();
+        (stream, agent)
+    };
+    let (_stream, agent) = begin();
+    let claim = |issue: &str| {
+        let mut candidate = None;
+        wait_until(|| {
+            let list: Vec<Value> = agent
+                .queue(origin, &agent.key)
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            candidate = list.into_iter().find(|row| row["issue"] == issue);
+            candidate.is_some()
+        });
+        agent.claim(origin, &candidate.unwrap())
+    };
     let list_cli = |key: &str, execution: Uuid, args: &[&str]| {
         command()
             .env("SHUNT_API_KEY", key)
-            .env("SHUNT_SERVER", &url)
-            .env("SHUNT_AGENT_RUN", agent.id())
+            .env("SHUNT_SERVER", origin)
+            .env("SHUNT_AGENT_RUN", &agent.id)
             .env("SHUNT_AGENT_EXECUTION", execution.to_string())
             .args(["issue", "list", "--json"])
             .args(args)
@@ -26,7 +63,7 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
             .unwrap()
     };
     let list = |args: &[&str]| {
-        let output = list_cli(agent.key(), agent.execution, args);
+        let output = list_cli(&agent.key, agent.execution, args);
         assert!(
             output.status.success(),
             "{}",
@@ -53,11 +90,11 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
             later.as_str()
         ]
     );
-    assert_eq!(normal, cli(&url, &["list", "--json"]));
+    assert_eq!(normal, instance.issue(&["list", "--json"]));
 
     // Claim in the opposite order from issue numbering.
-    let held_claim = agent.claim(&url, &held);
-    let revoked_claim = agent.claim(&url, &revoked);
+    let held_claim = claim(&held);
+    let revoked_claim = claim(&revoked);
     assert_eq!(
         ids(&list(&["--claimed"])),
         [held.as_str(), revoked.as_str()]
@@ -85,11 +122,7 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
         &["--claimed", "--cursor", cursor, "--state", "implement"],
         &["--claimed", "--cursor", cursor, "--workflow-revision", "13"],
     ] {
-        assert!(
-            !list_cli(agent.key(), agent.execution, args)
-                .status
-                .success()
-        );
+        assert!(!list_cli(&agent.key, agent.execution, args).status.success());
     }
 
     let filtered = list(&["--claimed", "--search", "claim", "--limit", "1"]);
@@ -109,8 +142,13 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
     );
 
     let list_api = |key: &str, scope: Option<(&str, Uuid)>, cursor: Option<&str>| {
+        let endpoint = if key.starts_with("sk-shr-") {
+            origin
+        } else {
+            url
+        };
         let mut request = http()
-            .get(format!("{url}/v1/issues"))
+            .get(format!("{endpoint}/v1/issues"))
             .bearer_auth(key)
             .query(&[("claimed", true)]);
         if let Some((run, execution)) = scope {
@@ -121,43 +159,40 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
         }
         request.send().unwrap().status().as_u16()
     };
-    for key in [USER, RUNNER, EXTERNAL] {
+    for key in [owner, RUNNER, integration.as_str()] {
         assert!(
             !list_cli(key, agent.execution, &["--claimed"])
                 .status
                 .success()
         );
-        assert_eq!(
-            list_api(key, Some((agent.id(), agent.execution)), None),
-            403
-        );
+        assert_eq!(list_api(key, Some((&agent.id, agent.execution)), None), 403);
     }
-    assert_eq!(list_api(USER, None, None), 422);
+    assert_eq!(list_api(owner, None, None), 422);
     let mut edited_horizon = URL_SAFE_NO_PAD.decode(cursor).unwrap();
     let end_of_encrypted_bounds = edited_horizon.len() - 17;
     edited_horizon[end_of_encrypted_bounds] ^= 1;
     let edited_horizon = URL_SAFE_NO_PAD.encode(edited_horizon);
     assert_eq!(
         list_api(
-            agent.key(),
-            Some((agent.id(), agent.execution)),
+            &agent.key,
+            Some((&agent.id, agent.execution)),
             Some(&edited_horizon)
         ),
         422
     );
     assert_eq!(
-        list_api(agent.key(), Some((agent.id(), Uuid::new_v4())), None),
+        list_api(&agent.key, Some((&agent.id, Uuid::new_v4())), None),
         403
     );
 
     post(
         &format!("{url}/v1/issues/{revoked}/claims/{revoked_claim}/revoke"),
-        USER,
+        owner,
         Value::Null,
     )
     .error_for_status()
     .unwrap();
-    let later_claim = agent.claim(&url, &later);
+    let later_claim = claim(&later);
     let continued = list(&["--claimed", "--cursor", cursor, "--limit", "1"]);
     assert!(ids(&continued).is_empty());
     assert!(continued["next_cursor"].is_null());
@@ -165,8 +200,8 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
 
     let base = list(&["--claimed", "--number", "3"])["items"][0]["version"].clone();
     post(
-        &format!("{url}/v1/agents/{}/claims/{held_claim}/action", agent.id()),
-        agent.key(),
+        &format!("{origin}/v1/agents/{}/claims/{held_claim}/action", agent.id),
+        &agent.key,
         json!({
             "execution_id":agent.execution,"action":"complete",
             "body":{"base_version":base, "workflow_revision":shunt::workflow::WORKFLOW_REVISION}
@@ -177,23 +212,24 @@ fn run_key_lists_only_its_current_claims_with_a_bounded_cursor() {
     assert_eq!(ids(&list(&["--claimed"])), [later.as_str()]);
     post(
         &format!("{url}/v1/issues/{later}/claims/{later_claim}/revoke"),
-        USER,
+        owner,
         Value::Null,
     )
     .error_for_status()
     .unwrap();
-    agent.finish(&url, 0);
-    agent.stop(&url);
+    let report = json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null});
+    agent.finish(origin, &report);
+    agent.stop(origin, agent.execution);
 
-    let next_agent = Agent::start(&url);
+    let (_next_stream, next_agent) = begin();
     assert_eq!(
         list_api(
-            next_agent.key(),
-            Some((next_agent.id(), next_agent.execution)),
+            &next_agent.key,
+            Some((&next_agent.id, next_agent.execution)),
             Some(cursor)
         ),
         422
     );
-    next_agent.finish(&url, 0);
-    next_agent.stop(&url);
+    next_agent.finish(origin, &report);
+    next_agent.stop(origin, next_agent.execution);
 }

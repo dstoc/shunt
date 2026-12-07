@@ -28,6 +28,7 @@ pub(crate) mod runner;
 
 const LOCK: &str = ".shunt.lock";
 pub(crate) const DB: &str = "registry.sqlite3";
+pub(crate) const EXPECT_RUN_INSTANCE: &str = "shunt-expect-instance";
 pub(crate) const INSTANCES_PATH: &str = "/v1/instances";
 const INSTANCES: &str = "instances";
 const SCHEMA_VERSION: u32 = 2;
@@ -143,6 +144,12 @@ fn require_clean(path: &Path) -> Result<()> {
         companion.push(suffix);
         match fs::symlink_metadata(companion) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            // A crash can leave a zero-byte rollback journal, which SQLite
+            // need not remove on a later read-only restart. It holds no pages.
+            Ok(metadata)
+                if suffix == "-journal"
+                    && metadata.file_type().is_file()
+                    && metadata.len() == 0 => {}
             Ok(_) => anyhow::bail!("database sidecar present; cleanly stop the deployment"),
             Err(err) => return Err(err.into()),
         }
@@ -212,11 +219,22 @@ impl Registry {
         Ok(db)
     }
 
+    #[cfg(test)]
     pub(crate) fn initialize(
         root: &Path,
         seed_id: &str,
         first_user: &UserId,
         locator: &[u8],
+    ) -> Result<Self> {
+        Self::initialize_with(root, seed_id, first_user, locator, |_| Ok(()))
+    }
+
+    fn initialize_with(
+        root: &Path,
+        seed_id: &str,
+        first_user: &UserId,
+        locator: &[u8],
+        provision: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<Self> {
         let lock = Self::lock(root)?;
         // Publish the initialized database only after the file is durable.
@@ -247,6 +265,13 @@ impl Registry {
         )?;
         insert_user(&tx, first_user, locator)?;
         tx.commit()?;
+        let mut staged = Self {
+            root: root.to_owned(),
+            db,
+            _lock: lock,
+        };
+        provision(&mut staged)?;
+        let Self { db, _lock, .. } = staged;
         drop(db);
         temp.as_file().sync_all()?;
         temp.persist_noclobber(&path)
@@ -256,7 +281,7 @@ impl Registry {
         Ok(Self {
             root: root.to_owned(),
             db,
-            _lock: lock,
+            _lock,
         })
     }
 
@@ -517,6 +542,7 @@ fn insert_user(tx: &Transaction<'_>, id: &UserId, locator: &[u8]) -> Result<()> 
 pub(crate) struct Initialized {
     deployment_id: Uuid,
     user: String,
+    instance: Option<String>,
 }
 
 #[derive(serde::Serialize, ts_rs::TS)]
@@ -540,6 +566,9 @@ pub(crate) enum Command {
         /// Fingerprint reported when the user's direct key was generated.
         #[arg(long)]
         fingerprint: String,
+        /// ID of the first instance, owned by the first user.
+        #[arg(long)]
+        initial_instance: Option<Id>,
     },
     /// Back up a stopped deployment.
     Backup {
@@ -574,6 +603,19 @@ pub(crate) enum Command {
     },
 }
 
+fn provision_instance(
+    registry: &mut Registry,
+    id: Id,
+    owner: UserId,
+    seed: &str,
+) -> Result<Instance> {
+    registry.provision(id, owner, |path, _| {
+        let keys = crate::auth::Keys::deployment(seed)?;
+        crate::store::Store::open(path, keys, String::new(), None)?;
+        Ok(())
+    })
+}
+
 impl Command {
     pub(crate) fn run<'a>(self, server: impl FnOnce() -> Result<&'a str>) -> Result<()> {
         let local_keys = || -> Result<_> {
@@ -590,18 +632,30 @@ impl Command {
                 deployment,
                 user,
                 fingerprint,
+                initial_instance,
             } => {
-                let (_, keys) = local_keys()?;
+                let (seed, keys) = local_keys()?;
                 let fingerprint: [u8; 32] = hex::decode(&fingerprint)
                     .ok()
                     .and_then(|raw| raw.try_into().ok())
                     .context("invalid direct-key fingerprint")?;
                 let locator = keys.member_locator(&fingerprint);
-                let registry =
-                    Registry::initialize(&deployment, keys.fingerprint(), &user, locator.as_ref())?;
+                let registry = Registry::initialize_with(
+                    &deployment,
+                    keys.fingerprint(),
+                    &user,
+                    locator.as_ref(),
+                    |registry| {
+                        if let Some(id) = &initial_instance {
+                            provision_instance(registry, id.clone(), user.clone(), &seed)?;
+                        }
+                        Ok(())
+                    },
+                )?;
                 serde_json::to_value(Initialized {
                     deployment_id: registry.deployment_id()?,
                     user: user.to_string(),
+                    instance: initial_instance.map(|id| id.to_string()),
                 })?
             }
             Self::Backup { deployment, bundle } => {
@@ -634,11 +688,7 @@ impl Command {
             } => {
                 let (seed, keys) = local_keys()?;
                 let mut registry = Registry::open(&deployment, keys.fingerprint())?;
-                let instance = registry.provision(id, owner, |path, _| {
-                    let keys = crate::auth::Keys::deployment(&seed)?;
-                    crate::store::Store::open(path, keys, String::new(), None)?;
-                    Ok(())
-                })?;
+                let instance = provision_instance(&mut registry, id, owner, &seed)?;
                 serde_json::to_value(Provisioned {
                     instance: instance.id.to_string(),
                     owner: instance.owner.to_string(),
@@ -789,6 +839,39 @@ mod tests {
             .try_into()
             .unwrap();
         ("alice".parse().unwrap(), bearer, locator, registry_keys)
+    }
+
+    #[test]
+    fn failed_first_instance_does_not_publish_registry() -> Result<()> {
+        let root = private_tempdir()?;
+        let (owner, _, locator, keys) = user();
+        let result = Registry::initialize_with(
+            root.path(),
+            keys.fingerprint(),
+            &owner,
+            &locator,
+            |registry| {
+                registry.provision("work".parse()?, owner.clone(), |_, _| {
+                    anyhow::bail!("fixture provisioning failed");
+                })?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!root.path().join(DB).exists());
+        let registry = Registry::initialize_with(
+            root.path(),
+            keys.fingerprint(),
+            &owner,
+            &locator,
+            |registry| {
+                provision_instance(registry, "work".parse()?, owner.clone(), SEED)?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(registry.instances()?.len(), 1);
+        assert!(registry.instance(&"work".parse()?)?.is_some());
+        Ok(())
     }
 
     fn provision(registry: &mut Registry, id: &str, owner: &str) -> Result<Instance> {

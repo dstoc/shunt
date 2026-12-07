@@ -18,9 +18,9 @@ mod qualified_activity;
 mod qualified_transition;
 mod usage_export;
 
-use shunt::workflow_graph::{MAX_DEFINITION_BYTES, MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
+use shunt::workflow_graph::{MAX_WORKFLOW_EDIT_BYTES, WorkflowDefinition};
 use std::future::IntoFuture;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -56,25 +56,12 @@ use crate::{
 
 #[derive(clap::Args)]
 pub struct Options {
-    /// Standalone database file to open or create.
-    #[arg(
-        long,
-        required_unless_present = "deployment",
-        conflicts_with = "deployment"
-    )]
-    database: Option<PathBuf>,
     /// Local deployment directory containing a registry and instance databases.
-    #[arg(long, conflicts_with_all = ["workflow_definition", "guidance"])]
-    deployment: Option<PathBuf>,
-    /// JSON workflow definition to install at startup.
     #[arg(long)]
-    workflow_definition: Option<PathBuf>,
+    deployment: PathBuf,
     /// Loopback address and port to listen on.
     #[arg(long, default_value = "127.0.0.1:3000")]
     listen: SocketAddr,
-    /// Initial guidance text for agent launches.
-    #[arg(long, default_value = "")]
-    guidance: String,
 }
 
 pub async fn serve(o: Options) -> anyhow::Result<()> {
@@ -82,7 +69,6 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
         o.listen.ip().is_loopback(),
         "the tracer requires a loopback listen address"
     );
-    ensure!(o.guidance.len() <= 8192, "invalid launch configuration");
     ensure!(
         std::env::var_os("SHUNT_EXTERNAL_KEY").is_none(),
         "SHUNT_EXTERNAL_KEY is no longer supported; register an integration key through the owner CLI"
@@ -92,74 +78,49 @@ pub async fn serve(o: Options) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (shutdown, stopped) = watch::channel(());
-    let definition = if let Some(file) = o.workflow_definition {
-        let mut bytes = Vec::new();
-        std::fs::File::open(file)?
-            .take(MAX_DEFINITION_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Some(WorkflowDefinition::parse_json(&bytes)?)
-    } else {
-        None
-    };
-    // Reserve the address before SQLite commits setup, imports or recovery.
+    // Reserve the address before opening stores and reconciling recovery.
     let listener = tokio::net::TcpListener::bind(o.listen)
         .await
         .context("bind Shunt server")?;
     let address = listener.local_addr()?;
     let mut apps = Vec::new();
-    let http_routes = if let Some(directory) = o.deployment {
+    let keys = Keys::deployment(&seed)?;
+    let mut registry = crate::deployment::Registry::open(&o.deployment, keys.fingerprint())?;
+    registry.reconcile_runner_connections()?;
+    let backoff_clock = registry.runner_backoff_clock()?;
+    let instances = registry.instances()?;
+    ensure!(
+        !instances.is_empty(),
+        "deployment has no registered instances"
+    );
+    let deployment = registry.deployment_id()?;
+    let registry_path = registry.database_path();
+    let mut http_routes = Router::new().route("/healthz", get(health::live));
+    let mut instance_routes = std::collections::BTreeMap::new();
+    for instance in instances {
         let keys = Keys::deployment(&seed)?;
-        let mut registry = crate::deployment::Registry::open(&directory, keys.fingerprint())?;
-        registry.reconcile_runner_connections()?;
-        let backoff_clock = registry.runner_backoff_clock()?;
-        let instances = registry.instances()?;
-        ensure!(
-            !instances.is_empty(),
-            "deployment has no registered instances"
-        );
-        let deployment = registry.deployment_id()?;
-        let registry_path = registry.database_path();
-        let mut http_routes = Router::new().route("/healthz", get(health::live));
-        let mut instance_routes = std::collections::BTreeMap::new();
-        for instance in instances {
-            let keys = Keys::deployment(&seed)?;
-            let boundary = crate::deployment::Boundary {
-                registry: &registry_path,
-                deployment,
-                instance: &instance,
-            };
-            let mut store = Store::open_bound(&registry.instance_file(&instance), keys, boundary)?;
-            store.set_deployment_backoff_clock(backoff_clock);
-            let app = App::new(store, stopped.clone());
-            let router = routes(app.clone());
-            let scoped = router
-                .clone()
-                .layer(axum::middleware::from_fn(reject_local_runner_routes));
-            http_routes = http_routes.nest(&format!("/instances/{}", instance.id), scoped);
-            instance_routes.insert(instance.id, (app.clone(), router));
-            apps.push(app);
-        }
-        http_routes.merge(deployment::routes(
-            registry,
-            keys,
-            instance_routes,
-            backoff_clock,
-        ))
-    } else {
-        let user = crate::secret("SHUNT_USER_KEY")?;
-        ensure!(
-            Kind::of(&user) == Some(Kind::Owner),
-            "SHUNT_USER_KEY must be a typed bearer with prefix {}",
-            Kind::Owner.prefix()
-        );
-        let keys = Keys::server(&seed, &user)?;
-        let path = o.database.context("standalone database path missing")?;
-        let store = Store::open(&path, keys, o.guidance, definition.as_ref())?;
+        let boundary = crate::deployment::Boundary {
+            registry: &registry_path,
+            deployment,
+            instance: &instance,
+        };
+        let mut store = Store::open_bound(&registry.instance_file(&instance), keys, boundary)?;
+        store.set_deployment_backoff_clock(backoff_clock);
         let app = App::new(store, stopped.clone());
-        let http_routes = routes(app.clone());
+        let router = routes(app.clone());
+        let scoped = router
+            .clone()
+            .layer(axum::middleware::from_fn(reject_local_runner_routes));
+        http_routes = http_routes.nest(&format!("/instances/{}", instance.id), scoped);
+        instance_routes.insert(instance.id, (app.clone(), router));
         apps.push(app);
-        http_routes
-    };
+    }
+    let http_routes = http_routes.merge(deployment::routes(
+        registry,
+        keys,
+        instance_routes,
+        backoff_clock,
+    ));
     println!("http://{address}");
     std::io::stdout().flush()?;
     let server = axum::serve(listener, http_routes)
@@ -267,7 +228,7 @@ fn routes(app: App) -> Router {
         .merge(integration_grant::routes())
         .merge(integration_key::routes())
         .merge(owner_activation::routes())
-        .route("/v1/issues", get(issues::list_configured).post(create))
+        .route("/v1/issues", get(issues::list_for_run))
         .route("/v1/issues/{id}", get(show).patch(issues::edit))
         .route("/v1/issues/{id}/move", post(issues::move_issue))
         .route(
@@ -742,16 +703,15 @@ fn bearer(headers: &HeaderMap) -> Result<String, ApiError> {
 
 async fn create(
     State(app): State<App>,
-    project: Option<Path<String>>,
+    Path(project): Path<String>,
     h: HeaderMap,
     Json(req): Json<CreateIssue<String>>,
 ) -> Result<Json<Created>, ApiError> {
     let key = bearer(&h)?;
-    let project = project.map(|Path(project)| project);
-    let result = app
-        .change(move |db| db.create(&key, project.as_deref(), req))
-        .await?;
-    Ok(Json(result))
+    Ok(Json(
+        app.change(move |db| db.create(&key, Some(&project), req))
+            .await?,
+    ))
 }
 
 #[derive(serde::Deserialize)]

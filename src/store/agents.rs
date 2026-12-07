@@ -1331,7 +1331,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = run.to_string();
-        runner_registry::require_live_generation(&tx, &id)?;
+        runner_registry::require_settlement_generation(&tx, &id)?;
         let (launch, prior, receipt): (String, Option<String>, Option<String>) = tx
             .query_row(
                 "SELECT r.launch,r.finish,r.receipt FROM runs r JOIN instance_users u ON u.id=r.runner_user

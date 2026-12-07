@@ -1171,3 +1171,236 @@ fn issue_labels_restore_exact_names_and_reject_inconsistent_history() -> Result<
     }
     Ok(())
 }
+
+// These archival fixtures model issue-specific attempts and historical claims
+// directly. The production deployment no longer exposes standalone startup.
+fn assert_invalid_archive_activity(
+    root: &Path,
+    source: &Path,
+    reference: &Connection,
+    cases: &[(&str, &str)],
+) -> Result<()> {
+    let source_bytes = fs::read(source)?;
+    let bundle = root.join("bundle");
+    let report = backup(source, &bundle, reference)?;
+    assert_eq!(verify(&bundle, reference)?, report);
+    assert!(
+        restore(&bundle, &root.join("restored"), reference)?
+            .restore
+            .is_some()
+    );
+    let image = bundle.join(DATABASE);
+    let original = fs::read(&image)?;
+    let manifest_path = bundle.join(MANIFEST);
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let destination = root.join("rejected");
+    for &(sql, expected) in cases {
+        fs::write(&image, &original)?;
+        {
+            let db = Connection::open(&image)?;
+            assert_eq!(db.execute(sql, [])?, 1);
+            let integrity: String = db.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
+            assert_eq!(integrity, "ok");
+            assert!(
+                db.prepare("PRAGMA foreign_key_check")?
+                    .query([])?
+                    .next()?
+                    .is_none()
+            );
+        }
+        let changed = fs::read(&image)?;
+        (manifest.bytes, manifest.sha256) = fingerprint(changed.as_slice())?;
+        let manifest_bytes = serde_json::to_vec(&manifest)?;
+        fs::write(&manifest_path, &manifest_bytes)?;
+        for (verb, result) in [
+            ("verify", verify(&bundle, reference)),
+            ("restore", restore(&bundle, &destination, reference)),
+        ] {
+            let error = result.expect_err("corrupt archive must not pass");
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{verb} for {sql}: {error:#}"
+            );
+        }
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&image)?, changed);
+        assert_eq!(fs::read(&manifest_path)?, manifest_bytes);
+    }
+    assert_eq!(fs::read(source)?, source_bytes);
+    Ok(())
+}
+#[test]
+fn offline_commands_require_owner_activity_for_pending_attempt_receipts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let reference = crate::store::schema_reference()?;
+    let mut db = Connection::open(&database)?;
+    assert!(matches!(
+        Backup::new(&reference, &mut db)?.step(-1)?,
+        StepResult::Done
+    ));
+    let keys = crate::auth::Keys::server(&"ab".repeat(32), "test-user")?;
+    crate::store::runner_registry::fixture(&db, &keys, "fixture runner")?;
+    db.execute_batch(
+        r#"INSERT INTO issues(number,id,task,version) VALUES(1,'resumed','resumed fixture',5),(2,'parked','parked fixture',3);
+         INSERT INTO runs(id,issue_id,runner,seed_id,launch,assignment_deadline,recovery,
+                          settlement_sequence,settlement_timestamp)
+         VALUES('resumed-run','resumed',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{"workflow_state":"implement"}',10,'cancelled_before_start',10,20),
+               ('parked-run','parked',(SELECT id FROM runners),(SELECT seed_id FROM runners),'{"workflow_state":"implement"}',10,'cancelled_before_start',12,25);
+         INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+         VALUES(10,20,'run_cancelled_before_start','user','resumed','resumed-run',3,'implement'),
+               (11,19,'issue_resumed','user','resumed','resumed-run',5,'implement'),
+               (12,25,'run_cancelled_before_start','user','parked','parked-run',3,'implement');
+         INSERT INTO pending_cancellations(run_id,cancel_base_version,resume_base_version)
+         VALUES('resumed-run',2,4),('parked-run',2,NULL);"#,
+    )?;
+    drop(db);
+    const ERROR: &str = "inconsistent pending cancellation activity";
+    assert_invalid_archive_activity(root.path(), &database, &reference, &[
+        ("DELETE FROM activity WHERE sequence=11", ERROR),
+        ("UPDATE activity SET issue_version=6 WHERE sequence=11", ERROR),
+        ("UPDATE activity SET issue_id='parked' WHERE sequence=11", ERROR),
+        ("UPDATE activity SET workflow_state='done' WHERE sequence=11", ERROR),
+        ("UPDATE activity SET sequence=9 WHERE sequence=11", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+        ("UPDATE activity SET actor='external:tracer' WHERE sequence=10", ERROR),
+        ("UPDATE pending_cancellations SET cancel_base_version=1 WHERE run_id='parked-run'", ERROR),
+        ("UPDATE pending_cancellations SET resume_base_version=3 WHERE run_id='parked-run'", ERROR),
+        ("DELETE FROM pending_cancellations WHERE run_id='parked-run'", ERROR),
+        ("DELETE FROM pending_cancellations WHERE run_id='resumed-run'", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,'parked',run_id,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+        ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,issue_version,workflow_state)
+          SELECT 13,timestamp,kind,actor,issue_id,NULL,issue_version,workflow_state FROM activity WHERE sequence=11", ERROR),
+    ])
+}
+
+#[test]
+fn offline_commands_verify_claim_ownership_and_causal_issue() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("source.sqlite");
+    let reference = crate::store::schema_reference()?;
+    let mut db = Connection::open(&database)?;
+    assert!(matches!(
+        Backup::new(&reference, &mut db)?.step(-1)?,
+        StepResult::Done
+    ));
+    let keys = crate::auth::Keys::server(&"ab".repeat(32), "test-user")?;
+    crate::store::runner_registry::fixture(&db, &keys, "fixture runner")?;
+    db.execute_batch(
+        r#"INSERT INTO issues(number,id,task) VALUES(1,'claimed','fixture'),(2,'peer','related fixture'),(3,'handed','handed off');
+         INSERT INTO issues(number,id,task,workflow_state) VALUES
+               (4,'aaaaaaaa-0000-0000-0000-000000000001','former blocker alias','b27b9e16-41d0-486a-90cf-b0681f9a0056'),
+               (5,'bbbbbbbb-0000-0000-0000-000000000002','former root now terminal','93bb59f3-2088-4d63-adb0-ffc27db7fc25');
+         INSERT INTO issues(number,id,task,workflow_state,state_entry_version) VALUES(6,'child','proposal',NULL,NULL);
+         INSERT INTO runs(id,agent_launch_request,agent_project,agent_workflow,agent_state,runner,seed_id,launch,
+                          assignment_deadline,execution_id,owner_deadline,agent_activity_cutoff,
+                          recovery,settlement_sequence,settlement_timestamp)
+         SELECT fixture.id,fixture.request,p.id,d.workflow_id,d.initial,(SELECT id FROM runners),(SELECT seed_id FROM runners),
+                json_object('repositories',json_array(),
+                            'model','local-command','effort','fixed','guidance','',
+                            'harness','local-command','runner_name','fixture runner',
+                            'workflow_revision',d.revision,'admitted_at',fixture.admitted_at),
+                10,fixture.execution,fixture.owner_deadline,fixture.cutoff,
+                fixture.recovery,fixture.sequence,fixture.settled_at
+         FROM projects p JOIN workflow_definitions d ON d.workflow_id=p.default_workflow_id
+         CROSS JOIN (
+             SELECT 'agent' AS id,'first' AS request,10 AS admitted_at,'execution' AS execution,
+                    20 AS owner_deadline,2 AS cutoff,'cancelled' AS recovery,21 AS sequence,30 AS settled_at
+             UNION ALL SELECT 'other','second',NULL,NULL,NULL,NULL,'launch_timeout',22,40
+         ) fixture;
+         INSERT INTO claims(id,run_id,issue_id,state_entry,observed_version,request_id,outcome)
+         VALUES('c','agent','claimed',1,1,'claim','revoked'),
+               ('prior','agent','peer',1,1,'earlier','expired'),
+               ('h','agent','handed',1,1,'handoff','handed_off');
+         UPDATE runs SET stop_pending=1 WHERE id='agent';
+         INSERT INTO claim_handoffs(claim_id,base_version,blockers)
+         VALUES('h',1,'[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]');
+         INSERT INTO proposals(child,creator_run,request_id,initial_task,initial_links)
+         VALUES('child','agent','proposal request','proposal',json_array(json_array(),json_array('claimed')));
+         INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
+         VALUES(11,10,'agent_started','agent',NULL,'agent',NULL,NULL,NULL),
+               (12,11,'issue_claimed','agent','claimed','agent','c','implement',1),
+               (13,12,'issue_claimed','agent','peer','agent','prior','implement',1),
+               (14,13,'blocking_relations_added','agent','peer','agent','c','implement',1),
+               (15,14,'blocking_relations_removed','agent','peer','agent','c','implement',1),
+               (16,15,'claim_revoked','user','claimed','agent','c','implement',1),
+               (17,16,'issue_claimed','agent','handed','agent','h','implement',1),
+               (18,17,'claim_handoff_confirmed','agent','handed','agent','h','implement',2),
+               (19,18,'issue_proposed','agent','child','agent',NULL,NULL,1),
+               (21,30,'agent_cancelled','user',NULL,'agent',NULL,NULL,NULL),
+               (22,40,'run_finished','server',NULL,'other',NULL,NULL,NULL);
+         UPDATE runs SET agent_activity_cutoff=(SELECT coalesce(max(sequence),0) FROM activity WHERE sequence<11)
+         WHERE id='agent';
+         UPDATE issues SET version=2 WHERE id='claimed';
+         INSERT INTO activity_related(sequence,issue_id,kind,workflow_state,issue_version,run_id)
+         SELECT 19,id,'blocking_relations_added',workflow_state,version,NULL FROM issues WHERE id='claimed';"#,
+    )?;
+    drop(db);
+    const ERROR: &str = "inconsistent claim activity";
+    const BLOCKERS: &str = "invalid claim handoff blockers";
+    assert_invalid_archive_activity(
+        root.path(),
+        &database,
+        &reference,
+        &[
+            ("UPDATE claims SET outcome=NULL WHERE id='prior'", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=14", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=16", ERROR),
+            (
+                "UPDATE activity SET issue_id='peer' WHERE sequence=16",
+                ERROR,
+            ),
+            ("UPDATE activity SET claim_id=NULL WHERE sequence=12", ERROR),
+            ("UPDATE claims SET outcome='expired' WHERE id='c'", ERROR),
+            ("DELETE FROM claim_handoffs WHERE claim_id='h'", ERROR),
+            ("UPDATE claim_handoffs SET base_version=2 WHERE claim_id='h'", ERROR),
+            ("UPDATE claim_handoffs SET blockers='[]' WHERE claim_id='h'", BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers='{' WHERE claim_id='h'", BLOCKERS),
+            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":123,"canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]' WHERE claim_id='h'"#, BLOCKERS),
+            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"cccccccc-0000-0000-0000-000000000003"}]' WHERE claim_id='h'"#, BLOCKERS),
+            (r#"UPDATE claim_handoffs SET blockers='[{"issue_id":"cccccccc-0000-0000-0000-000000000003","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]' WHERE claim_id='h'"#, BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers=replace(blockers,'aaaaaaaa','AAAAAAAA') WHERE claim_id='h'", BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers='[' || trim(blockers,'[]') || ',' || trim(blockers,'[]') || ']' WHERE claim_id='h'", BLOCKERS),
+            ("UPDATE claim_handoffs SET blockers=blockers || printf('%4096s','') WHERE claim_id='h'", BLOCKERS),
+            ("DELETE FROM activity WHERE sequence=18", ERROR),
+            ("UPDATE activity SET issue_id='peer' WHERE sequence=18", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=18", ERROR),
+            ("INSERT INTO activity(sequence,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version)
+               SELECT 20,timestamp,kind,actor,issue_id,run_id,claim_id,workflow_state,issue_version
+               FROM activity WHERE sequence=18", ERROR),
+            ("UPDATE proposals SET initial_links=json_array(json_array(),json_array()) WHERE child='child'", ERROR),
+            ("UPDATE proposals SET initial_links=json_array(json_array(),json_array('peer')) WHERE child='child'", ERROR),
+            ("UPDATE activity SET issue_version=2 WHERE sequence=19", ERROR),
+            ("UPDATE activity_related SET issue_version=1 WHERE sequence=19", ERROR),
+            ("UPDATE proposals SET initial_links=json_array(json_array('claimed'),json_array('claimed')) WHERE child='child'", ERROR),
+            ("UPDATE activity_related SET issue_id='peer' WHERE sequence=19", ERROR),
+            ("UPDATE activity_related SET run_id='other' WHERE sequence=19", ERROR),
+            ("DELETE FROM activity_related WHERE sequence=19", ERROR),
+            ("DELETE FROM proposals WHERE child='child'", ERROR),
+            ("UPDATE activity SET kind='blocking_relations_added',issue_id='claimed' WHERE sequence=19", ERROR),
+            ("UPDATE activity SET issue_id='peer' WHERE sequence=19", ERROR),
+            ("UPDATE activity SET run_id='other' WHERE sequence=19", ERROR),
+            ("UPDATE activity SET claim_id='prior' WHERE sequence=19", ERROR),
+            ("UPDATE activity SET workflow_state='implement' WHERE sequence=19", ERROR),
+            ("UPDATE proposals SET creator_run='other' WHERE child='child'", ERROR),
+        ],
+    )?;
+    let restored = Connection::open(root.path().join("restored").join(DATABASE))?;
+    let snapshot: String = restored.query_row(
+        "SELECT blockers FROM claim_handoffs WHERE claim_id='h'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        snapshot,
+        r#"[{"issue_id":"aaaaaaaa-0000-0000-0000-000000000001","canonical_issue_id":"bbbbbbbb-0000-0000-0000-000000000002"}]"#
+    );
+    let held: bool =
+        restored.query_row("SELECT stop_pending FROM runs WHERE id='agent'", [], |r| {
+            r.get(0)
+        })?;
+    assert!(held);
+    Ok(())
+}

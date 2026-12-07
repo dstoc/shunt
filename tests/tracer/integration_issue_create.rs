@@ -1,5 +1,7 @@
+use super::deployment::{NamedInstance, maintenance, success};
+use super::integration_key::register_actor_with;
 use super::quarantine::post;
-use super::restore::restore_copy;
+use super::restore::stop_server;
 use super::*;
 use reqwest::{Method, blocking::Response};
 
@@ -44,21 +46,33 @@ fn json_output(output: std::process::Output) -> Value {
 
 #[test]
 fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity() {
-    let mut fixture = Fixture::new();
-    let (server, url) = fixture.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = instance.url.as_str();
+    let owner = instance.owner.as_str();
+    let (_, external) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("tracer.key"),
+    );
+    let external = external.as_str();
     let create = |path: &str, key, payload: Value| post(&format!("{url}{path}"), key, payload);
     let body = |title: &str| json!({"title":title,"request_id":Uuid::new_v4()});
     let original = body("Notify from the integration");
     let original_request = original["request_id"].as_str().unwrap();
-    assert_eq!(create(CREATE, EXTERNAL, original.clone()).status(), 403);
+    assert_eq!(create(CREATE, external, original.clone()).status(), 403);
 
-    let baseline = ok(read(&url, USER, GRANT));
+    let baseline = ok(read(url, owner, GRANT));
     assert_eq!(baseline["capabilities"], json!([]));
     let version = &baseline["version"];
     let grant = json_output(invoke(
-        &url,
-        USER,
+        &instance.origin,
+        owner,
         &[
+            "--instance",
+            "work",
             "integration",
             "grant",
             "set",
@@ -73,8 +87,8 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     assert_eq!(grant["capabilities"], json!(["create-issue"]));
     let grant_update = |expected: &Value, capabilities: Value| {
         patch(
-            &url,
-            USER,
+            url,
+            owner,
             GRANT,
             Method::PUT,
             json!({"expected":expected,"grant":capabilities}),
@@ -85,13 +99,13 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         409
     );
 
-    let default = ok(read(&url, USER, "/v1/projects/default/pickup"));
+    let default = ok(read(url, owner, "/v1/projects/default/pickup"));
     let workflow = default["default_workflow_id"].as_str().unwrap();
-    let original_graph = ok(read(&url, USER, &format!("/v1/workflows/{workflow}")));
+    let original_graph = ok(read(url, owner, &format!("/v1/workflows/{workflow}")));
     let sibling = "/v1/projects/ops/issues";
     create(
         "/v1/projects",
-        USER,
+        owner,
         json!({
             "id":"ops","name":"Operations","workflow_id":workflow,
             "workflow_revision":original_graph["revision"],
@@ -99,16 +113,16 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     )
     .error_for_status()
     .unwrap();
-    let foreign = ok(create(sibling, USER, body("Foreign prerequisite")));
-    let peer = ok(create(CREATE, USER, body("Local prerequisite")));
+    let foreign = ok(create(sibling, owner, body("Foreign prerequisite")));
+    let peer = ok(create(CREATE, owner, body("Local prerequisite")));
     let peer_id = peer["issue_id"].as_str().unwrap();
-    for (path, denied) in [
-        (sibling, EXTERNAL),
-        ("/v1/issues", EXTERNAL),
-        (CREATE, RUNNER),
-    ] {
+    for (path, denied) in [(sibling, external), (CREATE, RUNNER)] {
         assert_eq!(create(path, denied, original.clone()).status(), 403);
     }
+    assert_eq!(
+        create("/v1/issues", external, original.clone()).status(),
+        405
+    );
     for field in ["blocked_by", "blocks", "duplicate_of"] {
         let mut invalid = original.clone();
         invalid[field] = if field == "duplicate_of" {
@@ -116,16 +130,16 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         } else {
             json!([foreign["issue_id"]])
         };
-        assert_eq!(create(CREATE, EXTERNAL, invalid).status(), 404);
+        assert_eq!(create(CREATE, external, invalid).status(), 404);
     }
     let mut invalid = original.clone();
     invalid["requested_state"] = json!(WorkflowStateId::DONE);
-    assert_eq!(create(CREATE, EXTERNAL, invalid).status(), 422);
+    assert_eq!(create(CREATE, external, invalid).status(), 422);
 
     for selector in [json!(workflow), json!(Uuid::new_v4())] {
         let mut invalid = original.clone();
         invalid["workflow_id"] = selector;
-        assert_eq!(create(CREATE, EXTERNAL, invalid).status(), 403);
+        assert_eq!(create(CREATE, external, invalid).status(), 403);
     }
 
     let terminal = Uuid::new_v4();
@@ -134,14 +148,14 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         "states":[{"id":terminal,"name":"Done","category":"terminal","position":0}],
         "transitions":[]
     });
-    assert_eq!(create("/v1/workflows", USER, invalid_graph).status(), 422);
+    assert_eq!(create("/v1/workflows", owner, invalid_graph).status(), 422);
 
     let created = json_output(invoke(
-        &url,
-        EXTERNAL,
+        &instance.origin,
+        external,
         &[
             "--project",
-            "default",
+            "work/default",
             "issue",
             "create",
             "--title",
@@ -149,23 +163,23 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
             "--request-id",
             original_request,
             "--blocked-by",
-            "default/1",
+            "work/default/1",
         ],
     ));
     let issue = created["issue_id"].as_str().unwrap();
     let path = format!("{CREATE}/{issue}");
     let consent = format!("{path}/runner-consent");
-    let show = || ok(read(&url, USER, &path));
+    let show = || ok(read(url, owner, &path));
     assert_eq!(show()["workflow_revision"], original_graph["revision"]);
     assert!(show()["proposal"].is_null());
     assert_eq!(show()["status"], "blocked");
     assert_eq!(show()["blockers"][0]["issue_id"], peer_id);
-    assert_eq!(ok(read(&url, USER, &consent))["allowed"], true);
-    assert_eq!(read(&url, EXTERNAL, &path).status(), 403);
+    assert_eq!(ok(read(url, owner, &consent))["allowed"], true);
+    assert_eq!(read(url, external, &path).status(), 403);
     assert_eq!(
         patch(
-            &url,
-            EXTERNAL,
+            url,
+            external,
             &path,
             Method::PATCH,
             json!({"task":"not allowed","base_version":1})
@@ -176,7 +190,7 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     assert_eq!(
         create(
             &format!("{path}/review"),
-            EXTERNAL,
+            external,
             json!({"decision":"approve","base_version":1})
         )
         .status(),
@@ -186,13 +200,13 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     let replay = json!({
         "title":original["title"],"request_id":original["request_id"],"blocked_by":[peer_id],
     });
-    assert_eq!(ok(create(CREATE, EXTERNAL, replay.clone())), created);
-    assert_eq!(create(CREATE, USER, replay.clone()).status(), 409);
+    assert_eq!(ok(create(CREATE, external, replay.clone())), created);
+    assert_eq!(create(CREATE, owner, replay.clone()).status(), 409);
 
-    let before_key = ok(read(&url, USER, KEY));
+    let before_key = ok(read(url, owner, KEY));
     let rotated = ok(patch(
-        &url,
-        USER,
+        url,
+        owner,
         KEY,
         Method::PUT,
         json!({
@@ -200,23 +214,23 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         }),
     ));
     let active = rotated["bearer"].as_str().unwrap();
-    assert_eq!(create(CREATE, EXTERNAL, replay.clone()).status(), 403);
+    assert_eq!(create(CREATE, external, replay.clone()).status(), 403);
     assert_eq!(ok(create(CREATE, active, replay.clone())), created);
     let mut changed = replay.clone();
     changed["description"] = json!("Changed intent");
     assert_eq!(create(CREATE, active, changed).status(), 409);
 
-    let member_file = fixture.root.path().join("member.key");
+    let member_file = root.path().join("member.key");
     let proof = json_output(invoke(
-        &url,
-        USER,
+        &instance.origin,
+        owner,
         &["member", "key", "--key-file", member_file.to_str().unwrap()],
     ));
     let member = fs::read_to_string(&member_file).unwrap();
     let member = member.trim();
     create(
         "/v1/members",
-        USER,
+        owner,
         json!({"id":"member","fingerprint":proof["fingerprint"]}),
     )
     .error_for_status()
@@ -225,17 +239,17 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     let initial = Uuid::new_v4();
     let project_graph = ok(create(
         "/v1/workflows",
-        USER,
+        owner,
         json!({
             "id":new_workflow,"name":"Operations flow","initial_state_id":initial,
             "states":[{"id":initial,"name":"Ready","category":"active","position":0}],
             "transitions":[]
         }),
     ));
-    let configured = ok(read(&url, USER, "/v1/projects/ops/pickup"));
+    let configured = ok(read(url, owner, "/v1/projects/ops/pickup"));
     patch(
-        &url,
-        USER,
+        url,
+        owner,
         "/v1/projects/ops/default-workflow",
         Method::PUT,
         json!({
@@ -255,23 +269,23 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
     let after_share = ok(create(sibling, active, shared_request.clone()));
     let shared = after_share["issue_id"].as_str().unwrap();
     let shared_path = format!("{sibling}/{shared}");
-    let shown = ok(read(&url, USER, &shared_path));
+    let shown = ok(read(url, owner, &shared_path));
     assert_eq!(shown["workflow_revision"], project_graph["revision"]);
     assert_eq!(shown["workflow_state"], initial.to_string());
     let shared_consent = format!("{shared_path}/runner-consent");
-    let observed = ok(read(&url, USER, &shared_consent));
+    let observed = ok(read(url, owner, &shared_consent));
     assert_eq!(observed["allowed"], false);
-    assert_eq!(ok(read(&url, member, &shared_consent))["allowed"], false);
+    assert_eq!(ok(read(url, member, &shared_consent))["allowed"], false);
     let enable = json!({"base_version":observed["version"],"allowed":true});
     assert_eq!(
-        patch(&url, active, &shared_consent, Method::PUT, enable.clone()).status(),
+        patch(url, active, &shared_consent, Method::PUT, enable.clone()).status(),
         403
     );
     assert_eq!(
-        ok(patch(&url, USER, &shared_consent, Method::PUT, enable))["allowed"],
+        ok(patch(url, owner, &shared_consent, Method::PUT, enable))["allowed"],
         true
     );
-    assert_eq!(ok(read(&url, member, &shared_consent))["allowed"], false);
+    assert_eq!(ok(read(url, member, &shared_consent))["allowed"], false);
 
     let revoked = ok(grant_update(
         &moved_grant["version"],
@@ -286,16 +300,21 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         create(sibling, active, body("Denied after withdrawal")).status(),
         403
     );
-    fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
-    let (restored_server, restored) = fixture.server("");
-    assert_eq!(ok(read(&restored, USER, &consent))["allowed"], true);
-    assert_eq!(ok(read(&restored, USER, &shared_consent))["allowed"], true);
+    stop_server(server);
+    let bundle = root.path().join("bundle");
+    let copy = root.path().join("restored");
+    success(&mut instance.backup(&bundle));
+    success(maintenance("restore").arg(&bundle).arg(&copy));
+    let (restored_server, restored_instance) = NamedInstance::open(copy, "work", owner.to_owned());
+    let restored = restored_instance.url.as_str();
+    assert_eq!(ok(read(restored, owner, &consent))["allowed"], true);
+    assert_eq!(ok(read(restored, owner, &shared_consent))["allowed"], true);
     assert_eq!(
         post(&format!("{restored}{CREATE}"), active, replay).status(),
         403
     );
-    super::restore::stop_server(restored_server);
-    let database = Connection::open(&fixture.db).unwrap();
+    stop_server(restored_server);
+    let database = Connection::open(restored_instance.database()).unwrap();
     for (id, key, grant, expected_consent) in [
         (issue, &before_key["credential_id"], &grant, Some("user")),
         (shared, &rotated["credential_id"], &moved_grant, None),
@@ -330,13 +349,8 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
         1
     );
     drop(database);
-    let rejected = fixture.root.path().join("invalid-creation-backup");
-    let output = command()
-        .args(["backup", "create"])
-        .arg(&fixture.db)
-        .arg(&rejected)
-        .output()
-        .unwrap();
+    let rejected = root.path().join("invalid-creation-backup");
+    let output = restored_instance.backup(&rejected).output().unwrap();
     assert!(!output.status.success() && !rejected.exists(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("inconsistent integration issue creation"),
@@ -346,12 +360,21 @@ fn explicit_create_grant_preserves_project_scope_consent_and_historical_identity
 
 #[test]
 fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
-    let fixture = Fixture::new();
-    let (server, url) = fixture.server("");
-    let baseline = ok(read(&url, USER, GRANT));
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = instance.url.as_str();
+    let owner = instance.owner.as_str();
+    let (_, external) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("tracer.key"),
+    );
+    let baseline = ok(read(url, owner, GRANT));
     ok(patch(
-        &url,
-        USER,
+        url,
+        owner,
         GRANT,
         Method::PUT,
         json!({
@@ -361,31 +384,29 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
     ));
     let created = ok(post(
         &format!("{url}{CREATE}"),
-        EXTERNAL,
+        &external,
         json!({"title":"Ordinary integration issue","request_id":Uuid::new_v4()}),
     ));
     let issue = created["issue_id"].as_str().unwrap();
     // A local fixture run provides the typed attribution for a proposal history.
-    super::declarations::install_agent_policy(&url);
-    super::blockers::new_issue(&url, "Synthetic runner work");
-    let (stream, agent) = super::declarations::launch_fixture(&url);
-    let run = agent["run_id"].as_str().unwrap();
-    post(
-        &format!("{url}/v1/runs/{run}/start"),
-        agent["run_key"].as_str().unwrap(),
-        json!({"execution_id":Uuid::new_v4()}),
-    )
-    .error_for_status()
-    .unwrap();
-    drop(stream);
-    restore_copy(&fixture, server);
-    let clean = fixture.root.path().join("bundle");
+    instance.configure_fixed_runner();
+    instance.issue(&["create", "--title", "Synthetic runner work"]);
+    let agent = super::blockers::Agent::admit(&instance.origin, instance.launch_default_agent());
+    let run = agent.id();
+    let database = instance.database();
+    stop_server(server);
+    let bundle = root.path().join("bundle");
+    let report = success(&mut instance.backup(&bundle));
+    assert_eq!(success(maintenance("verify").arg(&bundle)), report);
+    let image = bundle.join("instances").join(database.file_name().unwrap());
+    let file_id = image.file_stem().unwrap().to_str().unwrap();
+    let original_image = fs::read(&image).unwrap();
+    let manifest_path = bundle.join("manifest.json");
+    let original_manifest: Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
 
     for case in ["missing-state", "second-origin"] {
-        let bundle = fixture.root.path().join(case);
-        fs::create_dir(&bundle).unwrap();
-        let image = bundle.join("shunt.sqlite");
-        fs::copy(clean.join("shunt.sqlite"), &image).unwrap();
+        fs::write(&image, &original_image).unwrap();
         let database = Connection::open(&image).unwrap();
         let update = |statement, params: &[&dyn rusqlite::ToSql]| {
             assert_eq!(database.execute(statement, params).unwrap(), 1);
@@ -410,22 +431,15 @@ fn integration_creation_requires_ordinary_issue_provenance_in_backup() {
         }
         drop(database);
         let bytes = fs::read(&image).unwrap();
-        let mut manifest: Value =
-            serde_json::from_slice(&fs::read(clean.join("manifest.json")).unwrap()).unwrap();
-        manifest["bytes"] = json!(bytes.len());
-        manifest["sha256"] = json!(hex::encode(ring::digest::digest(
+        let mut manifest = original_manifest.clone();
+        manifest["instances"][file_id]["bytes"] = json!(bytes.len());
+        manifest["instances"][file_id]["sha256"] = json!(hex::encode(ring::digest::digest(
             &ring::digest::SHA256,
             &bytes
         )));
-        fs::write(
-            bundle.join("manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-
-        let destination = fixture.root.path().join(format!("restore-{case}"));
-        let output = command()
-            .args(["backup", "restore"])
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let destination = root.path().join(format!("restore-{case}"));
+        let output = maintenance("restore")
             .arg(&bundle)
             .arg(&destination)
             .output()

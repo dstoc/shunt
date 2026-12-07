@@ -1,4 +1,5 @@
-use super::declarations::{agent_history, claim_fixture, install_agent_policy, launch_fixture};
+use super::declarations::claim_fixture;
+use super::deployment::NamedInstance;
 use super::*;
 use rustix::process::{Pid, Signal, kill_process};
 use std::io::{Read, Write};
@@ -19,29 +20,29 @@ fn assert_clean(db: &Path) {
 
 #[test]
 fn sigterm_after_cli_create_closes_sqlite_before_restart() {
-    let f = Fixture::new();
-    let (mut server, url) = f.server("");
-    let created = cli(&url, &["create", "--title", "offline backup"]);
+    let root = tempfile::tempdir().unwrap();
+    let (mut server, instance) = NamedInstance::start(root.path(), "work");
+    let created = instance.issue(&["create", "--title", "offline backup"]);
     signal(&server, Signal::TERM);
     assert!(server.wait_for_exit().success());
-    assert_clean(&f.db);
+    assert_clean(&instance.database());
 
-    let (mut server, url) = f.server("");
+    let (mut server, instance) = instance.reopen();
     let id = created["issue_id"].as_str().unwrap();
-    assert_eq!(cli(&url, &["show", id])["title"], "offline backup");
+    assert_eq!(instance.issue(&["show", id])["title"], "offline backup");
     signal(&server, Signal::INT);
     assert!(server.wait_for_exit().success());
-    assert_clean(&f.db);
+    assert_clean(&instance.database());
 }
 
 #[test]
 fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
-    let f = Fixture::new();
-    let (mut server, url) = f.server("");
-    install_agent_policy(&url);
-    let created = cli(&url, &["create", "--title", "retain ownership"]);
+    let root = tempfile::tempdir().unwrap();
+    let (mut server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let created = instance.issue(&["create", "--title", "retain ownership"]);
     let id = created["issue_id"].as_str().unwrap();
-    let (mut runner, registered) = launch_fixture(&url);
+    let (mut runner, registered) = instance.launch_default_agent();
     let run = registered["run_id"].as_str().unwrap();
     let key = registered["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
@@ -54,10 +55,10 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
             .unwrap()
             .status()
     };
-    assert_eq!(start(&url, execution), 204);
-    let claim = claim_fixture(&url, run, key, execution);
-    let before = cli(&url, &["show", id]);
-    let history = agent_history(&url, run);
+    assert_eq!(start(&instance.origin, execution), 204);
+    let claim = claim_fixture(&instance.origin, run, key, execution);
+    let before = instance.issue(&["show", id]);
+    let history = instance.history(run);
     assert_eq!(before["status"], "claimed");
     assert_eq!(before["claim"]["id"], claim);
     assert_eq!(history["claims"][0]["issue_id"], id);
@@ -65,8 +66,8 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     assert_eq!(history["stop_pending"], true);
     let mut activity = BufReader::new(
         http()
-            .get(format!("{url}/v1/issues/{id}/activity"))
-            .bearer_auth(EXTERNAL)
+            .get(format!("{}/v1/issues/{id}/activity", instance.url))
+            .bearer_auth(&instance.owner)
             .send()
             .unwrap()
             .error_for_status()
@@ -75,7 +76,7 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     assert_eq!(frame(&mut activity)["type"], "opened");
     let task = "create during drain";
     let body = json!({"title": task, "request_id": Uuid::new_v4()}).to_string();
-    let mut pending = incomplete_create(&url, body.len());
+    let mut pending = incomplete_create(&instance, body.len());
     signal(&server, Signal::TERM);
     // HTTP chunked EOF distinguishes a closed SSE response from a killed process.
     std::io::copy(&mut runner, &mut std::io::sink()).unwrap();
@@ -83,7 +84,7 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     // Both streams observed shutdown. New probes must no longer report ready
     // while the admitted request below keeps the server alive.
     if let Ok(response) = http()
-        .get(format!("{url}/readyz"))
+        .get(format!("{}/readyz", instance.origin))
         .timeout(Duration::from_secs(1))
         .send()
     {
@@ -98,24 +99,25 @@ fn shutdown_ends_both_streams_and_preserves_the_admitted_owner() {
     let created: Value = serde_json::from_str(response).unwrap();
     let queued = created["issue_id"].as_str().unwrap();
     assert!(server.wait_for_exit().success());
-    assert_clean(&f.db);
+    assert_clean(&instance.database());
 
-    let (_restarted, url) = f.server("");
-    let work = cli(&url, &["show", queued]);
+    let (_restarted, instance) = instance.reopen();
+    let work = instance.issue(&["show", queued]);
     assert_eq!(work["title"], task);
     assert!(work["claim"].is_null());
-    assert_eq!(cli(&url, &["show", id]), before);
-    assert_eq!(agent_history(&url, run), history);
-    assert_eq!(start(&url, execution), 204);
-    assert_eq!(start(&url, Uuid::new_v4()), 403);
+    assert_eq!(instance.issue(&["show", id]), before);
+    assert_eq!(instance.history(run), history);
+    assert_eq!(start(&instance.origin, execution), 204);
+    assert_eq!(start(&instance.origin, Uuid::new_v4()), 403);
 }
 
 // An interim 100 proves the request reached the body extractor before the signal.
-fn incomplete_create(url: &str, length: usize) -> BufReader<TcpStream> {
-    let host = url.strip_prefix("http://").unwrap();
+fn incomplete_create(instance: &NamedInstance, length: usize) -> BufReader<TcpStream> {
+    let host = instance.origin.strip_prefix("http://").unwrap();
     let mut socket = TcpStream::connect(host).unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
-    write!(socket, "POST /v1/issues HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {USER}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
+    let owner = &instance.owner;
+    write!(socket, "POST /instances/work/v1/projects/default/issues HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {owner}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n").unwrap();
     let mut socket = BufReader::new(socket);
     let mut line = String::new();
     socket.read_line(&mut line).unwrap();
@@ -128,14 +130,14 @@ fn incomplete_create(url: &str, length: usize) -> BufReader<TcpStream> {
 
 #[test]
 fn incomplete_body_cannot_hold_shutdown_open() {
-    let f = Fixture::new();
-    let (mut server, url) = f.server("");
-    let mut pending = incomplete_create(&url, 128);
+    let root = tempfile::tempdir().unwrap();
+    let (mut server, instance) = NamedInstance::start(root.path(), "work");
+    let mut pending = incomplete_create(&instance, 128);
     signal(&server, Signal::INT);
     assert_eq!(server.wait_for_exit().code(), Some(1));
-    assert_clean(&f.db);
+    assert_clean(&instance.database());
     assert_eq!(pending.read(&mut [0; 1]).unwrap(), 0);
-    let db = Connection::open(&f.db).unwrap();
+    let db = Connection::open(instance.database()).unwrap();
     let count: usize = db
         .query_row("SELECT count(*) FROM issues", [], |r| r.get(0))
         .unwrap();

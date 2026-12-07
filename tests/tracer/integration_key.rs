@@ -1,3 +1,4 @@
+use super::deployment::{NamedInstance, success};
 use super::quarantine::post;
 use super::*;
 use std::io::Read as _;
@@ -6,10 +7,10 @@ use std::os::unix::fs::PermissionsExt as _;
 const PATH: &str = "/v1/integrations/tracer/key";
 const GRANT_PATH: &str = "/v1/integrations/tracer/grant";
 
-fn version(url: &str) -> Value {
+fn version(url: &str, owner: &str) -> Value {
     http()
         .get(format!("{url}{PATH}"))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .send()
         .unwrap()
         .error_for_status()
@@ -32,16 +33,15 @@ fn update(
         .unwrap()
 }
 
-pub(super) fn register(url: &str, path: &Path) -> (Value, String) {
-    register_actor(url, "tracer", path)
-}
-
-pub(super) fn register_actor(url: &str, actor: &str, path: &Path) -> (Value, String) {
-    let observed = get(url, &format!("/v1/integrations/{actor}/key"), USER);
-    let mut cmd = command();
-    cmd.env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
-        .args(["integration", "key", "register", actor, "--key-out"])
+pub(super) fn register_actor_with(
+    mut cmd: Command,
+    url: &str,
+    owner: &str,
+    actor: &str,
+    path: &Path,
+) -> (Value, String) {
+    let observed = get(url, &format!("/v1/integrations/{actor}/key"), owner);
+    cmd.args(["integration", "key", "register", actor, "--key-out"])
         .arg(path);
     if observed.status() != reqwest::StatusCode::NOT_FOUND {
         let observed: Value = observed.error_for_status().unwrap().json().unwrap();
@@ -61,20 +61,21 @@ pub(super) fn register_actor(url: &str, actor: &str, path: &Path) -> (Value, Str
     (serde_json::from_slice(&out.stdout).unwrap(), key)
 }
 
-pub(super) fn grant_projects(url: &str, projects: &[&str]) -> Value {
-    grant_actor_projects(url, "tracer", projects)
-}
-
-pub(super) fn grant_actor_projects(url: &str, actor: &str, projects: &[&str]) -> Value {
+pub(super) fn grant_actor_projects_with(
+    url: &str,
+    owner: &str,
+    actor: &str,
+    projects: &[&str],
+) -> Value {
     let path = format!("/v1/integrations/{actor}/grant");
-    let current: Value = get(url, &path, USER)
+    let current: Value = get(url, &path, owner)
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     http()
         .put(format!("{url}{path}"))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .json(&json!({
             "expected":current["version"],
             "grant":{"scope":"selected","project_ids":projects}
@@ -85,20 +86,6 @@ pub(super) fn grant_actor_projects(url: &str, actor: &str, projects: &[&str]) ->
         .unwrap()
         .json()
         .unwrap()
-}
-
-fn backup(operation: &str, paths: &[&Path]) {
-    let result = command()
-        .arg("backup")
-        .arg(operation)
-        .args(paths)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-}
-
-fn unprovisioned(fixture: &Fixture) -> (Process, String) {
-    fixture.server_unprovisioned_with_command(command(), "", "127.0.0.1:0", None)
 }
 
 fn stop(mut server: Process) {
@@ -146,50 +133,63 @@ fn read_sse(
 
 #[test]
 fn rotation_preserves_grant_but_cuts_off_every_open_external_feed() {
-    let f = Fixture::new();
-    let (server, url) = unprovisioned(&f);
-    assert_eq!(get(&url, PATH, USER).status(), 404);
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    assert_eq!(get(url, PATH, owner).status(), 404);
     assert_eq!(
-        get(&url, "/v1/integrations/Uppercase/key", USER).status(),
+        get(url, "/v1/integrations/Uppercase/key", owner).status(),
         422
     );
     for key in [RUNNER, EXTERNAL, "sk-shu-invalid"] {
-        assert_eq!(get(&url, PATH, key).status(), 403);
-        assert_eq!(update(&url, key, "register", &Value::Null).status(), 403);
+        assert_eq!(get(url, PATH, key).status(), 403);
+        assert_eq!(update(url, key, "register", &Value::Null).status(), 403);
     }
-    assert_eq!(get(&url, "/v1/activity", EXTERNAL).status(), 403);
-    let (a, old) = register(&url, &f.root.path().join("integration-a"));
-    assert_eq!(version(&url), a);
+    assert_eq!(get(url, "/v1/activity", EXTERNAL).status(), 403);
+    let (a, old) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration-a"),
+    );
+    assert_eq!(version(url, owner), a);
     assert!(a["version"].is_string());
 
-    let project = cli_post_project(&url);
-    assert_eq!(get(&url, "/v1/activity", &old).status(), 403);
-    let grant = grant_projects(&url, &["default", project]);
+    let project = create_operations_project(&instance);
+    assert_eq!(get(url, "/v1/activity", &old).status(), 403);
+    let grant = grant_actor_projects_with(url, owner, "tracer", &["default", project]);
 
-    super::declarations::install_routing_policy(
-        &url,
+    instance.set_policy(
+        1,
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"}"#,
     );
-    let before = default_issue_cli(
-        &url,
-        &["create", "--title", "configured authority before rotation"],
-    )["issue_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let qualified_issue = issue_cli(
-        &url,
-        Some(project),
-        &["create", "--title", "qualified authority after rotation"],
-    )["issue_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let configured_path = format!("/v1/integration/issues/{before}/transition/complete");
+    let before =
+        instance.issue(&["create", "--title", "configured authority before rotation"])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let in_ops = |args: &[&str]| {
+        success(
+            instance
+                .cli()
+                .env("SHUNT_PROJECT", "work/ops")
+                .arg("issue")
+                .args(args),
+        )
+    };
+    let qualified_issue =
+        in_ops(&["create", "--title", "qualified authority after rotation"])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let configured_path =
+        format!("/v1/integration/projects/default/issues/{before}/transition/complete");
     let qualification_path =
         format!("/v1/integration/projects/{project}/issues/{qualified_issue}/transition/complete");
-    let owner_before = default_issue_cli(&url, &["show", &before]);
+    let owner_before = instance.issue(&["show", &before]);
     let before_body = json!({"base_version":owner_before["version"],"workflow_revision":owner_before["workflow_revision"]});
     wait_until(|| {
         post(
@@ -200,23 +200,22 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         .status()
         .is_success()
     });
-    let issue =
-        default_issue_cli(&url, &["create", "--title", "integration rotation event"])["issue_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-    let workflow = format!("/v1/issues/{issue}/workflow");
+    let issue = instance.issue(&["create", "--title", "integration rotation event"])["issue_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let workflow = format!("/v1/integration/projects/default/issues/{issue}/workflow");
     let issue_activity = format!("/v1/issues/{issue}/activity");
     let qualified = format!("/v1/projects/{project}/activity");
-    assert_eq!(get(&url, &workflow, &old).status(), 200);
-    let (mut issue_stream, _) = read_sse(get(&url, &issue_activity, &old));
-    let (mut queue_stream, _) = read_sse(get(&url, "/v1/activity", &old));
-    let (mut qualified_stream, token) = read_sse(get(&url, &qualified, &old));
+    assert_eq!(get(url, &workflow, &old).status(), 200);
+    let (mut issue_stream, _) = read_sse(get(url, &issue_activity, &old));
+    let (mut queue_stream, _) = read_sse(get(url, "/v1/activity", &old));
+    let (mut qualified_stream, token) = read_sse(get(url, &qualified, &old));
     let token = token.expect("qualified snapshot token");
 
     let responses = thread::scope(|scope| {
-        let left = scope.spawn(|| update(&url, USER, "rotate", &a["version"]));
-        let right = scope.spawn(|| update(&url, USER, "rotate", &a["version"]));
+        let left = scope.spawn(|| update(url, owner, "rotate", &a["version"]));
+        let right = scope.spawn(|| update(url, owner, "rotate", &a["version"]));
         [left.join().unwrap(), right.join().unwrap()]
     });
     let mut next = None;
@@ -236,15 +235,15 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     assert_ne!(next["version"], a["version"]);
     assert_ne!(next["credential_id"], a["credential_id"]);
     assert_eq!(next["integration_id"], a["integration_id"]);
-    assert_eq!(update(&url, USER, "rotate", &a["version"]).status(), 409);
-    let current: Value = get(&url, GRANT_PATH, USER).json().unwrap();
+    assert_eq!(update(url, owner, "rotate", &a["version"]).status(), 409);
+    let current: Value = get(url, GRANT_PATH, owner).json().unwrap();
     assert_eq!(current, grant);
-    assert_eq!(get(&url, &workflow, &old).status(), 403);
-    assert_eq!(get(&url, &workflow, replacement).status(), 200);
-    assert_eq!(get(&url, &issue_activity, &old).status(), 403);
-    assert_eq!(get(&url, "/v1/activity", &old).status(), 403);
-    assert_eq!(get(&url, &qualified, &old).status(), 403);
-    assert_eq!(get(&url, &qualified, replacement).status(), 200);
+    assert_eq!(get(url, &workflow, &old).status(), 403);
+    assert_eq!(get(url, &workflow, replacement).status(), 200);
+    assert_eq!(get(url, &issue_activity, &old).status(), 403);
+    assert_eq!(get(url, "/v1/activity", &old).status(), 403);
+    assert_eq!(get(url, &qualified, &old).status(), 403);
+    assert_eq!(get(url, &qualified, replacement).status(), 200);
     assert_eq!(
         http()
             .get(format!("{url}{qualified}"))
@@ -256,11 +255,8 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         422
     );
 
-    let _ = default_issue_cli(
-        &url,
-        &["comment", &issue, "--blind", "--body", "after key rotation"],
-    );
-    let qualified_owner = issue_cli(&url, Some(project), &["show", "1"]);
+    let _ = instance.issue(&["comment", &issue, "--blind", "--body", "after key rotation"]);
+    let qualified_owner = in_ops(&["show", "1"]);
     assert_eq!(qualified_owner["issue_id"], qualified_issue);
     let qualified_body = json!({"base_version":qualified_owner["version"],"workflow_revision":qualified_owner["workflow_revision"]});
     assert_eq!(
@@ -294,27 +290,33 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
         );
     }
 
-    let revoked: Value = update(&url, USER, "revoke", &next["version"])
+    let revoked: Value = update(url, owner, "revoke", &next["version"])
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     assert_eq!(
-        update(&url, USER, "revoke", &revoked["version"])
+        update(url, owner, "revoke", &revoked["version"])
             .json::<Value>()
             .unwrap(),
         revoked
     );
-    assert_eq!(get(&url, &workflow, replacement).status(), 403);
-    assert_eq!(get(&url, &qualified, replacement).status(), 403);
-    let (_, third) = register(&url, &f.root.path().join("integration-c"));
-    assert_eq!(get(&url, &workflow, &third).status(), 403);
-    assert_eq!(get(&url, &qualified, &third).status(), 403);
-    grant_projects(&url, &["default"]);
-    assert_eq!(get(&url, &workflow, &third).status(), 200);
-    assert_eq!(get(&url, &qualified, &third).status(), 403);
+    assert_eq!(get(url, &workflow, replacement).status(), 403);
+    assert_eq!(get(url, &qualified, replacement).status(), 403);
+    let (_, third) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration-c"),
+    );
+    assert_eq!(get(url, &workflow, &third).status(), 403);
+    assert_eq!(get(url, &qualified, &third).status(), 403);
+    grant_actor_projects_with(url, owner, "tracer", &["default"]);
+    assert_eq!(get(url, &workflow, &third).status(), 200);
+    assert_eq!(get(url, &qualified, &third).status(), 403);
     stop(server);
-    let db = Connection::open(&f.db).unwrap();
+    let db = Connection::open(instance.database()).unwrap();
     let count: i64 = db
         .query_row(
             "SELECT count(*) FROM activity WHERE kind='integration_key_rotated'",
@@ -346,7 +348,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
             ),
         ]
     );
-    let raw = fs::read(&f.db).unwrap();
+    let raw = fs::read(instance.database()).unwrap();
     for key in [&old, replacement, &third] {
         assert!(
             !raw.windows(key.len())
@@ -355,107 +357,123 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     }
 }
 
-fn cli_post_project(url: &str) -> &'static str {
-    let observed = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
-        .args(["project", "show"])
-        .output()
-        .unwrap();
-    assert!(observed.status.success(), "{observed:?}");
-    let settings: Value = serde_json::from_slice(&observed.stdout).unwrap();
+fn create_operations_project(instance: &NamedInstance) -> &'static str {
+    let settings = success(
+        instance
+            .cli()
+            .args(["--project", "work/default", "project", "show"]),
+    );
     let workflow = settings["default_workflow_id"].as_str().unwrap();
-    let result = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
-        .args(["workflow", "definition", "show", workflow])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    let definition: Value = serde_json::from_slice(&result.stdout).unwrap();
-    let result = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
-        .args([
-            "project",
-            "create",
-            "ops",
-            "--name",
-            "Operations",
-            "--workflow-id",
-        ])
-        .arg(settings["default_workflow_id"].as_str().unwrap())
-        .arg("--workflow-revision")
-        .arg(definition["revision"].to_string())
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
+    let definition =
+        success(
+            instance
+                .instance_cli()
+                .args(["workflow", "definition", "show", workflow]),
+        );
+    success(instance.cli().args([
+        "project",
+        "create",
+        "work/ops",
+        "--name",
+        "Operations",
+        "--workflow-id",
+        workflow,
+        "--workflow-revision",
+        &definition["revision"].to_string(),
+    ]));
     "ops"
 }
 
 #[test]
 fn restoring_a_pre_rotation_backup_never_reactivates_either_bearer() {
-    let mut f = Fixture::new();
-    let (server, url) = unprovisioned(&f);
-    let (one, old) = register(&url, &f.root.path().join("integration-a"));
-    grant_projects(&url, &["default"]);
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let (one, old) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration-a"),
+    );
+    grant_actor_projects_with(url, owner, "tracer", &["default"]);
     stop(server);
-    let bundle = f.root.path().join("before-rotation");
-    backup("create", &[&f.db, &bundle]);
-    let (server, source) = unprovisioned(&f);
-    let b: Value = update(&source, USER, "rotate", &one["version"])
+    let bundle = root.path().join("before-rotation");
+    success(&mut instance.backup(&bundle));
+    let (server, source) = instance.reopen();
+    let b: Value = update(&source.url, &source.owner, "rotate", &one["version"])
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     let replacement = b["bearer"].as_str().unwrap();
-    assert_eq!(get(&source, "/v1/activity", &old).status(), 403);
-    assert_eq!(get(&source, "/v1/activity", replacement).status(), 200);
+    assert_eq!(get(&source.url, "/v1/activity", &old).status(), 403);
+    assert_eq!(get(&source.url, "/v1/activity", replacement).status(), 200);
     stop(server);
-    let restored = f.root.path().join("restored");
-    backup("restore", &[&bundle, &restored]);
-    f.db = restored.join("shunt.sqlite");
-    let (server, url) = unprovisioned(&f);
-    let restored_version = version(&url);
+    let restored = root.path().join("restored");
+    success(
+        super::deployment::maintenance("restore")
+            .arg(&bundle)
+            .arg(&restored),
+    );
+    let (server, instance) = NamedInstance::open(restored, "work", source.owner);
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let restored_version = version(url, owner);
     assert_eq!(restored_version["credential_id"], Value::Null);
     assert_ne!(restored_version["version"], b["version"]);
-    let status: Value = get(&url, "/v1/restore", USER)
+    let status: Value = get(url, "/v1/restore", owner)
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     for key in [&old, replacement] {
-        assert_eq!(get(&url, "/v1/activity", key).status(), 403);
+        assert_eq!(get(url, "/v1/activity", key).status(), 403);
     }
     assert_eq!(
-        update(&url, USER, "register", &version(&url)["version"]).status(),
+        update(url, owner, "register", &version(url, owner)["version"]).status(),
         409
     );
     assert!(
         post(
             &format!("{url}/v1/restore"),
-            USER,
+            owner,
             json!({"restore_id":status["restore_id"],"original_fenced":true})
         )
         .status()
         .is_success()
     );
     for key in [&old, replacement] {
-        assert_eq!(get(&url, "/v1/activity", key).status(), 403);
+        assert_eq!(get(url, "/v1/activity", key).status(), 403);
     }
-    let (_, fresh) = register(&url, &f.root.path().join("integration-c"));
-    assert_eq!(get(&url, "/v1/activity", &fresh).status(), 403);
-    grant_projects(&url, &["default"]);
-    assert_eq!(get(&url, "/v1/activity", &fresh).status(), 200);
+    let (_, fresh) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration-c"),
+    );
+    assert_eq!(get(url, "/v1/activity", &fresh).status(), 403);
+    grant_actor_projects_with(url, owner, "tracer", &["default"]);
+    assert_eq!(get(url, "/v1/activity", &fresh).status(), 200);
     stop(server);
 }
 
 #[test]
 fn restore_invalidates_even_an_inactive_source_observation_and_refuses_env_fallback() {
-    let mut f = Fixture::new();
-    let (server, url) = unprovisioned(&f);
-    let (created, _) = register(&url, &f.root.path().join("integration-before-revoke"));
-    let revoked: Value = update(&url, USER, "revoke", &created["version"])
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let (created, _) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration-before-revoke"),
+    );
+    let revoked: Value = update(url, owner, "revoke", &created["version"])
         .error_for_status()
         .unwrap()
         .json()
@@ -463,42 +481,47 @@ fn restore_invalidates_even_an_inactive_source_observation_and_refuses_env_fallb
     let inactive = revoked["version"].clone();
     assert!(revoked["credential_id"].is_null());
     stop(server);
-    let bundle = f.root.path().join("inactive-backup");
-    backup("create", &[&f.db, &bundle]);
-    let restored = f.root.path().join("inactive-restore");
-    backup("restore", &[&bundle, &restored]);
-    f.db = restored.join("shunt.sqlite");
-    let (server, url) = unprovisioned(&f);
-    let hold: Value = get(&url, "/v1/restore", USER).json().unwrap();
+    let bundle = root.path().join("inactive-backup");
+    let restored = root.path().join("inactive-restore");
+    instance.restore_copy(&bundle, &restored);
+    let (server, instance) = NamedInstance::open(restored.clone(), "work", instance.owner);
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let hold: Value = get(url, "/v1/restore", owner).json().unwrap();
     post(
         &format!("{url}/v1/restore"),
-        USER,
+        owner,
         json!({"restore_id":hold["restore_id"],"original_fenced":true}),
     )
     .error_for_status()
     .unwrap();
-    let renewed = version(&url)["version"].clone();
+    let renewed = version(url, owner)["version"].clone();
     assert_ne!(inactive, renewed);
-    assert_eq!(update(&url, USER, "register", &inactive).status(), 409);
+    assert_eq!(update(url, owner, "register", &inactive).status(), 409);
     let inactive_state = inactive.as_str().unwrap().split('.').nth(1).unwrap();
     let mut parts: Vec<_> = renewed.as_str().unwrap().split('.').collect();
     parts[1] = inactive_state;
     let stale_branch = json!(parts.join("."));
-    assert_eq!(update(&url, USER, "register", &stale_branch).status(), 409);
-    assert!(version(&url)["credential_id"].is_null());
-    assert_eq!(update(&url, USER, "register", &Value::Null).status(), 409);
-    let (registered, _) = register(&url, &f.root.path().join("integration-after-restore"));
+    assert_eq!(update(url, owner, "register", &stale_branch).status(), 409);
+    assert!(version(url, owner)["credential_id"].is_null());
+    assert_eq!(update(url, owner, "register", &Value::Null).status(), 409);
+    let (registered, _) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration-after-restore"),
+    );
     assert!(registered["credential_id"].is_string());
     assert_ne!(registered["version"], renewed);
     stop(server);
 
     let mut denied = Process(
         command()
-            .env("SHUNT_USER_KEY", USER)
             .env("SHUNT_SERVER_SEED", SEED)
             .env("SHUNT_EXTERNAL_KEY", EXTERNAL)
-            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-            .arg(&f.db)
+            .args(["serve", "--listen", "127.0.0.1:0", "--deployment"])
+            .arg(&restored)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -512,23 +535,37 @@ fn restore_invalidates_even_an_inactive_source_observation_and_refuses_env_fallb
 
 #[test]
 fn named_integrations_isolate_grants_and_share_only_eligible_routes() {
-    let f = Fixture::new();
-    let (server, url) = unprovisioned(&f);
-    let (ci_key, ci) = register_actor(&url, "ci", &f.root.path().join("ci.key"));
-    let (review_key, review) = register_actor(&url, "review", &f.root.path().join("review.key"));
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let (ci_key, ci) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "ci",
+        &root.path().join("ci.key"),
+    );
+    let (review_key, review) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "review",
+        &root.path().join("review.key"),
+    );
     assert_ne!(ci_key["integration_id"], review_key["integration_id"]);
-    assert_eq!(get(&url, "/v1/activity", &ci).status(), 403);
-    assert_eq!(get(&url, "/v1/activity", &review).status(), 403);
+    assert_eq!(get(url, "/v1/activity", &ci).status(), 403);
+    assert_eq!(get(url, "/v1/activity", &review).status(), 403);
 
-    let ops = cli_post_project(&url);
-    let ci_grant = grant_actor_projects(&url, "ci", &["default", ops]);
-    let review_grant = grant_actor_projects(&url, "review", &["default"]);
+    let ops = create_operations_project(&instance);
+    let ci_grant = grant_actor_projects_with(url, owner, "ci", &["default", ops]);
+    let review_grant = grant_actor_projects_with(url, owner, "review", &["default"]);
     assert_ne!(ci_grant["version"], review_grant["version"]);
     let ops_activity = format!("/v1/projects/{ops}/activity");
-    assert_eq!(get(&url, &ops_activity, &review).status(), 403);
+    assert_eq!(get(url, &ops_activity, &review).status(), 403);
 
-    super::declarations::install_routing_policy(
-        &url,
+    instance.set_policy(
+        1,
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"ci"} if input.issue.task == "CI only"
 destination := {"kind":"external_actor","actor":"review"} if input.issue.task == "Review only"
@@ -536,18 +573,23 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
 "#,
     );
     let create = |project, title| {
-        issue_cli(&url, project, &["create", "--title", title])["issue_id"]
+        success(
+            instance
+                .cli()
+                .env("SHUNT_PROJECT", format!("work/{project}"))
+                .args(["issue", "create", "--title", title]),
+        )["issue_id"]
             .as_str()
             .unwrap()
             .to_owned()
     };
-    let ci_only = create(None, "CI only");
-    let review_only = create(None, "Review only");
-    let either = create(None, "Either actor");
-    let ops_only = create(Some(ops), "Either actor");
+    let ci_only = create("default", "CI only");
+    let review_only = create("default", "Review only");
+    let either = create("default", "Either actor");
+    let ops_only = create(ops, "Either actor");
 
     let snapshot = |path: &str, actor_key: &str| {
-        let mut stream = BufReader::new(get(&url, path, actor_key).error_for_status().unwrap());
+        let mut stream = BufReader::new(get(url, path, actor_key).error_for_status().unwrap());
         let packet = frame(&mut stream);
         assert_eq!(packet["type"], "snapshot");
         packet["issues"]
@@ -559,8 +601,8 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
     };
     // Zero selects the earliest permitted replay. An actual saved cursor
     // from before the current project grant is not reusable.
-    assert_eq!(get(&url, "/v1/activity?after=0", &ci).status(), 200);
-    assert_eq!(get(&url, "/v1/activity?after=1", &ci).status(), 409);
+    assert_eq!(get(url, "/v1/activity?after=0", &ci).status(), 200);
+    assert_eq!(get(url, "/v1/activity?after=1", &ci).status(), 409);
 
     let default_activity = "/v1/activity?snapshot=true";
     wait_until_named("CI and review actor audiences", || {
@@ -570,7 +612,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
     });
 
     let qualified_default = "/v1/projects/default/activity";
-    let (_, ci_cursor) = read_sse(get(&url, qualified_default, &ci));
+    let (_, ci_cursor) = read_sse(get(url, qualified_default, &ci));
     assert_eq!(
         http()
             .get(format!("{url}{qualified_default}"))
@@ -585,14 +627,14 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
         422
     );
     let complete = |actor_key: &str, issue: &str| {
-        let observed = default_issue_cli(&url, &["show", issue]);
+        let observed = instance.issue(&["show", issue]);
         post(
-            &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
+            &format!("{url}/v1/integration/projects/default/issues/{issue}/transition/complete"),
             actor_key,
             json!({"base_version":observed["version"],"workflow_revision":observed["workflow_revision"]}),
         )
     };
-    assert_eq!(complete(&review, &ci_only).status(), 409);
+    assert_eq!(complete(&review, &ci_only).status(), 403);
     complete(&review, &either).error_for_status().unwrap();
     wait_until_named("shared issue leaves both actor queues", || {
         snapshot(default_activity, &ci) == [ci_only.clone()].into()
@@ -602,7 +644,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
     let revoke = |actor, expected: &Value| {
         http()
             .put(format!("{url}/v1/integrations/{actor}/key"))
-            .bearer_auth(USER)
+            .bearer_auth(owner)
             .json(&json!({"operation":"revoke","expected":expected}))
             .send()
             .unwrap()
@@ -611,7 +653,7 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
     assert_eq!(
         http()
             .put(format!("{url}/v1/integrations/review/grant"))
-            .bearer_auth(USER)
+            .bearer_auth(owner)
             .json(&json!({"expected":ci_grant["version"],"grant":{"scope":"revoked"}}))
             .send()
             .unwrap()
@@ -620,28 +662,28 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
     );
 
     revoke("ci", &ci_key["version"]).error_for_status().unwrap();
-    assert_eq!(get(&url, "/v1/activity", &ci).status(), 403);
+    assert_eq!(get(url, "/v1/activity", &ci).status(), 403);
     assert_eq!(snapshot(default_activity, &review), [review_only].into());
     assert_eq!(
-        get(&url, "/v1/integrations/review/key", USER)
+        get(url, "/v1/integrations/review/key", owner)
             .json::<Value>()
             .unwrap(),
         review_key
     );
     assert_eq!(
-        get(&url, "/v1/integrations/review/grant", USER)
+        get(url, "/v1/integrations/review/grant", owner)
             .json::<Value>()
             .unwrap(),
         review_grant
     );
     assert_eq!(
-        get(&url, "/v1/integrations/ci/grant", USER)
+        get(url, "/v1/integrations/ci/grant", owner)
             .json::<Value>()
             .unwrap()["scope"],
         "revoked"
     );
     stop(server);
-    let event: (String, String) = Connection::open(&f.db).unwrap().query_row(
+    let event: (String, String) = Connection::open(instance.database()).unwrap().query_row(
         "SELECT actor,external_credential_id FROM activity WHERE issue_id=? AND kind='issue_transitioned'",
         [&either],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -657,21 +699,35 @@ destination := {"kind":"any_actor"} if input.issue.task == "Either actor"
 
 #[test]
 fn workflow_transition_checks_named_actor_even_on_shared_route() {
-    let f = Fixture::new();
-    let (server, url) = unprovisioned(&f);
-    let (_, ci) = register_actor(&url, "ci", &f.root.path().join("ci.key"));
-    let (_, review) = register_actor(&url, "review", &f.root.path().join("review.key"));
-    grant_actor_projects(&url, "ci", &["default"]);
-    grant_actor_projects(&url, "review", &["default"]);
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let (_, ci) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "ci",
+        &root.path().join("ci.key"),
+    );
+    let (_, review) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "review",
+        &root.path().join("review.key"),
+    );
+    grant_actor_projects_with(url, owner, "ci", &["default"]);
+    grant_actor_projects_with(url, owner, "review", &["default"]);
 
-    let settings: Value = get(&url, "/v1/projects/default/pickup", USER)
+    let settings: Value = get(url, "/v1/projects/default/pickup", owner)
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     let workflow = settings["default_workflow_id"].as_str().unwrap();
     let path = format!("/v1/workflows/{workflow}");
-    let mut definition: Value = get(&url, &path, USER)
+    let mut definition: Value = get(url, &path, owner)
         .error_for_status()
         .unwrap()
         .json()
@@ -683,7 +739,7 @@ fn workflow_transition_checks_named_actor_even_on_shared_route() {
     ]);
     let updated: Value = http()
         .put(format!("{url}{path}"))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .json(&definition)
         .send()
         .unwrap()
@@ -697,28 +753,30 @@ fn workflow_transition_checks_named_actor_even_on_shared_route() {
     );
     stop(server);
 
-    let (server, url) = unprovisioned(&f);
+    let (server, instance) = instance.reopen();
+    let url = &instance.url;
+    let owner = &instance.owner;
     assert_eq!(
-        get(&url, &path, USER)
+        get(url, &path, owner)
             .error_for_status()
             .unwrap()
             .json::<Value>()
             .unwrap(),
         updated
     );
-    super::declarations::install_routing_policy(
-        &url,
+    instance.set_policy(
+        1,
         r#"package shunt.routing
 destination := {"kind":"any_actor"}
 "#,
     );
-    let created = default_issue_cli(&url, &["create", "--title", "CI sign-off"]);
+    let created = instance.issue(&["create", "--title", "CI sign-off"]);
     let issue = created["issue_id"].as_str().unwrap();
     let shared_activity = "/v1/activity?snapshot=true";
     wait_until_named("shared route visible to both named actors", || {
         [&ci, &review].into_iter().all(|key| {
             let snapshot = frame(&mut BufReader::new(
-                get(&url, shared_activity, key).error_for_status().unwrap(),
+                get(url, shared_activity, key).error_for_status().unwrap(),
             ));
             snapshot["issues"]
                 .as_array()
@@ -728,10 +786,10 @@ destination := {"kind":"any_actor"}
         })
     });
 
-    let observed = default_issue_cli(&url, &["show", issue]);
+    let observed = instance.issue(&["show", issue]);
     let complete = |key| {
         post(
-            &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
+            &format!("{url}/v1/integration/projects/default/issues/{issue}/transition/complete"),
             key,
             json!({"base_version":observed["version"],"workflow_revision":observed["workflow_revision"]}),
         )
@@ -745,7 +803,7 @@ destination := {"kind":"any_actor"}
             .contains("action unavailable for this actor and state")
     );
     assert_eq!(
-        default_issue_cli(&url, &["show", issue])["version"],
+        instance.issue(&["show", issue])["version"],
         observed["version"]
     );
     complete(&ci).error_for_status().unwrap();

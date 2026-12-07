@@ -268,26 +268,29 @@ impl From<AgentListQuery> for IssueList {
     }
 }
 
-pub(super) async fn list_configured(
+/// A run's admitted execution selects its project. Direct callers must use
+/// the project-qualified issue collection even with only one named instance.
+pub(super) async fn list_for_run(
     State(app): State<App>,
     headers: HeaderMap,
     actor: Result<Query<IssueActor>, QueryRejection>,
-    owner: Result<Query<IssueList>, QueryRejection>,
     agent: Result<Query<AgentListQuery>, QueryRejection>,
 ) -> Result<Json<IssuePage>, ApiError> {
     let key = bearer(&headers)?;
-    let actor = issue_actor(actor)?;
-    let invalid = |_| Error::Invalid("invalid issue list query");
+    let Some(scope) = issue_actor(actor)? else {
+        return Err(ApiError::Domain(match Kind::of(&key) {
+            Some(Kind::Owner | Kind::Integration) => {
+                Error::Invalid("an explicit project is required")
+            }
+            _ => Error::Unauthorized,
+        }));
+    };
+    let query = agent
+        .map(|Query(query)| query.into())
+        .map_err(|_| Error::Invalid("invalid issue list query"));
     Ok(Json(
-        app.db(move |db| match actor {
-            Some(scope) => db.list_issues_for_agent(
-                &key,
-                scope,
-                agent.map(|Query(query)| query.into()).map_err(invalid),
-            ),
-            None => db.list_issues(&key, None, owner.map(|Query(query)| query).map_err(invalid)),
-        })
-        .await?,
+        app.db(move |db| db.list_issues_for_agent(&key, scope, query))
+            .await?,
     ))
 }
 

@@ -508,6 +508,18 @@ pub(super) fn require_live_generation(db: &Connection, id: &str) -> Result<()> {
         return Ok(());
     }
     restore::allow_work(db)?;
+    require_registry_generation(db, id)
+}
+
+/// Terminal reports settle existing work; they do not authorize dispatch.
+pub(super) fn require_settlement_generation(db: &Connection, id: &str) -> Result<()> {
+    if !crate::deployment::attached(db)? {
+        return Ok(());
+    }
+    require_registry_generation(db, id)
+}
+
+fn require_registry_generation(db: &Connection, id: &str) -> Result<()> {
     if !db.query_row(
         "SELECT EXISTS(
                SELECT 1 FROM registry.deployment_runner_charges a

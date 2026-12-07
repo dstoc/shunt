@@ -1,15 +1,36 @@
+use super::deployment::{NamedInstance, success};
 use super::quarantine::post;
 use super::*;
 
+fn set_route(instance: &NamedInstance, source: &str) {
+    let path = format!("{}/v1/policy", instance.url);
+    let policy: Value = http()
+        .get(&path)
+        .bearer_auth(&instance.owner)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    http()
+        .put(path)
+        .bearer_auth(&instance.owner)
+        .json(&json!({"base_revision":policy["revision"],"source":source}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
 #[test]
 fn routed_integration_reads_only_current_pr_pins_before_transition() {
-    let fixture = Fixture::new();
+    let root = tempfile::tempdir().unwrap();
     let workflow = Uuid::new_v4();
     let review = Uuid::new_v4();
     let done = Uuid::new_v4();
-    let definition = fixture.root.path().join("pr-check.json");
-    fs::write(&definition, json!({
-        "id":workflow,"revision":80,"name":"Pull request review","description":null,
+    let definition = json!({
+        "id":workflow,"name":"Pull request review","description":null,
         "initial_state_id":review,
         "states":[
             {"id":review,"name":"Check","position":0,"category":"active"},
@@ -23,12 +44,19 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
                 {"name":"private-note","kind":"text","content_type_prefix":null}
             ]
         }]
-    }).to_string()).unwrap();
-    let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
+    });
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let integration = activation::named_actor(&instance, root.path());
+    let graph: Value = post(&format!("{url}/v1/workflows"), &instance.owner, definition)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
     let owner = |path: &str| {
         http()
             .get(format!("{url}{path}"))
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .send()
             .unwrap()
             .error_for_status()
@@ -36,15 +64,14 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
             .json::<Value>()
             .unwrap()
     };
-    let graph = owner(&format!("/v1/workflows/{workflow}"));
     post(
         &format!("{url}/v1/projects"),
-        USER,
+        instance.owner.as_str(),
         json!({"id":"ops","name":"Operations","workflow_id":workflow,"workflow_revision":graph["revision"]}),
     ).error_for_status().unwrap();
     let issue: Value = post(
         &format!("{url}/v1/projects/ops/issues"),
-        USER,
+        instance.owner.as_str(),
         json!({"title":"Check the PR","request_id":Uuid::new_v4()}),
     )
     .error_for_status()
@@ -57,7 +84,7 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
         let current = owner(resource);
         http()
             .put(format!("{url}{resource}"))
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .json(&json!({"expected":current["version"],"grant":scope}))
             .send()
             .unwrap()
@@ -81,32 +108,32 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
         assert!(!text.contains("https://"), "{text}");
         text
     };
-    let unauthorized = denied(&workflow_path, EXTERNAL, 403);
-    for key in [USER, RUNNER, "sk-shr-fixture"] {
+    let unauthorized = denied(&workflow_path, integration.as_str(), 403);
+    for key in [instance.owner.as_str(), RUNNER, "sk-shr-fixture"] {
         assert_eq!(denied(&workflow_path, key, 403), unauthorized);
     }
     for project in ["default", "foreign"] {
         let path = format!("/v1/integration/projects/{project}/issues/{issue_id}/workflow");
-        assert_eq!(denied(&path, EXTERNAL, 403), unauthorized);
+        assert_eq!(denied(&path, integration.as_str(), 403), unauthorized);
     }
     for project in ["Ops", "auto"] {
         denied(
             &format!("/v1/integration/projects/{project}/issues/{issue_id}/workflow"),
-            EXTERNAL,
+            integration.as_str(),
             422,
         );
     }
 
     let install = |destination: Value| {
-        activity::install_policy(
-            &url,
+        set_route(
+            &instance,
             &format!("package shunt.routing\ndestination := {destination}"),
         );
     };
     let view = |path: &str| {
         let mut snapshot = None;
         wait_until(|| {
-            let response = inspect(path, EXTERNAL);
+            let response = inspect(path, integration.as_str());
             if response.status().is_success() {
                 assert_eq!(response.headers()["cache-control"], "no-store");
                 snapshot = Some(response.json::<Value>().unwrap());
@@ -125,7 +152,7 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
     let attach = |version: &Value, name: &str, kind: &str, body: &str| {
         http()
             .post(format!("{url}/v1/projects/ops/issues/1/artifacts"))
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .query(&[
                 ("name", name.to_string()),
                 ("request_id", Uuid::new_v4().to_string()),
@@ -191,19 +218,28 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
             "/v1/projects/ops/issues/1/artifacts/{current_pin_id}",
             current_pin_id = current_pin.as_str().unwrap()
         ),
-        EXTERNAL,
+        integration.as_str(),
         403,
     );
-    let legacy = inspect(&format!("/v1/issues/{issue_id}/workflow"), EXTERNAL);
+    let legacy = inspect(
+        &format!("/v1/issues/{issue_id}/workflow"),
+        integration.as_str(),
+    );
     assert!(!legacy.status().is_success());
     assert!(!legacy.text().unwrap().contains(new));
     install(json!({"kind":"agent"}));
-    assert_eq!(denied(&workflow_path, EXTERNAL, 403), unauthorized);
+    assert_eq!(
+        denied(&workflow_path, integration.as_str(), 403),
+        unauthorized
+    );
 
     install(json!({"kind":"external_actor","actor":"tracer"}));
     let _ = view(&workflow_path);
     grant(json!({"scope":"revoked"}));
-    assert_eq!(denied(&workflow_path, EXTERNAL, 403), unauthorized);
+    assert_eq!(
+        denied(&workflow_path, integration.as_str(), 403),
+        unauthorized
+    );
     grant(json!({"scope":"selected","project_ids":["ops"]}));
     let eligible = view(&workflow_path);
     let pins = eligible["artifact_gates"]["accept"]
@@ -219,7 +255,7 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
     let advance = |pins: Vec<Value>| {
         post(
             &format!("{url}/v1/integration/projects/ops/issues/{issue_id}/transition/accept"),
-            EXTERNAL,
+            integration.as_str(),
             json!({"base_version":eligible["version"],"workflow_revision":eligible["workflow_revision"],"evidence_versions":pins}),
         )
     };
@@ -229,7 +265,10 @@ fn routed_integration_reads_only_current_pr_pins_before_transition() {
     );
     let terminal: Value = advance(pins).error_for_status().unwrap().json().unwrap();
     assert_eq!(terminal["workflow_state"], done.to_string());
-    assert_eq!(denied(&workflow_path, EXTERNAL, 403), unauthorized);
+    assert_eq!(
+        denied(&workflow_path, integration.as_str(), 403),
+        unauthorized
+    );
 }
 
 #[test]
@@ -237,14 +276,13 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     use super::declarations::{claim_fixture, connect_work, register};
     use shunt::runner_declaration::Declaration;
 
-    let fixture = Fixture::new();
+    let root = tempfile::tempdir().unwrap();
     let workflow = Uuid::new_v4();
     let implement = Uuid::new_v4();
     let check = Uuid::new_v4();
     let done = Uuid::new_v4();
-    let path = fixture.root.path().join("check-ci.json");
-    fs::write(&path, json!({
-        "id":workflow,"revision":80,"name":"Check CI","description":null,
+    let definition = json!({
+        "id":workflow,"name":"Check CI","description":null,
         "initial_state_id":implement,"states":[
             {"id":implement,"name":"Implement","position":0,"category":"active"},
             {"id":check,"name":"Check","position":1,"category":"active"},
@@ -257,8 +295,15 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
              "actors":[{"kind":"external","name":"tracer"}],
              "requirements":[{"name":"ci","kind":"text","content_type_prefix":null}]}
         ]
-    }).to_string()).unwrap();
-    let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&path));
+    });
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let integration = activation::named_actor(&instance, root.path());
+    let graph: Value = post(&format!("{url}/v1/workflows"), &instance.owner, definition)
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
     let get = |path: &str, key: &str| {
         http()
             .get(format!("{url}{path}"))
@@ -266,26 +311,34 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
             .send()
             .unwrap()
     };
-    let graph: Value = get(&format!("/v1/workflows/{workflow}"), USER)
-        .error_for_status()
-        .unwrap()
-        .json()
-        .unwrap();
-    post(&format!("{url}/v1/projects"),USER,
+    post(&format!("{url}/v1/projects"),instance.owner.as_str(),
         json!({"id":"ops","name":"Operations","workflow_id":workflow,"workflow_revision":graph["revision"]}))
         .error_for_status().unwrap();
-    let grant: Value = get("/v1/integrations/tracer/grant", USER)
+    let grant: Value = get("/v1/integrations/tracer/grant", instance.owner.as_str())
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
-    http().put(format!("{url}/v1/integrations/tracer/grant")).bearer_auth(USER)
+    http().put(format!("{url}/v1/integrations/tracer/grant")).bearer_auth(instance.owner.as_str())
         .json(&json!({"expected":grant["version"],"grant":{"scope":"selected","project_ids":["default","ops"]}}))
         .send().unwrap().error_for_status().unwrap();
-    allow_fixed_pair(&url, "ops", &implement.to_string());
+    success(instance.cli().args([
+        "--project",
+        "work/ops",
+        "project",
+        "set-agent-pairs",
+        &implement.to_string(),
+        "--base-revision",
+        "0",
+        "--pair",
+        "local-command",
+        "fixed",
+    ]));
+    let origin = &instance.origin;
+    register_fixture_runner_as(origin, &instance.owner, RUNNER).unwrap();
     let policy = |target: &str| {
-        activity::install_policy(
-            &url,
+        set_route(
+            &instance,
             &format!(
                 "package shunt.routing\ndestination := {{\"kind\":\"agent\"}} if input.state.id == \"{implement}\"\ndestination := {target} if input.state.id == \"{check}\""
             ),
@@ -296,7 +349,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let create = |title: &str| {
         post(
             &format!("{url}/v1/projects/ops/issues"),
-            USER,
+            instance.owner.as_str(),
             json!({"title":title,"request_id":Uuid::new_v4()}),
         )
         .error_for_status()
@@ -307,11 +360,11 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let accepted = create("Read the PR and accept");
     let replaced = create("Replace the pinned PR");
     let declaration = Declaration::local_command().with_enabled_agents(Some(vec![
-        format!("ops/{workflow}/{implement}").parse().unwrap(),
+        format!("work/ops/{workflow}/{implement}").parse().unwrap(),
     ]));
     let mut stream = BufReader::new(
         connect_work(
-            &url,
+            origin,
             RUNNER,
             &serde_json::to_value(declaration).unwrap(),
             WAIT,
@@ -320,7 +373,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
         .unwrap(),
     );
     let offer = frame(&mut stream);
-    let assignment: Value = register(&url, Uuid::new_v4(), &offer)
+    let assignment: Value = register(origin, Uuid::new_v4(), &offer)
         .error_for_status()
         .unwrap()
         .json()
@@ -329,7 +382,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let key = assignment["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
     post(
-        &format!("{url}/v1/runs/{run}/start"),
+        &format!("{origin}/v1/runs/{run}/start"),
         key,
         json!({"execution_id":execution}),
     )
@@ -350,7 +403,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let attach = |issue: &Value, version: &Value, name: &str, kind: &str, body: &str| {
         http()
             .post(format!("{url}{}/artifacts", issue_path(issue)))
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .query(&[
                 ("name", name.to_string()),
                 ("request_id", Uuid::new_v4().to_string()),
@@ -372,7 +425,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let inspect = |issue: &Value| {
         let mut result = None;
         wait_until_named("current Check route", || {
-            let response = get(&preflight_path(issue), EXTERNAL);
+            let response = get(&preflight_path(issue), integration.as_str());
             if response.status().is_success() {
                 result = Some(response.json::<Value>().unwrap());
                 true
@@ -386,8 +439,8 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let pr = "https://review.example.invalid/team/repository/pull/25";
     let mut pins = Vec::new();
     for task in [&accepted, &replaced] {
-        let claim = claim_fixture(&url, run, key, execution);
-        let detail: Value = get(&issue_path(task), USER)
+        let claim = claim_fixture(origin, run, key, execution);
+        let detail: Value = get(&issue_path(task), instance.owner.as_str())
             .error_for_status()
             .unwrap()
             .json()
@@ -395,7 +448,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
         assert_eq!(detail["claim"]["id"], claim);
         let receipt = attach(task, &detail["version"], "pr", "pull_request", pr);
         let result: Value = post(
-            &format!("{url}/v1/agents/{run}/claims/{claim}/action"),
+            &format!("{origin}/v1/agents/{run}/claims/{claim}/action"),
             key,
             json!({"execution_id":execution,"action":"submit","body":{
                 "base_version":receipt["issue_version"],"workflow_revision":graph["revision"],
@@ -451,7 +504,7 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     let issue_id = accepted["issue_id"].as_str().unwrap();
     let wrong_scope = post(
         &format!("{url}/v1/integration/projects/default/issues/{issue_id}/transition/accept"),
-        EXTERNAL,
+        integration.as_str(),
         json!({"base_version":ready["version"],"workflow_revision":ready["workflow_revision"],"evidence_versions":[checks]}),
     );
     assert_eq!(wrong_scope.status(), 403);
@@ -459,8 +512,8 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
 
     let transition = |reference: &str, base: &Value| {
         command()
-            .env("SHUNT_API_KEY", EXTERNAL)
-            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_API_KEY", integration.as_str())
+            .env("SHUNT_SERVER", origin)
             .args([
                 "issue",
                 "transition",
@@ -476,12 +529,12 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
             .output()
             .unwrap()
     };
-    let detail: Value = get(&issue_path(&accepted), USER)
+    let detail: Value = get(&issue_path(&accepted), instance.owner.as_str())
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
-    let reference = format!("ops/{}", detail["number"].as_i64().unwrap());
+    let reference = format!("work/ops/{}", detail["number"].as_i64().unwrap());
     let stale = transition(&reference, &before_ci["version"]);
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("HTTP 409"));
@@ -490,5 +543,8 @@ fn routed_pr_from_the_current_entry_survives_ci_attachment_but_not_pr_replacemen
     assert!(completed.status.success(), "{completed:?}");
     let terminal: Value = serde_json::from_slice(&completed.stdout).unwrap();
     assert_eq!(terminal["workflow_state"], done.to_string());
-    assert_eq!(get(&preflight_path(&accepted), EXTERNAL).status(), 403);
+    assert_eq!(
+        get(&preflight_path(&accepted), integration.as_str()).status(),
+        403
+    );
 }

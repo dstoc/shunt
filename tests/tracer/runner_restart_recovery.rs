@@ -1,6 +1,7 @@
 use std::os::unix::process::ExitStatusExt as _;
 
-use super::declarations::{agent_history, declaration, install_agent_policy};
+use super::declarations::declaration;
+use super::deployment::NamedInstance;
 use super::proxy::{Proxy, RestartAt};
 use super::*;
 
@@ -15,19 +16,20 @@ fn restart_after_committed_claim_before_reply() {
 }
 
 fn restart_at(checkpoint: RestartAt) {
-    let fixture = Fixture::new();
-    let (server, url) = fixture.server("");
-    install_agent_policy(&url);
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
 
     // Use a separate per-run supervisor that survives the daemon, but give
     // this model pair only one slot so the old and new runs cannot overlap.
     let mut profile = declaration(1, "fixture", &[("local-command", "fixed")]);
     profile["total_slots"] = json!(2);
-    let profile_path = fixture.root.path().join("declaration.json");
+    profile["enabled_agents"] = json!([instance.default_scope()]);
+    let profile_path = root.path().join("declaration.json");
     fs::write(&profile_path, serde_json::to_vec(&profile).unwrap()).unwrap();
-    let invoked = fixture.root.path().join("invoked");
-    let acknowledged = fixture.root.path().join("acknowledged");
-    let (proxy, control) = Proxy::pause_for_restart(url.clone(), checkpoint);
+    let invoked = root.path().join("invoked");
+    let acknowledged = root.path().join("acknowledged");
+    let (proxy, control) = Proxy::pause_for_restart(instance.origin.clone(), checkpoint);
     let runner = |endpoint: &str| {
         Process(
             runner_command(endpoint)
@@ -54,8 +56,8 @@ fn restart_at(checkpoint: RestartAt) {
     };
     let active = || -> Vec<Value> {
         http()
-            .get(format!("{url}/v1/agents"))
-            .bearer_auth(USER)
+            .get(format!("{}/v1/agents", instance.url))
+            .bearer_auth(&instance.owner)
             .send()
             .unwrap()
             .error_for_status()
@@ -69,13 +71,14 @@ fn restart_at(checkpoint: RestartAt) {
         .connected
         .recv_timeout(WAIT)
         .expect("initial runner connection");
-    let issue = super::blockers::new_issue(&url, "recover this issue");
+    let issue = instance.issue(&["create", "--title", "recover this issue"]);
+    let issue = issue["issue_id"].as_str().unwrap();
     let committed = control
         .committed
         .recv_timeout(WAIT)
         .expect("committed write before reply");
     let old = committed.run.as_str();
-    let recorded = agent_history(&url, old);
+    let recorded = instance.history(old);
     let had_claim = matches!(checkpoint, RestartAt::Claim);
     assert_eq!(
         recorded["claims"].as_array().unwrap().len(),
@@ -84,7 +87,7 @@ fn restart_at(checkpoint: RestartAt) {
     assert_eq!(recorded["admitted_at"].is_number(), had_claim);
     if had_claim {
         assert_eq!(recorded["claims"][0]["issue_id"], issue);
-        assert_eq!(cli(&url, &["show", &issue])["claim"]["run_id"], old);
+        assert_eq!(instance.issue(&["show", issue])["claim"]["run_id"], old);
         assert_eq!(fs::read_to_string(&invoked).unwrap().trim(), old);
     } else {
         assert!(!invoked.exists());
@@ -105,7 +108,7 @@ fn restart_at(checkpoint: RestartAt) {
     committed.release();
     // Observe a connection made by the replacement, not a reconnect notice
     // from the original daemon buffered before SIGKILL.
-    let replacement_proxy = Proxy::passthrough(url.clone());
+    let replacement_proxy = Proxy::passthrough(instance.origin.clone());
     let replacement = runner(&replacement_proxy.url);
     replacement_proxy
         .connected
@@ -118,13 +121,13 @@ fn restart_at(checkpoint: RestartAt) {
     let reconcile_event = if let Some(stop) = pending_stop {
         assert_eq!(stop.run, old);
         assert_eq!(charged[0]["status"], "stop_pending");
-        assert_eq!(agent_history(&url, old)["stop_pending"], true);
+        assert_eq!(instance.history(old)["stop_pending"], true);
 
         let wrong = Uuid::nil();
         // The server may tell an unknown owner to stop, but must not
         // interpret that observation as proof for the original execution.
         http()
-            .post(format!("{url}/v1/runs/{old}/ownership"))
+            .post(format!("{}/v1/runs/{old}/ownership", instance.origin))
             .bearer_auth(RUNNER)
             .json(&json!({"execution_id":wrong,"observation":"stopped"}))
             .send()
@@ -132,17 +135,17 @@ fn restart_at(checkpoint: RestartAt) {
             .error_for_status()
             .unwrap();
         assert_eq!(active(), charged);
-        assert_eq!(agent_history(&url, old)["stop_pending"], true);
+        assert_eq!(instance.history(old)["stop_pending"], true);
         stop.release();
         "local_stop_verified"
     } else {
         assert_eq!(charged[0]["status"], "assigned");
-        assert!(cli(&url, &["show", &issue])["claim"].is_null());
+        assert!(instance.issue(&["show", issue])["claim"].is_null());
         // No executor ever received this reservation. The owner can cancel
         // it immediately instead of waiting for the five-minute expiry.
         http()
-            .post(format!("{url}/v1/agents/{old}/cancel"))
-            .bearer_auth(USER)
+            .post(format!("{}/v1/agents/{old}/cancel", instance.url))
+            .bearer_auth(&instance.owner)
             .send()
             .unwrap()
             .error_for_status()
@@ -157,10 +160,10 @@ fn restart_at(checkpoint: RestartAt) {
     let new = new.trim();
     assert_ne!(new, old);
     wait_until_named("replacement settled and stopped", || {
-        let run = agent_history(&url, new);
+        let run = instance.history(new);
         run["settlement"].is_object() && run["stop_pending"] == false
     });
-    let old_history = agent_history(&url, old);
+    let old_history = instance.history(old);
     assert_eq!(old_history["stop_pending"], false);
     assert_eq!(
         old_history["recovery"],
@@ -177,18 +180,18 @@ fn restart_at(checkpoint: RestartAt) {
     if had_claim {
         assert_eq!(old_history["claims"][0]["outcome"], "stalled");
     }
-    let new_history = agent_history(&url, new);
+    let new_history = instance.history(new);
     assert_eq!(new_history["claims"].as_array().unwrap().len(), 1);
     assert_eq!(new_history["claims"][0]["issue_id"], issue);
     assert_eq!(new_history["claims"][0]["outcome"], "transitioned");
-    let finished = cli(&url, &["show", &issue]);
+    let finished = instance.issue(&["show", issue]);
     assert!(finished["claim"].is_null());
     assert_eq!(finished["workflow_state"], WorkflowStateId::DONE.as_str());
     assert!(active().is_empty());
 
     drop(replacement);
     drop(server);
-    let db = Connection::open(&fixture.db).unwrap();
+    let db = Connection::open(instance.database()).unwrap();
     let events = |run: &str, event: &str| {
         db.prepare("SELECT sequence FROM activity WHERE run_id=? AND kind=? ORDER BY sequence")
             .unwrap()

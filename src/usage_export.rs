@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::issue_reference::ConfiguredProject;
+use crate::issue_reference::{project_path, selected_project};
 
 #[derive(clap::Args, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,12 +29,8 @@ impl Command {
         let Self::Export(query) = self;
         let api = crate::client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
-        let id = ConfiguredProject {
-            api: &api,
-            owner_key: &key,
-        }
-        .resolve_owner_project(project)?;
-        let path = format!("/v1/projects/{id}/runs/usage");
+        let reference = selected_project(project)?;
+        let path = project_path(&reference, |id| format!("/v1/projects/{id}/runs/usage"))?;
         crate::print_json(&crate::client::request(api.get(&path, &key).query(&query))?)
     }
 }

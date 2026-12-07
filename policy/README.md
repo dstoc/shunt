@@ -21,7 +21,7 @@ The evaluation snapshot contains `input.project.id`, `input.workflow.id`, `input
 
 The last two shapes are recognized by the evaluator. The local tracer's supported pickup paths are the state-agent and configured external-actor queues. A destination grants neither claim nor action authority on its own. The server checks route freshness and eligibility at pickup. The current local runner and agent launch use `local-command/fixed`. Registration and admission check runner capacity separately from the destination result.
 
-The owner reads or replaces the source at [`/v1/policy`](../docs/local-tracer.md#instance-routing-policy). The server parses nonempty source before updating its revision. It evaluates a snapshot outside the Store lock and checks that the issue version, current state entry, workflow revision, and policy revision still match before publishing a route. Ready issues without a program are held. Undefined, conflicting, invalid, or failed results also hold the issue. A busy evaluator defers the evaluation until capacity becomes available.
+The owner reads or replaces the source at [`/instances/{instance}/v1/policy`](../docs/local-tracer.md#instance-routing-policy). The server parses nonempty source before updating its revision. It evaluates a snapshot outside the Store lock and checks that the issue version, current state entry, workflow revision, and policy revision still match before publishing a route. Ready issues without a program are held. Undefined, conflicting, invalid, or failed results also hold the issue. A busy evaluator defers the evaluation until capacity becomes available.
 
 ## Trust and limits
 

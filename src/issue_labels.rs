@@ -16,7 +16,7 @@ pub(crate) fn valid_label(label: &str) -> bool {
 pub(crate) enum Command {
     /// List an issue's labels.
     List {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         issue: IssueReference,
     },
     /// Add a label.
@@ -27,7 +27,7 @@ pub(crate) enum Command {
 
 #[derive(clap::Args)]
 pub(crate) struct Edit {
-    /// Issue UUID, project/number, or number in scope.
+    /// Issue UUID, instance/project/number, or number in scope.
     issue: IssueReference,
     /// Exact label name.
     label: String,
@@ -72,9 +72,8 @@ impl Command {
             Self::Add(edit) => edit.into_request(Operation::Add),
             Self::Remove(edit) => edit.into_request(Operation::Remove),
         };
-        let (reference, explicit) = issue.relation_path_operand();
-        let collection = project.owner_collection_path(explicit.or(selector))?;
-        let path = format!("{collection}/{reference}/labels");
+        let issue = project.owner_scoped_issue_path(&issue, selector)?;
+        let path = format!("{issue}/labels");
         let request = match change {
             Some(edit) => project
                 .api

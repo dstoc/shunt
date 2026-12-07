@@ -15,13 +15,26 @@ pub(super) fn grant_audit_id(view: &Value) -> &str {
 
 #[test]
 fn owner_manages_named_integration_grant_with_observed_version() {
-    let fixture = Fixture::new();
-    let (server, url) =
-        fixture.server_unprovisioned_with_command(command(), "", "127.0.0.1:0", None);
-    register_fixture_runner(&url, RUNNER).unwrap();
-    let (_, integration) =
-        super::integration_key::register(&url, &fixture.root.path().join("grant-actor.key"));
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = super::deployment::NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
+    let (_, integration) = super::integration_key::register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("grant-actor.key"),
+    );
     let client = http();
+    client
+        .post(format!("{}/v1/runners", instance.origin))
+        .bearer_auth(owner)
+        .json(&json!({"name":"fixture runner","bearer":RUNNER}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let path = format!("{url}/v1/integrations/tracer/grant");
     let get = |key| client.get(&path).bearer_auth(key).send().unwrap();
     let put = |key, expected: &Value, grant| {
@@ -40,9 +53,8 @@ fn owner_manages_named_integration_grant_with_observed_version() {
             .unwrap()
     };
     let owner_cli = |args: &[&str]| {
-        command()
-            .env("SHUNT_API_KEY", USER)
-            .env("SHUNT_SERVER", &url)
+        instance
+            .instance_cli()
             .env("SHUNT_PROJECT", "ignored-for-integration")
             .args(["integration", "grant"])
             .args([args[0], "tracer"])
@@ -56,7 +68,7 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let grant_events = || {
-        rusqlite::Connection::open(&fixture.db)
+        rusqlite::Connection::open(instance.database())
             .unwrap()
             .query_row(
                 "SELECT count(*) FROM activity WHERE kind IN ('external_project_granted','external_project_revoked')",
@@ -78,7 +90,7 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         assert_eq!(
             client
                 .get(format!("{url}/v1/integrations/{actor}/grant"))
-                .bearer_auth(USER)
+                .bearer_auth(owner)
                 .send()
                 .unwrap()
                 .status()
@@ -103,26 +115,26 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         assert_eq!(get(key).status(), 403);
         assert_eq!(put(key, zero, json!({"scope":"all"})).status(), 403);
     }
-    assert_eq!(get(USER).status(), 200);
+    assert_eq!(get(owner).status(), 200);
     assert_eq!(
-        put(USER, &json!({"generation":0}), json!({"scope":"all"})).status(),
+        put(owner, &json!({"generation":0}), json!({"scope":"all"})).status(),
         422
     );
     assert_eq!(
-        put(USER, &json!("invalid"), json!({"scope":"all"})).status(),
+        put(owner, &json!("invalid"), json!({"scope":"all"})).status(),
         422
     );
     assert_eq!(
-        put(USER, zero, json!({"scope":"all","project_ids":[]})).status(),
+        put(owner, zero, json!({"scope":"all","project_ids":[]})).status(),
         422
     );
     assert_eq!(
-        put(USER, zero, json!({"scope":"selected","project_ids":[]})).status(),
+        put(owner, zero, json!({"scope":"selected","project_ids":[]})).status(),
         422
     );
     assert_eq!(
         put(
-            USER,
+            owner,
             zero,
             json!({"scope":"selected","project_ids":["missing"]})
         )
@@ -131,32 +143,33 @@ fn owner_manages_named_integration_grant_with_observed_version() {
     );
     assert_eq!(cli_view(&["revoke", "--base-version", empty_token]), empty);
 
-    let project = |args: &[&str]| {
-        let out = command()
-            .env("SHUNT_API_KEY", USER)
-            .env("SHUNT_SERVER", &url)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}: {out:?}");
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()
-    };
-    let settings = project(&["project", "show"]);
+    let settings = super::deployment::success(
+        instance
+            .cli()
+            .env("SHUNT_PROJECT", "work/default")
+            .args(["project", "show"]),
+    );
     let workflow_id = settings["default_workflow_id"].as_str().unwrap();
-    let workflow_revision =
-        project(&["workflow", "definition", "show", workflow_id])["revision"].to_string();
+    let workflow_revision = super::deployment::success(instance.instance_cli().args([
+        "workflow",
+        "definition",
+        "show",
+        workflow_id,
+    ]))["revision"]
+        .to_string();
     let create = |id, name| {
-        project(&[
+        let reference = format!("work/{id}");
+        super::deployment::success(instance.cli().args([
             "project",
             "create",
-            id,
+            &reference,
             "--name",
             name,
             "--workflow-id",
             workflow_id,
             "--workflow-revision",
             &workflow_revision,
-        ])
+        ]))
     };
     create("ops", "Ops / West");
     create("peer", "Peer");
@@ -170,14 +183,21 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         selected,
         json!({"scope":"selected","project_ids":["default","ops"],"capabilities":[],"version":one})
     );
-    assert_eq!(read(get(USER)), selected);
+    assert_eq!(read(get(owner)), selected);
     assert_eq!(qualified_access("ops"), 200);
     assert_eq!(qualified_access("peer"), 403);
 
     let same = || json!({"scope":"selected","project_ids":["ops","default"]});
-    let other_path = fixture.root.path().join("other-actor.key");
-    super::integration_key::register_actor(&url, "other", &other_path);
-    let other_grant = super::integration_key::grant_actor_projects(&url, "other", &["default"]);
+    let other_path = root.path().join("other-actor.key");
+    super::integration_key::register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "other",
+        &other_path,
+    );
+    let other_grant =
+        super::integration_key::grant_actor_projects_with(url, owner, "other", &["default"]);
     let original = one.as_str().unwrap();
     for stale in [
         zero.clone(),
@@ -185,10 +205,10 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         json!(original.strip_suffix(id).unwrap().to_owned() + &Uuid::nil().to_string()),
         json!(original.replacen(".1.", ".2.", 1)),
     ] {
-        assert_eq!(put(USER, &stale, same()).status(), 409);
-        assert_eq!(put(USER, &stale, json!({"scope":"revoked"})).status(), 409);
+        assert_eq!(put(owner, &stale, same()).status(), 409);
+        assert_eq!(put(owner, &stale, json!({"scope":"revoked"})).status(), 409);
     }
-    assert_eq!(read(put(USER, one, same())), selected);
+    assert_eq!(read(put(owner, one, same())), selected);
 
     let all = cli_view(&["set", "--all", "--base-version", one.as_str().unwrap()]);
     let two = &all["version"];
@@ -197,7 +217,7 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         all,
         json!({"scope":"all","project_ids":[],"capabilities":[],"version":two})
     );
-    assert_eq!(read(put(USER, two, json!({"scope":"all"}))), all);
+    assert_eq!(read(put(owner, two, json!({"scope":"all"}))), all);
     create("future", "Future");
     assert_eq!(qualified_access("future"), 200);
 
@@ -208,9 +228,9 @@ fn owner_manages_named_integration_grant_with_observed_version() {
         revoked,
         json!({"scope":"revoked","project_ids":[],"capabilities":[],"version":three})
     );
-    assert_eq!(put(USER, two, json!({"scope":"revoked"})).status(), 409);
-    assert_eq!(read(put(USER, three, json!({"scope":"revoked"}))), revoked);
-    assert_eq!(read(get(USER)), revoked);
+    assert_eq!(put(owner, two, json!({"scope":"revoked"})).status(), 409);
+    assert_eq!(read(put(owner, three, json!({"scope":"revoked"}))), revoked);
+    assert_eq!(read(get(owner)), revoked);
     for project in ["ops", "peer", "future"] {
         assert_eq!(qualified_access(project), 403);
     }

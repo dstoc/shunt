@@ -1,6 +1,6 @@
-use super::blockers::{issue_activity, new_issue};
-use super::installed_acceptance::{ACCEPTED, check_workflow};
-use super::transitions::{actor_write, observed};
+use super::blockers::issue_activity_as;
+use super::installed_acceptance::{ACCEPTED, NamedAcceptance};
+use super::transitions::{actor_write, observed_as};
 use super::*;
 
 const DOC: &str = "docs/local-tracer.md";
@@ -25,36 +25,16 @@ fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-fn artifact(url: &str, args: &[&str]) -> Value {
-    let result = command()
-        .env("SHUNT_SERVER", url)
-        .env("SHUNT_API_KEY", USER)
-        .arg("artifact")
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    if result.stdout.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&result.stdout).unwrap()
-    }
-}
-
 #[test]
 #[ignore = "operator rehearsal requires a local Shunt Git checkout"]
 fn accepts_a_checked_shunt_documentation_commit() {
-    let fixture = Fixture::new();
-    let source = fixture.root.path().join("source");
-    let verifier = fixture.root.path().join("verifier");
+    let root = TempDir::new().unwrap();
+    let source = root.path().join("source");
+    let verifier = root.path().join("verifier");
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
     let clone = |from: &Path, to: &Path| {
         git(
-            fixture.root.path(),
+            root.path(),
             &[
                 "clone",
                 "--quiet",
@@ -72,14 +52,22 @@ fn accepts_a_checked_shunt_documentation_commit() {
         .to_owned();
     let original = fs::read(source.join(DOC)).unwrap();
 
-    let (_server, url) = check_workflow(&fixture);
-    declare_fixture_repository(&url, &source, &revision, "work");
+    let service = NamedAcceptance::start(root.path());
+    let url = &service.instance;
+    let cli = |args: &[&str]| service.call("issue", args);
+    let artifact = |args: &[&str]| service.call("artifact", args);
+    http().put(format!("{url}/v1/projects/default/context/items/{}", Uuid::new_v4()))
+        .bearer_auth(&service.owner)
+        .json(&json!({"base_revision":0,"item":{"name":"fixture-repository","position":0,
+            "scope":{"scope":"project","project_id":"default"},
+            "payload":{"kind":"repository","source":source,"reference":revision,"checkout_dir":"work"}}}))
+        .send().unwrap().error_for_status().unwrap();
     let prompt = Uuid::new_v4();
     let prompt_path = format!("{url}/v1/projects/default/context/items/{prompt}");
     let set_prompt = |base, body: &str| {
         http()
             .put(&prompt_path)
-            .bearer_auth(USER)
+            .bearer_auth(&service.owner)
             .json(&json!({"base_revision":base,
                 "item":{"scope":{"scope":"project","project_id":"default"},"position":0,
                 "name":"rehearsal instruction","payload":{"kind":"prompt","body":body}}
@@ -90,10 +78,14 @@ fn accepts_a_checked_shunt_documentation_commit() {
             .unwrap()
     };
     set_prompt(0, INSTRUCTION);
-    let issue = new_issue(&url, "Document disposable acceptance rehearsals");
-    let started = fixture.root.path().join("claimed-run");
-    let mut runner = run_runner(
-        &url,
+    let created = cli(&[
+        "create",
+        "--title",
+        "Document disposable acceptance rehearsals",
+    ]);
+    let issue = created["issue_id"].as_str().unwrap().to_owned();
+    let started = root.path().join("claimed-run");
+    let mut runner = service.runner(
         r#"
         set -eu
         export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
@@ -131,18 +123,15 @@ fn accepts_a_checked_shunt_documentation_commit() {
     wait_until_named("repository change submitted by the local runner", || {
         started.exists()
     });
-    let review = observed(&url, &issue);
-    assert_eq!(cli(&url, &["comments", &issue])["items"], json!([]));
+    let review = observed_as(url, &issue, &service.actor);
+    assert_eq!(cli(&["comments", &issue])["items"], json!([]));
     assert_eq!(review["artifact_gates"]["accept"][0]["status"], "stale");
-    let original_proof = artifact(&url, &["current", &issue, PROOF]);
+    let original_proof = artifact(&["current", &issue, PROOF]);
     assert_eq!(original_proof["version"], 1);
     let old = original_proof["version_id"].as_str().unwrap();
-    let patch_file = fixture.root.path().join("accepted.patch");
+    let patch_file = root.path().join("accepted.patch");
     let patch_path = patch_file.to_str().unwrap();
-    artifact(
-        &url,
-        &["get", &issue, PROOF, "--version", "1", "--out", patch_path],
-    );
+    artifact(&["get", &issue, PROOF, "--version", "1", "--out", patch_path]);
     let patch = fs::read(&patch_file).unwrap();
     let commit = String::from_utf8_lossy(&patch)
         .split_whitespace()
@@ -172,27 +161,24 @@ fn accepts_a_checked_shunt_documentation_commit() {
 
     // The owner makes the checked bytes current for the Check state. The
     // external actor, not the owner or harness, takes the configured action.
-    let proof = artifact(
-        &url,
-        &[
-            "reaffirm",
-            &issue,
-            PROOF,
-            old,
-            "--base-version",
-            &review["version"].to_string(),
-            "--request-id",
-            &Uuid::new_v4().to_string(),
-        ],
-    );
-    let view = observed(&url, &issue);
+    let proof = artifact(&[
+        "reaffirm",
+        &issue,
+        PROOF,
+        old,
+        "--base-version",
+        &review["version"].to_string(),
+        "--request-id",
+        &Uuid::new_v4().to_string(),
+    ]);
+    let view = observed_as(url, &issue, &service.actor);
     assert_eq!(view["version"], proof["issue_version"]);
     assert_eq!(view["artifact_gates"]["accept"][0]["status"], "satisfied");
     let response: Value = actor_write(
-        &url,
+        url,
         &issue,
         "accept",
-        EXTERNAL,
+        &service.actor,
         &view,
         json!({"base_version":view["version"],"evidence_versions":[proof["version_id"]]}),
     )
@@ -201,40 +187,34 @@ fn accepts_a_checked_shunt_documentation_commit() {
     .json()
     .unwrap();
     assert_eq!(response["workflow_state"], ACCEPTED);
-    let pin = cli(&url, &["show", &issue])["transition_evidence"].clone();
+    let pin = cli(&["show", &issue])["transition_evidence"].clone();
     assert_eq!(pin["actor"], "external:tracer");
     assert_eq!(pin["action"], "accept");
     assert_eq!(pin["artifacts"][0]["version_id"], proof["version_id"]);
 
-    let replacement = fixture.root.path().join("replacement");
+    let replacement = root.path().join("replacement");
     fs::write(&replacement, b"later replacement\n").unwrap();
-    let replaced = artifact(
-        &url,
-        &[
-            "attach",
-            &issue,
-            PROOF,
-            "--file",
-            replacement.to_str().unwrap(),
-            "--base-version",
-            &response["version"].to_string(),
-        ],
-    );
+    let replaced = artifact(&[
+        "attach",
+        &issue,
+        PROOF,
+        "--file",
+        replacement.to_str().unwrap(),
+        "--base-version",
+        &response["version"].to_string(),
+    ]);
     assert_ne!(replaced["version_id"], proof["version_id"]);
-    assert_eq!(cli(&url, &["show", &issue])["transition_evidence"], pin);
+    assert_eq!(cli(&["show", &issue])["transition_evidence"], pin);
     fs::remove_file(&patch_file).unwrap();
-    artifact(
-        &url,
-        &[
-            "get",
-            &issue,
-            PROOF,
-            "--version",
-            &proof["version"].to_string(),
-            "--out",
-            patch_path,
-        ],
-    );
+    artifact(&[
+        "get",
+        &issue,
+        PROOF,
+        "--version",
+        &proof["version"].to_string(),
+        "--out",
+        patch_path,
+    ]);
     assert_eq!(fs::read(&patch_file).unwrap(), patch);
 
     let run = fs::read_to_string(&started).unwrap();
@@ -242,7 +222,7 @@ fn accepts_a_checked_shunt_documentation_commit() {
     Uuid::parse_str(run).unwrap();
     let mut history = Value::Null;
     wait_until_named("repository change settled and stop verified", || {
-        history = cli(&url, &["show", &issue, "--run", run])["run"].clone();
+        history = cli(&["show", &issue, "--run", run])["run"].clone();
         !history["settlement"].is_null() && history["stop_pending"] == false
     });
     assert_eq!(history["claims"][0]["outcome"], "transitioned");
@@ -267,7 +247,7 @@ fn accepts_a_checked_shunt_documentation_commit() {
             .iter()
             .any(|chunk| chunk["text"] == log)
     );
-    let events = issue_activity(&url, &issue, 0);
+    let events = issue_activity_as(url, &issue, 0, &service.actor);
     assert!(
         events
             .iter()

@@ -27,19 +27,19 @@ Run the [local tracer](local-tracer.md) in the same Bash session. Point it at th
 export SHUNT_TRACER_BIN="$prefix/bin/shunt"
 ```
 
-The tracer creates a disposable repository and fresh database, installs a destination policy, and starts the runner. The command claims one issue, verifies its Git checkout, and takes the configured action. The tracer checks the run’s settlement and verified stop, then reads the same agent history after a server restart. The stopped database remains at `$work/shunt.db`. For release sign-off, use the [acceptance runbook](first-release-acceptance.md) instead of this introductory tracer alone.
+The tracer creates a disposable repository and a fresh named deployment, installs a destination policy, and starts the runner. The command claims one issue, verifies its Git checkout, and takes the configured action. The tracer checks the run’s settlement and verified stop, then reads the same agent history after a server restart. The stopped deployment remains at `$work/deployment`. For release sign-off, use the [acceptance runbook](first-release-acceptance.md) instead of this introductory tracer alone.
 
-For a server you start in the foreground, set `SHUNT_SERVER` to its printed URL for client commands, including `runner` and `execute`. HTTP 200 from `/readyz` confirms a read from the live store at that instant. Press Ctrl-C and wait for the server to exit before backing up its database. Keep the repository available to the runner and retain the owner key, runner key, and server seed privately across restarts.
+For a server you start in the foreground, set `SHUNT_SERVER` to its printed URL for client commands, including `runner` and `execute`. HTTP 200 from `/readyz` confirms the deployment registry and instance stores are readable at that instant. Press Ctrl-C and wait for the server to exit before backing up the deployment. Keep the repository available to the runner and retain the owner key, runner key, and server seed privately across restarts.
 
 If your database uses an older schema, start the new binary with a fresh database. Keep the matching earlier binary for older databases and backups. Before 1.0, Shunt does not provide schema migrations.
 
 ## Label an issue
 
-As a direct member, list the current labels and issue version with `shunt issue label list ops/42`. Add or remove a label with the version you observed:
+As a direct member, list the current labels and issue version with `shunt issue label list work/ops/42`. Add or remove a label with the version you observed:
 
 ```sh
-shunt issue label add ops/42 manual-check --base-version 1
-shunt issue label remove ops/42 manual-check --base-version 2
+shunt issue label add work/ops/42 manual-check --base-version 1
+shunt issue label remove work/ops/42 manual-check --base-version 2
 ```
 
 Label names are case-sensitive, up to 64 UTF-8 bytes, with no control characters or surrounding whitespace. An issue can have up to 32 labels. Repeating a change with the current version keeps the issue unchanged if the label already has the requested state. A real edit advances the issue version and refreshes routing without ending a live claim. Routing rules read the label set as `input.issue.labels`.
@@ -52,7 +52,7 @@ Run `shunt config` to report the effective origin and whether `SHUNT_API_KEY` is
 
 ## Read issue status and routing
 
-For members, `shunt issue show ISSUE` reports `workflow_state` and
+For members, `shunt issue show work/ops/42` reports `workflow_state` and
 `effective_status` separately. An issue in Implement can be `blocked`,
 `parked`, or `ready`. A ready issue can still wait for routing or pickup.
 
@@ -71,11 +71,18 @@ After a successful exit, create and verify an offline backup at a fresh path. Ve
 
 ```bash
 bundle="$work/backup"
-"$prefix/bin/shunt" backup create "$work/shunt.db" "$bundle"
-"$prefix/bin/shunt" backup verify "$bundle"
+SHUNT_SERVER_SEED="$seed" "$prefix/bin/shunt" instance backup --deployment "$work/deployment" "$bundle"
+SHUNT_SERVER_SEED="$seed" "$prefix/bin/shunt" instance verify "$bundle"
 ```
 
-Keep the repository and credentials separately when backing up or moving the installation. See [offline database maintenance](offline-backup.md) for restore and reactivation.
+To restore, use a fresh directory. The bundle contains the registry and every instance. Each instance stays held until its owner confirms that the original deployment is fenced and all required stops are verified.
+
+```bash
+SHUNT_SERVER_SEED="$seed" "$prefix/bin/shunt" instance restore "$bundle" "$work/restored"
+SHUNT_SERVER_SEED="$seed" "$prefix/bin/shunt" serve --deployment "$work/restored"
+```
+
+Keep the repository and credentials separately. See [local deployment maintenance](local-deployment.md#back-up-and-restore) for reactivation.
 
 ## Build from source
 
@@ -101,7 +108,7 @@ shunt member key --key-file "$HOME/.config/shunt/member.key"
 The owner grants access using that fingerprint:
 
 ```sh
-shunt member grant alice --fingerprint FINGERPRINT
+shunt --instance work member grant alice --fingerprint FINGERPRINT
 ```
 
 Use the private file's contents as the member's `SHUNT_API_KEY`. Member
@@ -111,9 +118,9 @@ Issues created by a person in a shared instance opt that person's runners in
 by default. Issue approval and runner consent are separate.
 
 ```sh
-shunt issue consent ops/42
-shunt issue consent ops/42 --allow --base-version 3
-shunt issue consent ops/42 --deny --base-version 4
+shunt issue consent work/ops/42
+shunt issue consent work/ops/42 --allow --base-version 3
+shunt issue consent work/ops/42 --deny --base-version 4
 ```
 
 Use the version returned by the preceding command or a fresh issue read.
@@ -197,10 +204,10 @@ against a local staging instance with a fresh database before changing a
 deployed integration.
 
 ```sh
-shunt integration key register ci --key-out ci.key
-shunt integration key show ci
-shunt integration grant show ci
-shunt integration grant set ci ops --base-version VERSION
+shunt --instance work integration key register ci --key-out ci.key
+shunt --instance work integration key show ci
+shunt --instance work integration grant show ci
+shunt --instance work integration grant set ci ops --base-version VERSION
 ```
 
 Registration creates the actor's key, not its project grant. The CLI writes
@@ -223,8 +230,8 @@ is still active.
 
 ### Read pull request evidence for a routed issue
 
-With an integration credential, run `shunt issue actions ops/42`, or pass
-the issue UUID with `shunt --project ops issue actions ISSUE_UUID`. The response
+With an integration credential, run `shunt issue actions work/ops/42`, or pass
+the issue UUID with `shunt --project work/ops issue actions ISSUE_UUID`. The response
 includes `pull_requests` for the PR pinned by the transition into this visit,
 if that version remains current, or by a satisfied gate on an available
 action. Each item pairs an exact version ID with its stored URL. Use the
@@ -238,13 +245,10 @@ To submit an action in the same project, use the issue version, workflow
 revision, and ordered evidence from `issue actions`:
 
 ```sh
-shunt issue transition ops/42 accept --base-version 7 --workflow-revision 3 \
+shunt issue transition work/ops/42 accept --base-version 7 --workflow-revision 3 \
   --evidence-version EVIDENCE_UUID
 ```
 
-You can also use `shunt --project ops issue transition 42 ...` or pass an issue
-UUID with the same project flag. A UUID without a project still uses the
-default project. The server checks the same grant, route, versions, and evidence
-for all forms. The project-qualified endpoint returns the same denial for a
-missing issue and one not currently routed to the integration, before checking
-versions or evidence.
+You can also use `shunt --project work/ops issue transition 42 ...` or pass an issue
+UUID with the same project flag. The project-qualified endpoint checks the
+grant and current route before versions or evidence.

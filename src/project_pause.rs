@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use shunt::routing::ModelEffort;
 use uuid::Uuid;
 
-use crate::{client, issue_reference::ConfiguredProject, print_json};
+use crate::{client, issue_reference, print_json};
 
 pub(crate) const PROJECTS: &str = "/v1/projects";
 pub(crate) const PROJECT_PAGE_LIMIT: usize = 32;
@@ -75,7 +75,7 @@ pub(crate) enum Command {
     },
     /// Create a project with the observed revision of a shared workflow.
     Create {
-        /// New project ID.
+        /// New project as INSTANCE/PROJECT.
         id: String,
         /// Project display name.
         #[arg(long)]
@@ -147,20 +147,11 @@ impl Command {
     pub(crate) fn run(self, endpoint: &str, selector: Option<&str>) -> anyhow::Result<()> {
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
-        let project = ConfiguredProject {
-            api: &api,
-            owner_key: &key,
-        };
-        let project_id = || project.resolve_owner_project(selector);
         let project_path = |operation: &str| -> anyhow::Result<String> {
-            Ok(format!("/v1/projects/{}/{operation}", project_id()?))
+            let reference = issue_reference::selected_project(selector)?;
+            issue_reference::project_path(&reference, |id| format!("{PROJECTS}/{id}/{operation}"))
         };
-        let agent_pairs_path = |state: Uuid| -> anyhow::Result<String> {
-            Ok(format!(
-                "{PROJECTS}/{}/states/{state}/agent-pairs",
-                project_id()?
-            ))
-        };
+        let agent_pairs_path = |state: Uuid| project_path(&format!("states/{state}/agent-pairs"));
         let request = match self {
             Self::List { after } => {
                 let request = api.get(PROJECTS, &key);
@@ -176,8 +167,10 @@ impl Command {
                 workflow_id,
                 workflow_revision,
             } => {
+                let (instance, project) = issue_reference::qualified_project(&id)?;
+                let path = client::qualify_instance(&instance, PROJECTS.to_owned())?;
                 let body = CreateProject {
-                    id,
+                    id: project.to_owned(),
                     name,
                     workflow_id,
                     workflow_revision,
@@ -187,7 +180,7 @@ impl Command {
                     bytes.len() <= PROJECT_BODY_LIMIT,
                     "project create exceeds {PROJECT_BODY_LIMIT} bytes"
                 );
-                api.request(reqwest::Method::POST, PROJECTS, &key)
+                api.request(reqwest::Method::POST, &path, &key)
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(bytes)
             }

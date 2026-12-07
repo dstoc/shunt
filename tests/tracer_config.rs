@@ -254,7 +254,7 @@ async fn scoped_move_uses_one_request_for_owner_and_integration() {
     });
 
     for (key, explicit, reference) in [
-        ("sk-shu-fixture-only", false, "ops/42"),
+        ("sk-shu-fixture-only", false, "lab/ops/42"),
         ("sk-she-fixture-only", true, "42"),
     ] {
         let mut command = cli();
@@ -263,7 +263,7 @@ async fn scoped_move_uses_one_request_for_owner_and_integration() {
             .env("SHUNT_SERVER", &origin)
             .env("SHUNT_PROJECT", "wrong");
         if explicit {
-            command.args(["--project", "ops"]);
+            command.args(["--project", "lab/ops"]);
         }
         command.args([
             "issue",
@@ -281,7 +281,7 @@ async fn scoped_move_uses_one_request_for_owner_and_integration() {
         assert!(out.stdout.is_empty());
         let (method, path, auth, body) = received.try_recv().unwrap();
         assert_eq!(method, Method::POST);
-        assert_eq!(path, "/v1/projects/ops/issues/42/move");
+        assert_eq!(path, "/instances/lab/v1/projects/ops/issues/42/move");
         assert_eq!(auth, format!("Bearer {key}"));
         assert_eq!(
             body,
@@ -296,7 +296,7 @@ async fn scoped_move_uses_one_request_for_owner_and_integration() {
         .args([
             "issue",
             "move",
-            "ops/42",
+            "lab/ops/42",
             "--state",
             STATE,
             "--base-version",
@@ -332,14 +332,14 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                     assert_eq!(body, json!({"execution_id":FOREIGN,"base_version":2}));
                 }
                 match uri.path() {
-                    "/v1/projects/ops-7/issues/42"
+                    "/instances/lab/v1/projects/ops-7/issues/42"
                         if headers
                             .get("authorization")
                             .is_some_and(|value| value == "Bearer sk-shu-denied") =>
                     {
                         (StatusCode::FORBIDDEN, Json(json!({})))
                     }
-                    "/v1/projects/ops-7/issues/42" if method == Method::GET => (
+                    "/instances/lab/v1/projects/ops-7/issues/42" if method == Method::GET => (
                         StatusCode::OK,
                         Json(json!({
                             "issue_id": ISSUE,
@@ -348,8 +348,8 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                             "pickup_hold_reason": null,
                         })),
                     ),
-                    "/v1/projects/missing/issues" => (StatusCode::NOT_FOUND, Json(json!({}))),
-                    "/v1/projects/ops-7/issues" if method == Method::POST => {
+                    "/instances/lab/v1/projects/missing/issues" => (StatusCode::NOT_FOUND, Json(json!({}))),
+                    "/instances/lab/v1/projects/ops-7/issues" if method == Method::POST => {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         let forbidden = ["blocked_by", "blocks"].into_iter().any(|field|
                             body[field].as_array().is_some_and(|refs| refs.iter().any(|item| item == "default/42" || item == FOREIGN))
@@ -369,7 +369,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                             (StatusCode::OK, Json(json!({"items":[],"next_cursor":null})))
                         }
                     }
-                    "/v1/issues/43/blockers/42" | "/v1/issues/43/blockers/999" => {
+                    "/v1/issues/43/blockers/42" | "/instances/lab/v1/issues/43/blockers/42" | "/instances/lab/v1/issues/43/blockers/999" => {
                         let status = if uri.path().ends_with("/999") {
                             StatusCode::NOT_FOUND
                         } else {
@@ -377,7 +377,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         };
                         (status, Json(json!(null)))
                     }
-                    path if path == format!("/v1/projects/ops-7/issues/{FOREIGN}/duplicate") => {
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/{FOREIGN}/duplicate") => {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body, json!({"action":"add","target":"42"}));
                         (StatusCode::NO_CONTENT, Json(json!(null)))
@@ -387,7 +387,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                         assert_eq!(body, json!({"action":"move","from":"ops-7/43","to":FOREIGN}));
                         (StatusCode::NO_CONTENT, Json(json!(null)))
                     }
-                    "/v1/projects/ops-7/issues/42/duplicate" => {
+                    "/instances/lab/v1/projects/ops-7/issues/42/duplicate" => {
                         let body: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(body, json!({"action":"move","from":FOREIGN,"to":"43"}));
                         (StatusCode::NO_CONTENT, Json(json!(null)))
@@ -395,40 +395,40 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                     path if path == format!("/v1/projects/wrong/issues/{ISSUE}") => (
                         StatusCode::NOT_FOUND, Json(json!({})),
                     ),
-                    "/v1/projects/ops-7/issues" if uri.query() == Some("number=42") => (
+                    "/instances/lab/v1/projects/ops-7/issues" if uri.query() == Some("number=42") => (
                         StatusCode::OK,
                         Json(json!({"items":[{"number":42,"issue_id":ISSUE}],"next_cursor":null})),
                     ),
-                    "/v1/projects/ops-7/issues/42/folders" => (
+                    "/instances/lab/v1/projects/ops-7/issues/42/folders" => (
                         StatusCode::OK,
                         Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2})),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}/artifacts") || path == "/v1/projects/ops-7/issues/42/artifacts" => (
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/artifacts") || path == "/instances/lab/v1/projects/ops-7/issues/42/artifacts" => (
                         StatusCode::OK,
                         Json(json!({"version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null})),
                     ),
-                    "/v1/projects/ops-7/issues/42/artifacts/versions" => (
+                    "/instances/lab/v1/projects/ops-7/issues/42/artifacts/versions" => (
                         StatusCode::OK,
                         Json(json!({"name":"proof", "current":{
                             "version_id":FOREIGN,"version":1,"issue_version":2,"kind":"folder","content_type":null,
                             "manifest":[{"path":"one.txt","bytes":1,"sha256":"0".repeat(64)}]
                         }, "history":[], "next_before":null})),
                     ),
-                    "/v1/projects/ops-7/issues/42/artifacts/reaffirm" => {
+                    "/instances/lab/v1/projects/ops-7/issues/42/artifacts/reaffirm" => {
                         let actual: Value = serde_json::from_slice(&body).unwrap();
                         assert_eq!(actual, json!({"name":"proof","source_version":FOREIGN,"request_id":ISSUE,"base_version":2}));
                         (StatusCode::OK, Json(json!({"version_id":ISSUE,"version":2,"issue_version":3})))
                     }
-                    path if path == format!("/v1/projects/ops-7/issues/42/folders/{FOREIGN}") => (
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/42/folders/{FOREIGN}") => (
                         StatusCode::OK,
                         Json(json!([{"path":"one.txt","bytes":1,"sha256":"0".repeat(64)}])),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/42/folders/{FOREIGN}/member") => (
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/42/folders/{FOREIGN}/member") => (
                         StatusCode::NOT_FOUND, Json(json!({})),
                     ),
-                    path if path == format!("/v1/projects/ops-7/issues/{ISSUE}")
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}")
                         && method == Method::PATCH => (StatusCode::NO_CONTENT, Json(json!(null))),
-                    path if path == format!("/v1/projects/ops-7/issues/{FOREIGN}") => (
+                    path if path == format!("/instances/lab/v1/projects/ops-7/issues/{FOREIGN}") => (
                         StatusCode::NOT_FOUND, Json(json!({})),
                     ),
                     _ => (StatusCode::OK, Json(json!({"items":[],"next_cursor":null}))),
@@ -457,10 +457,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     create
         .env("SHUNT_API_KEY", "sk-she-fixture-only")
         .env("SHUNT_SERVER", &origin)
-        .env("SHUNT_PROJECT", "default")
+        .env("SHUNT_PROJECT", "lab/default")
         .args([
             "--project",
-            "ops-7",
+            "lab/ops-7",
             "issue",
             "create",
             "--title",
@@ -468,7 +468,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             "--blocked-by",
             "42",
             "--blocks",
-            "ops-7/43",
+            "lab/ops-7/43",
             "--duplicate-of",
             ISSUE,
         ]);
@@ -476,12 +476,12 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         parse_report(bounded_output(create).await)["issue_id"],
         ISSUE
     );
-    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
+    expect(&[(Method::POST, "/instances/lab/v1/projects/ops-7/issues")]);
 
     let mut selected = owner();
     selected.args([
         "--project",
-        "ops-7",
+        "lab/ops-7",
         "issue",
         "create",
         "--title",
@@ -493,8 +493,8 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         parse_report(bounded_output(selected).await)["issue_id"],
         ISSUE
     );
-    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
-    for (explicit, environment) in [(None, "ops-7"), (Some("ops-7"), "default")] {
+    expect(&[(Method::POST, "/instances/lab/v1/projects/ops-7/issues")]);
+    for (explicit, environment) in [(None, "lab/ops-7"), (Some("lab/ops-7"), "lab/default")] {
         for (operation, method) in [
             (&["issue", "list", "--json"][..], Method::GET),
             (&["issue", "create", "--title", "fixture"][..], Method::POST),
@@ -508,21 +508,17 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
                 parse_report(bounded_output(request).await),
                 json!({"items":[],"next_cursor":null})
             );
-            expect(&[(method, "/v1/projects/ops-7/issues")]);
+            expect(&[(method, "/instances/lab/v1/projects/ops-7/issues")]);
         }
     }
 
-    let reference = "ops-7/42";
+    let reference = "lab/ops-7/42";
     for (args, setting) in [
-        (&["issue", "show", reference][..], "default"),
-        (&["issue", "show", "42"][..], "ops-7"),
+        (&["issue", "show", reference][..], "lab/default"),
+        (&["issue", "show", "42"][..], "lab/ops-7"),
         (
-            &["--project", "ops-7", "issue", "show", "42"][..],
-            "default",
-        ),
-        (
-            &["--project", "default", "issue", "show", reference][..],
-            "other",
+            &["--project", "lab/ops-7", "issue", "show", "42"][..],
+            "lab/default",
         ),
     ] {
         let mut show = owner();
@@ -531,11 +527,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         assert_eq!(view["effective_status"], "ready");
         assert_eq!(view["route"], json!({"kind":"external_actor","actor":"ci"}));
         assert!(view["pickup_hold_reason"].is_null());
-        expect(&[(Method::GET, "/v1/projects/ops-7/issues/42")]);
+        expect(&[(Method::GET, "/instances/lab/v1/projects/ops-7/issues/42")]);
     }
 
     for (setting, error) in [
-        (None, "provide a project ID"),
+        (None, "select a project as instance/project"),
         (Some(""), "invalid project ID"),
         (Some("auto"), "reserved"),
     ] {
@@ -554,20 +550,26 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     }
 
     let mut show = owner();
-    show.env("SHUNT_PROJECT", "missing")
+    show.env("SHUNT_PROJECT", "lab/ops-7")
         .args(["issue", "show", ISSUE]);
     parse_report(bounded_output(show).await);
-    expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}"))]);
+    expect(&[(
+        Method::GET,
+        &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}"),
+    )]);
     let mut scoped_uuid = owner();
     scoped_uuid.env("SHUNT_PROJECT", "missing").args([
         "--project",
-        "ops-7",
+        "lab/ops-7",
         "issue",
         "show",
         ISSUE,
     ]);
     parse_report(bounded_output(scoped_uuid).await);
-    expect(&[(Method::GET, &format!("/v1/projects/ops-7/issues/{ISSUE}"))]);
+    expect(&[(
+        Method::GET,
+        &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}"),
+    )]);
     for selector in ["auto", "Ops / West"] {
         let mut invalid = owner();
         invalid.args(["--project", selector, "issue", "show", ISSUE]);
@@ -578,28 +580,34 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         let mut history = owner();
         history.args([
             "--project",
-            "ops-7",
+            "lab/ops-7",
             "issue",
             "show",
             reference,
             "--run",
             FOREIGN,
         ]);
-        assert!(!bounded_output(history).await.status.success());
-        expect(&[]);
+        parse_report(bounded_output(history).await);
+        expect(&[(
+            Method::GET,
+            &format!("/instances/lab/v1/projects/ops-7/issues/{reference}/runs/{FOREIGN}"),
+        )]);
     }
-    for (ambient, issue) in [("default", reference), ("ops-7", "42")] {
+    for (ambient, issue) in [("lab/default", reference), ("lab/ops-7", "42")] {
         let mut actions = owner();
         actions
             .env("SHUNT_PROJECT", ambient)
             .args(["issue", "actions", issue]);
         parse_report(bounded_output(actions).await);
-        expect(&[(Method::GET, "/v1/projects/ops-7/issues/42/workflow")]);
+        expect(&[(
+            Method::GET,
+            "/instances/lab/v1/projects/ops-7/issues/42/workflow",
+        )]);
     }
     let action_args = [
         "issue",
         "transition",
-        "ops-7/42",
+        "lab/ops-7/42",
         "complete",
         "--base-version",
         "2",
@@ -611,21 +619,25 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     parse_report(bounded_output(transition).await);
     expect(&[(
         Method::POST,
-        "/v1/projects/ops-7/issues/42/transition/complete",
-    )]);
-    let mut by_uuid = owner();
-    by_uuid
-        .env("SHUNT_PROJECT", "ignored")
-        .args(["--project", "ops-7", "issue", "actions", ISSUE]);
-    parse_report(bounded_output(by_uuid).await);
-    expect(&[(
-        Method::GET,
-        &format!("/v1/projects/ops-7/issues/{ISSUE}/workflow"),
+        "/instances/lab/v1/projects/ops-7/issues/42/transition/complete",
     )]);
     let mut by_uuid = owner();
     by_uuid.env("SHUNT_PROJECT", "ignored").args([
         "--project",
-        "ops-7",
+        "lab/ops-7",
+        "issue",
+        "actions",
+        ISSUE,
+    ]);
+    parse_report(bounded_output(by_uuid).await);
+    expect(&[(
+        Method::GET,
+        &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/workflow"),
+    )]);
+    let mut by_uuid = owner();
+    by_uuid.env("SHUNT_PROJECT", "ignored").args([
+        "--project",
+        "lab/ops-7",
         "issue",
         "transition",
         ISSUE,
@@ -638,11 +650,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     parse_report(bounded_output(by_uuid).await);
     expect(&[(
         Method::POST,
-        &format!("/v1/projects/ops-7/issues/{ISSUE}/transition/complete"),
+        &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/transition/complete"),
     )]);
     for (args, method, suffix) in [
         (
-            &["issue", "actions", "ops-7/42"][..],
+            &["issue", "actions", "lab/ops-7/42"][..],
             Method::GET,
             "workflow",
         ),
@@ -671,21 +683,19 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         .env("SHUNT_AGENT_RUN", ISSUE)
         .env("SHUNT_AGENT_EXECUTION", FOREIGN)
         .env("SHUNT_PROJECT", "ignored")
-        .args(["issue", "handoff", "ops-7/42", "--base-version", "2"]);
+        .args(["issue", "handoff", "lab/ops-7/42", "--base-version", "2"]);
     parse_report(bounded_output(handoff).await);
     expect(&[(
         Method::POST,
         &format!("/v1/agents/{ISSUE}/issues/42/handoff?project=ops-7"),
     )]);
     let mut actions = owner();
-    actions
-        .env("SHUNT_PROJECT", "missing")
-        .args(["issue", "actions", ISSUE]);
-    parse_report(bounded_output(actions).await);
-    expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}/workflow"))]);
+    actions.args(["issue", "actions", ISSUE]);
+    assert!(!bounded_output(actions).await.status.success());
+    expect(&[]);
 
     for (verb, suffix) in [("show", ""), ("usage", "/usage")] {
-        for (ambient, issue) in [("default", reference), ("ops-7", "42")] {
+        for (ambient, issue) in [("lab/default", reference), ("lab/ops-7", "42")] {
             let mut detail = owner();
             detail
                 .env("SHUNT_PROJECT", ambient)
@@ -693,30 +703,36 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             parse_report(bounded_output(detail).await);
             expect(&[(
                 Method::GET,
-                &format!("/v1/projects/ops-7/issues/42/runs/{FOREIGN}{suffix}"),
+                &format!("/instances/lab/v1/projects/ops-7/issues/42/runs/{FOREIGN}{suffix}"),
             )]);
         }
         let mut detail = owner();
         detail
-            .env("SHUNT_PROJECT", "missing")
+            .env("SHUNT_PROJECT", "lab/ops-7")
             .args(["issue", verb, ISSUE, "--run", FOREIGN]);
         parse_report(bounded_output(detail).await);
         expect(&[(
             Method::GET,
-            &format!("/v1/issues/{ISSUE}/runs/{FOREIGN}{suffix}"),
+            &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/runs/{FOREIGN}{suffix}"),
         )]);
     }
 
     for (args, path) in [
-        (&["project", "show"][..], "/v1/projects/ops-7/pickup"),
-        (&["context", "list"], "/v1/projects/ops-7/context/items"),
+        (
+            &["project", "show"][..],
+            "/instances/lab/v1/projects/ops-7/pickup",
+        ),
+        (
+            &["context", "list"],
+            "/instances/lab/v1/projects/ops-7/context/items",
+        ),
         (
             &["usage", "export", "--since", "1", "--until", "2"],
-            "/v1/projects/ops-7/runs/usage?since=1&until=2",
+            "/instances/lab/v1/projects/ops-7/runs/usage?since=1&until=2",
         ),
     ] {
         let mut command = owner();
-        command.env("SHUNT_PROJECT", "ops-7").args(args);
+        command.env("SHUNT_PROJECT", "lab/ops-7").args(args);
         parse_report(bounded_output(command).await);
         expect(&[(Method::GET, path)]);
     }
@@ -729,9 +745,12 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         ),
     ] {
         let mut comment = owner();
-        comment.env("SHUNT_PROJECT", "ops-7").args(args);
+        comment.env("SHUNT_PROJECT", "lab/ops-7").args(args);
         parse_report(bounded_output(comment).await);
-        expect(&[(method, "/v1/projects/ops-7/issues/42/comments")]);
+        expect(&[(
+            method,
+            "/instances/lab/v1/projects/ops-7/issues/42/comments",
+        )]);
     }
     for (args, method, target) in [
         (
@@ -740,7 +759,14 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
             "/v1/projects/auto/issues/42/comments",
         ),
         (
-            &["issue", "comment", "ops-7/42", "--blind", "--body", "note"][..],
+            &[
+                "issue",
+                "comment",
+                "lab/ops-7/42",
+                "--blind",
+                "--body",
+                "note",
+            ][..],
             Method::POST,
             "/v1/projects/ops-7/issues/42/comments",
         ),
@@ -814,7 +840,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         )]);
     }
 
-    for (ambient, issue) in [("default", reference), ("ops-7", "42")] {
+    for (ambient, issue) in [("lab/default", reference), ("lab/ops-7", "42")] {
         let mut revoke = owner();
         revoke
             .env("SHUNT_PROJECT", ambient)
@@ -822,60 +848,69 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         assert!(bounded_output(revoke).await.status.success());
         expect(&[(
             Method::POST,
-            &format!("/v1/projects/ops-7/issues/42/claims/{FOREIGN}/revoke"),
+            &format!("/instances/lab/v1/projects/ops-7/issues/42/claims/{FOREIGN}/revoke"),
         )]);
     }
     let mut revoke = owner();
     revoke
-        .env("SHUNT_PROJECT", "missing")
+        .env("SHUNT_PROJECT", "lab/ops-7")
         .args(["issue", "revoke", ISSUE, "--claim", FOREIGN]);
     assert!(bounded_output(revoke).await.status.success());
     expect(&[(
         Method::POST,
-        &format!("/v1/issues/{ISSUE}/claims/{FOREIGN}/revoke"),
+        &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/claims/{FOREIGN}/revoke"),
     )]);
 
     let mut folder_current = owner();
     folder_current
-        .env("SHUNT_PROJECT", "ops-7")
+        .env("SHUNT_PROJECT", "lab/ops-7")
         .args(["artifact", "current", "42", "proof"]);
     assert!(bounded_output(folder_current).await.status.success());
-    let folders = "/v1/projects/ops-7/issues/42/folders";
-    let artifacts = "/v1/projects/ops-7/issues/42/artifacts";
+    let folders = "/instances/lab/v1/projects/ops-7/issues/42/folders";
+    let artifacts = "/instances/lab/v1/projects/ops-7/issues/42/artifacts";
     expect(&[(
         Method::GET,
-        "/v1/projects/ops-7/issues/42/artifacts?name=proof",
+        "/instances/lab/v1/projects/ops-7/issues/42/artifacts?name=proof",
     )]);
 
     let version = format!("{folders}/{FOREIGN}");
     let mut folder_show = owner();
     folder_show
-        .env("SHUNT_PROJECT", "default")
+        .env("SHUNT_PROJECT", "lab/default")
         .args(["artifact", "show", reference, "proof", "--json"]);
     assert!(bounded_output(folder_show).await.status.success());
     expect(&[(
         Method::GET,
-        "/v1/projects/ops-7/issues/42/artifacts/versions?name=proof",
+        "/instances/lab/v1/projects/ops-7/issues/42/artifacts/versions?name=proof",
     )]);
 
     let mut list = owner();
-    list.env("SHUNT_PROJECT", "default")
-        .args(["artifact", "list", "ops-7/42", "--after", "proof", "--json"]);
+    list.env("SHUNT_PROJECT", "lab/default").args([
+        "artifact",
+        "list",
+        "lab/ops-7/42",
+        "--after",
+        "proof",
+        "--json",
+    ]);
     parse_report(bounded_output(list).await);
     expect(&[(
         Method::GET,
-        "/v1/projects/ops-7/issues/42/artifacts/names?after=proof",
+        "/instances/lab/v1/projects/ops-7/issues/42/artifacts/names?after=proof",
     )]);
 
     let mut list_by_uuid = owner();
     list_by_uuid
-        .env("SHUNT_PROJECT", "ops-7")
+        .env("SHUNT_PROJECT", "lab/ops-7")
         .args(["artifact", "list", ISSUE, "--json"]);
     parse_report(bounded_output(list_by_uuid).await);
-    expect(&[(Method::GET, &format!("/v1/issues/{ISSUE}/artifacts/names"))]);
+    expect(&[(
+        Method::GET,
+        &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/artifacts/names"),
+    )]);
 
     let mut reaffirm = owner();
-    reaffirm.env("SHUNT_PROJECT", "ops-7").args([
+    reaffirm.env("SHUNT_PROJECT", "lab/ops-7").args([
         "artifact",
         "reaffirm",
         "42",
@@ -889,7 +924,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     assert_eq!(parse_report(bounded_output(reaffirm).await)["version"], 2);
     expect(&[(
         Method::POST,
-        "/v1/projects/ops-7/issues/42/artifacts/reaffirm",
+        "/instances/lab/v1/projects/ops-7/issues/42/artifacts/reaffirm",
     )]);
 
     let root = tempfile::tempdir().unwrap();
@@ -898,7 +933,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     std::fs::write(source.join("one.txt"), "fixture").unwrap();
     let mut folder_upload = owner();
     folder_upload
-        .env("SHUNT_PROJECT", "ops-7")
+        .env("SHUNT_PROJECT", "lab/ops-7")
         .args(["artifact", "attach", "42", "proof", "--folder"])
         .arg(&source)
         .args(["--base-version", "1", "--request-id", FOREIGN]);
@@ -912,7 +947,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     let out = root.path().join("proof");
     let mut folder_download = owner();
     folder_download
-        .env("SHUNT_PROJECT", "ops-7")
+        .env("SHUNT_PROJECT", "lab/ops-7")
         .args(["artifact", "get", "42", "proof", "--version", "1", "--out"])
         .arg(&out);
     let output = bounded_output(folder_download).await;
@@ -926,29 +961,29 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     for (verb, method) in [("block", Method::PUT), ("unblock", Method::DELETE)] {
         let mut blocker = owner();
         blocker
-            .env("SHUNT_PROJECT", "ops-7")
-            .args(["issue", verb, "default/42", "43"]);
+            .env("SHUNT_PROJECT", "lab/ops-7")
+            .args(["issue", verb, "lab/default/42", "43"]);
         assert!(bounded_output(blocker).await.status.success());
         expect(&[(
             method,
-            "/v1/issues/43/blockers/42?dependent_project=ops-7&prerequisite_project=default",
+            "/instances/lab/v1/issues/43/blockers/42?dependent_project=ops-7&prerequisite_project=default",
         )]);
     }
 
     let mut blocker = owner();
     blocker
-        .env("SHUNT_PROJECT", "ops-7")
-        .args(["issue", "block", "default/999", "43"]);
+        .env("SHUNT_PROJECT", "lab/ops-7")
+        .args(["issue", "block", "lab/default/999", "43"]);
     let denied = bounded_output(blocker).await;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("HTTP 404"));
     expect(&[(
         Method::PUT,
-        "/v1/issues/43/blockers/999?dependent_project=ops-7&prerequisite_project=default",
+        "/instances/lab/v1/issues/43/blockers/999?dependent_project=ops-7&prerequisite_project=default",
     )]);
 
     let mut duplicate = owner();
-    duplicate.env("SHUNT_PROJECT", "default").args([
+    duplicate.env("SHUNT_PROJECT", "lab/default").args([
         "issue",
         "duplicate",
         "add",
@@ -958,32 +993,39 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     assert!(bounded_output(duplicate).await.status.success());
     expect(&[(
         Method::POST,
-        &format!("/v1/projects/ops-7/issues/{FOREIGN}/duplicate"),
+        &format!("/instances/lab/v1/projects/ops-7/issues/{FOREIGN}/duplicate"),
     )]);
 
     let mut duplicate = owner();
-    duplicate.env("SHUNT_PROJECT", "ops-7").args([
+    duplicate.env("SHUNT_PROJECT", "lab/ops-7").args([
         "issue",
         "duplicate",
         "move",
         "42",
         FOREIGN,
-        "ops-7/43",
+        "lab/ops-7/43",
     ]);
     assert!(bounded_output(duplicate).await.status.success());
-    expect(&[(Method::POST, "/v1/projects/ops-7/issues/42/duplicate")]);
+    expect(&[(
+        Method::POST,
+        "/instances/lab/v1/projects/ops-7/issues/42/duplicate",
+    )]);
 
     let mut duplicate = owner();
-    duplicate
-        .env("SHUNT_PROJECT", "ops-7")
-        .args(["issue", "duplicate", "add", "42", "default/43"]);
+    duplicate.env("SHUNT_PROJECT", "lab/ops-7").args([
+        "issue",
+        "duplicate",
+        "add",
+        "42",
+        "lab/default/43",
+    ]);
     let denied = bounded_output(duplicate).await;
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("same project"));
     expect(&[]);
 
     let mut duplicate = owner();
-    duplicate.env("SHUNT_PROJECT", "missing").args([
+    duplicate.env("SHUNT_PROJECT", "lab/ops-7").args([
         "issue",
         "duplicate",
         "remove",
@@ -991,7 +1033,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         FOREIGN,
     ]);
     assert!(bounded_output(duplicate).await.status.success());
-    expect(&[(Method::POST, &format!("/v1/issues/{ISSUE}/duplicate"))]);
+    expect(&[(
+        Method::POST,
+        &format!("/instances/lab/v1/projects/ops-7/issues/{ISSUE}/duplicate"),
+    )]);
 
     let run = || {
         let mut command = cli();
@@ -1005,7 +1050,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     };
     let mut file_upload = run();
     file_upload
-        .args(["artifact", "attach", "ops-7/42", "proof", "--file"])
+        .args(["artifact", "attach", "lab/ops-7/42", "proof", "--file"])
         .arg(source.join("one.txt"))
         .args(["--base-version", "1", "--request-id", FOREIGN]);
     parse_report(bounded_output(file_upload).await);
@@ -1018,7 +1063,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     )]);
     let actor = format!("run_id={ISSUE}&execution_id={FOREIGN}");
     let mut block = run();
-    block.args(["issue", "block", "ops-7/42", "43"]);
+    block.args(["issue", "block", "lab/ops-7/42", "43"]);
     assert!(bounded_output(block).await.status.success());
     expect(&[(
         Method::PUT,
@@ -1033,7 +1078,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     )]);
 
     let mut duplicate = run();
-    duplicate.args(["issue", "duplicate", "move", "42", "ops-7/43", FOREIGN]);
+    duplicate.args(["issue", "duplicate", "move", "42", "lab/ops-7/43", FOREIGN]);
     assert!(bounded_output(duplicate).await.status.success());
     expect(&[(
         Method::POST,
@@ -1051,10 +1096,10 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "1",
     ]);
     assert!(bounded_output(edit).await.status.success());
-    expect(&[(Method::PATCH, "/v1/projects/ops-7/issues/42")]);
+    expect(&[(Method::PATCH, "/instances/lab/v1/projects/ops-7/issues/42")]);
     for (args, path) in [
         (
-            &["issue", "park", "ops-7/42", "--base-version", "2"][..],
+            &["issue", "park", "lab/ops-7/42", "--base-version", "2"][..],
             "park",
         ),
         (
@@ -1083,11 +1128,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         ),
     ] {
         let mut write = owner();
-        write.env("SHUNT_PROJECT", "ops-7").args(args);
+        write.env("SHUNT_PROJECT", "lab/ops-7").args(args);
         assert!(bounded_output(write).await.status.success());
         expect(&[(
             Method::POST,
-            &format!("/v1/projects/ops-7/issues/42/{path}"),
+            &format!("/instances/lab/v1/projects/ops-7/issues/42/{path}"),
         )]);
     }
 
@@ -1095,24 +1140,24 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         let mut create = owner();
         create.args([
             "--project",
-            "ops-7",
+            "lab/ops-7",
             "issue",
             "create",
             "--title",
             "fixture",
             flag,
-            "default/42",
+            "lab/default/42",
         ]);
         let result = bounded_output(create).await;
         assert!(!result.status.success() && result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
-        expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
+        expect(&[(Method::POST, "/instances/lab/v1/projects/ops-7/issues")]);
     }
 
     let mut create = owner();
     create.args([
         "--project",
-        "ops-7",
+        "lab/ops-7",
         "issue",
         "create",
         "--title",
@@ -1123,11 +1168,11 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     let result = bounded_output(create).await;
     assert!(!result.status.success() && result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("HTTP 404"));
-    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
+    expect(&[(Method::POST, "/instances/lab/v1/projects/ops-7/issues")]);
     let mut create = owner();
     create.args([
         "--project",
-        "ops-7",
+        "lab/ops-7",
         "issue",
         "create",
         "--title",
@@ -1135,7 +1180,7 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "--blocked-by",
         "42",
         "--blocks",
-        "ops-7/43",
+        "lab/ops-7/43",
         "--duplicate-of",
         ISSUE,
     ]);
@@ -1143,16 +1188,21 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         parse_report(bounded_output(create).await)["issue_id"],
         ISSUE
     );
-    expect(&[(Method::POST, "/v1/projects/ops-7/issues")]);
+    expect(&[(Method::POST, "/instances/lab/v1/projects/ops-7/issues")]);
 
-    for selector in ["ops / Night Shift", "Ops/Night Shift", "auto", "missing"] {
+    for selector in [
+        "ops / Night Shift",
+        "Ops/Night Shift",
+        "auto",
+        "lab/missing",
+    ] {
         let mut list = owner();
         list.args(["--project", selector, "issue", "list", "--json"]);
         let output = bounded_output(list).await;
         assert!(!output.status.success() && output.stdout.is_empty());
-        if selector == "missing" {
+        if selector == "lab/missing" {
             assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
-            expect(&[(Method::GET, "/v1/projects/missing/issues")]);
+            expect(&[(Method::GET, "/instances/lab/v1/projects/missing/issues")]);
         } else {
             expect(&[]);
         }
@@ -1170,20 +1220,25 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
     let output = bounded_output(denied).await;
     assert!(!output.status.success() && output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 403"));
-    expect(&[(Method::GET, "/v1/projects/ops-7/issues/42")]);
+    expect(&[(Method::GET, "/instances/lab/v1/projects/ops-7/issues/42")]);
 
     let mut list_projects = owner();
-    list_projects
-        .env("SHUNT_PROJECT", "missing")
-        .args(["project", "list", "--after", "default"]);
+    list_projects.env("SHUNT_PROJECT", "missing").args([
+        "--instance",
+        "lab",
+        "project",
+        "list",
+        "--after",
+        "default",
+    ]);
     assert!(parse_report(bounded_output(list_projects).await)["items"].is_array());
-    expect(&[(Method::GET, "/v1/projects?after=default")]);
+    expect(&[(Method::GET, "/instances/lab/v1/projects?after=default")]);
 
     let mut create_project = owner();
     create_project.env("SHUNT_PROJECT", "missing").args([
         "project",
         "create",
-        "ops-7",
+        "lab/ops-7",
         "--name",
         NAME,
         "--workflow-id",
@@ -1192,24 +1247,40 @@ async fn project_ids_are_sent_directly_and_issue_show_uses_one_request() {
         "1",
     ]);
     parse_report(bounded_output(create_project).await);
-    expect(&[(Method::POST, "/v1/projects")]);
+    expect(&[(Method::POST, "/instances/lab/v1/projects")]);
 
-    let mut unsupported = owner();
-    unsupported.args([
-        "--project",
-        "ops-7",
-        "issue",
-        "edit",
-        "1",
-        "--task",
-        "fixture",
-        "--base-version",
-        "1",
-    ]);
-    let output = bounded_output(unsupported).await;
-    assert!(!output.status.success() && output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--project is supported only"));
-    expect(&[]);
+    for args in [
+        &[
+            "--instance",
+            "lab",
+            "--project",
+            "ops-7",
+            "issue",
+            "show",
+            "42",
+        ][..],
+        &[
+            "--instance",
+            "lab",
+            "--project",
+            "lab/ops-7",
+            "issue",
+            "show",
+            "42",
+        ],
+        &["--project", "lab/default", "issue", "show", reference],
+        &["issue", "show", "ops-7/42"],
+        &["issue", "show", ISSUE],
+    ] {
+        let mut unsupported = owner();
+        unsupported.args(args);
+        let output = bounded_output(unsupported).await;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        expect(&[]);
+    }
     server.abort();
 }
 
@@ -1404,8 +1475,8 @@ fn nested_help_describes_operands_without_key_instructions() {
         ),
         (
             "shu",
-            &["backup", "restore"],
-            &["New directory for the restored database"],
+            &["instance", "restore"],
+            &["New deployment directory"],
         ),
     ] {
         let output = cli()
@@ -1745,7 +1816,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             for name in ["issue", "workflow", "agent", "run", "serve", "execute"] {
                 assert!(!entry(name));
             }
-            assert!(entry("backup") && entry("config"));
+            assert!(!entry("backup") && entry("config"));
         }
     }
 
@@ -1764,11 +1835,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
         assert!(entry("transition"));
     }
     for (key, issue, diagnostic) in [
-        (
-            integration,
-            "1",
-            "provide an issue UUID or an explicit project",
-        ),
+        (integration, "1", "select a project as instance/project"),
         (run, "default/1", "configure SHUNT_AGENT_RUN"),
     ] {
         let result = bounded_output(render(key, &["issue", "actions", issue])).await;
@@ -1841,7 +1908,7 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
             "NDJSON Output",
             "Each stdout line is one frame.",
             "ISSUE emits IssueActivity events.",
-            "--queue emits ActorEvent events for the configured project.",
+            "--queue emits ActorEvent events for the selected instance’s default project.",
             "type WatchFrame =",
             "issue: WorkflowView",
             "issues: Array<ActorIssue>",
@@ -2038,7 +2105,9 @@ async fn typed_help_is_offline_and_preserves_the_full_parser() {
     .await;
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--project is supported only"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("project reference as instance/project")
+    );
     for key in [owner, integration] {
         let mut partial_actions = render(key, &["issue", "actions", id]);
         partial_actions.env("SHUNT_AGENT_RUN", id);
@@ -2082,8 +2151,8 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
         (
             "sk-shn-synthetic-runner",
             &[],
-            &["runner", "backup", "config"],
-            &["agent", "run", "issue", "workflow", "serve"],
+            &["runner", "config"],
+            &["agent", "run", "issue", "workflow", "serve", "backup"],
         ),
         (
             "sk-shr-synthetic-run",
@@ -2098,12 +2167,6 @@ async fn missing_command_help_uses_key_kind_and_retains_usage_error_status() {
                 "create",
             ],
             &["activate"],
-        ),
-        (
-            "sk-shn-synthetic-runner",
-            &["backup"],
-            &["create", "verify", "restore"],
-            &[],
         ),
     ] {
         let mut command = cli();
@@ -2172,12 +2235,12 @@ async fn typed_placeholders_are_forwarded_verbatim() {
         (
             "sk-shu-synthetic-owner.+=!",
             &["issue", "show", id][..],
-            format!("/v1/issues/{id}"),
+            format!("/instances/lab/v1/projects/ops/issues/{id}"),
         ),
         (
             "sk-she-synthetic-integration.*",
             &["issue", "actions", id],
-            format!("/v1/issues/{id}/workflow"),
+            format!("/instances/lab/v1/integration/projects/ops/issues/{id}/workflow"),
         ),
         (
             "sk-shn-synthetic-runner!?",
@@ -2194,6 +2257,7 @@ async fn typed_placeholders_are_forwarded_verbatim() {
         command
             .env("SHUNT_API_KEY", key)
             .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "lab/ops")
             .args(args);
         if key.starts_with("sk-shr-") {
             command
@@ -2484,6 +2548,7 @@ async fn artifact_show_validates_every_manifest_and_caps_current_metadata() {
         let mut command = cli();
         command
             .env("SHUNT_SERVER", &url)
+            .env("SHUNT_PROJECT", "lab/ops")
             .env("SHUNT_API_KEY", "sk-shu-synthetic-owner");
         command
     };
@@ -2636,9 +2701,15 @@ async fn membership_and_consent_invoke_one_operation_without_a_lookup() {
     });
     let fingerprint = "ab".repeat(32);
     for (args, method, path) in [
-        (vec!["member", "list"], Method::GET, "/v1/members"),
+        (
+            vec!["--instance", "lab", "member", "list"],
+            Method::GET,
+            "/instances/lab/v1/members",
+        ),
         (
             vec![
+                "--instance",
+                "lab",
                 "member",
                 "grant",
                 "alice",
@@ -2646,29 +2717,29 @@ async fn membership_and_consent_invoke_one_operation_without_a_lookup() {
                 fingerprint.as_str(),
             ],
             Method::POST,
-            "/v1/members",
+            "/instances/lab/v1/members",
         ),
         (
-            vec!["member", "revoke", "alice"],
+            vec!["--instance", "lab", "member", "revoke", "alice"],
             Method::POST,
-            "/v1/members/alice/revoke",
+            "/instances/lab/v1/members/alice/revoke",
         ),
         (
-            vec!["issue", "consent", "ops/42"],
+            vec!["issue", "consent", "lab/ops/42"],
             Method::GET,
-            "/v1/projects/ops/issues/42/runner-consent",
+            "/instances/lab/v1/projects/ops/issues/42/runner-consent",
         ),
         (
             vec![
                 "issue",
                 "consent",
-                "ops/42",
+                "lab/ops/42",
                 "--deny",
                 "--base-version",
                 "4",
             ],
             Method::PUT,
-            "/v1/projects/ops/issues/42/runner-consent",
+            "/instances/lab/v1/projects/ops/issues/42/runner-consent",
         ),
     ] {
         let mut command = cli();
@@ -2790,15 +2861,15 @@ async fn scoped_proposal_review_uses_one_request() {
     });
     for (decision, reference, issue, explicit, fallback) in [
         ("approve", ISSUE, ISSUE, true, Some("other")),
-        ("reject", "ops/42", "42", false, Some("other")),
-        ("approve", "42", "42", false, Some("ops")),
+        ("reject", "lab/ops/42", "42", false, Some("other")),
+        ("approve", "42", "42", false, Some("lab/ops")),
     ] {
         let mut command = cli();
         command
             .env("SHUNT_API_KEY", KEY)
             .env("SHUNT_SERVER", &origin);
         if explicit {
-            command.args(["--project", "ops"]);
+            command.args(["--project", "lab/ops"]);
         }
         if let Some(project) = fallback {
             command.env("SHUNT_PROJECT", project);
@@ -2811,7 +2882,10 @@ async fn scoped_proposal_review_uses_one_request() {
         );
         let (method, path, authorization, body) = seen.try_recv().unwrap();
         assert_eq!(method, Method::POST);
-        assert_eq!(path, format!("/v1/projects/ops/issues/{issue}/review"));
+        assert_eq!(
+            path,
+            format!("/instances/lab/v1/projects/ops/issues/{issue}/review")
+        );
         assert_eq!(authorization, format!("Bearer {KEY}"));
         assert_eq!(body, json!({"decision":decision,"base_version":2}));
         assert!(seen.try_recv().is_err());
@@ -3112,7 +3186,7 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
             .args(&args[1..]);
         command
     };
-    let path = |project| format!("/v1/projects/{project}/states/{STATE}/journal");
+    let path = |project| format!("/instances/lab/v1/projects/{project}/states/{STATE}/journal");
     let explicit = path("ops");
     let from_env = path("from-env");
     let calls: &[(&[&str], Method, &str, Option<Value>)] = &[
@@ -3151,9 +3225,9 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
         ),
     ];
     for (n, (args, method, expected_path, body)) in calls.iter().enumerate() {
-        let mut command = run((n != 0).then_some("ops"), args);
+        let mut command = run((n != 0).then_some("lab/ops"), args);
         if n == 0 {
-            command.env("SHUNT_PROJECT", "from-env");
+            command.env("SHUNT_PROJECT", "lab/from-env");
         }
         assert_eq!(
             parse_report(bounded_output(command).await),
@@ -3165,7 +3239,20 @@ async fn scoped_journal_commands_use_exactly_one_project_state_request() {
         );
         assert!(seen.try_recv().is_err(), "journal made an extra request");
     }
-    for project in [None, Some("auto"), Some("ops/other")] {
+    assert_eq!(
+        parse_report(bounded_output(run(Some("work/ops"), &["show"])).await),
+        json!({"ok":true})
+    );
+    assert_eq!(
+        seen.try_recv().unwrap(),
+        (
+            Method::GET,
+            explicit.replacen("/instances/lab", "/instances/work", 1),
+            None
+        )
+    );
+    assert!(seen.try_recv().is_err());
+    for project in [None, Some("auto"), Some("ops/other/extra")] {
         assert!(
             !bounded_output(run(project, &["show"]))
                 .await
@@ -3220,8 +3307,7 @@ async fn integration_context_and_journal_use_one_instance_project_request() {
         cmd.env("SHUNT_SERVER", &origin)
             .env("SHUNT_API_KEY", KEY)
             .env("SHUNT_PROJECT", "not-selected")
-            .env("SHUNT_INSTANCE", "not-selected")
-            .args(["--instance", "work", "--project", "ops"])
+            .args(["--project", "work/ops"])
             .args(args);
         cmd
     };
@@ -3341,7 +3427,7 @@ async fn direct_issue_watch_opens_only_one_scoped_request() {
         let mut cmd = cli();
         cmd.env("SHUNT_API_KEY", KEY)
             .env("SHUNT_SERVER", &origin)
-            .env("SHUNT_PROJECT", "ops")
+            .env("SHUNT_PROJECT", "lab/ops")
             .args(extra)
             .args([
                 "issue",
@@ -3356,12 +3442,20 @@ async fn direct_issue_watch_opens_only_one_scoped_request() {
         cmd
     };
     for (flags, reference, path) in [
-        (&[][..], "ops/42", "/v1/projects/ops/issues/42/activity"),
-        (&[][..], "42", "/v1/projects/ops/issues/42/activity"),
         (
-            &["--project", "ops"],
+            &[][..],
+            "lab/ops/42",
+            "/instances/lab/v1/projects/ops/issues/42/activity",
+        ),
+        (
+            &[][..],
+            "42",
+            "/instances/lab/v1/projects/ops/issues/42/activity",
+        ),
+        (
+            &["--project", "lab/ops"],
             ISSUE,
-            "/v1/projects/ops/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/activity",
+            "/instances/lab/v1/projects/ops/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/activity",
         ),
     ] {
         let out = bounded_output(run(flags, reference)).await;
@@ -3376,7 +3470,7 @@ async fn direct_issue_watch_opens_only_one_scoped_request() {
         );
         assert!(received.try_recv().is_err());
     }
-    let conflict = bounded_output(run(&["--project", "wrong"], "ops/42")).await;
+    let conflict = bounded_output(run(&["--project", "wrong"], "lab/ops/42")).await;
     assert!(!conflict.status.success());
     assert!(received.try_recv().is_err());
     server.abort();
@@ -3404,7 +3498,12 @@ async fn issue_watch_uses_one_open_request_and_fails_on_interrupted_replay() {
                 assert_eq!(headers["authorization"], "Bearer sk-shr-fixture-only");
                 assert_eq!(headers["accept"], "text/event-stream");
                 let interrupted = uri.query().unwrap().contains("after=0");
-                requests.send((method, uri)).unwrap();
+                let instance = headers.get("shunt-expect-instance").cloned();
+                let foreign = instance.as_ref().is_some_and(|value| value == "lab");
+                requests.send((method, uri, instance)).unwrap();
+                if foreign {
+                    return Err(StatusCode::NOT_FOUND);
+                }
                 let body = async_stream::stream! {
                     yield Ok::<_, std::io::Error>("data: {\"type\":\"opened\",\"high_water\":\"cursor\"}\n\n");
                     if interrupted {
@@ -3413,26 +3512,33 @@ async fn issue_watch_uses_one_open_request_and_fails_on_interrupted_replay() {
                         yield Err(std::io::Error::other("fixture read error"));
                     }
                 };
-                ([("content-type", "text/event-stream")], axum::body::Body::from_stream(body))
+                Ok(([("content-type", "text/event-stream")], axum::body::Body::from_stream(body)))
             }
         });
         axum::serve(listener, app).await.unwrap();
     });
-    let command = || {
+    let command = |selected: Option<&str>| {
         let mut command = cli();
         command
             .env("SHUNT_SERVER", &origin)
             .env("SHUNT_API_KEY", "sk-shr-fixture-only")
             .env("SHUNT_PROJECT", "ignored-by-run")
             .env("SHUNT_AGENT_RUN", RUN)
-            .env("SHUNT_AGENT_EXECUTION", EXECUTION)
-            .args(["issue", "watch"]);
+            .env("SHUNT_AGENT_EXECUTION", EXECUTION);
+        if let Some(project) = selected {
+            command.args(["--project", project]);
+        }
+        command.args(["issue", "watch"]);
         command
     };
-    let mut expect = |path: &str, snapshot: bool, after: Option<&str>| {
-        let (method, uri) = received.try_recv().unwrap();
+    let mut expect = |path: &str, snapshot: bool, after: Option<&str>, instance: Option<&str>| {
+        let (method, uri, assertion) = received.try_recv().unwrap();
         assert_eq!(method, Method::GET);
         assert_eq!(uri.path(), path);
+        assert_eq!(
+            assertion.as_ref().map(|value| value.to_str().unwrap()),
+            instance
+        );
         let mut query = uri
             .query()
             .unwrap()
@@ -3452,36 +3558,84 @@ async fn issue_watch_uses_one_open_request_and_fails_on_interrupted_replay() {
             "unexpected preflight or second request"
         );
     };
-    for (args, path, snapshot, after) in [
+    for (selected, args, project, operand, snapshot, after, instance) in [
+        (None, vec![ISSUE], "auto", ISSUE, false, None, None),
         (
-            vec![ISSUE],
-            format!("/v1/projects/auto/issues/{ISSUE}/activity"),
-            false,
             None,
-        ),
-        (
             vec!["42", "--snapshot"],
-            "/v1/projects/auto/issues/42/activity".to_owned(),
+            "auto",
+            "42",
             true,
             None,
+            None,
         ),
         (
+            None,
             vec!["ops/42", "--after", "opaque-token"],
-            "/v1/projects/ops/issues/42/activity".to_owned(),
+            "ops",
+            "42",
             false,
             Some("opaque-token"),
+            None,
+        ),
+        (
+            Some("work/ops"),
+            vec![ISSUE],
+            "ops",
+            ISSUE,
+            false,
+            None,
+            Some("work"),
+        ),
+        (
+            Some("work/ops"),
+            vec!["42"],
+            "ops",
+            "42",
+            false,
+            None,
+            Some("work"),
+        ),
+        (
+            Some("ops"),
+            vec!["work/ops/42"],
+            "ops",
+            "42",
+            false,
+            None,
+            Some("work"),
+        ),
+        (
+            Some("lab/ops"),
+            vec![ISSUE],
+            "ops",
+            ISSUE,
+            false,
+            None,
+            Some("lab"),
         ),
     ] {
-        let mut cmd = command();
+        let mut cmd = command(selected);
         cmd.args(args);
-        assert_eq!(
-            parse_report(bounded_output(cmd).await),
-            json!({"type":"opened","high_water":"cursor"})
+        let output = bounded_output(cmd).await;
+        if instance == Some("lab") {
+            assert!(!output.status.success() && output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
+        } else {
+            assert_eq!(
+                parse_report(output),
+                json!({"type":"opened","high_water":"cursor"})
+            );
+        }
+        expect(
+            &format!("/v1/projects/{project}/issues/{operand}/activity"),
+            snapshot,
+            after,
+            instance,
         );
-        expect(&path, snapshot, after);
     }
 
-    let mut interrupted = tokio::process::Command::from(command());
+    let mut interrupted = tokio::process::Command::from(command(None));
     interrupted
         .args(["42", "--after", "0"])
         .kill_on_drop(true)
@@ -3500,7 +3654,12 @@ async fn issue_watch_uses_one_open_request_and_fails_on_interrupted_replay() {
             expected
         );
     }
-    expect("/v1/projects/auto/issues/42/activity", false, Some("0"));
+    expect(
+        "/v1/projects/auto/issues/42/activity",
+        false,
+        Some("0"),
+        None,
+    );
     fail.notify_one();
     let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
         .await
@@ -3510,6 +3669,21 @@ async fn issue_watch_uses_one_open_request_and_fails_on_interrupted_replay() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("activity stream interrupted"), "{stderr}");
     assert!(!stderr.contains("fixture read error"), "{stderr}");
+
+    for (selected, reason) in [
+        ("lab/ops", "run issue references cannot cross instances"),
+        ("work/other", "--project does not match the issue reference"),
+    ] {
+        let mut cmd = command(Some(selected));
+        cmd.arg("work/ops/42");
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+        assert!(
+            received.try_recv().is_err(),
+            "unexpected request for conflicting scope"
+        );
+    }
     server.abort();
 }
 
@@ -3536,7 +3710,7 @@ async fn issue_labels_make_one_qualified_request() {
     });
     for (args, method, path, edit) in [
         (
-            vec!["issue", "label", "list", "ops/42"],
+            vec!["issue", "label", "list", "lab/ops/42"],
             Method::GET,
             "/instances/lab/v1/projects/ops/issues/42/labels".to_owned(),
             Value::Null,
@@ -3544,7 +3718,7 @@ async fn issue_labels_make_one_qualified_request() {
         (
             vec![
                 "--project",
-                "ops",
+                "lab/ops",
                 "issue",
                 "label",
                 "add",
@@ -3575,8 +3749,7 @@ async fn issue_labels_make_one_qualified_request() {
         let mut command = cli();
         command
             .env("SHUNT_SERVER", &origin)
-            .env("SHUNT_INSTANCE", "lab")
-            .env("SHUNT_PROJECT", "fallback")
+            .env("SHUNT_PROJECT", "lab/fallback")
             .env("SHUNT_API_KEY", "sk-shu-label-fixture")
             .args(args);
         assert_eq!(
@@ -3600,7 +3773,7 @@ async fn issue_labels_make_one_qualified_request() {
         command
             .env("SHUNT_SERVER", &origin)
             .env("SHUNT_API_KEY", credential)
-            .args(["issue", "label", "list", "ops/42"]);
+            .args(["issue", "label", "list", "lab/ops/42"]);
         assert!(!bounded_output(command).await.status.success());
         assert!(received.try_recv().is_err());
     }
@@ -3636,7 +3809,7 @@ async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
             None,
             &[
                 "comment-edit",
-                "ops/42",
+                "lab/ops/42",
                 "3",
                 "--base-revision",
                 "2",
@@ -3655,7 +3828,7 @@ async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
         ),
         (
             None,
-            &["comment-history", "ops/42", "3", "--after", "1"][..],
+            &["comment-history", "lab/ops/42", "3", "--after", "1"][..],
             (
                 Method::GET,
                 "/instances/lab/v1/projects/ops/issues/42/comments/3/history?after=1".to_owned(),
@@ -3663,7 +3836,7 @@ async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
             ),
         ),
         (
-            Some("explicit"),
+            Some("lab/explicit"),
             &["comment-history", ISSUE, "3"][..],
             (
                 Method::GET,
@@ -3685,8 +3858,7 @@ async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
         command
             .env("SHUNT_API_KEY", "sk-shu-fixture")
             .env("SHUNT_SERVER", &origin)
-            .env("SHUNT_PROJECT", "ambient")
-            .args(["--instance", "lab"]);
+            .env("SHUNT_PROJECT", "lab/ambient");
         if let Some(project) = project {
             command.args(["--project", project]);
         }
@@ -3702,10 +3874,10 @@ async fn direct_comment_edits_and_history_make_one_scoped_request_each() {
         .env("SHUNT_SERVER", &origin)
         .args([
             "--project",
-            "different",
+            "lab/different",
             "issue",
             "comment-history",
-            "ops/42",
+            "lab/ops/42",
             "3",
         ]);
     let output = bounded_output(rejected).await;
@@ -3753,23 +3925,22 @@ async fn qualified_integration_preflight_makes_one_project_bound_request() {
     });
     for (args, path) in [
         (
-            vec!["--project", "ops", "issue", "actions", ISSUE],
+            vec!["--project", "lab/ops", "issue", "actions", ISSUE],
             format!("/instances/lab/v1/integration/projects/ops/issues/{ISSUE}/workflow"),
         ),
         (
-            vec!["issue", "actions", "ops/42"],
+            vec!["issue", "actions", "lab/ops/42"],
             "/instances/lab/v1/integration/projects/ops/issues/42/workflow".into(),
         ),
         (
             vec!["issue", "actions", ISSUE],
-            format!("/instances/lab/v1/issues/{ISSUE}/workflow"),
+            format!("/instances/lab/v1/integration/projects/ops/issues/{ISSUE}/workflow"),
         ),
     ] {
         let mut command = cli();
         command
             .env("SHUNT_SERVER", &url)
-            .env("SHUNT_INSTANCE", "lab")
-            .env("SHUNT_PROJECT", "not-selected-for-an-integration")
+            .env("SHUNT_PROJECT", "lab/ops")
             .env("SHUNT_API_KEY", "sk-she-test")
             .args(args);
         assert_eq!(
@@ -3825,7 +3996,6 @@ async fn integration_transition_uses_one_request_without_project_fallback() {
         let mut command = cli();
         command
             .env("SHUNT_SERVER", &origin)
-            .env("SHUNT_INSTANCE", "lab")
             .env("SHUNT_PROJECT", "not-selected-for-an-integration")
             .env("SHUNT_API_KEY", "sk-she-test");
         if let Some(project) = project {
@@ -3849,31 +4019,25 @@ async fn integration_transition_uses_one_request_without_project_fallback() {
     };
     for (project, reference, path, success) in [
         (
-            Some("ops"),
+            Some("lab/ops"),
             ISSUE,
             format!("/v1/integration/projects/ops/issues/{ISSUE}/transition/accept"),
             true,
         ),
         (
-            Some("ops"),
+            Some("lab/ops"),
             "42",
             "/v1/integration/projects/ops/issues/42/transition/accept".into(),
             true,
         ),
         (
             None,
-            "ops/42",
+            "lab/ops/42",
             "/v1/integration/projects/ops/issues/42/transition/accept".into(),
             true,
         ),
         (
-            None,
-            ISSUE,
-            format!("/v1/integration/issues/{ISSUE}/transition/accept"),
-            true,
-        ),
-        (
-            Some("missing"),
+            Some("lab/missing"),
             ISSUE,
             format!("/v1/integration/projects/missing/issues/{ISSUE}/transition/accept"),
             false,
@@ -3898,8 +4062,9 @@ async fn integration_transition_uses_one_request_without_project_fallback() {
     }
     for (project, issue) in [
         (None, "42"),
+        (None, ISSUE),
         (Some("auto"), ISSUE),
-        (Some("other"), "ops/42"),
+        (Some("other"), "lab/ops/42"),
     ] {
         assert!(
             !bounded_output(transition(project, issue))
@@ -3909,5 +4074,498 @@ async fn integration_transition_uses_one_request_without_project_fallback() {
         );
         assert!(received.try_recv().is_err());
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn qualified_issue_show_uses_one_instance_scoped_request() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let sent = sent.clone();
+            async move {
+                sent.send((method, uri)).unwrap();
+                Json(json!({"number": 42}))
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let command = || {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shu-fixture");
+        command
+    };
+    for (args, project) in [
+        (vec!["issue", "show", "work/ops/42"], None),
+        (vec!["issue", "show", "42"], Some("work/ops")),
+        (
+            vec!["--project", "work/ops", "issue", "show", "42"],
+            Some("lab/ops"),
+        ),
+    ] {
+        let mut cmd = command();
+        cmd.args(args);
+        if let Some(project) = project {
+            cmd.env("SHUNT_PROJECT", project);
+        }
+        assert_eq!(
+            parse_report(bounded_output(cmd).await),
+            json!({"number": 42})
+        );
+        let (method, uri) = received.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.path(), "/instances/work/v1/projects/ops/issues/42");
+        assert!(received.try_recv().is_err());
+    }
+    for args in [
+        vec!["--project", "lab/ops", "issue", "show", "work/ops/42"],
+        vec!["--instance", "lab", "issue", "show", "work/ops/42"],
+    ] {
+        let mut cmd = command();
+        cmd.args(args);
+        assert!(!bounded_output(cmd).await.status.success());
+        assert!(received.try_recv().is_err());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn deployment_project_commands_route_locally_without_lookup() {
+    const ID: &str = "5dfad185-68e4-4a37-9ded-f2996f309838";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let sent = sent.clone();
+            async move {
+                let list = uri.path().ends_with("/issues");
+                sent.send((method, uri)).unwrap();
+                Json(if list {
+                    json!({"items":[{"issue_id": ID, "number":42, "title":"Scoped fixture",
+                           "version":1, "workflow_revision":1, "workflow_state":"ready"}],
+                           "next_cursor": null})
+                } else {
+                    json!({})
+                })
+            }
+        });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let command = |project: Option<&str>| {
+        let mut command = cli();
+        command
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shu-fixture");
+        if let Some(project) = project {
+            command.env("SHUNT_PROJECT", project);
+        }
+        command
+    };
+    let mut assert_request = |method, path: &str| {
+        let (actual, uri) = received.try_recv().unwrap();
+        assert_eq!(actual, method);
+        assert_eq!(uri.to_string(), path);
+        assert!(received.try_recv().is_err());
+    };
+    let mut list = command(Some("work/ops"));
+    list.args(["issue", "list"]);
+    let listing = bounded_output(list).await;
+    assert!(listing.status.success(), "{listing:?}");
+    let listing = String::from_utf8(listing.stdout).unwrap();
+    let reference = listing
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_eq!(reference, "work/ops/42");
+    assert_request(Method::GET, "/instances/work/v1/projects/ops/issues");
+    let mut show = command(None);
+    show.args(["issue", "show", reference]);
+    parse_report(bounded_output(show).await);
+    assert_request(Method::GET, "/instances/work/v1/projects/ops/issues/42");
+
+    for (args, path) in [
+        (
+            vec!["issue", "show", ID],
+            format!("/instances/work/v1/projects/ops/issues/{ID}"),
+        ),
+        (
+            vec!["issue", "comments", ID],
+            format!("/instances/work/v1/projects/ops/issues/{ID}/comments"),
+        ),
+        (
+            vec!["artifact", "current", ID, "proof"],
+            format!("/instances/work/v1/projects/ops/issues/{ID}/artifacts?name=proof"),
+        ),
+        (
+            vec!["context", "list"],
+            "/instances/work/v1/projects/ops/context/items".into(),
+        ),
+        (
+            vec!["project", "show"],
+            "/instances/work/v1/projects/ops/pickup".into(),
+        ),
+    ] {
+        let mut cmd = command(Some("work/ops"));
+        cmd.args(args);
+        let output = bounded_output(cmd).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_request(Method::GET, &path);
+    }
+
+    let mut comments = command(Some("lab/ops"));
+    comments.args(["--project", "work/ops", "issue", "comments", ID]);
+    assert!(bounded_output(comments).await.status.success());
+    assert_request(
+        Method::GET,
+        &format!("/instances/work/v1/projects/ops/issues/{ID}/comments"),
+    );
+
+    let mut close = command(None);
+    close.args([
+        "issue",
+        "transition",
+        "work/ops/42",
+        "close",
+        "--base-version",
+        "1",
+        "--workflow-revision",
+        "1",
+    ]);
+    let result = bounded_output(close).await;
+    assert!(result.status.success(), "{result:?}");
+    assert_request(
+        Method::POST,
+        "/instances/work/v1/projects/ops/issues/42/transition/close",
+    );
+
+    let mut block = command(None);
+    block.args(["issue", "block", "work/ci/7", "work/ops/42"]);
+    let output = bounded_output(block).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_request(
+        Method::PUT,
+        "/instances/work/v1/issues/42/blockers/7?dependent_project=ops&prerequisite_project=ci",
+    );
+
+    const TARGET: &str = "b1301114-3b77-4aae-9bac-37bfbe912aad";
+    for (verb, method) in [("block", Method::PUT), ("unblock", Method::DELETE)] {
+        let mut cmd = command(Some("work/ops"));
+        cmd.args(["issue", verb, ID, TARGET]);
+        let output = bounded_output(cmd).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_request(
+            method,
+            &format!("/instances/work/v1/issues/{TARGET}/blockers/{ID}"),
+        );
+    }
+    let mut duplicate = command(Some("work/ops"));
+    duplicate.args(["issue", "duplicate", "add", ID, TARGET]);
+    let output = bounded_output(duplicate).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_request(
+        Method::POST,
+        &format!("/instances/work/v1/projects/ops/issues/{ID}/duplicate"),
+    );
+    let mut foreign = command(None);
+    foreign.args(["issue", "block", "work/ops/42", "lab/ci/7"]);
+    let output = bounded_output(foreign).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot cross instances"));
+    assert!(received.try_recv().is_err());
+    for verb in ["move", "approve", "reject"] {
+        let mut cmd = command(None);
+        cmd.env("SHUNT_API_KEY", "sk-she-fixture").args([
+            "--project",
+            "lab/ops",
+            "issue",
+            verb,
+            "work/ops/42",
+        ]);
+        if verb == "move" {
+            cmd.args(["--state", ID]);
+        }
+        cmd.args(["--base-version", "1"]);
+        let output = bounded_output(cmd).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--project does not match"));
+        assert!(received.try_recv().is_err());
+    }
+
+    let mut label = command(None);
+    label.args([
+        "--project",
+        "lab/ops",
+        "issue",
+        "label",
+        "add",
+        "work/ops/42",
+        "triage",
+        "--base-version",
+        "1",
+    ]);
+    let output = bounded_output(label).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--project does not match"));
+    assert!(received.try_recv().is_err());
+
+    let mut attach = command(None);
+    attach.env("SHUNT_API_KEY", "sk-shr-fixture").args([
+        "--project",
+        "lab/ops",
+        "artifact",
+        "attach",
+        "42",
+        "proof",
+        "--link",
+        "https://example.invalid",
+        "--base-version",
+        "1",
+        "--request-id",
+        ID,
+    ]);
+    let output = bounded_output(attach).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--project is not supported"));
+    assert!(received.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
+async fn qualified_project_create_sends_one_request_with_a_local_id() {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app =
+            Router::new().fallback(move |method: Method, uri: Uri, Json(body): Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send((method, uri, body)).unwrap();
+                    Json(json!({"id":"ops"}))
+                }
+            });
+        axum::serve(listener, app).await.unwrap();
+    });
+    let build = |reference: &str, legacy_selector: bool| {
+        let mut command = cli();
+        command
+            .env("SHUNT_API_KEY", "sk-shu-fixture")
+            .env("SHUNT_SERVER", &origin)
+            .env("SHUNT_PROJECT", "other/wrong");
+        if legacy_selector {
+            command.args(["--instance", "wrong"]);
+        }
+        command.args([
+            "project",
+            "create",
+            reference,
+            "--name",
+            "Operations",
+            "--workflow-id",
+            "00000000-0000-0000-0000-000000000001",
+            "--workflow-revision",
+            "3",
+        ]);
+        command
+    };
+    assert_eq!(
+        parse_report(bounded_output(build("work/ops", false)).await)["id"],
+        "ops"
+    );
+    let (method, path, body) = received.try_recv().unwrap();
+    assert_eq!(method, Method::POST);
+    assert_eq!(path.path(), "/instances/work/v1/projects");
+    assert_eq!(
+        body,
+        json!({
+            "id":"ops","name":"Operations","workflow_id":"00000000-0000-0000-0000-000000000001",
+            "workflow_revision":3,
+        })
+    );
+    for (reference, legacy_selector) in [
+        ("work/ops", true),
+        ("work/auto", false),
+        ("work/ops/extra", false),
+    ] {
+        let output = bounded_output(build(reference, legacy_selector)).await;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+    }
+    assert!(
+        received.try_recv().is_err(),
+        "unexpected project lookup or invalid request"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn qualified_run_issue_operands_use_one_request_with_an_instance_assertion() {
+    const RUN: &str = "aaaabbbb-1234-4321-abcd-987654321000";
+    const ISSUE: &str = "30bb3c82-c19c-4c07-ae15-2c9f44405bc2";
+    const EXECUTION: &str = "11112222-1234-4321-abcd-987654321000";
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let app = Router::new().fallback(
+            move |method: Method, uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+                let send = send.clone();
+                async move {
+                    let foreign = headers
+                        .get("shunt-expect-instance")
+                        .is_some_and(|instance| instance == "lab");
+                    send.send((method, uri, headers, body)).unwrap();
+                    if foreign {
+                        Err(StatusCode::NOT_FOUND)
+                    } else {
+                        Ok(Json(json!({})))
+                    }
+                }
+            },
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let command = || {
+        let mut cmd = cli();
+        cmd.env("SHUNT_SERVER", &origin)
+            .env("SHUNT_API_KEY", "sk-shr-test")
+            .env("SHUNT_AGENT_RUN", RUN)
+            .env("SHUNT_AGENT_EXECUTION", EXECUTION);
+        cmd
+    };
+    let mut create = command();
+    create.args([
+        "issue",
+        "create",
+        "--title",
+        "Relation",
+        "--blocked-by",
+        "work/ops/42",
+        "--blocks",
+        "work/ops/7",
+    ]);
+    assert!(bounded_output(create).await.status.success());
+    let (method, uri, headers, body) = requests.try_recv().unwrap();
+    assert_eq!(method, Method::POST);
+    assert_eq!(uri.path(), format!("/v1/agents/{RUN}/issues"));
+    assert_eq!(headers["shunt-expect-instance"], "work");
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["blocked_by"], json!(["ops/42"]));
+    assert_eq!(body["blocks"], json!(["ops/7"]));
+    assert!(requests.try_recv().is_err());
+
+    for (selector, reference, expected_path, hint) in [
+        (None, "42", "/v1/projects/auto/issues/42".to_owned(), None),
+        (None, ISSUE, format!("/v1/issues/{ISSUE}"), None),
+        (
+            None,
+            "ops/42",
+            "/v1/projects/ops/issues/42".to_owned(),
+            None,
+        ),
+        (
+            None,
+            "work/ops/42",
+            "/v1/projects/ops/issues/42".to_owned(),
+            Some("work"),
+        ),
+        (
+            Some("work/ops"),
+            ISSUE,
+            format!("/v1/projects/ops/issues/{ISSUE}"),
+            Some("work"),
+        ),
+        (
+            Some("work/ops"),
+            "42",
+            "/v1/projects/ops/issues/42".to_owned(),
+            Some("work"),
+        ),
+        (
+            Some("ops"),
+            "work/ops/42",
+            "/v1/projects/ops/issues/42".to_owned(),
+            Some("work"),
+        ),
+        (
+            Some("lab/ops"),
+            ISSUE,
+            format!("/v1/projects/ops/issues/{ISSUE}"),
+            Some("lab"),
+        ),
+    ] {
+        let mut show = command();
+        if let Some(selector) = selector {
+            show.args(["--project", selector]);
+        }
+        show.args(["issue", "show", reference]);
+        let output = bounded_output(show).await;
+        if hint == Some("lab") {
+            assert!(
+                !output.status.success() && output.stdout.is_empty(),
+                "{output:?}"
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
+        } else {
+            assert!(output.status.success(), "{output:?}");
+        }
+        let (method, uri, headers, _) = requests.try_recv().unwrap();
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.path(), expected_path);
+        assert_eq!(
+            headers
+                .get("shunt-expect-instance")
+                .map(|h| h.to_str().unwrap()),
+            hint
+        );
+        assert!(requests.try_recv().is_err());
+    }
+    for (project, message) in [
+        ("lab/ops", "cannot cross instances"),
+        ("work/other", "--project does not match the issue reference"),
+    ] {
+        let mut show = command();
+        show.args(["--project", project, "issue", "show", "work/ops/42"]);
+        let output = bounded_output(show).await;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{output:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        assert!(requests.try_recv().is_err());
+    }
+    let mut mixed = command();
+    mixed.args([
+        "issue",
+        "create",
+        "--title",
+        "Wrong scope",
+        "--blocked-by",
+        "work/ops/42",
+        "--blocks",
+        "lab/ops/7",
+    ]);
+    let result = bounded_output(mixed).await;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot cross instances"));
+    assert!(requests.try_recv().is_err());
     server.abort();
 }

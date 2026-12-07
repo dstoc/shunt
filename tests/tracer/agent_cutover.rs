@@ -1,50 +1,60 @@
 use super::*;
 use shunt::workflow::WorkflowStateId;
 
+fn owner_issue_mutation(instance: &deployment::NamedInstance, args: &[&str]) {
+    let output = instance
+        .cli()
+        .args(["--project", "work/default", "issue"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+}
+
 #[test]
 fn real_runner_selects_second_issue_and_releases_exact_claim() {
-    let fixture = Fixture::new();
-    let (server, url) = fixture.server("state agent fixture");
-    declare_fixture_repository(&url, &fixture.repo, "main", "source");
-    let first = cli(&url, &["create", "--title", "first candidate"])["issue_id"]
+    let root = TempDir::new().unwrap();
+    let (server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    register_fixture_runner_as(&instance.origin, &instance.owner, RUNNER).unwrap();
+    let actor = activation::named_actor(&instance, root.path());
+    let repo = root.path().join("repo");
+    fixture_repository(&repo);
+    instance.declare_repo(&repo, "main", "source");
+    instance.write_prompt(Uuid::new_v4(), 0, "state agent fixture");
+    let first = instance.issue(&["create", "--title", "first candidate"])["issue_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let second = cli(&url, &["create", "--title", "second candidate"])["issue_id"]
+    let second = instance.issue(&["create", "--title", "second candidate"])["issue_id"]
         .as_str()
         .unwrap()
         .to_string();
-    let view = cli(&url, &["show", &first]);
+    let view = instance.issue(&["show", &first]);
     assert_eq!(view["status"], "ready");
     assert_eq!(view["hold_reason"], "missing_policy");
     assert!(
         http()
-            .get(format!("{url}/readyz"))
+            .get(format!("{}/readyz", instance.origin))
             .send()
             .unwrap()
             .status()
             .is_success()
     );
 
-    let install = |base, source| {
-        http()
-            .put(format!("{url}/v1/policy"))
-            .bearer_auth(USER)
-            .json(&json!({"base_revision":base,"source":source}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-    };
     let source = "package shunt.routing\ndestination := {\"kind\": \"agent\"}";
     let both_routes_published = || {
         wait_until(|| {
             [&first, &second]
                 .iter()
-                .all(|issue| cli(&url, &["show", issue])["hold_reason"].is_null())
+                .all(|issue| instance.issue(&["show", issue])["hold_reason"].is_null())
         });
     };
-    install(1, source);
+    instance.set_policy(1, source);
     both_routes_published();
     let harness = r#"
 import json, os, pathlib, subprocess, sys, time, uuid
@@ -132,89 +142,76 @@ assert all(f"\n  {field}:" in transition_help for field in receipt)
 denied_inspection(c["issue"])
 print(instruction["message"])
 "#;
-    let declaration = fixture.root.path().join("provenance-runner.json");
-    let mut capabilities =
-        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+    let declaration = root.path().join("provenance-runner.json");
+    let mut capabilities = instance.default_declaration();
     capabilities["groups"][0]["pairs"][0]["harness"] = json!("fixture-python");
     fs::write(&declaration, serde_json::to_vec(&capabilities).unwrap()).unwrap();
     let runner = Process(
-        runner_command(&url)
+        runner_command(&instance.origin)
             .arg("--declaration")
             .arg(declaration)
             .args(["--", "/usr/bin/python3", "-c", harness])
-            .arg(fixture.root.path())
+            .arg(root.path())
             .spawn()
             .unwrap(),
     );
-    let path = fixture.root.path().join("agent-run");
+    let path = root.path().join("agent-run");
     wait_until(|| path.exists());
     let (run, cutoff): (String, i64) = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let history = |url: &str| -> Value {
-        let out = command()
-            .env("SHUNT_API_KEY", USER)
-            .env("SHUNT_SERVER", url)
-            .args(["agent", "history", &run])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
+    let history = |instance: &deployment::NamedInstance| {
+        deployment::success(instance.instance_cli().args(["agent", "history", &run]))
     };
-    assert_eq!(history(&url)["claims"], json!([]));
-    assert_eq!(history(&url)["activity_cutoff"], cutoff);
-    assert_eq!(history(&url)["stop_pending"], true);
-    fs::write(fixture.root.path().join("select"), "").unwrap();
-    wait_until(|| fixture.root.path().join("candidate-read").exists());
-    install(
+    assert_eq!(history(&instance)["claims"], json!([]));
+    assert_eq!(history(&instance)["activity_cutoff"], cutoff);
+    assert_eq!(history(&instance)["stop_pending"], true);
+    fs::write(root.path().join("select"), "").unwrap();
+    wait_until(|| root.path().join("candidate-read").exists());
+    instance.set_policy(
         2,
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task == "second candidate"
 destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
     );
     both_routes_published();
-    fs::write(fixture.root.path().join("rerouted"), "").unwrap();
-    wait_until(|| fixture.root.path().join("reroute-refused").exists());
-    install(3, source);
+    fs::write(root.path().join("rerouted"), "").unwrap();
+    wait_until(|| root.path().join("reroute-refused").exists());
+    instance.set_policy(3, source);
     both_routes_published();
-    fs::write(fixture.root.path().join("route-restored"), "").unwrap();
-    let path = fixture.root.path().join("agent-claim");
+    fs::write(root.path().join("route-restored"), "").unwrap();
+    let path = root.path().join("agent-claim");
     wait_until(|| path.exists());
     let claim = fs::read_to_string(&path).unwrap();
-    let claimed = cli(&url, &["show", &second]);
+    let claimed = instance.issue(&["show", &second]);
     assert_eq!(claimed["claim"]["id"], claim);
     let task_result = format!("result-{}", Uuid::new_v4());
     let task = json!({"action":"complete","message":task_result}).to_string();
-    let edited = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
-        .args(["issue", "edit", &second, "--task", &task])
-        .args(["--base-version", &claimed["version"].to_string()])
-        .output()
-        .unwrap();
-    assert!(
-        edited.status.success(),
-        "{}",
-        String::from_utf8_lossy(&edited.stderr)
+    owner_issue_mutation(
+        &instance,
+        &[
+            "edit",
+            &second,
+            "--task",
+            &task,
+            "--base-version",
+            &claimed["version"].to_string(),
+        ],
     );
-    install(4, "");
-    fs::write(fixture.root.path().join("transition"), "").unwrap();
+    instance.set_policy(4, "");
+    fs::write(root.path().join("transition"), "").unwrap();
     wait_until(|| {
-        let view = history(&url);
+        let view = history(&instance);
         view["settlement"]["outcome"] == "progress" && view["stop_pending"] == false
     });
     assert_eq!(
-        cli(&url, &["show", &first])["workflow_state"],
+        instance.issue(&["show", &first])["workflow_state"],
         WorkflowStateId::IMPLEMENT.as_str()
     );
     assert_eq!(
-        cli(&url, &["show", &second])["workflow_state"],
+        instance.issue(&["show", &second])["workflow_state"],
         WorkflowStateId::DONE.as_str()
     );
     drop(runner);
-    let recorded = history(&url);
+    let recorded = history(&instance);
     assert_eq!(recorded["harness"], "fixture-python");
     assert_eq!(recorded["runner_name"], "fixture runner");
     assert_eq!(recorded["claims"].as_array().unwrap().len(), 1);
@@ -225,8 +222,8 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
             .unwrap()
             .contains(&task_result)
     );
-    drop(server);
-    let db = Connection::open(&fixture.db).unwrap();
+    restore::stop_server(server);
+    let db = Connection::open(instance.database()).unwrap();
     let (registration, admission): (i64, i64) = db
         .query_row(
             "SELECT min(sequence),max(sequence) FROM activity
@@ -250,21 +247,24 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
     }
     // The public API has no rename command. Changing the registry label in
     // this offline fixture proves historical reads do not join the live name.
+    let registry = Connection::open(root.path().join("deployment/registry.sqlite3")).unwrap();
     assert_eq!(
-        db.execute(
-            "UPDATE runners SET name='later runner name' WHERE id=?1",
-            [recorded["runner"].as_str().unwrap()]
-        )
-        .unwrap(),
+        registry
+            .execute(
+                "UPDATE deployment_runners SET name='later runner name' WHERE id=?1",
+                [recorded["runner"].as_str().unwrap()]
+            )
+            .unwrap(),
         1
     );
+    drop(registry);
     drop(db);
 
-    let (_server, url) = fixture.server("");
-    assert_eq!(history(&url), recorded);
+    let (_server, instance) = instance.reopen();
+    assert_eq!(history(&instance), recorded);
     let runner_list: Value = http()
-        .get(format!("{url}/v1/runners"))
-        .bearer_auth(USER)
+        .get(format!("{}/v1/runners", instance.origin))
+        .bearer_auth(&instance.owner)
         .send()
         .unwrap()
         .error_for_status()
@@ -272,20 +272,14 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
         .json()
         .unwrap();
     assert_eq!(runner_list[0]["name"], "later runner name");
-    http()
-        .put(format!("{url}/v1/policy"))
-        .bearer_auth(USER)
-        .json(&json!({"base_revision":5,"source":source}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let next = blockers::Agent::start(&url);
-    let next_claim = next.claim(&url, &first);
-    let inspect = |claim: &str, key| {
+    instance.set_policy(5, source);
+    let origin = &instance.origin;
+    let next = blockers::Agent::admit(origin, instance.launch_default_agent());
+    let next_claim = next.claim(origin, &first);
+    let inspect = |endpoint: &str, claim: &str, key: &str| {
         http()
             .get(format!(
-                "{url}/v1/agents/{}/claims/{claim}/workflow",
+                "{endpoint}/v1/agents/{}/claims/{claim}/workflow",
                 next.id()
             ))
             .bearer_auth(key)
@@ -294,18 +288,21 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
             .unwrap()
     };
     assert_eq!(
-        inspect(&next_claim, next.key())
+        inspect(origin, &next_claim, next.key())
             .error_for_status()
             .unwrap()
             .json::<Value>()
             .unwrap()["task"],
         "first candidate"
     );
-    assert_eq!(inspect(&claim, next.key()).status(), 403);
-    assert_eq!(inspect(&next_claim, EXTERNAL).status(), 403);
+    assert_eq!(inspect(origin, &claim, next.key()).status(), 403);
+    assert_eq!(inspect(&instance.url, &next_claim, &actor).status(), 403);
     assert_eq!(
         http()
-            .get(format!("{url}/v1/issues/{first}"))
+            .get(format!(
+                "{}/v1/projects/default/issues/{first}",
+                instance.url
+            ))
             .bearer_auth(next.key())
             .send()
             .unwrap()
@@ -313,41 +310,36 @@ destination := {"kind":"agent"} if input.issue.task != "second candidate""#,
         403
     );
     quarantine::post(
-        &format!("{url}/v1/issues/{first}/claims/{next_claim}/revoke"),
-        USER,
+        &format!(
+            "{}/v1/projects/default/issues/{first}/claims/{next_claim}/revoke",
+            instance.url
+        ),
+        &instance.owner,
         json!(null),
     )
     .error_for_status()
     .unwrap();
-    assert_eq!(inspect(&next_claim, next.key()).status(), 403);
+    assert_eq!(inspect(origin, &next_claim, next.key()).status(), 403);
 }
 
 #[test]
 fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_version() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
-    let issue = cli(&url, &["create", "--title", "actor route fixture"])["issue_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    let actor = activation::named_actor(&instance, root.path());
+    let issue = blockers::named_new_issue(&instance, "actor route fixture");
+    let url = &instance.url;
     let workflow = format!("{url}/v1/issues/{issue}/workflow");
     let policy = |base_revision, actor| {
         let source = format!(
             "package shunt.routing\ndestination := {{\"kind\":\"external_actor\",\"actor\":\"{actor}\"}}"
         );
-        http()
-            .put(format!("{url}/v1/policy"))
-            .bearer_auth(USER)
-            .json(&json!({"base_revision":base_revision,"source":source}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+        instance.set_policy(base_revision, &source);
     };
     let inspect = || {
         http()
             .get(&workflow)
-            .bearer_auth(EXTERNAL)
+            .bearer_auth(&actor)
             .send()
             .unwrap()
             .error_for_status()
@@ -368,10 +360,12 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
             .as_u16()
     };
     let transition = |key: &str, observed: &Value| {
-        command()
+        instance
+            .cli()
             .env("SHUNT_API_KEY", key)
-            .env("SHUNT_SERVER", &url)
             .args([
+                "--project",
+                "work/default",
                 "issue",
                 "transition",
                 &issue,
@@ -395,7 +389,7 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     policy(1, "tracer");
     wait_until(|| inspect()["route_decision"].is_string());
     let before = inspect();
-    let mut queue = sse_stream(&format!("{url}/v1/activity?snapshot=true"), EXTERNAL, WAIT);
+    let mut queue = sse_stream(&format!("{url}/v1/activity?snapshot=true"), &actor, WAIT);
     assert_eq!(frame(&mut queue)["issues"][0]["issue_id"], issue);
     let event = |reader: &mut BufReader<reqwest::blocking::Response>| loop {
         let packet = frame(reader);
@@ -409,8 +403,8 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     assert_eq!(exited["issue_id"], issue);
     assert_eq!(inspect()["version"], before["version"]);
     assert_eq!(inspect().get("route_decision"), Some(&Value::Null));
-    assert_eq!(take(EXTERNAL, &before, &before["workflow_revision"]), 409);
-    denied(transition(EXTERNAL, &before), "HTTP 409");
+    assert_eq!(take(&actor, &before, &before["workflow_revision"]), 409);
+    denied(transition(&actor, &before), "HTTP 403");
     policy(3, "tracer");
     let entered = event(&mut queue);
     assert_eq!(entered["membership"], "entered");
@@ -418,27 +412,30 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     let current = inspect();
     assert_eq!(current["version"], before["version"]);
     assert_ne!(current["route_decision"], before["route_decision"]);
-    assert_eq!(take(EXTERNAL, &current, &json!(3)), 409);
-    assert_eq!(take(USER, &current, &current["workflow_revision"]), 403);
+    assert_eq!(take(&actor, &current, &json!(3)), 409);
+    assert_eq!(
+        take(&instance.owner, &current, &current["workflow_revision"]),
+        403
+    );
     let owner_url = format!("{workflow}/complete");
     let body = json!({
         "base_version": current["version"],
         "workflow_revision": current["workflow_revision"],
     });
     assert_eq!(
-        quarantine::post(&owner_url, EXTERNAL, body.clone()).status(),
+        quarantine::post(&owner_url, &actor, body.clone()).status(),
         403
     );
     let mut retired_body = body;
     retired_body["route_decision"] = current["route_decision"].clone();
     assert_eq!(
-        quarantine::post(&owner_url, EXTERNAL, retired_body.clone()).status(),
+        quarantine::post(&owner_url, &actor, retired_body.clone()).status(),
         422
     );
     assert_eq!(
         quarantine::post(
             &format!("{url}/v1/integration/issues/{issue}/transition/complete"),
-            EXTERNAL,
+            &actor,
             retired_body,
         )
         .status(),
@@ -448,8 +445,8 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
     denied(transition("sk-she-unconfigured", &current), "HTTP 403");
     let mut stale_workflow = current.clone();
     stale_workflow["workflow_revision"] = json!(3);
-    denied(transition(EXTERNAL, &stale_workflow), "HTTP 409");
-    let output = transition(EXTERNAL, &before);
+    denied(transition(&actor, &stale_workflow), "HTTP 409");
+    let output = transition(&actor, &before);
     assert!(
         output.status.success(),
         "{}",
@@ -463,35 +460,36 @@ fn actor_action_fences_route_and_workflow_revision_even_at_unchanged_issue_versi
         accepted["version"],
         current["version"].as_i64().unwrap() + 1
     );
-    denied(transition(EXTERNAL, &before), "HTTP 409");
+    denied(transition(&actor, &before), "HTTP 403");
+    assert_eq!(take(&actor, &before, &before["workflow_revision"]), 409);
     assert_eq!(inspect(), accepted);
     assert_eq!(event(&mut queue)["membership"], "exited");
 }
 
 #[test]
 fn harness_exit_settles_three_live_claims_once() {
-    use super::blockers::{issue_activity, new_issue, run_executor};
-    use super::declarations::{agent_history, install_agent_policy, launch_fixture};
+    use super::blockers::{named_activity, named_new_issue, run_executor};
     use super::quarantine::{post, stop};
 
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
-    install_agent_policy(&url);
-    let issues = ["first", "second", "third"].map(|task| new_issue(&url, task));
-    let show = |issue: &str| cli(&url, &["show", issue]);
+    let root = TempDir::new().unwrap();
+    let (_server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let origin = &instance.origin;
+    let issues = ["first", "second", "third"].map(|task| named_new_issue(&instance, task));
+    let show = |issue: &str| instance.issue(&["show", issue]);
     wait_until(|| {
         issues
             .iter()
             .all(|issue| show(issue)["hold_reason"].is_null())
     });
 
-    let (_stream, offer) = launch_fixture(&url);
+    let (_stream, offer) = instance.launch_default_agent();
     let run = offer["run_id"].as_str().unwrap();
     let key = offer["run_key"].as_str().unwrap();
-    let picked = fixture.root.path().join("picked");
-    let release = fixture.root.path().join("release");
+    let picked = root.path().join("picked");
+    let release = root.path().join("release");
     let mut executor = run_executor(
-        &url,
+        origin,
         &offer,
         r#"
         cat >/dev/null
@@ -512,7 +510,7 @@ fn harness_exit_settles_three_live_claims_once() {
     let execution = executor.execution_id();
     wait_until(|| picked.is_file());
 
-    let before = agent_history(&url, run);
+    let before = instance.history(run);
     assert!(before["settlement"].is_null());
     let live = before["claims"].as_array().unwrap();
     assert_eq!(live.len(), 3);
@@ -531,13 +529,13 @@ fn harness_exit_settles_three_live_claims_once() {
 
     fs::write(release, "").unwrap();
     assert!(executor.wait_for_exit().success());
-    let settled = agent_history(&url, run);
+    let settled = instance.history(run);
     let receipt = &settled["settlement"];
     assert_eq!(receipt["outcome"], "stalled");
     assert_eq!(receipt["process"]["status"], "exited");
     assert_eq!(receipt["process"]["code"], 7);
     let replay: Value = post(
-        &format!("{url}/v1/runs/{run}/finish"),
+        &format!("{origin}/v1/runs/{run}/finish"),
         key,
         json!({"execution_id":execution,"report":{"process":receipt["process"],"usage":null}}),
     )
@@ -546,7 +544,7 @@ fn harness_exit_settles_three_live_claims_once() {
     .json()
     .unwrap();
     assert_eq!(replay, *receipt);
-    assert_eq!(agent_history(&url, run), settled);
+    assert_eq!(instance.history(run), settled);
 
     let claims = settled["claims"].as_array().unwrap();
     assert_eq!(claims.len(), 3);
@@ -557,7 +555,7 @@ fn harness_exit_settles_three_live_claims_once() {
         let view = show(issue);
         assert_eq!(view["strikes"], 1);
         assert!(view["claim"].is_null());
-        let stalled: Vec<_> = issue_activity(&url, issue, 0)
+        let stalled: Vec<_> = named_activity(&instance, issue, 0)
             .into_iter()
             .filter(|event| event["kind"] == "claim_stalled")
             .collect();
@@ -565,29 +563,31 @@ fn harness_exit_settles_three_live_claims_once() {
         assert_eq!(stalled[0]["claim_id"], id);
         assert_eq!(stalled[0]["run_id"], run);
     }
-    stop(&url, run, &execution);
+    stop(origin, run, &execution);
 }
 
 #[test]
 fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() {
-    use super::activity::{actor_queue, queue_frame};
+    use super::activity::{queue_frame, watch_frames};
     use super::blockers::{
-        Agent, assert_no_available_work, issue_activity, new_issue, run_executor, set,
+        Agent, assert_no_offer, named_activity, named_new_issue, run_executor, set,
     };
-    use super::declarations::{agent_history, install_agent_policy, launch_fixture};
     use super::quarantine::{post, stop};
     use reqwest::Method;
 
-    let mut fixture = Fixture::new();
-    let (server, url) = fixture.server("");
-    install_agent_policy(&url);
-    let first = new_issue(&url, "first stalled claim");
-    let second = new_issue(&url, "second stalled claim");
-    let show = |issue: &str| cli(&url, &["show", issue]);
+    let root = TempDir::new().unwrap();
+    let (server, instance) = deployment::NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let actor = activation::named_actor(&instance, root.path());
+    let origin = &instance.origin;
+    let first = named_new_issue(&instance, "first stalled claim");
+    let second = named_new_issue(&instance, "second stalled claim");
+    let show = |issue: &str| instance.issue(&["show", issue]);
+    let issue_path = |issue: &str| format!("{}/v1/projects/default/issues/{issue}", instance.url);
     let mut last = None;
 
     for strike in 1..=3 {
-        let peer = (strike == 3).then(|| new_issue(&url, "explicitly revoked claim"));
+        let peer = (strike == 3).then(|| named_new_issue(&instance, "explicitly revoked claim"));
         let expected = if peer.is_some() { "3" } else { "2" };
         let mut targets = vec![first.as_str(), second.as_str()];
         targets.extend(peer.as_deref());
@@ -597,13 +597,13 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
                 .all(|issue| show(issue)["hold_reason"].is_null())
         });
 
-        let (stream, offer) = launch_fixture(&url);
+        let (stream, offer) = instance.launch_default_agent();
         let run = offer["run_id"].as_str().unwrap();
         let key = offer["run_key"].as_str().unwrap();
-        let picked = fixture.root.path().join(format!("picked-{strike}.json"));
-        let release = fixture.root.path().join(format!("release-{strike}"));
+        let picked = root.path().join(format!("picked-{strike}.json"));
+        let release = root.path().join(format!("release-{strike}"));
         let mut executor = run_executor(
-            &url,
+            origin,
             &offer,
             r#"
             cat >/dev/null
@@ -631,14 +631,23 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
 
         if let Some(peer) = &peer {
             for (dependent, prerequisite) in [(peer, &first), (&second, peer)] {
-                assert_eq!(set(&url, Method::PUT, dependent, prerequisite, USER), 204);
+                assert_eq!(
+                    set(
+                        &instance.url,
+                        Method::PUT,
+                        dependent,
+                        prerequisite,
+                        &instance.owner
+                    ),
+                    204
+                );
                 assert_eq!(show(dependent)["status"], "claimed");
             }
             let claim = show(peer)["claim"]["id"].as_str().unwrap().to_owned();
             assert_eq!(
                 post(
-                    &format!("{url}/v1/issues/{peer}/claims/{claim}/revoke"),
-                    USER,
+                    &format!("{}/claims/{claim}/revoke", issue_path(peer)),
+                    &instance.owner,
                     json!(null)
                 )
                 .status(),
@@ -649,7 +658,7 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
 
         fs::write(release, "").unwrap();
         assert!(executor.wait_for_exit().success());
-        let history = agent_history(&url, run);
+        let history = instance.history(run);
         assert_eq!(history["settlement"]["outcome"], "stalled");
         if peer.is_some() {
             assert_eq!(history["settlement"]["process"]["status"], "interrupted");
@@ -674,7 +683,7 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
         let finish = json!({"execution_id":execution,"report":{
             "process":history["settlement"]["process"], "usage":null
         }});
-        let replay: Value = post(&format!("{url}/v1/runs/{run}/finish"), key, finish)
+        let replay: Value = post(&format!("{origin}/v1/runs/{run}/finish"), key, finish)
             .error_for_status()
             .unwrap()
             .json()
@@ -691,14 +700,23 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
             assert_eq!(blocked["status"], "blocked");
             assert_eq!(
                 post(
-                    &format!("{url}/v1/issues/{second}/resume"),
-                    USER,
+                    &format!("{}/resume", issue_path(&second)),
+                    &instance.owner,
                     json!({"base_version":blocked["version"]}),
                 )
                 .status(),
                 409
             );
-            assert_eq!(set(&url, Method::DELETE, &second, &peer, USER), 204);
+            assert_eq!(
+                set(
+                    &instance.url,
+                    Method::DELETE,
+                    &second,
+                    &peer,
+                    &instance.owner
+                ),
+                204
+            );
             last = Some((
                 run.to_owned(),
                 key.to_owned(),
@@ -707,7 +725,7 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
                 peer,
             ));
         }
-        stop(&url, run, &execution);
+        stop(origin, run, &execution);
         drop(stream);
     }
 
@@ -718,21 +736,11 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
         assert_eq!(current["status"], "parked");
         assert_eq!(current["hold_reason"], "retry_parked");
     }
-    assert_no_available_work(&url);
-    let replace_policy = |base, source: &str| {
-        http()
-            .put(format!("{url}/v1/policy"))
-            .bearer_auth(USER)
-            .json(&json!({"base_revision":base,"source":source}))
-            .send()
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-    };
+    assert_no_offer(instance.availability(RUNNER, Duration::from_millis(250)));
     let inspect = |issue: &str| -> Value {
         http()
-            .get(format!("{url}/v1/issues/{issue}/workflow"))
-            .bearer_auth(EXTERNAL)
+            .get(format!("{}/v1/issues/{issue}/workflow", instance.url))
+            .bearer_auth(&actor)
             .send()
             .unwrap()
             .error_for_status()
@@ -740,14 +748,18 @@ fn repeated_executor_stalls_park_only_outstanding_claims_and_resume_one_issue() 
             .json()
             .unwrap()
     };
-    replace_policy(
+    instance.set_policy(
         2,
         r#"package shunt.routing
 destination := {"kind":"external_actor","actor":"tracer"}"#,
     );
-    let sentinel = new_issue(&url, "eligible actor queue control");
+    let sentinel = named_new_issue(&instance, "eligible actor queue control");
     wait_until(|| inspect(&sentinel)["route_decision"].is_string());
-    let (watch, frames) = actor_queue(&url, &["--snapshot"]);
+    let mut watcher = instance.instance_cli();
+    watcher
+        .env("SHUNT_API_KEY", &actor)
+        .args(["workflow", "watch", "--queue", "--snapshot"]);
+    let (watch, frames) = watch_frames(watcher);
     let snapshot = queue_frame(&frames);
     let issues = snapshot["issues"].as_array().unwrap();
     assert_eq!(issues.len(), 1);
@@ -757,7 +769,7 @@ destination := {"kind":"external_actor","actor":"tracer"}"#,
     let parked_workflow = inspect(&first);
     assert!(parked_workflow["route_decision"].is_null());
     assert_eq!(parked_workflow["available_actions"], json!([]));
-    replace_policy(
+    instance.set_policy(
         3,
         &format!(
             r#"package shunt.routing
@@ -768,74 +780,67 @@ destination := {{"kind":"external_actor","actor":"tracer"}} if input.issue.id ==
     let version = show(&first)["version"].as_i64().unwrap();
     let resume = |issue: &str, key: &str, observed| {
         post(
-            &format!("{url}/v1/issues/{issue}/resume"),
+            &format!("{}/resume", issue_path(issue)),
             key,
             json!({"base_version":observed}),
         )
         .status()
     };
-    for key in [RUNNER, EXTERNAL, &retired_key] {
+    for key in [RUNNER, &actor, &retired_key] {
         assert_eq!(resume(&first, key, version), 403);
     }
-    assert_eq!(resume(&first, USER, version - 1), 409);
+    assert_eq!(resume(&first, &instance.owner, version - 1), 409);
     assert_eq!(
-        resume(&peer, USER, show(&peer)["version"].as_i64().unwrap()),
+        resume(
+            &peer,
+            &instance.owner,
+            show(&peer)["version"].as_i64().unwrap()
+        ),
         409
     );
-    let resumed = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
-        .args([
-            "issue",
-            "resume",
-            &first,
-            "--base-version",
-            &version.to_string(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        resumed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resumed.stderr)
+    owner_issue_mutation(
+        &instance,
+        &["resume", &first, "--base-version", &version.to_string()],
     );
-    assert_eq!(resume(&first, USER, version), 409);
+    assert_eq!(resume(&first, &instance.owner, version), 409);
     assert_eq!(show(&first)["version"], version + 1);
     assert_eq!(show(&first)["strikes"], 0);
     assert_eq!(show(&second)["status"], "parked");
 
-    let next = Agent::start(&url);
-    assert_eq!(next.pickup(&url, next.request(stale)).status(), 409);
-    assert_eq!(next.queue(&url).len(), 1);
-    let claim = next.claim(&url, &first);
+    let next = Agent::admit(origin, instance.launch_default_agent());
+    assert_eq!(next.pickup(origin, next.request(stale)).status(), 409);
+    assert_eq!(next.queue(origin).len(), 1);
+    let claim = next.claim(origin, &first);
     assert_eq!(
         post(
-            &format!("{url}/v1/issues/{first}/claims/{claim}/revoke"),
-            USER,
+            &format!("{}/claims/{claim}/revoke", issue_path(&first)),
+            &instance.owner,
             json!(null)
         )
         .status(),
         204
     );
-    assert_eq!(next.finish(&url, 0)["outcome"], "completed");
-    next.stop(&url);
+    assert_eq!(next.finish(origin, 0)["outcome"], "completed");
+    next.stop(origin);
     assert_eq!(show(&first)["strikes"], 0);
     assert_eq!(
-        issue_activity(&url, &first, 0)
+        named_activity(&instance, &first, 0)
             .iter()
             .filter(|event| event["kind"] == "claim_stalled")
             .count(),
         3
     );
 
-    fixture.db = super::restore::restore_copy(&fixture, server).join("shunt.sqlite");
-    let (server, restored) = fixture.server("");
-    assert_eq!(agent_history(&restored, &run), history);
-    assert_eq!(cli(&restored, &["show", &second])["status"], "parked");
-    assert_eq!(cli(&restored, &["show", &first])["strikes"], 0);
-    assert_no_available_work(&restored);
-    super::restore::stop_server(server);
-    let db = rusqlite::Connection::open(&fixture.db).unwrap();
+    restore::stop_server(server);
+    let restored = root.path().join("restored");
+    instance.restore_copy(&root.path().join("backup"), &restored);
+    let (server, instance) = deployment::NamedInstance::open(restored, "work", instance.owner);
+    assert_eq!(instance.history(&run), history);
+    assert_eq!(instance.issue(&["show", &second])["status"], "parked");
+    assert_eq!(instance.issue(&["show", &first])["strikes"], 0);
+    assert_no_offer(instance.availability(RUNNER, Duration::from_millis(250)));
+    restore::stop_server(server);
+    let db = Connection::open(instance.database()).unwrap();
     let mut query = db
         .prepare(
             "SELECT issue_id,issue_version,actor FROM activity

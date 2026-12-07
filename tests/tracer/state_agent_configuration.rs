@@ -1,16 +1,23 @@
-use super::declarations::{
-    agent_history, availability_stream, generation, install_agent_policy, register, replace,
-};
+use super::declarations::{generation, register, replace};
+use super::deployment::NamedInstance;
 use super::transitions::{Agent, post};
 use super::*;
 
 #[test]
 fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    install_agent_policy(&url);
-    let first = blockers::new_issue(&url, "finish a claim after withdrawing its pair");
-    let spare = blockers::new_issue(&url, "do not take a fresh claim after withdrawal");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let url = &instance.url;
+    let origin = &instance.origin;
+    let create = |title: &str| {
+        instance.issue(&["create", "--title", title])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = create("finish a claim after withdrawing its pair");
+    let spare = create("do not take a fresh claim after withdrawal");
 
     let set_pair = |revision, allowed| {
         let pairs = if allowed {
@@ -23,7 +30,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
                 "{url}/v1/projects/default/states/{}/agent-pairs",
                 WorkflowStateId::IMPLEMENT.as_str()
             ))
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .json(&json!({"base_revision":revision,"pairs":pairs}))
             .send()
             .unwrap()
@@ -38,18 +45,18 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
         assert_eq!(response.status(), 503);
         assert_eq!(response.text().unwrap(), message);
     };
-    let mut stream = availability_stream(&url, WAIT);
+    let mut stream = instance.availability(RUNNER, WAIT);
     let runner_generation = generation(stream.get_ref());
     let offer = frame(&mut stream);
     let request = Uuid::new_v4();
     set_pair(1, false);
     pair_refused(
-        register(&url, request, &offer),
+        register(origin, request, &offer),
         "offered model and effort pair is no longer allowed",
     );
     let active: Value = http()
         .get(format!("{url}/v1/agents"))
-        .bearer_auth(USER)
+        .bearer_auth(&instance.owner)
         .send()
         .unwrap()
         .error_for_status()
@@ -59,7 +66,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     assert_eq!(active, json!([]));
 
     set_pair(2, true);
-    let assignment: Value = register(&url, request, &offer)
+    let assignment: Value = register(origin, request, &offer)
         .error_for_status()
         .unwrap()
         .json()
@@ -69,35 +76,37 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     assert_eq!(assignment["effort"], "fixed");
 
     let declare_harness = |sequence, harness| {
-        let mut declaration =
-            serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+        let mut declaration = instance.default_declaration();
         declaration["sequence"] = json!(sequence);
         declaration["groups"][0]["pairs"][0]["harness"] = json!(harness);
-        assert_eq!(replace(&url, RUNNER, runner_generation, &declaration), 204);
+        assert_eq!(
+            replace(origin, RUNNER, runner_generation, &declaration),
+            204
+        );
     };
     declare_harness(2, "other-harness");
     pair_refused(
-        run.start(&url),
+        run.start(origin),
         "frozen runner capability is currently unavailable",
     );
-    assert_eq!(agent_history(&url, &run.id)["harness"], "local-command");
+    assert_eq!(instance.history(&run.id)["harness"], "local-command");
     declare_harness(3, "local-command");
 
     set_pair(3, false);
     pair_refused(
-        run.start(&url),
+        run.start(origin),
         "frozen runner capability is currently unavailable",
     );
-    let pending = agent_history(&url, &run.id);
+    let pending = instance.history(&run.id);
     assert!(pending["activity_cutoff"].is_null());
     assert_eq!(pending["claims"], json!([]));
 
     set_pair(4, true);
-    run.start(&url).error_for_status().unwrap();
+    run.start(origin).error_for_status().unwrap();
     let mut queue = Vec::<Value>::new();
     wait_until_named("both issues are routed to the admitted run", || {
         queue = run
-            .queue(&url, &run.key)
+            .queue(origin, &run.key)
             .error_for_status()
             .unwrap()
             .json()
@@ -116,7 +125,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     let spare_request = request_for(&spare);
     let claim = |request: &Value| {
         post(
-            &format!("{url}/v1/agents/{}/claims", run.id),
+            &format!("{origin}/v1/agents/{}/claims", run.id),
             &run.key,
             request.clone(),
         )
@@ -126,7 +135,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
         .unwrap()
         .json()
         .unwrap();
-    let spare_before = cli(&url, &["show", &spare]);
+    let spare_before = instance.issue(&["show", &spare]);
 
     declare_harness(4, "other-harness");
     pair_refused(
@@ -143,7 +152,7 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     );
     set_pair(5, false);
     assert_eq!(
-        run.queue(&url, &run.key)
+        run.queue(origin, &run.key)
             .error_for_status()
             .unwrap()
             .json::<Value>()
@@ -162,14 +171,14 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
             .unwrap(),
         held
     );
-    let spare_after = cli(&url, &["show", &spare]);
+    let spare_after = instance.issue(&["show", &spare]);
     assert_eq!(spare_after["version"], spare_before["version"]);
     assert!(spare_after["claim"].is_null());
 
     // The replacement harness stays declared while the old claim completes.
-    let current = cli(&url, &["show", &first]);
+    let current = instance.issue(&["show", &first]);
     run.action(
-        &url,
+        origin,
         &held,
         "complete",
         current["version"].as_i64().unwrap(),
@@ -182,18 +191,18 @@ fn withdrawing_a_project_pair_fences_pending_start_and_new_claims() {
     .error_for_status()
     .unwrap();
     let settled = run.finish(
-        &url,
+        origin,
         &json!({"process":{"status":"exited","code":0,"checkouts":[]}}),
     );
     assert_eq!(settled["outcome"], "progress");
-    run.stop(&url, run.execution);
-    let finished = agent_history(&url, &run.id);
+    run.stop(origin, run.execution);
+    let finished = instance.history(&run.id);
     assert_eq!(finished["harness"], "local-command");
     assert_eq!(finished["stop_pending"], false);
     assert_eq!(finished["claims"].as_array().unwrap().len(), 1);
     assert_eq!(finished["claims"][0]["outcome"], "transitioned");
     assert_eq!(
-        cli(&url, &["show", &first])["workflow_state"],
+        instance.issue(&["show", &first])["workflow_state"],
         WorkflowStateId::DONE.as_str()
     );
 }

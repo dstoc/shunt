@@ -12,7 +12,6 @@ use uuid::Uuid;
 use crate::{
     api_key::Kind,
     artifacts::{NamePage, Receipt, Version, VersionPage},
-    backup::Report,
     cli_config::ConfigReport,
     integration_grant::GrantView,
     issue_comments::{CommentEditReceipt, CommentHistory, CommentPage, CommentReceipt},
@@ -124,18 +123,12 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
                             "NDJSON Output\n",
                             "Each stdout line is one frame.\n",
                             "ISSUE emits IssueActivity events. With --snapshot, issue is null when it does not match.\n",
-                            "--queue emits ActorEvent events for the configured project. With --snapshot, issues is a list.\n",
+                            "--queue emits ActorEvent events for the selected instance’s default project. With --snapshot, issues is a list.\n",
                             "Save the checkpoint's through value for --after."
                         ),
                         None,
                     )
                 })
-        })
-        .mut_subcommand("serve", |serve| {
-            with_json_help(
-                serve,
-                format!("JSON Input (--workflow-definition)\nSupply the definition revision.\n{WORKFLOW_INPUT}\n\n{}", json_types::<WorkflowDefinition>(None)),
-            )
         })
         .mut_subcommand("integration", |integration| {
             integration.mut_subcommand("key", |key| {
@@ -162,23 +155,7 @@ pub(crate) fn matches(command: Command) -> clap::ArgMatches {
             "create" => typed_help::<crate::deployment::Provisioned>(sub, "JSON Output", None),
             "backup" | "verify" | "restore" => typed_help::<crate::deployment::MaintenanceReport>(sub, "JSON Output", None),
             _ => sub,
-        }))
-        .mut_subcommand("backup", |backup| {
-            backup.mut_subcommands(|sub| {
-                if !matches!(sub.get_name(), "create" | "verify" | "restore") {
-                    return sub;
-                }
-                let hint = if sub.get_name() == "restore" {
-                    "A successful restore includes restore information."
-                } else {
-                    "This command omits the restore field."
-                };
-                with_json_help(
-                    sub,
-                    format!("JSON Output\n{hint}\n\n{}", json_types::<Report>(None)),
-                )
-            })
-        });
+        }));
     match command.clone().try_get_matches() {
         Ok(matches) => matches,
         Err(error) => {
@@ -488,7 +465,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             None,
         ),
         ("actions", Integration) => typed_help::<shunt::protocol::QualifiedActorWorkflow>(
-            command.mut_arg("issue", |arg| arg.help("Issue UUID, project/number, or number with --project.")),
+            command.mut_arg("issue", |arg| arg.help("Issue UUID, instance/project/number, or number with --project.")),
             "JSON Output\nWith an explicit project, pull_requests lists current PR URLs and version IDs authorized by the current entry or an available action.",
             None,
         ),
@@ -507,7 +484,7 @@ fn issue_output_help(command: Command, kind: Kind) -> Command {
             json_types::<ActionReceipt>(None),
         )),
         ("transition", Integration) => command
-            .mut_arg("issue", |arg| arg.help("Issue UUID, project/number, or number with --project."))
+            .mut_arg("issue", |arg| arg.help("Issue UUID, instance/project/number, or number with --project."))
             .after_long_help(format!(
                 "JSON Output\nThe transition response omits route_decision. Read it with issue actions.\n\n{}",
                 json_types::<WorkflowView>(None),
@@ -548,7 +525,7 @@ fn for_kind(command: Command, kind: Kind) -> Command {
         .mut_arg("instance", |arg| arg.hide(!matches!(kind, Owner | Integration)))
         .mut_subcommands(|sub| {
             let visible = match sub.get_name() {
-                "backup" | "config" | "help" => true,
+                "config" | "help" => true,
                 "agent" => kind == Owner,
                 "issue" => matches!(kind, Owner | Run | Integration),
                 "workflow" | "context" | "journal" => matches!(kind, Owner | Integration),

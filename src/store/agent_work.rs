@@ -1083,11 +1083,12 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            // A disconnect did not previously hide the queue. A declared
-            // withdrawal still must hide it while the declaration is active.
-            if connection
-                .and_then(RunnerConnection::declaration)
-                .is_some_and(|d| !permits_agent(d, &project, &workflow, &state))
+            let declaration = connection.and_then(RunnerConnection::declaration);
+            // The deployment removes an instance projection when the runner
+            // withdraws its last scope there. Without a projection, none of
+            // these candidates could be claimed.
+            if (declaration.is_none() && crate::deployment::attached(tx)?)
+                || declaration.is_some_and(|d| !permits_agent(d, &project, &workflow, &state))
             {
                 return Ok(Vec::new());
             }

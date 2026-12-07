@@ -4,11 +4,11 @@
 
 A direct owner or member can follow a single issue with the same visibility as
 `issue show`. In a selected project, pass the project-local number or an issue
-UUID. The CLI opens one request to `GET /v1/projects/{project}/issues/{id}/activity`.
+UUID. The CLI opens one request to `GET /instances/{instance}/v1/projects/{project}/issues/{id}/activity`.
 
 ```bash
-shunt issue watch ops/42 --snapshot
-shunt --project ops issue watch 42 --after 120
+shunt issue watch work/ops/42 --snapshot
+shunt --project work/ops issue watch 42 --after 120
 ```
 
 Use `--state`, `--kind`, `--since`, `--until`, and `--history-through` as
@@ -21,16 +21,16 @@ resume formats.
 
 ## Follow an issue as an external actor
 
-An external actor can follow one issue in the server's configured project. Supply its UUID in `GET /v1/issues/{id}/activity` and use the same external credential as for `shunt issue actions`. An issue outside the configured project returns the same HTTP 404 as an unknown issue. [Local tracer setup](local-tracer.md)
+The compatibility feed lets an external actor follow one issue in the selected instance’s `default` project. Supply its UUID to `GET /instances/{instance}/v1/issues/{id}/activity` with the integration key. An issue outside that project returns HTTP 404, like an unknown issue. For other granted projects, see [qualified project activity](local-tracer.md#follow-qualified-project-activity).
 
-Use the issue UUID from `shunt issue list --json` or `shunt issue create`. With the server running, use the external actor key to read the current workflow state UUID and follow that state. Omit `--state` to follow the issue across states, including an issue with a null `workflow_state`. Stop the command with Ctrl-C.
+Use the issue UUID from an authorized source, such as the owner's `shunt --project work/default issue list --json`. With the server running, use the external actor key to read the current workflow state UUID and follow that state. Omit `--state` to follow the issue across states, including an issue with a null `workflow_state`. Stop the command with Ctrl-C.
 
 ```bash
 state_id=$(
-    SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue actions "$id" |
+    SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" --project work/default issue actions "$id" |
         jq -er .workflow_state
 )
-SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" workflow watch "$id" \
+SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" --instance work workflow watch "$id" \
     --snapshot --state "$state_id"
 ```
 
@@ -43,7 +43,7 @@ Use curl to read the same stream as SSE.
 ```bash
 printf 'Authorization: Bearer %s\n' "$external_key" |
     curl --no-buffer --fail --header @- \
-    "$url/v1/issues/$id/activity?snapshot=true&state=$state_id"
+    "$url/instances/work/v1/issues/$id/activity?snapshot=true&state=$state_id"
 ```
 
 Each CLI line or SSE data frame contains a JSON object with a `type` field.
@@ -59,13 +59,13 @@ Each CLI line or SSE data frame contains a JSON object with a `type` field.
 ## Select and resume
 
 - With no history bounds, start at the opening high water. Add `snapshot=true` to receive the current projection before following changes. Once you have processed that opening frame, save its high water as the initial checkpoint. When you request history, keep your earlier cursor until replay checkpoints arrive.
-- Use `after=N` to replay sequence numbers greater than N, up to the opening high water. Zero starts at the beginning. Supply `since` (inclusive) or `until` (exclusive) to select historical Unix timestamps in seconds. Time bounds alone start the sequence scan at zero. Delivery follows sequence order, including when timestamps tie or move backward.
+- Use `after=N` to replay sequence numbers greater than N, up to the opening high water. Zero starts at the earliest history visible with the current access grant. Supply `since` (inclusive) or `until` (exclusive) to select historical Unix timestamps in seconds. Time bounds without `after` start the sequence scan at the same access boundary. Delivery follows sequence order, including when timestamps tie or move backward.
 - Filter by a canonical workflow state UUID in `state` or event `kind`, or by both. State queries report `entered`, `updated`, and `exited`. A kind filter narrows updates and preserves the state query's entry and exit. A kind-only query returns exactly that kind. Its requested snapshot still shows the current issue.
 - Save `through` **after processing the entire page**. Reconnect with that value in `after` and the same issue and filters. A disconnect before the checkpoint can redeliver events. Deduplicate by instance and event sequence. An issue version can appear on several events. Use a fresh workflow inspection for the issue version, workflow revision, and route decision before [taking a routed action](local-tracer.md#take-a-workflow-action).
 - For a time-filtered replay, also save the original opening high water. On reconnect, pass that value as `history_through` with the original time bounds. This keeps their upper sequence boundary fixed while the instance accumulates newer activity. After that boundary, the time filter expires. A new connection labels any catch-up through its own opening high water as replay. If the first page was interrupted, reuse the original `after`, or zero for a timestamp-only request.
 - The tracer retains the full activity log. Negative sequence bounds and empty or reversed time ranges return HTTP 422. A sequence ahead of this instance's log returns HTTP 409. Check the instance and request a fresh snapshot if resynchronization is appropriate. An unknown issue returns HTTP 404 with an authorized credential. Supply the resume position explicitly in the query string.
 
-The stream reports issue-scoped change metadata, including sequence, timestamp, kind, workflow state and issue version when recorded. Named transition metadata includes both states and the action. A direct move appears as `issue_directly_moved` with both states, source entry, destination workflow revision, and acting identity. Direct members and explicitly authorized integrations use `shunt issue move PROJECT/NUMBER` and `POST /v1/projects/{project}/issues/{id}/move`. State-filtered subscribers receive the corresponding entry or exit. The global sequence and checkpoints can reveal gaps from other activity. The stream omits unrelated issue IDs, task descriptions, log text, launch material, receipts and bearer credentials.
+The stream reports issue-scoped change metadata, including sequence, timestamp, kind, workflow state and issue version when recorded. Named transition metadata includes both states and the action. A direct move appears as `issue_directly_moved` with both states, source entry, destination workflow revision, and acting identity. Direct members and explicitly authorized integrations use `shunt issue move INSTANCE/PROJECT/NUMBER` and `POST /instances/{instance}/v1/projects/{project}/issues/{id}/move`. State-filtered subscribers receive the corresponding entry or exit. The global sequence and checkpoints can reveal gaps from other activity. The stream omits unrelated issue IDs, task descriptions, log text, launch material, receipts and bearer credentials.
 
 The issue stream's `actor` field records who caused the change. The tracer records `user` for the direct user, `runner` for the runner, `external:tracer` for the external actor, and the run UUID for actions taken with a run key. Recovery events use `server`. If the server restarts with a different external key, events from both keys carry the same `external:tracer` label. The label identifies the actor role or run rather than a specific bearer key.
 
@@ -77,18 +77,18 @@ An agent-created issue has no workflow state until approval. Its stream records 
 
 ## Follow the external actor's queue
 
-Use the configured external actor key with `shunt workflow watch --queue --snapshot`, or call `GET /v1/activity?snapshot=true`. The snapshot uses current routes for ready issues in active states. In this tracer, the destination must be `external_actor` with actor `tracer`, or `any_actor`. An action still requires the current workflow to allow it and its evidence requirements to be met.
+Use the integration key with `shunt --instance work workflow watch --queue --snapshot`, or call `GET /instances/work/v1/activity?snapshot=true`. The snapshot uses current routes for ready issues in active states. In this tracer, the destination must be `external_actor` with actor `tracer`, or `any_actor`. An action still requires the current workflow to allow it and its evidence requirements to be met.
 
-The queue includes only projections for issues in the configured project. It uses the destination actor recorded when each primary or related activity row was committed, along with that row's recorded workflow revision. An exit retains the withdrawn route's actor. Later routing or workflow changes do not reassign historical queue activity. This recorded destination actor is separate from the issue stream's acting `actor` field. The queue uses it to select events and leaves it out of the frames.
+This compatibility queue includes only projections in the selected instance’s `default` project. It uses the destination actor recorded when each primary or related activity row was committed, along with that row's recorded workflow revision. An exit retains the withdrawn route's actor. Later routing or workflow changes do not reassign historical queue activity. This recorded destination actor is separate from the issue stream's acting `actor` field. The queue uses it to select events and leaves it out of the frames.
 
-The snapshot contains an `issues` array and the opening `high_water`. It holds at most 128 issues. If it exceeds that limit, Shunt returns HTTP 409. Use `--state STATE_UUID` if you need a subset small enough for a snapshot.
-
-To build the full queue after a snapshot-limit error, the server must retain the full activity history. Drop `--snapshot` and run this command against the same server with the same actor key.
+Start with a snapshot to establish the queue. It contains an `issues` array and the opening `high_water`. A snapshot with more than 128 issues returns HTTP 409. Select a state small enough to snapshot:
 
 ```sh
-shunt workflow watch --queue --after 0
+shunt --instance work workflow watch --queue --snapshot --state STATE_UUID
 ```
 
-Start with an empty queue. Apply each replayed frame in order. Add or update an issue on `entered` or `updated`, and remove it on `exited`. The replay reaches the opening queue state when a checkpoint reaches the opening `high_water`. Save each `through` with the resulting queue only after processing the entire page. Use the saved sequence in `--after` when reconnecting. The command `shunt workflow watch --queue` starts at the current high water and follows future changes only.
+Save `high_water` as the first resume position once you have applied the snapshot. Apply each later frame in order. Add or update an issue on `entered` or `updated`, and remove it on `exited`. Save each `through` with the resulting queue only after processing the entire page. Reconnect with that sequence in `--after` and keep the same state filter.
+
+Without a snapshot or a saved queue, `--after 0` only replays the history visible to the current credential and grant. For example, an issue already routed when the grant began may still be in the queue without appearing in replay. Even a checkpoint that reaches the opening `high_water` does not establish complete membership unless replay covered every relevant entry and exit. With neither `--snapshot` nor `--after`, the watch follows future changes only.
 
 An exit carries only the issue UUID, sequence and membership. Later changes appear when the issue returns to an eligible state. A blocker change can produce several issue projections at one sequence. Save the checkpoint only after processing those frames, and deduplicate replays by sequence and issue UUID within the instance. The queue follows the same historical bounds and resume rules as the exact-issue stream.

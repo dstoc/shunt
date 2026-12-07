@@ -1,8 +1,9 @@
 use super::declarations::{claim_fixture, connect_work, register};
 use super::*;
+use anyhow::Result;
 use reqwest::StatusCode;
 use reqwest::blocking::Response;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 fn json_response(response: Response) -> Value {
     let status = response.status();
@@ -11,7 +12,7 @@ fn json_response(response: Response) -> Value {
     serde_json::from_str(&body).unwrap()
 }
 
-fn success(cmd: &mut Command) -> Value {
+pub(super) fn success(cmd: &mut Command) -> Value {
     let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
@@ -21,16 +22,24 @@ fn success(cmd: &mut Command) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn serve(path: &Path) -> (Process, String) {
-    let mut child = Process(
-        command()
-            .env("SHUNT_SERVER_SEED", SEED)
-            .args(["serve", "--listen", "127.0.0.1:0", "--deployment"])
-            .arg(path)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+pub(super) fn serve(path: &Path) -> (Process, String) {
+    serve_at(path, "127.0.0.1:0")
+}
+
+pub(super) fn serve_command(path: &Path, listen: &str) -> Command {
+    let mut cli = command();
+    cli.env("SHUNT_SERVER_SEED", SEED)
+        .args(["serve", "--listen", listen, "--deployment"])
+        .arg(path);
+    cli
+}
+
+fn serve_at(path: &Path, listen: &str) -> (Process, String) {
+    spawn_server(&mut serve_command(path, listen))
+}
+
+fn spawn_server(command: &mut Command) -> (Process, String) {
+    let mut child = Process(command.stdout(Stdio::piped()).spawn().unwrap());
     let stdout = child.0.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -72,8 +81,8 @@ fn new_issue(url: &str, key: &str, instance: &str) -> Value {
             .env("SHUNT_SERVER", url)
             .env("SHUNT_API_KEY", key)
             .args([
-                "--instance",
-                instance,
+                "--project",
+                &format!("{instance}/default"),
                 "issue",
                 "create",
                 "--title",
@@ -112,7 +121,7 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
             ]);
         cmd
     };
-    success(
+    let initialized = success(
         maintenance("init")
             .args(["--deployment"])
             .arg(&source)
@@ -121,16 +130,17 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
                 "alice",
                 "--fingerprint",
                 proof["fingerprint"].as_str().unwrap(),
+                "--initial-instance",
+                "alpha",
             ]),
     );
-    for id in ["alpha", "beta"] {
-        success(
-            maintenance("create")
-                .args(["--deployment"])
-                .arg(&source)
-                .args([id, "--owner", "alice"]),
-        );
-    }
+    assert_eq!(initialized["instance"], "alpha");
+    success(
+        maintenance("create")
+            .args(["--deployment"])
+            .arg(&source)
+            .args(["beta", "--owner", "alice"]),
+    );
     let assert_private = |root: &Path| {
         let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(root.to_owned()), 0o700);
@@ -414,6 +424,19 @@ fn deployment_runner_has_one_slot_across_instances_through_held_restore() {
         let restored_issue = json_response(get(&issue_path(&url, instance, "1"), owner));
         assert_eq!(restored_issue["issue_id"], issue_in(instance));
         assert_eq!(restored_issue["title"], instance);
+        let cli = || {
+            let mut cli = command();
+            cli.env("SHUNT_SERVER", &url).env("SHUNT_API_KEY", owner);
+            cli
+        };
+        let shown = success(cli().args(["issue", "show", &format!("{instance}/default/1")]));
+        assert_eq!(shown["issue_id"], issue_in(instance));
+        let shown_comments = success(
+            cli()
+                .env("SHUNT_PROJECT", format!("{instance}/default"))
+                .args(["issue", "comments", issue_in(instance)]),
+        );
+        assert_eq!(shown_comments["items"][0]["body"], instance);
         assert_eq!(
             get(&issue_path(&url, other, issue_in(instance)), owner).status(),
             StatusCode::NOT_FOUND,
@@ -819,13 +842,11 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
     let b = new_issue(&url, &bob, "lab");
     assert_eq!(a["number"], b["number"]);
     let show = |instance: Option<&str>, owner: &str| {
-        let mut cmd = command();
-        if let Some(id) = instance {
-            cmd.args(["--instance", id]);
-        }
-        cmd.env("SHUNT_SERVER", &url)
+        let reference = instance.map_or_else(|| "1".to_owned(), |id| format!("{id}/default/1"));
+        command()
+            .env("SHUNT_SERVER", &url)
             .env("SHUNT_API_KEY", owner)
-            .args(["issue", "show", "default/1"])
+            .args(["issue", "show", &reference])
             .output()
             .unwrap()
     };
@@ -991,18 +1012,843 @@ fn explicit_instance_selection_distinguishes_two_owners_and_named_integrations()
 }
 
 #[test]
-fn instance_list_reports_standalone_is_unsupported() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
+fn serve_rejects_standalone_flags() {
+    let fixture = tempfile::tempdir().unwrap();
+    let db = fixture.path().join("standalone.sqlite");
     let output = command()
-        .env("SHUNT_SERVER", &url)
-        .env("SHUNT_API_KEY", USER)
-        .args(["instance", "list"])
+        .args(["serve", "--database"])
+        .arg(&db)
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("Instance listing requires a Shunt deployment."));
-    assert!(error.contains("HTTP 404"));
+    assert!(
+        error.contains("unexpected argument '--database'"),
+        "{error}"
+    );
+    assert!(!db.exists());
+}
+
+/// One-instance operator setup uses exactly the same registry, API routing,
+/// and offline maintenance path as a deployment with several instances.
+#[test]
+fn single_named_instance_bootstraps_and_restores_through_deployment_cli() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let bundle = root.path().join("backup");
+    let restored = root.path().join("restored");
+    let owner = initialize_one(&source, "work");
+    let owner = owner.trim();
+
+    let online = |url: &str| {
+        let mut cli = command();
+        cli.env("SHUNT_SERVER", url)
+            .env("SHUNT_API_KEY", owner)
+            .env_remove("SHUNT_PROJECT");
+        cli
+    };
+    let (server, url) = serve(&source);
+    assert_eq!(
+        success(online(&url).args(["instance", "list"])),
+        json!(["work"])
+    );
+    let created = success(online(&url).args([
+        "--project",
+        "work/default",
+        "issue",
+        "create",
+        "--title",
+        "Deployment fixture",
+    ]));
+    let id = created["issue_id"].as_str().unwrap();
+    assert_eq!(
+        success(online(&url).args(["issue", "show", "work/default/1"]))["issue_id"],
+        id
+    );
+    assert!(
+        !get(&format!("{url}/v1/projects/default/issues/1"), owner)
+            .status()
+            .is_success(),
+        "a deployment with one instance must not infer an instance for a human key"
+    );
+    shutdown(server);
+
+    success(
+        maintenance("backup")
+            .arg("--deployment")
+            .arg(&source)
+            .arg(&bundle),
+    );
+    success(maintenance("verify").arg(&bundle));
+    success(maintenance("restore").arg(&bundle).arg(&restored));
+    let (server, url) = serve(&restored);
+    assert_eq!(
+        success(
+            online(&url)
+                .env("SHUNT_PROJECT", "work/default")
+                .args(["issue", "show", id]),
+        )["title"],
+        "Deployment fixture"
+    );
+    let hold = success(online(&url).args(["--instance", "work", "restore", "status"]));
+    assert!(hold["restore_id"].is_string());
+    shutdown(server);
+}
+
+#[test]
+fn named_issue_collection_requires_a_project_except_for_admitted_run_listing() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let created = instance.issue(&["create", "--title", "Explicit project"]);
+    let id = &created["issue_id"];
+    let unqualified = format!("{}/v1/issues", instance.url);
+    let response = get(&unqualified, &instance.owner);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response.text().unwrap(), "an explicit project is required");
+    assert_eq!(
+        post(
+            &unqualified,
+            &instance.owner,
+            json!({"title":"No implicit project","request_id":Uuid::new_v4()}),
+        )
+        .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let qualified = format!("{}/v1/projects/default/issues", instance.url);
+    let list = json_response(get(&qualified, &instance.owner));
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(&list["items"][0]["issue_id"], id);
+
+    let (stream, launch) = instance.launch_default_agent();
+    let run = launch["run_id"].as_str().unwrap();
+    let key = launch["run_key"].as_str().unwrap();
+    let execution = Uuid::new_v4();
+    let root_collection = format!("{}/v1/issues", instance.origin);
+    let run_list = || {
+        get(
+            &format!("{root_collection}?run_id={run}&execution_id={execution}"),
+            key,
+        )
+    };
+    assert_eq!(run_list().status(), StatusCode::FORBIDDEN);
+    post(
+        &format!("{}/v1/runs/{run}/start", instance.origin),
+        key,
+        json!({"execution_id":execution}),
+    )
+    .error_for_status()
+    .unwrap();
+    let list = json_response(run_list());
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(&list["items"][0]["issue_id"], id);
+    drop(stream);
+    shutdown(server);
+}
+
+/// A named instance for tests that need both registry and instance endpoints.
+pub(super) struct NamedInstance {
+    pub(super) origin: String,
+    pub(super) url: String,
+    pub(super) owner: String,
+    id: String,
+    deployment: PathBuf,
+}
+
+impl NamedInstance {
+    pub(super) fn start(root: &Path, id: &str) -> (Process, Self) {
+        Self::start_with(root, id, |_| {})
+    }
+
+    pub(super) fn start_with(
+        root: &Path,
+        id: &str,
+        configure: impl FnOnce(&mut Command),
+    ) -> (Process, Self) {
+        let deployment = root.join("deployment");
+        let owner = initialize_one(&deployment, id).trim().to_owned();
+        Self::open_with(deployment, id, owner, configure)
+    }
+
+    pub(super) fn open(deployment: PathBuf, id: &str, owner: String) -> (Process, Self) {
+        Self::open_with(deployment, id, owner, |_| {})
+    }
+
+    fn open_with(
+        deployment: PathBuf,
+        id: &str,
+        owner: String,
+        configure: impl FnOnce(&mut Command),
+    ) -> (Process, Self) {
+        let mut cli = serve_command(&deployment, "127.0.0.1:0");
+        configure(&mut cli);
+        let (server, origin) = spawn_server(&mut cli);
+        let url = format!("{origin}/instances/{id}");
+        (
+            server,
+            Self {
+                origin,
+                url,
+                owner,
+                id: id.to_owned(),
+                deployment,
+            },
+        )
+    }
+
+    pub(super) fn backup(&self, bundle: &Path) -> Command {
+        let mut cli = maintenance("backup");
+        cli.arg("--deployment").arg(&self.deployment).arg(bundle);
+        cli
+    }
+
+    pub(super) fn cli(&self) -> Command {
+        let mut cli = command();
+        cli.env("SHUNT_SERVER", &self.origin)
+            .env("SHUNT_API_KEY", &self.owner);
+        cli
+    }
+
+    pub(super) fn instance_cli(&self) -> Command {
+        let mut cli = self.cli();
+        cli.arg("--instance").arg(&self.id);
+        cli
+    }
+
+    pub(super) fn restart(self, server: Process) -> (Process, Self) {
+        shutdown(server);
+        self.reopen()
+    }
+
+    pub(super) fn reopen(self) -> (Process, Self) {
+        Self::open(self.deployment, &self.id, self.owner)
+    }
+
+    pub(super) fn reopen_on_same_origin(self) -> (Process, Self) {
+        let (server, origin) = serve_at(
+            &self.deployment,
+            self.origin.strip_prefix("http://").unwrap(),
+        );
+        assert_eq!(origin, self.origin);
+        (server, self)
+    }
+
+    pub(super) fn install_default_workflow(&self, mut definition: Value) -> Value {
+        definition.as_object_mut().unwrap().remove("revision");
+        let workflow = json_response(post(
+            &format!("{}/v1/workflows", self.url),
+            &self.owner,
+            definition,
+        ));
+        let project = format!("{}/v1/projects/default", self.url);
+        let pickup = json_response(get(&format!("{project}/pickup"), &self.owner));
+        http()
+            .put(format!("{project}/default-workflow"))
+            .bearer_auth(&self.owner)
+            .json(&json!({"base_revision":pickup["default_workflow_revision"],
+                         "workflow_id":workflow["id"]}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        workflow
+    }
+
+    pub(super) fn set_policy(&self, base_revision: u32, source: &str) {
+        http()
+            .put(format!("{}/v1/policy", self.url))
+            .bearer_auth(&self.owner)
+            .json(&json!({"base_revision":base_revision,"source":source}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    pub(super) fn configure_fixed_runner(&self) {
+        super::register_fixture_runner_as(&self.origin, &self.owner, RUNNER).unwrap();
+        self.set_policy(
+            1,
+            "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
+        );
+    }
+
+    pub(super) fn write_prompt(&self, id: Uuid, base_revision: u32, body: &str) {
+        let response = http()
+            .put(format!("{}/v1/projects/default/context/items/{id}", self.url))
+            .bearer_auth(&self.owner)
+            .json(&json!({"base_revision":base_revision,"item":{
+                "name":"fixture-prompt","position":0,"scope":{"scope":"project","project_id":"default"},
+                "payload":{"kind":"prompt","body":body}
+            }}))
+            .send()
+            .unwrap();
+        json_response(response);
+    }
+
+    pub(super) fn declare_repo(&self, repo: &Path, reference: &str, checkout_dir: &str) {
+        super::declare_fixture_repository_as(&self.url, &self.owner, repo, reference, checkout_dir);
+    }
+
+    pub(super) fn issue(&self, args: &[&str]) -> Value {
+        success(
+            self.cli()
+                .env("SHUNT_PROJECT", format!("{}/default", self.id))
+                .arg("issue")
+                .args(args),
+        )
+    }
+
+    pub(super) fn default_scope(&self) -> shunt::runner_declaration::EnabledAgent {
+        use shunt::runner_declaration::EnabledAgent;
+        let project = json_response(get(
+            &format!("{}/v1/projects/default/pickup", self.url),
+            &self.owner,
+        ));
+        EnabledAgent {
+            instance_id: Some(self.id.clone()),
+            project_id: "default".into(),
+            workflow: project["default_workflow_id"].as_str().unwrap().into(),
+            state: WorkflowStateId::IMPLEMENT.as_str().into(),
+        }
+    }
+
+    pub(super) fn runner(&self, origin: &str) -> Command {
+        let scope = self.default_scope();
+        let mut cli = runner_command(origin);
+        cli.arg("--enable-agent").arg(format!(
+            "{}/{}/{}/{}",
+            self.id, scope.project_id, scope.workflow, scope.state
+        ));
+        cli
+    }
+
+    pub(super) fn run_command(&self, origin: &str, shell: &str, args: &[&Path]) -> Process {
+        Process(
+            self.runner(origin)
+                .args(["--", "/bin/sh", "-ec", shell, "fixture"])
+                .args(args)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    pub(super) fn default_declaration(&self) -> Value {
+        use shunt::runner_declaration::Declaration;
+        serde_json::to_value(
+            Declaration::local_command().with_enabled_agents(Some(vec![self.default_scope()])),
+        )
+        .unwrap()
+    }
+
+    pub(super) fn default_availability(&self) -> Response {
+        self.open_availability(RUNNER, WAIT)
+    }
+
+    pub(super) fn availability(&self, runner_key: &str, deadline: Duration) -> BufReader<Response> {
+        BufReader::new(self.open_availability(runner_key, deadline))
+    }
+
+    fn open_availability(&self, runner_key: &str, deadline: Duration) -> Response {
+        connect_work(
+            &self.origin,
+            runner_key,
+            &self.default_declaration(),
+            deadline,
+        )
+        .error_for_status()
+        .unwrap()
+    }
+
+    pub(super) fn restore_copy(&self, bundle: &Path, destination: &Path) {
+        success(&mut self.backup(bundle));
+        success(maintenance("restore").arg(bundle).arg(destination));
+    }
+
+    pub(super) fn launch_default_agent(&self) -> (BufReader<Response>, Value) {
+        let mut stream = BufReader::new(self.default_availability());
+        let offer = frame(&mut stream);
+        let launch = json_response(register(&self.origin, Uuid::new_v4(), &offer));
+        (stream, launch)
+    }
+
+    pub(super) fn history(&self, run: &str) -> Value {
+        json_response(get(&format!("{}/v1/agents/{run}", self.url), &self.owner))
+    }
+
+    pub(super) fn database(&self) -> PathBuf {
+        let path = self.deployment.join("registry.sqlite3");
+        let file_id = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT file_id FROM deployment_instances WHERE id=?1",
+                [&self.id],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        self.deployment
+            .join("instances")
+            .join(format!("{file_id}.sqlite3"))
+    }
+}
+
+pub(super) fn maintenance(subcommand: &str) -> Command {
+    let mut cli = command();
+    cli.env("SHUNT_SERVER_SEED", SEED)
+        .args(["instance", subcommand]);
+    cli
+}
+
+pub(super) fn initialize_one(deployment: &Path, instance: &str) -> String {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(deployment)
+        .unwrap();
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = key_dir.path().join("owner.key");
+    let proof = success(
+        command()
+            .args(["member", "key", "--key-file"])
+            .arg(&key_path),
+    );
+    let initialized = success(
+        maintenance("init")
+            .arg("--deployment")
+            .arg(deployment)
+            .args([
+                "--user",
+                "alice",
+                "--initial-instance",
+                instance,
+                "--fingerprint",
+            ])
+            .arg(proof["fingerprint"].as_str().unwrap()),
+    );
+    assert_eq!(initialized["instance"], instance);
+    fs::read_to_string(key_path).unwrap()
+}
+
+#[test]
+fn incompatible_instance_database_is_left_untouched() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let database = instance.database();
+    shutdown(server);
+    fs::remove_file(&database)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&database)?;
+    let bundle = root.path().join("bundle");
+    {
+        let db = Connection::open(&database)?;
+        db.execute_batch(
+            "CREATE TABLE fixture(task TEXT);
+             INSERT INTO fixture VALUES ('preserve these bytes');",
+        )?;
+    }
+    let before = std::fs::read(&database)?;
+    let server = serve_command(&instance.deployment, "127.0.0.1:0").output()?;
+    assert!(!server.status.success());
+    assert!(
+        server.stdout.is_empty(),
+        "incompatible instance announced readiness"
+    );
+    assert!(!instance.backup(&bundle).output()?.status.success());
+    assert!(!bundle.exists());
+    assert_eq!(std::fs::read(&database)?, before);
+    Ok(())
+}
+
+#[test]
+fn restart_recovers_an_interrupted_sqlite_transaction() -> Result<()> {
+    use anyhow::ensure;
+    const WRITER_DATABASE: &str = "SHUNT_TEST_HOT_JOURNAL_DATABASE";
+    if let Some(database) = std::env::var_os(WRITER_DATABASE) {
+        let database = Path::new(&database);
+        let db = Connection::open(database)?;
+        // A small cache spills changed pages and syncs the rollback journal
+        // before the transaction commits.
+        db.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             PRAGMA synchronous=FULL;
+             PRAGMA cache_size=8;
+             PRAGMA cache_spill=ON;
+             BEGIN EXCLUSIVE;
+             UPDATE issues SET task=replace(task,'committed','tentative');",
+        )?;
+        std::fs::write(database.with_extension("spilled"), [])?;
+        std::io::stdin().read_line(&mut String::new())?;
+        return Ok(());
+    }
+
+    let root = tempfile::tempdir()?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let database = instance.database();
+    let title = format!("committed {}", "a".repeat(3000));
+    for _ in 0..32 {
+        instance.issue(&["create", "--title", &title]);
+    }
+    shutdown(server);
+    let committed = std::fs::read(&database)?;
+    let mut writer = Process(
+        Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "deployment::restart_recovers_an_interrupted_sqlite_transaction",
+            ])
+            .env_clear()
+            .env(WRITER_DATABASE, &database)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !database.with_extension("spilled").exists() {
+        ensure!(writer.0.try_wait()?.is_none(), "fixture writer exited");
+        ensure!(Instant::now() < deadline, "fixture writer did not spill");
+        thread::sleep(Duration::from_millis(10));
+    }
+    writer.0.kill()?;
+    assert!(!writer.0.wait()?.success());
+    let journal = database.with_extension("sqlite3-journal");
+    let bytes = std::fs::read(&journal)?;
+    assert!(bytes.len() > 512 && bytes[..8] != [0; 8]);
+    assert!(std::fs::read(&database)? != committed);
+
+    let rejected = root.path().join("hot-backup");
+    let output = instance.backup(&rejected).output()?;
+    assert!(!output.status.success() && !rejected.exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("database sidecar present"));
+
+    let (server, instance) = instance.reopen();
+    assert_eq!(instance.issue(&["show", "1"])["title"], title);
+    shutdown(server);
+    assert!(!journal.exists());
+    let db = Connection::open(&database)?;
+    let rows: (i64, i64) = db.query_row(
+        "SELECT count(*),sum(task=?1) FROM issues",
+        [&title],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(rows, (32, 32));
+    Ok(())
+}
+
+#[test]
+fn qualified_owner_transition_runs_a_non_backlog_action() {
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let active = Uuid::new_v4();
+    let done = Uuid::new_v4();
+    instance.install_default_workflow(json!({
+        "id":Uuid::new_v4(),"name":"Operator workflow","initial_state_id":active,
+        "states":[
+            {"id":active,"name":"Work","position":0,"category":"active"},
+            {"id":done,"name":"Done","position":1,"category":"terminal"},
+        ],
+        "transitions":[
+            {"id":Uuid::new_v4(),"action":"close","source_state_id":active,
+             "destination_state_id":done,"actors":[{"kind":"user"}],"requirements":[]},
+            {"id":Uuid::new_v4(),"action":"reopen","source_state_id":done,
+             "destination_state_id":active,"actors":[{"kind":"user"}],"requirements":[]},
+        ],
+    }));
+    instance.set_policy(
+        1,
+        "package shunt.routing\ndestination := {\"kind\":\"any_user\"}",
+    );
+    instance.issue(&["create", "--title", "Owner closes and reopens"]);
+    let reference = "work/default/1";
+    for (action, from, to) in [("close", active, done), ("reopen", done, active)] {
+        wait_until(|| {
+            instance.issue(&["actions", reference])["available_actions"] == json!([action])
+        });
+        let before = instance.issue(&["actions", reference]);
+        assert_eq!(before["workflow_state"], from.to_string());
+        let changed = instance.issue(&[
+            "transition",
+            reference,
+            action,
+            "--base-version",
+            &before["version"].to_string(),
+            "--workflow-revision",
+            &before["workflow_revision"].to_string(),
+        ]);
+        assert_eq!(changed["workflow_state"], to.to_string());
+        assert_eq!(
+            instance.issue(&["show", reference])["workflow_state"],
+            to.to_string()
+        );
+    }
+}
+
+#[test]
+fn deployment_backup_and_restore_preserve_a_private_copy_and_report_live_work() -> Result<()> {
+    for has_claim in [false, true] {
+        let root = tempfile::tempdir()?;
+        let (server, instance) = NamedInstance::start(root.path(), "work");
+        let database = instance.database();
+        if has_claim {
+            instance.configure_fixed_runner();
+        }
+        let task = "preserve issue through offline backup";
+        let issue = instance.issue(&["create", "--title", task]);
+        let issue_id = issue["issue_id"].as_str().unwrap();
+        let run = if has_claim {
+            let agent =
+                super::blockers::Agent::admit(&instance.origin, instance.launch_default_agent());
+            agent.claim(&instance.origin, issue_id);
+            Some(agent)
+        } else {
+            None
+        };
+        shutdown(server);
+
+        let bundle = root.path().join("bundle");
+        let destination = root.path().join("restored");
+        let before = fs::read(&database)?;
+        let schema: u32 =
+            Connection::open(&database)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let snapshot_report = success(&mut instance.backup(&bundle));
+        let details = &snapshot_report["instances"]["work"];
+        let live = u8::from(has_claim);
+        assert_eq!(
+            details,
+            &json!({"schema":schema,"live_claims":live,"stop_holds":live})
+        );
+        assert_eq!(success(maintenance("verify").arg(&bundle)), snapshot_report);
+
+        let restored_report = success(maintenance("restore").arg(&bundle).arg(&destination));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(destination.join("restore-manifest.json"))?)?,
+            restored_report
+        );
+        let restored_detail = &restored_report["instances"]["work"];
+        for field in ["schema", "live_claims", "stop_holds"] {
+            assert_eq!(restored_detail[field], details[field]);
+        }
+        assert_eq!(restored_report["deployment"], snapshot_report["deployment"]);
+        assert!(restored_detail["restore"]["restore_id"].is_string());
+        for (verb, details) in [("verify", details), ("restore", restored_detail)] {
+            let output = maintenance(verb).arg("--help").output()?;
+            assert!(output.status.success());
+            let help = String::from_utf8(output.stdout)?;
+            assert!(help.contains("\n  live_claims: number,\n  stop_holds: number,\n"));
+            assert!(help.contains("\n  restore?: RestoreInfo,\n"));
+            assert_eq!(details.get("restore").is_some(), verb == "restore");
+        }
+
+        let name = database.file_name().unwrap();
+        let snapshot_db = bundle.join("instances").join(name);
+        let restored_db = destination.join("instances").join(name);
+        for directory in [&bundle, &destination] {
+            assert_eq!(fs::metadata(directory)?.permissions().mode() & 0o777, 0o700);
+        }
+        for path in [&snapshot_db, &restored_db] {
+            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(before, fs::read(&database)?);
+        assert_eq!(before, fs::read(&snapshot_db)?);
+        assert_ne!(before, fs::read(&restored_db)?);
+        assert!(
+            !maintenance("restore")
+                .arg(&bundle)
+                .arg(&destination)
+                .output()?
+                .status
+                .success()
+        );
+        let db =
+            Connection::open_with_flags(restored_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let events: u64 = db.query_row(
+            "SELECT count(*) FROM activity WHERE issue_id=? AND kind='issue_created'",
+            [issue_id],
+            |r| r.get(0),
+        )?;
+        assert_eq!(events, 1);
+        drop(db);
+        let (server, restored) = NamedInstance::open(destination, "work", instance.owner);
+        assert_eq!(restored.issue(&["show", issue_id])["title"], task);
+        if let Some(run) = run {
+            let history = restored.history(run.id());
+            assert_eq!(history["claims"][0]["issue_id"], issue_id);
+            assert_eq!(history["stop_pending"], true);
+        }
+        shutdown(server);
+    }
+    Ok(())
+}
+
+#[test]
+fn qualified_run_references_require_the_authenticated_instance() {
+    let root = tempfile::tempdir().unwrap();
+    let deployment = root.path().join("deployment");
+    let owner = initialize_one(&deployment, "work").trim().to_owned();
+    success(
+        maintenance("create")
+            .arg("--deployment")
+            .arg(&deployment)
+            .args(["other", "--owner", "alice"]),
+    );
+    let (server, instance) = NamedInstance::open(deployment, "work", owner);
+    instance.configure_fixed_runner();
+    let local = instance.issue(&["create", "--title", "Local issue"]);
+    let foreign = new_issue(&instance.origin, &instance.owner, "other");
+    let local_detail = instance.issue(&["show", "1"]);
+    assert_eq!(local_detail["issue_id"], local["issue_id"]);
+    let foreign_detail = success(instance.cli().args(["issue", "show", "other/default/1"]));
+    assert_eq!(foreign_detail["issue_id"], foreign["issue_id"]);
+    assert_eq!(foreign_detail["number"], local_detail["number"]);
+    assert_ne!(foreign["issue_id"], local["issue_id"]);
+    let id = local["issue_id"].as_str().unwrap();
+    let agent = super::blockers::Agent::admit(&instance.origin, instance.launch_default_agent());
+
+    let cli = |args: &[&str]| {
+        let mut cmd = command();
+        cmd.env("SHUNT_SERVER", &instance.origin)
+            .env("SHUNT_API_KEY", agent.key())
+            .env("SHUNT_AGENT_RUN", agent.id())
+            .env("SHUNT_AGENT_EXECUTION", agent.execution.to_string())
+            .args(args);
+        cmd
+    };
+    let expected = success(&mut cli(&["issue", "show", "1"]));
+    for reference in ["default/1", "work/default/1", id] {
+        assert_eq!(success(&mut cli(&["issue", "show", reference])), expected);
+    }
+    assert_eq!(expected["issue_id"], id);
+    for (project, reference) in [
+        ("work/default", id),
+        ("work/default", "1"),
+        ("work/default", "default/1"),
+        ("default", "work/default/1"),
+        ("auto", "1"),
+    ] {
+        assert_eq!(
+            success(&mut cli(&[
+                "--project",
+                project,
+                "issue",
+                "show",
+                reference
+            ])),
+            expected
+        );
+    }
+    assert_eq!(
+        success(cli(&["issue", "show", "1"]).env("SHUNT_PROJECT", "other/default")),
+        expected,
+        "the run key, not the ambient project, chooses the default"
+    );
+    for reference in ["1", id] {
+        let wrong = cli(&["--project", "other/default", "issue", "show", reference])
+            .output()
+            .unwrap();
+        assert!(
+            !wrong.status.success() && wrong.stdout.is_empty(),
+            "{wrong:?}"
+        );
+        assert!(String::from_utf8_lossy(&wrong.stderr).contains("HTTP 404"));
+    }
+    let wrong = cli(&["issue", "show", "other/default/1"]).output().unwrap();
+    assert!(
+        !wrong.status.success() && wrong.stdout.is_empty(),
+        "{wrong:?}"
+    );
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("HTTP 404"));
+    let author = |reference: &str| {
+        cli(&[
+            "issue",
+            "comment",
+            reference,
+            "--body",
+            "Scoped comment",
+            "--blind",
+        ])
+        .output()
+        .unwrap()
+    };
+    let authored = author("work/default/1");
+    assert!(authored.status.success(), "{authored:?}");
+    let wrong = author("other/default/1");
+    assert!(
+        !wrong.status.success() && wrong.stdout.is_empty(),
+        "{wrong:?}"
+    );
+    assert_eq!(
+        instance.issue(&["comments", id])["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let create = |blocked_by, blocks| {
+        cli(&[
+            "issue",
+            "create",
+            "--title",
+            "New dependency",
+            "--blocked-by",
+            blocked_by,
+            "--blocks",
+            blocks,
+        ])
+        .output()
+        .unwrap()
+    };
+    let foreign = create("other/default/1", id);
+    assert!(
+        !foreign.status.success() && foreign.stdout.is_empty(),
+        "{foreign:?}"
+    );
+    assert!(String::from_utf8_lossy(&foreign.stderr).contains("HTTP 404"));
+    let mixed = create("work/default/1", "other/default/1");
+    assert!(
+        !mixed.status.success() && mixed.stdout.is_empty(),
+        "{mixed:?}"
+    );
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("cannot cross instances"));
+    let created = success(&mut cli(&[
+        "issue",
+        "create",
+        "--title",
+        "New dependency",
+        "--blocked-by",
+        "work/default/1",
+    ]));
+    let view = instance.issue(&["show", created["issue_id"].as_str().unwrap()]);
+    assert_eq!(view["status"], "quarantined");
+    assert_eq!(view["blockers"][0]["issue_id"], id);
+
+    shutdown(server);
+}
+
+#[test]
+fn offline_backup_omits_an_empty_rollback_journal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.issue(&["create", "--title", "Preserved without a rollback journal"]);
+    let database = instance.database();
+    shutdown(server);
+    let journal = database.with_extension("sqlite3-journal");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&journal)?;
+    let bundle = root.path().join("bundle");
+    let report = success(&mut instance.backup(&bundle));
+    assert_eq!(success(maintenance("verify").arg(&bundle)), report);
+    assert_eq!(fs::metadata(&journal)?.len(), 0);
+    assert!(
+        !bundle
+            .join("instances")
+            .join(journal.file_name().unwrap())
+            .exists()
+    );
+    Ok(())
 }

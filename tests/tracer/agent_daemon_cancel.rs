@@ -1,4 +1,4 @@
-use super::declarations::{agent_history, install_agent_policy};
+use super::deployment::NamedInstance;
 use super::quarantine::post;
 use super::*;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -16,10 +16,10 @@ impl Drop for Daemon {
 
 #[test]
 fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
-    install_agent_policy(&url);
-    let marker = fixture.root.path().join("claimed");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let marker = root.path().join("claimed");
     let script = r#"
         cat >/dev/null
         candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce '.[0]')
@@ -31,7 +31,8 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
         wait
     "#;
     let _runner = Daemon(Process(
-        runner_command(&url)
+        instance
+            .runner(&instance.origin)
             .process_group(0)
             .args(["--", "/bin/sh", "-ec", script, "fixture"])
             .arg(&marker)
@@ -39,7 +40,8 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
             .unwrap(),
     ));
 
-    let issue = blockers::new_issue(&url, "cancel a running agent");
+    let issue = instance.issue(&["create", "--title", "cancel a running agent"]);
+    let issue = issue["issue_id"].as_str().unwrap();
     wait_until(|| marker.exists());
     let observed = fs::read_to_string(&marker).unwrap();
     let mut fields = observed.split_whitespace();
@@ -47,21 +49,14 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
     let pids: Vec<_> = fields.map(|pid| PathBuf::from("/proc").join(pid)).collect();
     assert_eq!(pids.len(), 2);
     assert!(pids.iter().all(|pid| pid.exists()));
-    let before = agent_history(&url, run);
+    let before = instance.history(run);
     assert_eq!(before["stop_pending"], true);
     assert_eq!(before["claims"][0]["issue_id"], issue);
 
     // Prevent another eligible attempt from interfering with the stop probe.
-    let response = http()
-        .put(format!("{url}/v1/policy"))
-        .bearer_auth(USER)
-        .json(&json!({"base_revision":2,"source":""}))
-        .send()
-        .unwrap();
-    response.error_for_status().unwrap();
-    let output = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
+    instance.set_policy(2, "");
+    let output = instance
+        .instance_cli()
         .args(["agent", "cancel", run])
         .output()
         .unwrap();
@@ -74,7 +69,7 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
     // The daemon's next ordinary heartbeat can take up to 20 seconds.
     let deadline = Instant::now() + Duration::from_secs(30);
     let finished = loop {
-        let history = agent_history(&url, run);
+        let history = instance.history(run);
         assert_eq!(history["recovery"], "cancelled");
         if history["stop_pending"] == false {
             break history;
@@ -87,10 +82,15 @@ fn canceled_live_agent_is_reaped_by_the_daemon_before_capacity_returns() {
     };
     assert!(pids.iter().all(|pid| !pid.exists()));
     assert_eq!(finished["claims"][0]["outcome"], "revoked");
-    assert_eq!(cli(&url, &["show", &issue])["strikes"], 0);
+    assert_eq!(instance.issue(&["show", issue])["strikes"], 0);
     assert_eq!(
-        post(&format!("{url}/v1/agents/{run}/cancel"), USER, Value::Null).status(),
+        post(
+            &format!("{}/v1/agents/{run}/cancel", instance.url),
+            &instance.owner,
+            Value::Null
+        )
+        .status(),
         204
     );
-    assert_eq!(agent_history(&url, run), finished);
+    assert_eq!(instance.history(run), finished);
 }
