@@ -448,7 +448,7 @@ shunt runner resume "$runner_id" --base-revision 2
 
 The pause holds new offers, launch reservations, admissions, and claims for that runner across projects. Other runners continue. If pause wins the race with admission, the executor can exit without starting work. The reservation still occupies the slot until a valid start, cancellation, or the existing assignment timeout. Use `shunt agent cancel RUN` to release an abandoned reservation immediately. An already admitted agent can finish work it has claimed and report completion and stop. Exact retries of committed operations keep their original results. Issue detail reports `runner_pickup_paused` when the matching runners are all paused.
 
-`GET /v1/runners` lists registered runners without credential material. `GET /v1/runners/{id}/pickup` returns `paused` and `revision`. `PUT /v1/runners/{id}/pickup` accepts `paused` and `base_revision` and returns the saved setting. A stale change returns HTTP 409. Resuming does not unpause projects or release a restore hold. The runner's saved setting survives restart and backup/restore.
+`GET /v1/runners` lists registered runners without credential material. `GET /v1/runners/{id}/pickup` returns `paused`, `revision`, and the active `backoff_until` as Unix seconds (or `null`). `PUT /v1/runners/{id}/pickup` accepts `paused` and `base_revision` and returns only the saved `paused` and `revision` fields. A stale change returns HTTP 409. Resuming does not unpause projects or release a restore hold. The runner's saved setting survives restart and backup/restore.
 
 ## Park and resume an issue
 

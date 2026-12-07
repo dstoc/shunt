@@ -103,37 +103,46 @@ pub(crate) fn record_registry(
     Ok(())
 }
 
-fn registry_active(db: &Connection, runner: Uuid, now: i64, schema: &str) -> Result<bool> {
-    Ok(db.query_row(
-        &format!(
-            "SELECT EXISTS(
-                SELECT 1 FROM {schema}.deployment_runner_backoff b
-                JOIN {schema}.deployment_runner_credentials c USING(runner,generation)
-                CROSS JOIN {schema}.deployment_backoff_clock clock
-                WHERE b.runner=?1 AND c.retired=0 AND clock.singleton=1
-                AND b.until>max(?2,clock.observed)
-             )"
-        ),
-        params![runner.to_string(), now],
-        |row| row.get(0),
-    )?)
+pub(crate) fn registry_active_until(
+    db: &Connection,
+    runner: Uuid,
+    now: i64,
+    schema: &str,
+) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT b.until FROM {schema}.deployment_runner_backoff b
+                 JOIN {schema}.deployment_runner_credentials c USING(runner,generation)
+                 CROSS JOIN {schema}.deployment_backoff_clock clock
+                 WHERE b.runner=?1 AND c.retired=0 AND clock.singleton=1
+                 AND b.until>max(?2,clock.observed)"
+            ),
+            params![runner.to_string(), now],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn active_until(db: &Connection, runner: Uuid, now: i64) -> Result<Option<i64>> {
+    if crate::deployment::attached(db)? {
+        return registry_active_until(db, runner, now, "registry");
+    }
+    Ok(db
+        .query_row(
+            "SELECT b.until FROM runner_backoff b
+             JOIN runner_credentials c USING(runner,generation)
+             CROSS JOIN recovery_clock clock
+             WHERE b.runner=?1 AND c.retired=0 AND clock.singleton=1
+             AND b.until>max(?2,clock.observed)",
+            params![runner.to_string(), now],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 pub(crate) fn active(db: &Connection, runner: Uuid, now: i64) -> Result<bool> {
-    if crate::deployment::attached(db)? {
-        return registry_active(db, runner, now, "registry");
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM runner_backoff b
-            JOIN runner_credentials c USING(runner,generation)
-            CROSS JOIN recovery_clock clock
-            WHERE b.runner=?1 AND c.retired=0 AND clock.singleton=1
-            AND b.until>max(?2,clock.observed)
-         )",
-        params![runner.to_string(), now],
-        |row| row.get(0),
-    )?)
+    Ok(active_until(db, runner, now)?.is_some())
 }
 
 pub(super) fn allow_launch(db: &Connection, runner: Uuid, now: i64) -> Result<()> {

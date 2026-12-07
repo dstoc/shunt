@@ -2329,7 +2329,7 @@ fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
     let runner = "sk-shn-pickup-help-runner";
     let controls = help(owner, &["runner", "--help"]);
     assert!(
-        controls.contains("Show whether runner pickup is paused"),
+        controls.contains("Show runner pickup and any active cooldown"),
         "{controls}"
     );
     assert!(
@@ -2364,7 +2364,16 @@ fn runner_pickup_help_separates_owner_controls_from_daemon_options() {
     );
     for verb in ["show", "pause", "resume"] {
         let command = help(owner, &["runner", verb, "--help"]);
-        assert!(command.contains("type Pickup ="), "{command}");
+        if verb == "show" {
+            assert!(command.contains("type PickupStatus ="), "{command}");
+            assert!(
+                command.contains("backoff_until: number | null"),
+                "{command}"
+            );
+        } else {
+            assert!(command.contains("type Pickup ="), "{command}");
+            assert!(!command.contains("backoff_until"), "{command}");
+        }
         assert!(command.contains("revision: number"), "{command}");
         assert!(!help(runner, &["runner", verb, "--help"]).contains("JSON Output"));
     }

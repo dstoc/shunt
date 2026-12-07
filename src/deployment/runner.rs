@@ -243,9 +243,16 @@ impl Registry {
         keys: &Keys,
         actor: &str,
         runner: Uuid,
-    ) -> Result<crate::runner_pickup::Pickup> {
-        let owner = direct(&self.db, keys, actor)?;
-        read_pickup(&self.db, &owner, runner)
+        now: i64,
+    ) -> Result<crate::runner_pickup::PickupStatus> {
+        let tx = self.db.unchecked_transaction()?;
+        let owner = direct(&tx, keys, actor)?;
+        let pickup = read_pickup(&tx, &owner, runner)?;
+        Ok(
+            pickup.with_backoff(crate::store::runner_backoff::registry_active_until(
+                &tx, runner, now, "main",
+            )?),
+        )
     }
 
     pub(crate) fn set_runner_pickup(

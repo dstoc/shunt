@@ -142,6 +142,42 @@ fn private_runner_activity_follows_each_owner_through_restart_and_restore() {
         json!([])
     );
 
+    let mut cooldown = changed;
+    cooldown["sequence"] = json!(4);
+    cooldown["backoff_seconds"] = json!(3600);
+    assert_eq!(
+        replace(&url, RUNNER, generation(&replacement), &cooldown),
+        204
+    );
+    let pickup_path = format!("/v1/runners/{owner_id}/pickup");
+    let own_status: Value = get(&url, &pickup_path, USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(own_status["backoff_until"].as_i64().unwrap() > 0);
+    let cli_status = command()
+        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_API_KEY", USER)
+        .args(["runner", "show", owner_id])
+        .output()
+        .unwrap();
+    assert!(cli_status.status.success(), "{cli_status:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_status.stdout).unwrap(),
+        own_status
+    );
+    assert_eq!(
+        get(&url, &pickup_path, &member).send().unwrap().status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&url, &pickup_path, RUNNER).send().unwrap().status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+
     drop(replacement);
     let last = changes["next_cursor"].as_str().unwrap();
     wait_until_named("runner disconnect is recorded", || {
@@ -184,6 +220,17 @@ fn private_runner_activity_follows_each_owner_through_restart_and_restore() {
     drop(source);
     f.db = restored.join("shunt.sqlite");
     let (_server, url) = f.server("");
+    let restored_pickup: Value = get(&url, &pickup_path, USER)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        restored_pickup,
+        json!({"paused":false,"revision":3,"backoff_until":null})
+    );
     assert_eq!(list(&url, USER, Some(owner_cursor)).status(), 422);
     let stale_cli = command()
         .env("SHUNT_SERVER", &url)

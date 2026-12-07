@@ -1,6 +1,6 @@
 //! Persistent pickup settings for owned runners.
 use super::*;
-use crate::runner_pickup::{Pickup, SetPickup};
+use crate::runner_pickup::{Pickup, PickupStatus, SetPickup};
 use rusqlite::TransactionBehavior;
 
 fn read(db: &Connection, runner: Uuid) -> Result<Pickup> {
@@ -32,10 +32,16 @@ pub(super) fn allow_pickup(db: &Connection, runner: Uuid) -> Result<()> {
 }
 
 impl Store {
-    pub(crate) fn runner_pickup(&self, key: &str, runner: Uuid) -> Result<Pickup> {
-        let owner = execution_access::direct_principal(&self.db, &self.keys, key)?;
-        runner_registry::ensure_owned(&self.db, runner, owner.id())?;
-        read(&self.db, runner)
+    pub(crate) fn runner_pickup(&self, key: &str, runner: Uuid) -> Result<PickupStatus> {
+        let tx = self.db.unchecked_transaction()?;
+        let owner = execution_access::direct_principal(&tx, &self.keys, key)?;
+        runner_registry::ensure_owned(&tx, runner, owner.id())?;
+        let pickup = read(&tx, runner)?;
+        Ok(pickup.with_backoff(runner_backoff::active_until(
+            &tx,
+            runner,
+            self.runner_backoff_now(),
+        )?))
     }
 
     pub(crate) fn set_runner_pickup(

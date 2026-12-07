@@ -141,6 +141,11 @@ A deployment runner's cooldown applies across its instances. It expires
 automatically, survives normal server restart, and is cleared by key
 replacement, revocation, or backup restore. It is separate from owner pause.
 
+Use `shunt runner show RUNNER_ID` to inspect a runner you own. Its
+`backoff_until` is the active cooldown deadline in UTC Unix seconds, or `null`
+if no cooldown is active. Reading it does not change the cooldown or the pickup
+revision.
+
 ### Replace or revoke a runner key
 
 Use `shunt runner list` to find the runner ID and current credential
