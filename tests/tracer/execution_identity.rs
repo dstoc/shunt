@@ -18,10 +18,7 @@ fn competing_executors_keep_one_owner_through_reconnect_finish_and_stop() {
     let url = instance.origin.clone();
     let issue = issue_id(&instance, "one execution");
     let (stream, assignment) = instance.launch_default_agent();
-    assert_eq!(
-        assignment.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["effort", "model", "run_id", "run_key"]
-    );
+    assert_default_assignment(&assignment);
     let run = assignment["run_id"].as_str().unwrap();
     let key = assignment["run_key"].as_str().unwrap();
     let calls = root.path().join("calls");

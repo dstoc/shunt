@@ -762,7 +762,7 @@ fn spawn_executor(
     let temp =
         std::path::absolute(std::env::temp_dir()).context("resolve runner temp directory")?;
     let capture = tempfile::Builder::new()
-        .prefix(&format!("shunt-usage-{}", assignment.run_id))
+        .prefix(&format!("shunt-usage-{}-", assignment.run_id))
         .tempdir_in(temp)
         .context("create runner usage directory")?;
     let child = executor_command(

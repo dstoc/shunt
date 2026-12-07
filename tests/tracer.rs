@@ -397,6 +397,21 @@ fn frame(input: &mut impl BufRead) -> Value {
     panic!("stream ended before expected data")
 }
 
+fn assert_default_assignment(assignment: &Value) {
+    assert_eq!(
+        assignment.as_object().unwrap().keys().collect::<Vec<_>>(),
+        [
+            "effort", "model", "profile", "project", "run_id", "run_key", "state", "workflow"
+        ]
+    );
+    assert_eq!(assignment["model"], "local-command");
+    assert_eq!(assignment["effort"], "fixed");
+    assert_eq!(assignment["profile"], "local");
+    assert_eq!(assignment["project"], "work/default");
+    assert_eq!(assignment["workflow"], "Starter");
+    assert_eq!(assignment["state"], "Implement");
+}
+
 #[test]
 fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
     let root = TempDir::new().unwrap();
@@ -417,8 +432,10 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         test "$(cat source/fixture)" = "committed fixture"
         test -z "${SHUNT_EXTERNAL_KEY-}${SHUNT_USER_KEY-}${SHUNT_RUNNER_KEY-}${SHUNT_SERVER_SEED-}"
         if test -r "/proc/$PPID/environ"; then
-            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED|API_KEY)=' || exit 90
-            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qxE 'sk-shr-[0-9a-f]{64}' || exit 91
+            ! tr '\000' '\n' < "/proc/$PPID/environ" | grep -qE '^SHUNT_(USER_KEY|RUNNER_KEY|EXTERNAL_KEY|SERVER_SEED)=' || exit 90
+            parent_run_key=$(tr '\000' '\n' < "/proc/$PPID/environ" | sed -n 's/^SHUNT_API_KEY=//p')
+            test -n "$parent_run_key" && test "$parent_run_key" = "$SHUNT_API_KEY" || exit 90
+            ! tr '\000' '\n' < "/proc/$PPID/cmdline" | grep -qE 'sk-shr-[0-9a-f]{64}' || exit 91
         fi
         input=$(cat)
         case "$input" in *run_key*) exit 92;; esac
@@ -468,12 +485,7 @@ fn real_cli_runner_executor_survive_lost_delivery_and_acknowledgements() {
         assert_eq!(t.registrations.len(), 2);
         assert_eq!(t.registrations[0], t.registrations[1]);
         let a = &t.registrations[0];
-        assert_eq!(
-            a.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["effort", "model", "run_id", "run_key"]
-        );
-        assert_eq!(a["model"], "local-command");
-        assert_eq!(a["effort"], "fixed");
+        assert_default_assignment(a);
         assert_eq!(t.launches, 1);
         for operation in ["agent-launches", "start", "claims", "logs", "finish"] {
             assert_eq!(t.writes[operation].len(), 2);
