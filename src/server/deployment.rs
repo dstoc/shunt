@@ -283,7 +283,23 @@ async fn route_run(State(app): State<Deployment>, req: Request) -> Result<Respon
     } else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let Some((_, router)) = instance.and_then(|instance| app.instances.get(&instance)) else {
+    let Some(instance) = instance else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    let mut hints = req
+        .headers()
+        .get_all(crate::deployment::EXPECT_RUN_INSTANCE)
+        .iter();
+    if let Some(expected) = hints.next() {
+        let checked = expected
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<Id>().ok());
+        if hints.next().is_some() || checked.as_ref() != Some(&instance) {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+    }
+    let Some((_, router)) = app.instances.get(&instance) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     // The selected instance still authenticates/authorizes the original

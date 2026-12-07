@@ -1,6 +1,7 @@
-use super::declarations::{connect_work, declaration, install_agent_policy};
+use super::declarations::{connect_work, declaration};
+use super::deployment::NamedInstance;
 use super::quarantine::{post, proposal_path};
-use super::restore::restore_copy;
+use super::restore::stop_server;
 use super::transitions::Agent;
 use super::*;
 use reqwest::{Method, StatusCode, blocking::Response};
@@ -28,8 +29,8 @@ fn read(url: &str, path: &str, key: &str) -> Response {
         .unwrap()
 }
 
-fn enroll(f: &Fixture, url: &str) -> String {
-    let path = f.root.path().join("collaborator.key");
+fn enroll(root: &Path, instance: &NamedInstance) -> String {
+    let path = root.join("collaborator.key");
     let output = command()
         .args(["member", "key", "--key-file"])
         .arg(&path)
@@ -38,22 +39,22 @@ fn enroll(f: &Fixture, url: &str) -> String {
     assert!(output.status.success(), "{output:?}");
     let proof: Value = serde_json::from_slice(&output.stdout).unwrap();
     let response = send(
-        url,
+        &instance.url,
         Method::POST,
         "/v1/members",
-        USER,
+        &instance.owner,
         json!({"id":MEMBER,"fingerprint":proof["fingerprint"]}),
     );
     assert_eq!(ok(response)["id"], MEMBER);
     fs::read_to_string(path).unwrap().trim().to_owned()
 }
 
-fn new_project(url: &str, graph: &Value) {
+fn new_project(instance: &NamedInstance, graph: &Value) {
     send(
-        url,
+        &instance.url,
         Method::POST,
         "/v1/projects",
-        USER,
+        &instance.owner,
         json!({"id":"ops","name":"Operations","workflow_id":graph["id"],
             "workflow_revision":graph["revision"]}),
     )
@@ -61,10 +62,18 @@ fn new_project(url: &str, graph: &Value) {
     .unwrap();
 }
 
-fn starter(url: &str) -> (String, Value) {
-    let pickup = ok(read(url, "/v1/projects/default/pickup", USER));
+fn starter(instance: &NamedInstance) -> (String, Value) {
+    let pickup = ok(read(
+        &instance.url,
+        "/v1/projects/default/pickup",
+        &instance.owner,
+    ));
     let workflow = pickup["default_workflow_id"].as_str().unwrap().to_owned();
-    let graph = ok(read(url, &format!("/v1/workflows/{workflow}"), USER));
+    let graph = ok(read(
+        &instance.url,
+        &format!("/v1/workflows/{workflow}"),
+        &instance.owner,
+    ));
     (workflow, graph)
 }
 
@@ -81,14 +90,16 @@ fn create_issue(url: &str, collection: &str, key: &str, title: &str) -> String {
 
 #[test]
 fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_controls() {
-    let mut f = Fixture::new();
-    let (server, url) = f.server("");
-    let member = enroll(&f, &url);
-    let (workflow, mut graph) = starter(&url);
-    new_project(&url, &graph);
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let member = enroll(root.path(), &instance);
+    let (workflow, mut graph) = starter(&instance);
+    new_project(&instance, &graph);
 
     let rejected_member = send(
-        &url,
+        url,
         Method::POST,
         "/v1/members",
         &member,
@@ -97,7 +108,7 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
     assert_eq!(rejected_member.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         send(
-            &url,
+            url,
             Method::POST,
             &format!("/v1/members/{MEMBER}/revoke"),
             &member,
@@ -106,10 +117,10 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
         .status(),
         StatusCode::FORBIDDEN
     );
-    let policy = ok(read(&url, "/v1/policy", USER));
+    let policy = ok(read(url, "/v1/policy", owner));
     assert_eq!(
         send(
-            &url,
+            url,
             Method::PUT,
             "/v1/policy",
             &member,
@@ -119,16 +130,16 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
         .status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(ok(read(&url, "/v1/policy", USER)), policy);
+    assert_eq!(ok(read(url, "/v1/policy", owner)), policy);
 
     let mut references = Vec::new();
     for project in ["default", "ops"] {
         let collection = format!("/v1/projects/{project}/issues");
-        let issue = create_issue(&url, &collection, USER, "Owner created");
+        let issue = create_issue(url, &collection, owner, "Owner created");
         let issue_path = format!("{collection}/{issue}");
         let title = format!("Member edit in {project}");
         send(
-            &url,
+            url,
             Method::PATCH,
             &issue_path,
             &member,
@@ -136,7 +147,7 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
         )
         .error_for_status()
         .unwrap();
-        assert_eq!(ok(read(&url, &issue_path, USER))["title"], title);
+        assert_eq!(ok(read(url, &issue_path, owner))["title"], title);
         references.push(issue_path);
 
         let item = Uuid::new_v4();
@@ -150,7 +161,7 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
         };
         for (base, body) in [(0, "Initial handoff"), (1, "Revised handoff")] {
             let saved = ok(send(
-                &url,
+                url,
                 Method::PUT,
                 &item_path,
                 &member,
@@ -158,7 +169,7 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
             ));
             assert_eq!(saved["revision"], base + 1);
         }
-        let context = ok(read(&url, &item_path, USER));
+        let context = ok(read(url, &item_path, owner));
         let revised = payload("Revised handoff");
         assert_eq!(context["revision"], 2);
         for key in ["name", "scope", "payload"] {
@@ -168,7 +179,7 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
 
     graph["description"] = json!("Shared edit by a member");
     let updated = ok(send(
-        &url,
+        url,
         Method::PUT,
         &format!("/v1/workflows/{workflow}"),
         &member,
@@ -178,18 +189,22 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
     assert_ne!(updated["revision"], graph["revision"]);
     for path in &references {
         assert_eq!(
-            ok(read(&url, path, USER))["workflow_revision"],
+            ok(read(url, path, owner))["workflow_revision"],
             updated["revision"]
         );
     }
 
-    f.db = restore_copy(&f, server).join("shunt.sqlite");
-    let (_server, restored) = f.server("");
-    let hold = ok(read(&restored, "/v1/restore", USER));
+    stop_server(server);
+    let restored_path = root.path().join("restored");
+    instance.restore_copy(&root.path().join("bundle"), &restored_path);
+    let (_server, restored) = NamedInstance::open(restored_path, "work", instance.owner);
+    let restore_url = &restored.url;
+    let owner = &restored.owner;
+    let hold = ok(read(restore_url, "/v1/restore", owner));
     assert!(hold["restore_id"].is_string());
     assert_eq!(
         send(
-            &restored,
+            restore_url,
             Method::POST,
             "/v1/restore",
             &member,
@@ -198,12 +213,12 @@ fn member_edits_both_projects_and_shared_graph_but_cannot_change_instance_contro
         .status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(ok(read(&restored, "/v1/restore", USER)), hold);
+    assert_eq!(ok(read(restore_url, "/v1/restore", owner)), hold);
     let active = send(
-        &restored,
+        restore_url,
         Method::POST,
         "/v1/restore",
-        USER,
+        owner,
         json!({"restore_id":hold["restore_id"],"original_fenced":true}),
     );
     assert!(ok(active)["restore_id"].is_null());
@@ -220,14 +235,14 @@ struct ScopedFixture<'a> {
 impl ScopedFixture<'_> {
     fn launch(&self, url: &str, workflow: &str, state: &str) -> (BufReader<Response>, Agent) {
         let mut offer = declaration(1, "one-slot", &[(self.model, self.effort)]);
-        offer["enabled_agents"] =
-            json!([{"project_id":self.project,"workflow":workflow,"state":state}]);
+        offer["enabled_agents"] = json!([{"instance_id":"work","project_id":self.project,"workflow":workflow,"state":state}]);
         let mut stream = BufReader::new(
             connect_work(url, self.runner, &offer, WAIT)
                 .error_for_status()
                 .unwrap(),
         );
         let ready = frame(&mut stream);
+        assert_eq!(ready["instance_id"], "work");
         assert_eq!(ready["project_id"], self.project);
         let registered = ok(post(
             &format!("{url}/v1/agent-launches"),
@@ -246,42 +261,20 @@ impl ScopedFixture<'_> {
     }
 }
 
-/// A second server has independent credentials and does not import the first database.
-fn independent_instance(f: &Fixture, owner: &str) -> (Process, String) {
-    let mut server = Process(
-        command()
-            .env("SHUNT_USER_KEY", owner)
-            .env("SHUNT_SERVER_SEED", "ac".repeat(32))
-            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-            .arg(&f.db)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let stdout = server.0.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        if let Some(Ok(line)) = BufReader::new(stdout).lines().next() {
-            let _ = tx.send(line);
-        }
-    });
-    (
-        server,
-        rx.recv_timeout(WAIT).expect("second instance readiness"),
-    )
-}
-
 #[test]
 fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    let member = enroll(&f, &url);
-    let (workflow, graph) = starter(&url);
-    new_project(&url, &graph);
-    install_agent_policy(&url);
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let origin = &instance.origin;
+    let owner = &instance.owner;
+    let member = enroll(root.path(), &instance);
+    let (workflow, graph) = starter(&instance);
+    new_project(&instance, &graph);
+    instance.configure_fixed_runner();
     let member_runner = format!("sk-shn-{}", "ab".repeat(32));
     send(
-        &url,
+        origin,
         Method::POST,
         "/v1/runners",
         &member,
@@ -291,7 +284,7 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
     .unwrap();
     let users = [
         ScopedFixture {
-            user: USER,
+            user: owner,
             runner: RUNNER,
             project: "default",
             model: "fixture-a",
@@ -309,34 +302,34 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
     let mut runs = Vec::new();
     for scoped in &users {
         let pairs_path = format!("/v1/projects/{}/states/{state}/agent-pairs", scoped.project);
-        let pairs = ok(read(&url, &pairs_path, USER));
+        let pairs = ok(read(url, &pairs_path, owner));
         send(
-            &url,
+            url,
             Method::PUT,
             &pairs_path,
-            USER,
+            owner,
             json!({"base_revision": pairs["revision"],"pairs":[{"model":scoped.model,"effort":scoped.effort}]}),
         )
         .error_for_status()
         .unwrap();
         let collection = format!("/v1/projects/{}/issues", scoped.project);
         let parent = create_issue(
-            &url,
+            url,
             &collection,
             scoped.user,
             "Needs an approved prerequisite",
         );
-        let (stream, agent) = scoped.launch(&url, &workflow, state);
+        let (stream, agent) = scoped.launch(origin, &workflow, state);
         let child = ok(post(
-            &proposal_path(&url, &agent.id),
+            &proposal_path(origin, &agent.id),
             &agent.key,
             json!({"execution_id":agent.execution,"request_id":Uuid::new_v4(),
                 "title":"Proposed prerequisite","blocks":[parent]}),
         ));
         let child = child["issue_id"].as_str().unwrap().to_owned();
         let path = format!("{collection}/{child}");
-        let view = || ok(read(&url, &path, scoped.user));
-        let queue = || ok(agent.queue(&url, &agent.key));
+        let view = || ok(read(url, &path, scoped.user));
+        let queue = || ok(agent.queue(origin, &agent.key));
         assert_eq!(view()["status"], "quarantined");
         assert!(
             !queue()
@@ -346,7 +339,7 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
                 .any(|row| row["issue"] == child)
         );
         send(
-            &url,
+            url,
             Method::POST,
             &format!("{path}/review"),
             scoped.user,
@@ -355,7 +348,7 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
         .error_for_status()
         .unwrap();
         let consent = format!("{path}/runner-consent");
-        let observed = ok(read(&url, &consent, scoped.user));
+        let observed = ok(read(url, &consent, scoped.user));
         assert_eq!(observed["allowed"], false, "approval is not runner consent");
         wait_until_named("prerequisite routed before consent", || {
             let issue = view();
@@ -372,7 +365,7 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
             "an eligible run saw an approved issue without consent"
         );
         send(
-            &url,
+            url,
             Method::PUT,
             &consent,
             scoped.user,
@@ -398,10 +391,10 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
                 .iter()
                 .any(|row| row["issue"] == parent)
         );
-        let claim = agent.claim(&url, &candidate);
+        let claim = agent.claim(origin, &candidate);
         let text = format!("private log for {}", scoped.project);
         post(
-            &agent.path(&url, "logs"),
+            &agent.path(origin, "logs"),
             &agent.key,
             json!({"execution_id":agent.execution,"report":{
                 "sequence":1,"stream":"stdout","text":text,"truncated":false,
@@ -414,7 +407,7 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
     let other = |i: usize| &users[1 - i];
     for (i, (_, agent, child, claim, _, text)) in runs.iter().enumerate() {
         let scoped = &users[i];
-        let history = scoped.history(&url, agent);
+        let history = scoped.history(url, agent);
         assert_eq!(history["model"], scoped.model);
         assert_eq!(history["effort"], scoped.effort);
         assert_eq!(history["claims"][0]["id"], *claim);
@@ -423,60 +416,70 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
         assert_eq!(history["logs"][0]["text"], *text);
         assert_eq!(
             ok(read(
-                &url,
+                url,
                 &format!("/v1/projects/{}/issues/{child}", scoped.project),
                 other(i).user
             ))["issue_id"],
             *child,
         );
         assert_eq!(
-            read(&url, &format!("/v1/agents/{}", agent.id), other(i).user).status(),
+            read(url, &format!("/v1/agents/{}", agent.id), other(i).user).status(),
             StatusCode::NOT_FOUND
         );
     }
 
-    let second = Fixture::new();
-    const ISOLATED: &str = "sk-shu-isolated-fixture-owner";
-    let (_isolated, isolated) = independent_instance(&second, ISOLATED);
+    let second = tempfile::tempdir().unwrap();
+    let (_isolated, isolated) = NamedInstance::start(second.path(), "isolated");
+    let isolated_url = &isolated.url;
+    let isolated_owner = &isolated.owner;
     let local = create_issue(
-        &isolated,
+        isolated_url,
         "/v1/projects/default/issues",
-        ISOLATED,
+        isolated_owner,
         "Different instance",
     );
     let (_, agent, foreign_issue, _, _, _) = &runs[0];
     assert_eq!(
-        read(&isolated, "/v1/projects/default/issues/1", USER).status(),
+        read(isolated_url, "/v1/projects/default/issues/1", owner).status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        read(&isolated, "/v1/projects/default/issues/1", &member).status(),
+        read(isolated_url, "/v1/projects/default/issues/1", &member).status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
         read(
-            &url,
+            url,
             &format!("/v1/projects/default/issues/{local}"),
-            ISOLATED
+            isolated_owner
         )
         .status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
         read(
-            &isolated,
+            isolated_url,
             &format!("/v1/projects/default/issues/{foreign_issue}"),
-            ISOLATED
+            isolated_owner
         )
         .status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        read(&isolated, &format!("/v1/agents/{}", agent.id), ISOLATED).status(),
+        read(
+            isolated_url,
+            &format!("/v1/agents/{}", agent.id),
+            isolated_owner
+        )
+        .status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        ok(read(&isolated, "/v1/projects/default/issues/1", ISOLATED))["issue_id"],
+        ok(read(
+            isolated_url,
+            "/v1/projects/default/issues/1",
+            isolated_owner
+        ))["issue_id"],
         local
     );
 
@@ -485,7 +488,7 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
         if i == 0 {
             agent
                 .action(
-                    &url,
+                    origin,
                     claim,
                     "complete",
                     candidate["version"].as_i64().unwrap(),
@@ -495,13 +498,13 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
                 .unwrap();
         }
         let result = agent.finish(
-            &url,
+            origin,
             &json!({"process":{"status":"exited","code":0,"checkouts":[]}}),
         );
         let expected = if i == 0 { "progress" } else { "stalled" };
         assert_eq!(result["outcome"], expected);
         post(
-            &agent.path(&url, "ownership"),
+            &agent.path(origin, "ownership"),
             scoped.runner,
             json!({"execution_id":agent.execution,"observation":"stopped"}),
         )
@@ -512,8 +515,8 @@ fn two_users_claim_approved_prerequisites_with_distinct_pairs_and_private_logs()
     for (i, (_, agent, child, claim, candidate, text)) in runs.iter().enumerate() {
         let scoped = &users[i];
         let path = format!("/v1/projects/{}/issues/{child}", scoped.project);
-        let issue = ok(read(&url, &path, scoped.user));
-        let history = scoped.history(&url, agent);
+        let issue = ok(read(url, &path, scoped.user));
+        let history = scoped.history(url, agent);
         let expected_version = candidate["version"].as_i64().unwrap() + 1;
         let (phase, outcome) = if i == 0 {
             ("progress", "transitioned")

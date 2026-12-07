@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     client::Api,
-    issue_reference::{ConfiguredProject, IssueReference},
+    issue_reference::{ConfiguredProject, IssueReference, RunIssueScope},
 };
 
 // The server sends one JSON object per SSE frame. Bound the read even if a
@@ -26,7 +26,7 @@ pub(crate) struct Watch {
     #[serde(skip)]
     #[arg(required_unless_present = "queue", conflicts_with = "queue")]
     issue: Option<Uuid>,
-    /// Follow the external actor’s assigned states in the configured project.
+    /// Follow the external actor’s assigned states in the default project.
     #[arg(long)]
     #[serde(skip)]
     queue: bool,
@@ -73,7 +73,7 @@ impl Watch {
 
 #[derive(Args)]
 pub(crate) struct IssueWatch {
-    /// Issue UUID, project/number, or bare number in scope.
+    /// Issue UUID, instance/project/number, or bare number in scope.
     issue: IssueReference,
     /// Print the current issue before following changes.
     #[arg(long)]
@@ -122,19 +122,19 @@ impl IssueWatch {
             self.filters == IssueFilters::default(),
             "state, kind, and time filters are not supported on this issue watch"
         );
-        let (issue, embedded) = self.issue.relation_path_operand();
-        let selected = embedded
-            .or(selected)
-            .unwrap_or(crate::store::AUTO_PROJECT_ID);
-        shunt::context::validate_id(selected, "invalid project ID").map_err(anyhow::Error::msg)?;
-        let path = format!("/v1/projects/{selected}/issues/{issue}/activity");
+        let mut scope = RunIssueScope::default();
+        let (issue, project) = scope.operand_with_selector(&self.issue, selected)?;
+        let project = project.unwrap_or(crate::store::AUTO_PROJECT_ID);
+        let path = format!("/v1/projects/{project}/issues/{issue}/activity");
         open_watch(
-            api.get(&path, key)
-                .query(&[("run_id", actor.0), ("execution_id", actor.1)])
-                .query(&Opening {
-                    snapshot: self.snapshot,
-                    after: self.after.as_deref(),
-                }),
+            scope.apply(
+                api.get(&path, key)
+                    .query(&[("run_id", actor.0), ("execution_id", actor.1)])
+                    .query(&Opening {
+                        snapshot: self.snapshot,
+                        after: self.after.as_deref(),
+                    }),
+            ),
             false,
             MAX_RUN_LINE,
         )
@@ -146,7 +146,7 @@ impl IssueWatch {
             owner_key: key,
         };
         let path = match (&self.issue, selected) {
-            (IssueReference::Id(id), None) => format!("/v1/issues/{id}"),
+            (IssueReference::Id(_), None) => project.owner_show_path(&self.issue, None)?,
             _ => project.owner_scoped_issue_path(&self.issue, selected)?,
         };
         let after = self
@@ -182,7 +182,7 @@ fn open_watch(
         let rejection = anyhow!("Shunt activity request rejected (HTTP {})", status.as_u16());
         if queue_snapshot && status == StatusCode::CONFLICT && is_actor_snapshot_limit(response) {
             return Err(rejection.context(
-                "The actor queue exceeds the snapshot limit. Drop `--snapshot`. If the full history is retained, run `shunt workflow watch --queue --after 0` against the same server with the same actor key.",
+                "The actor queue exceeds the snapshot limit. Retry with `--snapshot --state STATE_UUID` to establish a smaller queue. `shunt --instance INSTANCE workflow watch --queue --after 0` replays only visible history and may omit already-routed issues.",
             ));
         }
         return Err(rejection);

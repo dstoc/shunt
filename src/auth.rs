@@ -40,6 +40,7 @@ pub struct Keys {
 }
 
 enum Bootstrap {
+    #[cfg(test)]
     Bearer {
         tag: hmac::Tag,
         fingerprint: Option<[u8; 32]>,
@@ -77,6 +78,7 @@ impl Keys {
         self.fixture_integration.as_deref()
     }
 
+    #[cfg(test)]
     pub fn server(seed: &str, user: &str) -> Result<Self> {
         ensure!(
             !user.is_empty() && user != seed,
@@ -120,7 +122,10 @@ impl Keys {
     }
 
     pub fn user(&self, key: &str) -> bool {
+        #[cfg(not(test))]
+        let _ = key;
         match &self.bootstrap {
+            #[cfg(test)]
             Bootstrap::Bearer { tag, .. } => {
                 hmac::verify(&self.seed, key.as_bytes(), tag.as_ref()).is_ok()
             }
@@ -133,7 +138,10 @@ impl Keys {
     }
 
     pub(crate) fn bootstrap_fingerprint(&self, proof: &[u8; 32]) -> bool {
+        #[cfg(not(test))]
+        let _ = proof;
         match &self.bootstrap {
+            #[cfg(test)]
             Bootstrap::Bearer { fingerprint, .. } => fingerprint.as_ref() == Some(proof),
             #[cfg(test)]
             Bootstrap::Locator(locator) => {
@@ -290,6 +298,7 @@ impl Keys {
         let tag = hmac::sign(&self.seed, &Self::input(id));
         let tag = hex::encode(tag.as_ref());
         match self.bootstrap {
+            #[cfg(test)]
             Bootstrap::Bearer { .. } => format!("{RUN_PREFIX}{tag}"),
             #[cfg(test)]
             Bootstrap::Locator(_) => format!("{RUN_PREFIX}{id}:{tag}"),
@@ -308,6 +317,7 @@ impl Keys {
             return false;
         };
         let body = match self.bootstrap {
+            #[cfg(test)]
             Bootstrap::Bearer { .. } => body,
             _ => {
                 let Some((raw, body)) = body.split_once(':') else {

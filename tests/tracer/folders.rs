@@ -1,24 +1,24 @@
+use super::deployment::{NamedInstance, maintenance, success};
+use super::restore::stop_server;
 use super::*;
+use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::digest::{SHA256, digest};
-use serde_json::json;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use uuid::Uuid;
 
-const USER: &str = "sk-shu-synthetic-test-user";
-const RUNNER: &str = "sk-shn-6767676767676767676767676767676767676767676767676767676767676767";
+fn artifact_cli(instance: &NamedInstance, key: &str) -> Command {
+    let mut cmd = instance.cli();
+    cmd.env("SHUNT_API_KEY", key)
+        .env("SHUNT_PROJECT", "work/default");
+    cmd
+}
 
-fn issue(url: &str, task: &str) -> Result<String> {
-    let response = cli()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
-        .args(["issue", "create", "--title", task])
-        .output()?;
-    ensure!(response.status.success(), "create failed");
-    let value: Value = serde_json::from_slice(&response.stdout)?;
-    Ok(value["issue_id"].as_str().unwrap().into())
+fn issue(instance: &NamedInstance, title: &str) -> String {
+    instance.issue(&["create", "--title", title])["issue_id"]
+        .as_str()
+        .unwrap()
+        .into()
 }
 
 fn file(path: &str, bytes: &[u8]) -> Value {
@@ -52,11 +52,12 @@ fn snapshot(db: &Path, id: &str) -> Result<(u64, u64, u64, u64, u64)> {
 #[test]
 fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = root.path().join("folder-cli.sqlite");
-    let (server, url) = start_server(&db, root.path())?;
-    let id = issue(&url, "folder metadata")?;
-    let other = issue(&url, "another issue")?;
-    let route = format!("{url}/v1/issues/{id}/folders");
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let db = instance.database();
+    let url = instance.url.as_str();
+    let id = issue(&instance, "folder metadata");
+    let other = issue(&instance, "another issue");
+    let route = format!("{url}/v1/projects/default/issues/{id}/folders");
     let name = "QA/Proof & notes?";
     let web = reqwest::blocking::Client::builder()
         .no_proxy()
@@ -66,7 +67,7 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
         Ok(web
             .post(&route)
             .query(&json!({"name":name, "base_version":base, "request_id":Uuid::new_v4()}))
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .json(&json!({"files":files}))
             .send()?
             .error_for_status()?
@@ -76,12 +77,12 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     let empty = file("empty", b"");
     let publish_file = |base, file_bytes: &[u8]| -> Result<Value> {
         Ok(web
-            .post(format!("{url}/v1/issues/{id}/artifacts"))
+            .post(format!("{url}/v1/projects/default/issues/{id}/artifacts"))
             .query(&json!({
                 "name":name, "base_version":base, "request_id":Uuid::new_v4(),
                 "sha256":hex::encode(digest(&SHA256, file_bytes))
             }))
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .body(file_bytes.to_vec())
             .send()?
             .error_for_status()?
@@ -92,25 +93,23 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     assert_eq!(middle["version"], 2);
     let version_id = middle["version_id"].as_str().unwrap();
     let invoke = |key: &str, args: &[&str]| -> Result<std::process::Output> {
-        let output = cli()
-            .env("SHUNT_API_KEY", key)
-            .env("SHUNT_SERVER", &url)
+        let output = artifact_cli(&instance, key)
             .arg("artifact")
             .args(args)
             .output()?;
         for bytes in [&output.stdout, &output.stderr] {
             let text = String::from_utf8_lossy(bytes);
-            assert!(!text.contains(USER) && !text.contains(RUNNER));
+            assert!(!text.contains(&instance.owner) && !text.contains(RUNNER));
             assert!(!text.contains("original file bytes"));
         }
         Ok(output)
     };
-    let folder_list = invoke(USER, &["list", &id, "--json"])?;
+    let folder_list = invoke(instance.owner.as_str(), &["list", &id, "--json"])?;
     let folder_list: Value = serde_json::from_slice(&folder_list.stdout)?;
     assert_eq!(folder_list["items"][0]["kind"], "folder");
     assert_eq!(folder_list["items"][0]["version"], 2);
     assert!(folder_list["items"][0].get("manifest").is_none());
-    let folder_current = invoke(USER, &["current", &id, name])?;
+    let folder_current = invoke(instance.owner.as_str(), &["current", &id, name])?;
     let folder_current: Value = serde_json::from_slice(&folder_current.stdout)?;
     assert_eq!(folder_current["kind"], "folder");
     assert_eq!(folder_current["version_id"], version_id);
@@ -118,37 +117,44 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     let latest = publish_file(3, b"latest ordinary file")?;
     assert_eq!(first["version"], 1);
     assert_eq!(latest["version"], 3);
-    for reference in ["default/1", id.as_str()] {
-        let current = invoke(USER, &["current", reference, name])?;
+    for reference in ["work/default/1", id.as_str()] {
+        let current = invoke(instance.owner.as_str(), &["current", reference, name])?;
         assert!(current.status.success(), "{current:?}");
         let current: Value = serde_json::from_slice(&current.stdout)?;
         assert_eq!(current["version_id"], latest["version_id"]);
         assert_eq!(current["version"], 3);
         assert_eq!(current["kind"], "file");
     }
-    let shown = invoke(USER, &["show", &id, name, "--json"])?;
+    let shown = invoke(instance.owner.as_str(), &["show", &id, name, "--json"])?;
     assert!(shown.status.success());
     assert_eq!(
         serde_json::from_slice::<Value>(&shown.stdout)?["history"][0]["manifest"],
         json!([empty["entry"], page["entry"]])
     );
-    let listed = invoke(USER, &["list", &id, "--json"])?;
+    let listed = invoke(instance.owner.as_str(), &["list", &id, "--json"])?;
     let listed: Value = serde_json::from_slice(&listed.stdout)?;
     assert_eq!(listed["items"].as_array().unwrap().len(), 1);
     assert_eq!(listed["items"][0]["version_id"], latest["version_id"]);
-    let help = invoke(USER, &["show", "--help"])?;
+    let help = invoke(instance.owner.as_str(), &["show", "--help"])?;
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout)?;
     assert!(help.contains("manifest?: Array<Entry>"));
     assert!(help.contains("bytes: number"));
-    let plain = invoke(USER, &["show", "default/1", name])?;
+    let plain = invoke(instance.owner.as_str(), &["show", "work/default/1", name])?;
     assert!(plain.status.success());
     let text = String::from_utf8(plain.stdout)?;
     assert!(text.contains("  PATH\tBYTES\tSHA-256\n  empty\t0\t"));
     assert!(text.contains("out/page.html\t19\t"));
     assert!(!text.contains("replacement"));
     let out = root.path().join("saved-proof");
-    let downloaded = download(&url, USER, "default/1", name, "2", &out)?;
+    let downloaded = download(
+        &instance,
+        instance.owner.as_str(),
+        "work/default/1",
+        name,
+        "2",
+        &out,
+    )?;
     assert!(downloaded.status.success(), "{downloaded:?}");
     assert!(downloaded.stdout.is_empty());
     assert_eq!(fs::read(out.join("out/page.html"))?, b"original file bytes");
@@ -163,7 +169,7 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     let unused = root.path().join("unused");
     std::os::unix::fs::symlink(&unused, &dangling)?;
     for existing in [&out, &link, &dangling, &existing_file] {
-        let refused = download(&url, USER, &id, name, "2", existing)?;
+        let refused = download(&instance, instance.owner.as_str(), &id, name, "2", existing)?;
         assert!(!refused.status.success());
         assert!(String::from_utf8_lossy(&refused.stderr).contains("destination already exists"));
     }
@@ -173,10 +179,10 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     assert_eq!(fs::read(&existing_file)?, b"keep me");
     assert_eq!(fs::read(out.join("out/page.html"))?, b"original file bytes");
     for (key, scope, error) in [
-        (USER, other.as_str(), "HTTP 404"),
+        (instance.owner.as_str(), other.as_str(), "HTTP 404"),
         (RUNNER, id.as_str(), "HTTP 403"),
     ] {
-        let denied = download(&url, key, scope, name, "2", &unused)?;
+        let denied = download(&instance, key, scope, name, "2", &unused)?;
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains(error));
         assert!(!unused.exists());
@@ -195,20 +201,23 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
                 .bearer_auth(key)
                 .send()?)
         };
-        assert_eq!(get("unknown-project", USER)?.status(), 404);
+        assert_eq!(
+            get("unknown-project", instance.owner.as_str())?.status(),
+            404
+        );
         assert_eq!(get("unknown-project", RUNNER)?.status(), 403);
         assert_eq!(get("default", RUNNER)?.status(), 403);
-        let accepted = get("default", USER)?.error_for_status()?;
+        let accepted = get("default", instance.owner.as_str())?.error_for_status()?;
         if suffix.ends_with("/member") {
             assert_eq!(accepted.bytes()?.as_ref(), b"original file bytes");
         }
     }
-    let rejected = download(&url, USER, &id, name, "4", &unused)?;
+    let rejected = download(&instance, instance.owner.as_str(), &id, name, "4", &unused)?;
     assert!(!rejected.status.success() && !unused.exists());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTP 404"));
     let earlier = root.path().join("earlier-file");
     assert!(
-        download(&url, USER, &id, name, "1", &earlier)?
+        download(&instance, instance.owner.as_str(), &id, name, "1", &earlier)?
             .status
             .success()
     );
@@ -216,7 +225,7 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     let current_file = root.path().join("current-file");
     assert!(
         invoke(
-            USER,
+            instance.owner.as_str(),
             &["get", &id, name, "--out", current_file.to_str().unwrap()]
         )?
         .status
@@ -224,9 +233,21 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
     );
     assert_eq!(fs::read(&current_file)?, b"latest ordinary file");
     for (key, args, error) in [
-        (USER, &["current", &id, "missing"][..], "HTTP 404"),
-        (USER, &["show", &id, "missing"][..], "HTTP 404"),
-        (USER, &["show", &other, name][..], "HTTP 404"),
+        (
+            instance.owner.as_str(),
+            &["current", &id, "missing"][..],
+            "HTTP 404",
+        ),
+        (
+            instance.owner.as_str(),
+            &["show", &id, "missing"][..],
+            "HTTP 404",
+        ),
+        (
+            instance.owner.as_str(),
+            &["show", &other, name][..],
+            "HTTP 404",
+        ),
         (RUNNER, &["current", &id, name][..], "HTTP 403"),
         (RUNNER, &["show", &id, name][..], "HTTP 403"),
     ] {
@@ -234,22 +255,20 @@ fn artifact_cli_reads_one_file_folder_file_history() -> Result<()> {
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains(error));
     }
-    server.stop()?;
+    stop_server(server);
     assert_eq!(snapshot(&db, &id)?, (4, 1, 2, 4, 3));
     Ok(())
 }
 
 fn download(
-    url: &str,
+    instance: &NamedInstance,
     key: &str,
     issue: &str,
     name: &str,
     version: &str,
     out: &Path,
 ) -> Result<std::process::Output> {
-    Ok(cli()
-        .env("SHUNT_API_KEY", key)
-        .env("SHUNT_SERVER", url)
+    Ok(artifact_cli(instance, key)
         .args([
             "artifact",
             "get",
@@ -273,15 +292,13 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     fs::write(&member, original)?;
     fs::write(source.join("empty"), b"")?;
 
-    let db = root.path().join("fixture.sqlite");
-    let (server, url) = start_server(&db, root.path())?;
-    let id = issue(&url, "upload a directory")?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let db = instance.database();
+    let id = issue(&instance, "upload a directory");
     let first = Uuid::new_v4().to_string();
     let second = Uuid::new_v4().to_string();
     let upload = |key, issue, directory: &Path, base, request| {
-        cli()
-            .env("SHUNT_API_KEY", key)
-            .env("SHUNT_SERVER", &url)
+        artifact_cli(&instance, key)
             .args(["artifact", "attach", issue, "proof", "--folder"])
             .arg(directory)
             .args(["--base-version", base, "--request-id", request])
@@ -291,12 +308,12 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
         assert!(output.status.success(), "{output:?}");
         Ok(serde_json::from_slice(&output.stdout)?)
     };
-    let a = accepted(upload(USER, "1", &source, "1", &first)?)?;
+    let a = accepted(upload(instance.owner.as_str(), "1", &source, "1", &first)?)?;
     assert_eq!(a["issue_version"], 2);
 
     fs::write(&member, b"replacement")?;
     for (key, base, error) in [
-        (USER, "1", "HTTP 409"),
+        (instance.owner.as_str(), "1", "HTTP 409"),
         (RUNNER, "2", "--folder requires an owner key"),
     ] {
         let refused = upload(key, &id, &source, base, &second)?;
@@ -305,7 +322,7 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     }
 
     let reject_source = |path: &Path, error: &str| -> Result<()> {
-        let refused = upload(USER, &id, path, "2", &second)?;
+        let refused = upload(instance.owner.as_str(), &id, path, "2", &second)?;
         assert!(!refused.status.success() && refused.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert!(stderr.contains(error), "{stderr}");
@@ -323,43 +340,78 @@ fn folder_cli_uploads_and_replays_an_exact_directory() -> Result<()> {
     fs::create_dir(&empty)?;
     reject_source(&source, "empty source directory")?;
     fs::remove_dir(empty)?;
-    let socket = source.join("socket");
-    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
-    reject_source(&source, "must be a regular file or directory")?;
-    drop(listener);
-    fs::remove_file(socket)?;
     let oversized = source.join("oversized");
     fs::File::create(&oversized)?.set_len(64 * 1024 + 1)?;
     reject_source(&source, "exceeds folder byte limits")?;
     fs::remove_file(oversized)?;
-    let current = cli()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
+    let current = artifact_cli(&instance, &instance.owner)
         .args(["artifact", "current", &id, "proof"])
         .output()?;
     let current = accepted(current)?;
     assert_eq!(current["version_id"], a["version_id"]);
     assert_eq!(current["version"], 1);
 
-    let b = accepted(upload(USER, &id, &source, "2", &second)?)?;
+    let b = accepted(upload(instance.owner.as_str(), &id, &source, "2", &second)?)?;
     assert_eq!(b["issue_version"], 3);
     assert_ne!(a["version_id"], b["version_id"]);
     fs::write(&member, original)?;
-    assert_eq!(accepted(upload(USER, &id, &source, "1", &first)?)?, a);
+    assert_eq!(
+        accepted(upload(instance.owner.as_str(), &id, &source, "1", &first)?)?,
+        a
+    );
     let out = root.path().join("download");
-    accepted_download(&url, &id, "1", &out)?;
+    accepted_download(&instance, &id, "1", &out)?;
     assert_eq!(fs::read(out.join("out/page.html"))?, original);
     assert!(fs::read(out.join("empty"))?.is_empty());
     let out = root.path().join("updated");
-    accepted_download(&url, &id, "2", &out)?;
+    accepted_download(&instance, &id, "2", &out)?;
     assert_eq!(fs::read(out.join("out/page.html"))?, b"replacement");
-    server.stop()?;
+    stop_server(server);
     assert_eq!(snapshot(&db, &id)?, (3, 2, 4, 3, 2));
     Ok(())
 }
 
-fn accepted_download(url: &str, issue: &str, version: &str, out: &Path) -> Result<()> {
-    let result = download(url, USER, issue, "proof", version, out)?;
+#[test]
+fn folder_cli_rejects_unix_socket() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("source");
+    fs::create_dir(&source)?;
+    let _socket = std::os::unix::net::UnixListener::bind(source.join("socket"))?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let id = issue(&instance, "Reject a non-file member");
+    let output = artifact_cli(&instance, &instance.owner)
+        .args([
+            "artifact",
+            "attach",
+            &id,
+            "proof",
+            "--base-version",
+            "1",
+            "--folder",
+        ])
+        .arg(&source)
+        .output()?;
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("must be a regular file or directory"),
+        "{stderr}"
+    );
+    stop_server(server);
+    assert_eq!(snapshot(&instance.database(), &id)?, (1, 0, 0, 0, 0));
+    Ok(())
+}
+
+fn accepted_download(
+    instance: &NamedInstance,
+    issue: &str,
+    version: &str,
+    out: &Path,
+) -> Result<()> {
+    let result = download(instance, &instance.owner, issue, "proof", version, out)?;
     assert!(result.status.success(), "{result:?}");
     Ok(())
 }
@@ -367,23 +419,26 @@ fn accepted_download(url: &str, issue: &str, version: &str, out: &Path) -> Resul
 #[test]
 fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let source = root.path().join("source.sqlite");
-    let (server, url) = start_server(&source, root.path())?;
-    let id = issue(&url, "folder transfer failure")?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let source = instance.database();
+    let url = instance.url.as_str();
+    let id = issue(&instance, "folder transfer failure");
     let receipt: Value = reqwest::blocking::Client::new()
-        .post(format!("{url}/v1/issues/{id}/folders"))
+        .post(format!("{url}/v1/projects/default/issues/{id}/folders"))
         .query(&json!({"name":"proof", "base_version":1, "request_id":Uuid::new_v4()}))
-        .bearer_auth(USER)
+        .bearer_auth(instance.owner.as_str())
         .json(&json!({"files":[file("first", b"first"),file("second", b"second")]}))
         .send()?
         .error_for_status()?
         .json()?;
     let version = receipt["version_id"].as_str().unwrap();
-    server.stop()?;
+    stop_server(server);
 
     let parent = root.path().join("downloads");
     fs::create_dir(&parent)?;
     let target = parent.join("proof");
+    let clean = fs::read(&source)?;
+    let mut instance = instance;
     for (label, change, reason) in [
         (
             "incomplete",
@@ -414,25 +469,35 @@ fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Re
             "HTTP 404",
         ),
     ] {
-        let image = root.path().join(format!("{label}.sqlite"));
-        fs::copy(&source, &image)?;
+        fs::write(&source, &clean)?;
         {
-            let db = Connection::open(&image)?;
+            let db = Connection::open(&source)?;
             // Supply malformed responses from a disposable image. The
             // missing-member case deliberately breaks the blob reference.
             db.pragma_update(None, "foreign_keys", false)?;
             assert_eq!(db.execute(change, [version])?, 1);
         }
-        let (server, url) = start_server(&image, root.path())?;
+        let (server, running) = instance.reopen();
+        instance = running;
+        let url = instance.url.as_str();
         let invalid_manifest = matches!(label, "path" | "incomplete");
         if invalid_manifest {
             let manifest = reqwest::blocking::Client::new()
-                .get(format!("{url}/v1/issues/{id}/folders/{version}"))
-                .bearer_auth(USER)
+                .get(format!(
+                    "{url}/v1/projects/default/issues/{id}/folders/{version}"
+                ))
+                .bearer_auth(instance.owner.as_str())
                 .send()?;
             assert_eq!(manifest.status(), 500, "{label}");
         }
-        let failed = download(&url, USER, &id, "proof", "1", &target)?;
+        let failed = download(
+            &instance,
+            instance.owner.as_str(),
+            &id,
+            "proof",
+            "1",
+            &target,
+        )?;
         assert!(
             !failed.status.success() && failed.stdout.is_empty(),
             "{failed:?}"
@@ -444,7 +509,7 @@ fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Re
         }
         assert!(!target.exists());
         assert_eq!(fs::read_dir(&parent)?.count(), 0);
-        server.stop()?;
+        stop_server(server);
     }
     Ok(())
 }
@@ -453,14 +518,15 @@ fn folder_download_rejects_invalid_manifest_or_member_without_publishing() -> Re
 fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let db = root.join("fixture.sqlite");
     let web = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()?;
-    let (server, url) = start_server(&db, root)?;
-    let id = issue(&url, "folder evidence")?;
-    let other = issue(&url, "separate issue")?;
+    let (server, instance) = NamedInstance::start(root, "work");
+    let db = instance.database();
+    let url = instance.url.as_str();
+    let id = issue(&instance, "folder evidence");
+    let other = issue(&instance, "separate issue");
     let route = format!("/v1/issues/{id}/folders");
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
@@ -483,28 +549,28 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     let post = |url: &str, base: u32, request: Uuid, body: &Value, key: &str| {
         post_to(url, &route, base, request, body, key)
     };
-    let current = |url: &str| {
+    let current = |url: &str, owner: &str| {
         web.get(format!("{url}{route}"))
             .query(&[("name", "proof")])
-            .bearer_auth(USER)
+            .bearer_auth(owner)
             .send()?
             .error_for_status()?
             .json::<Value>()
     };
-    assert_eq!(post(&url, 1, first, &a, RUNNER)?.status(), 403);
+    assert_eq!(post(url, 1, first, &a, RUNNER)?.status(), 403);
     assert_eq!(
-        post_to(&url, &qualified, 1, first, &a, RUNNER)?.status(),
+        post_to(url, &qualified, 1, first, &a, RUNNER)?.status(),
         403
     );
-    let a_receipt = post_to(&url, &qualified, 1, first, &a, USER)?
+    let a_receipt = post_to(url, &qualified, 1, first, &a, instance.owner.as_str())?
         .error_for_status()?
         .json::<Value>()?;
     assert_eq!(
-        post_to(&url, &wrong_project, 1, first, &a, USER)?.status(),
+        post_to(url, &wrong_project, 1, first, &a, instance.owner.as_str())?.status(),
         404
     );
     assert_eq!(
-        post(&url, 1, first, &a, USER)?
+        post(url, 1, first, &a, instance.owner.as_str())?
             .error_for_status()?
             .json::<Value>()?,
         a_receipt
@@ -513,7 +579,7 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     assert_eq!(a_receipt["issue_version"], 2);
     let a_manifest = web
         .get(format!("{url}{route}/{a_id}"))
-        .bearer_auth(USER)
+        .bearer_auth(instance.owner.as_str())
         .send()?
         .error_for_status()?
         .json::<Value>()?;
@@ -527,26 +593,26 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
             .bearer_auth(key)
             .send()
     };
-    let served = a_member(&url, USER)?.error_for_status()?;
+    let served = a_member(url, instance.owner.as_str())?.error_for_status()?;
     assert_eq!(served.headers()["content-disposition"], "attachment");
     assert_eq!(served.headers()["content-type"], "application/octet-stream");
     assert_eq!(served.headers()["x-content-type-options"], "nosniff");
     assert_eq!(served.bytes()?.as_ref(), html);
-    assert_eq!(a_member(&url, RUNNER)?.status(), 403);
+    assert_eq!(a_member(url, RUNNER)?.status(), 403);
     assert_eq!(
         web.get(format!("{url}/v1/issues/{other}/folders/{a_id}/member"))
             .query(&[("path", "out/page.html")])
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .send()?
             .status(),
         404
     );
-    let mut socket = TcpStream::connect(url.trim_start_matches("http://"))?;
+    let mut socket = TcpStream::connect(instance.origin.trim_start_matches("http://"))?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     write!(
         socket,
-        "POST {route}?name=proof&base_version=2&request_id={second} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {USER}\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n{{\"files\":[{}",
-        b["files"][0]
+        "POST /instances/work{qualified}?name=proof&base_version=2&request_id={second} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n{{\"files\":[{}",
+        instance.owner, b["files"][0]
     )?;
     socket.shutdown(Shutdown::Write)?;
     let mut partial = String::new();
@@ -554,48 +620,62 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     assert!(!partial.starts_with("HTTP/1.1 2"));
     let mut bad = b.clone();
     bad["files"][0]["entry"]["sha256"] = json!("0".repeat(64));
-    assert_eq!(post(&url, 2, second, &bad, USER)?.status(), 422);
+    assert_eq!(
+        post(url, 2, second, &bad, instance.owner.as_str())?.status(),
+        422
+    );
     assert_eq!(
         web.post(format!(
             "{url}{qualified}?name=proof&base_version=2&request_id={second}"
         ))
-        .bearer_auth(USER)
+        .bearer_auth(instance.owner.as_str())
         .body(vec![b' '; 512 * 1024 + 1])
         .send()?
         .status(),
         413
     );
-    assert_eq!(post(&url, 1, second, &b, USER)?.status(), 409);
-    assert_eq!(current(&url)?, a_receipt);
-    server.stop()?;
+    assert_eq!(
+        post(url, 1, second, &b, instance.owner.as_str())?.status(),
+        409
+    );
+    assert_eq!(current(url, &instance.owner)?, a_receipt);
+    stop_server(server);
     assert_eq!(snapshot(&db, &id)?, (2, 1, 2, 1, 1));
 
     Connection::open(&db)?.execute_batch(
         "CREATE TRIGGER reject_publication BEFORE INSERT ON activity WHEN NEW.kind='artifact_published'
          BEGIN SELECT RAISE(ABORT,'fixture'); END",
     )?;
-    let (server, url) = start_server(&db, root)?;
-    assert_eq!(post(&url, 2, second, &b, USER)?.status(), 500);
-    assert_eq!(current(&url)?, a_receipt);
-    server.stop()?;
+    let (server, instance) = instance.reopen();
+    let url = instance.url.as_str();
+    assert_eq!(
+        post(url, 2, second, &b, instance.owner.as_str())?.status(),
+        500
+    );
+    assert_eq!(current(url, &instance.owner)?, a_receipt);
+    stop_server(server);
     assert_eq!(snapshot(&db, &id)?, (2, 1, 2, 1, 1));
     Connection::open(&db)?.execute_batch("DROP TRIGGER reject_publication")?;
 
-    let (server, url) = start_server(&db, root)?;
-    let b_receipt = post(&url, 2, second, &b, USER)?
+    let (server, instance) = instance.reopen();
+    let url = instance.url.as_str();
+    let b_receipt = post(url, 2, second, &b, instance.owner.as_str())?
         .error_for_status()?
         .json::<Value>()?;
     assert_eq!(b_receipt["issue_version"], 3);
-    assert_eq!(post(&url, 2, second, &a, USER)?.status(), 409);
+    assert_eq!(
+        post(url, 2, second, &a, instance.owner.as_str())?.status(),
+        409
+    );
     let reordered = json!({"files":[a["files"][1],a["files"][0]]});
     assert_eq!(
-        post(&url, 1, first, &reordered, USER)?
+        post(url, 1, first, &reordered, instance.owner.as_str())?
             .error_for_status()?
             .json::<Value>()?,
         a_receipt
     );
-    assert_eq!(current(&url)?, b_receipt);
-    server.stop()?;
+    assert_eq!(current(url, &instance.owner)?, b_receipt);
+    stop_server(server);
     assert_eq!(snapshot(&db, &id)?, (3, 2, 3, 2, 2));
 
     let bundle = root.join("bundle");
@@ -604,27 +684,35 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
         Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
             .pragma_query_value(None, "user_version", |row| row.get(0))
     };
-    let report = maintenance("create", &[&db, &bundle])?;
-    assert_eq!(report["schema"], schema(&db)?);
-    assert_eq!(maintenance("verify", &[&bundle])?, report);
-    let restored_report = maintenance("restore", &[&bundle, &restored])?;
-    assert_eq!(restored_report["schema"], report["schema"]);
+    let report = success(&mut instance.backup(&bundle));
+    assert_eq!(report["instances"]["work"]["schema"], schema(&db)?);
+    assert_eq!(success(maintenance("verify").arg(&bundle)), report);
+    let restored_report = success(maintenance("restore").arg(&bundle).arg(&restored));
+    let restored_details = &restored_report["instances"]["work"];
     assert_eq!(
-        restored_report["schema"],
-        schema(&restored.join("shunt.sqlite"))?
+        restored_details["schema"],
+        report["instances"]["work"]["schema"]
     );
-    assert!(restored_report["restore"]["restore_id"].is_string());
-    let (server, url) = start_server(&restored.join("shunt.sqlite"), root)?;
-    assert_eq!(current(&url)?, b_receipt);
     assert_eq!(
-        a_member(&url, USER)?.error_for_status()?.bytes()?.as_ref(),
+        restored_details["schema"],
+        schema(&restored.join("instances").join(db.file_name().unwrap()))?
+    );
+    assert!(restored_details["restore"]["restore_id"].is_string());
+    let (server, restored_instance) = NamedInstance::open(restored, "work", instance.owner.clone());
+    let url = restored_instance.url.as_str();
+    assert_eq!(current(url, &instance.owner)?, b_receipt);
+    assert_eq!(
+        a_member(url, instance.owner.as_str())?
+            .error_for_status()?
+            .bytes()?
+            .as_ref(),
         html
     );
     let b_id = b_receipt["version_id"].as_str().unwrap();
     assert_eq!(
         web.get(format!("{url}{route}/{b_id}/member"))
             .query(&[("path", "out/page.html")])
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .send()?
             .error_for_status()?
             .bytes()?
@@ -632,15 +720,15 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
         b"revised version"
     );
     assert_eq!(
-        post(&url, 1, first, &a, USER)?
+        post(url, 1, first, &a, instance.owner.as_str())?
             .error_for_status()?
             .json::<Value>()?,
         a_receipt
     );
-    server.stop()?;
+    stop_server(server);
 
     // Make an internally inconsistent copy and recalculate its outer checksum.
-    let bundled_db = bundle.join("shunt.sqlite");
+    let bundled_db = bundle.join("instances").join(db.file_name().unwrap());
     let damaged = Connection::open(&bundled_db)?;
     damaged.execute(
         "DELETE FROM artifact_folder_members WHERE folder=? AND path='data/copy'",
@@ -650,19 +738,24 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
     let manifest_path = bundle.join("manifest.json");
     let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
     let bytes = fs::read(&bundled_db)?;
-    manifest["bytes"] = json!(bytes.len());
-    manifest["sha256"] = json!(hex::encode(digest(&SHA256, &bytes)));
+    let file_id = bundled_db.file_stem().unwrap().to_str().unwrap();
+    manifest["instances"][file_id]["bytes"] = json!(bytes.len());
+    manifest["instances"][file_id]["sha256"] = json!(hex::encode(digest(&SHA256, &bytes)));
     fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
     let discarded = root.join("discarded");
-    for error in [
-        maintenance("create", &[&bundled_db, &discarded]).unwrap_err(),
-        maintenance("verify", &[&bundle]).unwrap_err(),
-        maintenance("restore", &[&bundle, &discarded]).unwrap_err(),
+    fs::copy(&bundled_db, &db)?;
+    for result in [
+        instance.backup(&discarded).output()?,
+        maintenance("verify").arg(&bundle).output()?,
+        maintenance("restore")
+            .arg(&bundle)
+            .arg(&discarded)
+            .output()?,
     ] {
+        assert!(!result.status.success());
+        let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error
-                .to_string()
-                .contains("folder manifest SHA-256 mismatch"),
+            error.contains("folder manifest SHA-256 mismatch"),
             "{error}"
         );
     }
@@ -673,9 +766,10 @@ fn folder_versions_publish_atomically_replay_and_restore() -> Result<()> {
 #[test]
 fn file_and_folder_publishers_share_the_issue_version() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = root.path().join("fixture.sqlite");
-    let (server, url) = start_server(&db, root.path())?;
-    let id = issue(&url, "concurrent publications")?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let db = instance.database();
+    let url = instance.url.as_str();
+    let id = issue(&instance, "concurrent publications");
     let web = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -689,9 +783,9 @@ fn file_and_folder_publishers_share_the_issue_version() -> Result<()> {
             });
             barrier.wait();
             Ok(web
-                .post(format!("{url}/v1/issues/{id}/artifacts"))
+                .post(format!("{url}/v1/projects/default/issues/{id}/artifacts"))
                 .query(&query)
-                .bearer_auth(USER)
+                .bearer_auth(instance.owner.as_str())
                 .body("file")
                 .send()?
                 .status()
@@ -700,9 +794,9 @@ fn file_and_folder_publishers_share_the_issue_version() -> Result<()> {
         let query = json!({"name":"proof","base_version":1,"request_id":Uuid::new_v4()});
         barrier.wait();
         let folder = web
-            .post(format!("{url}/v1/issues/{id}/folders"))
+            .post(format!("{url}/v1/projects/default/issues/{id}/folders"))
             .query(&query)
-            .bearer_auth(USER)
+            .bearer_auth(instance.owner.as_str())
             .json(&json!({"files":[file("proof", b"folder")]}))
             .send()?
             .status()
@@ -711,7 +805,7 @@ fn file_and_folder_publishers_share_the_issue_version() -> Result<()> {
     })?;
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 409]);
-    server.stop()?;
+    stop_server(server);
     let (issue_version, folders, members, blobs, events) = snapshot(&db, &id)?;
     assert_eq!((issue_version, blobs, events), (2, 1, 1));
     let files: u64 =
@@ -726,14 +820,9 @@ fn file_and_folder_publishers_share_the_issue_version() -> Result<()> {
 #[test]
 fn artifact_history_numbers_ignore_an_issue_edit_and_other_names() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = root.path().join("history.sqlite");
-    let (_server, url) = start_server(&db, root.path())?;
-    let id = issue(&url, "one name, multiple kinds")?;
-    let owner = || {
-        let mut cmd = cli();
-        cmd.env("SHUNT_API_KEY", USER).env("SHUNT_SERVER", &url);
-        cmd
-    };
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let id = issue(&instance, "one name, multiple kinds");
+    let owner = || artifact_cli(&instance, &instance.owner);
     let run = |args: &[&str]| -> Result<Value> {
         let output = owner().args(args).output()?;
         assert!(output.status.success(), "{output:?}");
@@ -800,7 +889,7 @@ fn artifact_history_numbers_ignore_an_issue_edit_and_other_names() -> Result<()>
         ("2", b"second folder".as_slice()),
     ] {
         let out = root.path().join(format!("v{ordinal}"));
-        accepted_download(&url, &id, ordinal, &out)?;
+        accepted_download(&instance, &id, ordinal, &out)?;
         assert_eq!(fs::read(out.join("report"))?, expected);
     }
     for (out, flags) in [("v3", &["--version", "3"][..]), ("latest", &[][..])] {
@@ -819,20 +908,21 @@ fn artifact_history_numbers_ignore_an_issue_edit_and_other_names() -> Result<()>
 #[test]
 fn upload_request_id_cannot_change_between_blob_and_folder() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = root.path().join("retry.sqlite");
-    let (server, url) = start_server(&db, root.path())?;
-    let id = issue(&url, "request id fence")?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let db = instance.database();
+    let url = instance.url.as_str();
+    let id = issue(&instance, "request id fence");
     let web = reqwest::blocking::Client::new();
     let post = |directory, base: i64, request: Uuid, key: &str| -> Result<_> {
         let meta = json!({"name":"proof", "base_version":base, "request_id":request});
         Ok(if directory {
-            web.post(format!("{url}/v1/issues/{id}/folders"))
+            web.post(format!("{url}/v1/projects/default/issues/{id}/folders"))
                 .query(&meta)
                 .json(&json!({"files":[file("member", b"folder evidence")]}))
         } else {
             let mut meta = meta;
             meta["sha256"] = json!(hex::encode(digest(&SHA256, b"blob evidence")));
-            web.post(format!("{url}/v1/issues/{id}/artifacts"))
+            web.post(format!("{url}/v1/projects/default/issues/{id}/artifacts"))
                 .query(&meta)
                 .body("blob evidence")
         }
@@ -841,42 +931,42 @@ fn upload_request_id_cannot_change_between_blob_and_folder() -> Result<()> {
     };
     let file_request = Uuid::new_v4();
     let folder_request = Uuid::new_v4();
-    let file: Value = post(false, 1, file_request, USER)?
+    let file: Value = post(false, 1, file_request, instance.owner.as_str())?
         .error_for_status()?
         .json()?;
     assert_eq!(file["version"], 1);
     let denied = post(true, 2, file_request, RUNNER)?;
     assert_eq!(denied.status(), 403);
-    let invalid = post(true, 2, file_request, USER)?;
+    let invalid = post(true, 2, file_request, instance.owner.as_str())?;
     assert_eq!(invalid.status(), 409);
     let conflict = invalid.text()?;
     assert_eq!(conflict, "request ID already used for an artifact upload");
-    let folder: Value = post(true, 2, folder_request, USER)?
+    let folder: Value = post(true, 2, folder_request, instance.owner.as_str())?
         .error_for_status()?
         .json()?;
     assert_eq!(folder["version"], 2);
     let denied = post(false, 3, folder_request, RUNNER)?;
     assert_eq!(denied.status(), 403);
-    let invalid = post(false, 3, folder_request, USER)?;
+    let invalid = post(false, 3, folder_request, instance.owner.as_str())?;
     assert_eq!(invalid.status(), 409);
     assert_eq!(invalid.text()?, conflict);
     assert_eq!(
-        post(false, 1, file_request, USER)?
+        post(false, 1, file_request, instance.owner.as_str())?
             .error_for_status()?
             .json::<Value>()?,
         file
     );
     assert_eq!(
-        post(true, 2, folder_request, USER)?
+        post(true, 2, folder_request, instance.owner.as_str())?
             .error_for_status()?
             .json::<Value>()?,
         folder
     );
-    let latest: Value = post(false, 3, Uuid::new_v4(), USER)?
+    let latest: Value = post(false, 3, Uuid::new_v4(), instance.owner.as_str())?
         .error_for_status()?
         .json()?;
     assert_eq!(latest["version"], 3);
-    server.stop()?;
+    stop_server(server);
     assert_eq!(snapshot(&db, &id)?, (4, 1, 1, 2, 3));
     Ok(())
 }

@@ -1,5 +1,6 @@
-use super::integration_key::register_actor;
-use super::restore::restore_copy;
+use super::deployment::{NamedInstance, maintenance};
+use super::integration_key::register_actor_with;
+use super::restore::stop_server;
 use super::*;
 use reqwest::{Method, blocking::Response};
 
@@ -23,8 +24,10 @@ fn ok(response: Response) -> Value {
 
 #[test]
 fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
-    let mut fixture = Fixture::new();
-    let (server, url) = fixture.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
     let context = "/v1/projects/default/context/items";
     let sibling_context = "/v1/projects/sibling/context/items";
@@ -32,22 +35,28 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     let sibling_journal = format!("/v1/projects/sibling/states/{state}/journal");
     let grant_path = "/v1/integrations/guide/grant";
     let key_path = "/v1/integrations/guide/key";
-    let (key_ref, actor) = register_actor(&url, "guide", &fixture.root.path().join("guide.key"));
-    let get = |key: &str, path: &str| request(&url, key, Method::GET, path, None);
-    let send = |key: &str, method, path: &str, body| request(&url, key, method, path, Some(body));
+    let (key_ref, actor) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "guide",
+        &root.path().join("guide.key"),
+    );
+    let get = |key: &str, path: &str| request(url, key, Method::GET, path, None);
+    let send = |key: &str, method, path: &str, body| request(url, key, method, path, Some(body));
     let grant = |desired: Value| {
-        let current = ok(get(USER, grant_path));
+        let current = ok(get(owner, grant_path));
         ok(send(
-            USER,
+            owner,
             Method::PUT,
             grant_path,
             json!({"expected":current["version"],"grant":desired}),
         ))
     };
-    let project = ok(get(USER, "/v1/projects/default/pickup"));
+    let project = ok(get(owner, "/v1/projects/default/pickup"));
     let create_project = |id: &str| {
         ok(send(
-            USER,
+            owner,
             Method::POST,
             "/v1/projects",
             json!({
@@ -75,7 +84,7 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     };
     let remove = |key: &str, id, rev| {
         request(
-            &url,
+            url,
             key,
             Method::DELETE,
             &format!("{}?base_revision={rev}", item_path(id)),
@@ -83,23 +92,23 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
         )
     };
 
-    let shared = ok(put(USER, &item_path(1), 0, &shared_scope, "shared"));
+    let shared = ok(put(owner, &item_path(1), 0, &shared_scope, "shared"));
     ok(put(
-        USER,
+        owner,
         &item_path(2),
         0,
         &shared_scope,
         "old shared revision",
     ));
     ok(put(
-        USER,
+        owner,
         &item_path(2),
         1,
         &local_scope,
         "now project-only",
     ));
     ok(put(
-        USER,
+        owner,
         &format!("{sibling_context}/{}", item_id(3)),
         0,
         &sibling_scope,
@@ -108,7 +117,7 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     let append = json!({"request_id":Uuid::new_v4(),"entry":"local note"});
     let rewrite = json!({"request_id":Uuid::new_v4(),"base_version":1,"body":"replacement"});
     ok(send(
-        USER,
+        owner,
         Method::POST,
         &sibling_journal,
         json!({"request_id":Uuid::new_v4(),"entry":"sibling note"}),
@@ -186,7 +195,7 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
         2
     );
     assert_eq!(ok(remove(&actor, 4, 2))["deleted"], true);
-    assert_eq!(ok(get(USER, &item_path(1)))["payload"]["body"], "shared");
+    assert_eq!(ok(get(owner, &item_path(1)))["payload"]["body"], "shared");
 
     grant(selected(false, true));
     assert_eq!(get(&actor, context).status(), 403);
@@ -207,7 +216,7 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     assert_eq!(first["version"], 1);
     assert_eq!(second["version"], 2);
     assert_eq!(
-        send(USER, Method::POST, &journal, append.clone()).status(),
+        send(owner, Method::POST, &journal, append.clone()).status(),
         409
     );
     let history = ok(get(&actor, &format!("{journal}/versions")));
@@ -229,7 +238,7 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     );
 
     let rotated = ok(send(
-        USER,
+        owner,
         Method::PUT,
         key_path,
         json!({
@@ -265,13 +274,13 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     );
 
     ok(send(
-        USER,
+        owner,
         Method::PUT,
         "/v1/projects/default/pickup",
         json!({"base_revision":1,"paused":true}),
     ));
     ok(send(
-        USER,
+        owner,
         Method::PUT,
         "/v1/projects/default/archive",
         json!({"base_revision":1,"archived":true}),
@@ -312,7 +321,19 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
     );
     assert_eq!(get(current, context).status(), 403);
 
-    let restored = restore_copy(&fixture, server);
+    stop_server(server);
+    let bundle = root.path().join("backup");
+    let restored = root.path().join("restored");
+    let successful = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    successful(&mut instance.backup(&bundle));
+    successful(maintenance("verify").arg(&bundle));
+    successful(maintenance("restore").arg(&bundle).arg(&restored));
+    let db = instance.database();
+    let pristine = root.path().join("pristine.sqlite");
+    fs::copy(&db, &pristine).unwrap();
     for (case, change) in [
         (
             "missing",
@@ -325,26 +346,20 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
         ) WHERE sequence=?",
         ),
     ] {
-        let invalid = fixture
-            .root
-            .path()
-            .join(format!("{case}-maintenance-audit.sqlite"));
-        fs::copy(&fixture.db, &invalid).unwrap();
-        let copied = rusqlite::Connection::open(&invalid).unwrap();
+        fs::copy(&pristine, &db).unwrap();
+        let copied = rusqlite::Connection::open(&db).unwrap();
         assert_eq!(
             copied
                 .execute(change, [first["activity_sequence"].as_i64().unwrap()])
                 .unwrap(),
             1
         );
-        drop(copied);
-        let rejected_bundle = fixture.root.path().join(format!("rejected-{case}-backup"));
-        let result = command()
-            .args(["backup", "create"])
-            .arg(&invalid)
-            .arg(&rejected_bundle)
-            .output()
+        copied
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .unwrap();
+        drop(copied);
+        let rejected_bundle = root.path().join(format!("rejected-{case}-backup"));
+        let result = instance.backup(&rejected_bundle).output().unwrap();
         assert!(!result.status.success());
         assert!(
             String::from_utf8_lossy(&result.stderr)
@@ -354,21 +369,20 @@ fn integration_maintenance_is_capability_and_project_scoped_through_restore() {
         assert!(!rejected_bundle.exists());
     }
 
-    fixture.db = restored.join("shunt.sqlite");
-    let (_server, url) = fixture.server("");
-    let get = |key: &str, path: &str| request(&url, key, Method::GET, path, None);
+    let (_server, restored) = NamedInstance::open(restored, "work", owner.to_owned());
+    let get = |key: &str, path: &str| request(&restored.url, key, Method::GET, path, None);
     assert_eq!(get(current, &journal).status(), 403);
     assert_eq!(get(current, context).status(), 403);
     assert_eq!(
-        ok(get(USER, &format!("{journal}/versions")))["versions"][0]["actor"],
+        ok(get(owner, &format!("{journal}/versions")))["versions"][0]["actor"],
         "external:guide"
     );
     assert_eq!(
-        ok(get(USER, &format!("{journal}?version=2")))["body"],
+        ok(get(owner, &format!("{journal}?version=2")))["body"],
         "replacement"
     );
     assert_eq!(
-        ok(get(USER, &format!("{}?revision=2", item_path(4))))["payload"]["body"],
+        ok(get(owner, &format!("{}?revision=2", item_path(4))))["payload"]["body"],
         "edited"
     );
 }

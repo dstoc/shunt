@@ -1,16 +1,22 @@
 use std::io::{Seek as _, Write as _};
 
+use super::blockers::issue_activity_as;
+use super::deployment::NamedInstance;
 use super::quarantine::post;
 use super::*;
 use shunt::protocol::ISSUE_DESCRIPTION_LIMIT;
 
-fn with_description_input(url: &str, bytes: &[u8], args: &[&str]) -> std::process::Output {
+fn with_description_input(
+    instance: &NamedInstance,
+    bytes: &[u8],
+    args: &[&str],
+) -> std::process::Output {
     let mut input = tempfile::tempfile().unwrap();
     input.write_all(bytes).unwrap();
     input.rewind().unwrap();
-    command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
+    instance
+        .cli()
+        .env("SHUNT_PROJECT", "work/default")
         .args([
             "issue",
             "create",
@@ -27,12 +33,15 @@ fn with_description_input(url: &str, bytes: &[u8], args: &[&str]) -> std::proces
 
 #[test]
 fn issue_create_keeps_description_bytes_and_exact_receipt_after_title_edit() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
     let request = Uuid::new_v4().to_string();
     let markdown = "  # Review 📝\r\n\r\n- `receipt-witness`\n\n";
     let create = || {
-        let output = with_description_input(&url, markdown.as_bytes(), &["--request-id", &request]);
+        let output =
+            with_description_input(&instance, markdown.as_bytes(), &["--request-id", &request]);
         assert!(
             output.status.success(),
             "{}",
@@ -42,60 +51,59 @@ fn issue_create_keeps_description_bytes_and_exact_receipt_after_title_edit() {
     };
     let created = create();
     let id = created["issue_id"].as_str().unwrap();
-    let view = cli(&url, &["show", id]);
+    let view = instance.issue(&["show", id]);
     assert_eq!(view["title"], "Checklist");
     assert_eq!(view["description"], markdown);
     assert!(view.get("task").is_none());
-    let page = cli(&url, &["list", "--json", "--search", "checklist"]);
+    let page = instance.issue(&["list", "--json", "--search", "checklist"]);
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
     assert_eq!(page["items"][0]["title"], "Checklist");
     assert!(page["items"][0].get("description").is_none());
-    let page = cli(&url, &["list", "--json", "--search", "receipt-witness"]);
+    let page = instance.issue(&["list", "--json", "--search", "receipt-witness"]);
     assert_eq!(page["items"], json!([]));
 
     let response = http()
-        .patch(format!("{url}/v1/issues/{id}"))
-        .bearer_auth(USER)
+        .patch(format!("{url}/v1/projects/default/issues/{id}"))
+        .bearer_auth(owner)
         .json(&json!({"task": "Updated title", "base_version": view["version"]}))
         .send()
         .unwrap();
     assert_eq!(response.status(), 204);
-    let edit = cli(&url, &["show", id]);
+    let edit = instance.issue(&["show", id]);
     assert_eq!(edit["title"], "Updated title");
     assert_eq!(edit["description"], markdown);
-    let events = super::blockers::issue_activity(&url, id, 0);
-    assert_eq!(create()["issue_id"], id);
+    let events = issue_activity_as(url, id, 0, owner);
+    assert_eq!(create(), created);
     for (title, description) in [("Checklist", "changed"), ("Updated title", markdown)] {
         let response = post(
-            &format!("{url}/v1/issues"),
-            USER,
+            &format!("{url}/v1/projects/default/issues"),
+            owner,
             json!({"request_id":request, "title":title, "description":description}),
         );
         assert_eq!(response.status(), 409);
     }
-    assert_eq!(cli(&url, &["show", id]), edit);
-    assert_eq!(super::blockers::issue_activity(&url, id, 0), events);
+    assert_eq!(instance.issue(&["show", id]), edit);
+    assert_eq!(issue_activity_as(url, id, 0, owner), events);
 
-    let literal = cli(
-        &url,
-        &[
-            "create",
-            "--title",
-            "Another issue",
-            "--description",
-            "@notes.md",
-        ],
-    );
-    let view = cli(&url, &["show", literal["issue_id"].as_str().unwrap()]);
+    let literal = instance.issue(&[
+        "create",
+        "--title",
+        "Another issue",
+        "--description",
+        "@notes.md",
+    ]);
+    let view = instance.issue(&["show", literal["issue_id"].as_str().unwrap()]);
     assert_eq!(view["description"], "@notes.md");
 }
 
 #[test]
 fn issue_create_rejects_invalid_or_oversized_description_and_requires_title() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
     let bounded = "é".repeat(ISSUE_DESCRIPTION_LIMIT / 2);
-    let output = with_description_input(&url, bounded.as_bytes(), &[]);
+    let output = with_description_input(&instance, bounded.as_bytes(), &[]);
     assert!(
         output.status.success(),
         "{}",
@@ -103,7 +111,7 @@ fn issue_create_rejects_invalid_or_oversized_description_and_requires_title() {
     );
     let created: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        cli(&url, &["show", created["issue_id"].as_str().unwrap()])["description"],
+        instance.issue(&["show", created["issue_id"].as_str().unwrap()])["description"],
         bounded
     );
 
@@ -112,24 +120,24 @@ fn issue_create_rejects_invalid_or_oversized_description_and_requires_title() {
         (oversized.as_bytes(), "exceeds"),
         (b"# bad \xff".as_slice(), "must be UTF-8"),
     ] {
-        let output = with_description_input(&url, bytes, &[]);
+        let output = with_description_input(&instance, bytes, &[]);
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
     }
-    let output = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
+    let output = instance
+        .cli()
+        .env("SHUNT_PROJECT", "work/default")
         .args(["issue", "create", "--description", "requires title"])
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--title"));
 
-    let route = &format!("{url}/v1/issues");
+    let route = &format!("{url}/v1/projects/default/issues");
     assert_eq!(
         post(
             route,
-            USER,
+            owner,
             json!({"request_id":Uuid::new_v4(),"title":"API title","description":oversized})
         )
         .status(),
@@ -138,14 +146,14 @@ fn issue_create_rejects_invalid_or_oversized_description_and_requires_title() {
     assert_eq!(
         post(
             route,
-            USER,
+            owner,
             json!({"request_id":Uuid::new_v4(),"task":"Legacy input"})
         )
         .status(),
         422
     );
     assert_eq!(
-        cli(&url, &["list", "--json"])["items"]
+        instance.issue(&["list", "--json"])["items"]
             .as_array()
             .unwrap()
             .len(),
@@ -155,8 +163,10 @@ fn issue_create_rejects_invalid_or_oversized_description_and_requires_title() {
 
 #[test]
 fn member_selects_live_workflow_once_and_retries_original_intent() {
-    let fixture = Fixture::new();
-    let (_server, url) = fixture.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = instance.owner.as_str();
     let ok = |response: reqwest::blocking::Response| {
         response
             .error_for_status()
@@ -169,7 +179,7 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
         let initial = Uuid::new_v4();
         ok(post(
             &format!("{url}/v1/workflows"),
-            USER,
+            owner,
             json!({
                 "id":id,"name":name,"initial_state_id":initial,
                 "states":[{"id":initial,"name":"Intake","category":"active","position":0}],
@@ -183,20 +193,20 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
     let retired_id = retired["id"].as_str().unwrap();
     let starter = ok(http()
         .get(format!("{url}/v1/projects/default/pickup"))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .send()
         .unwrap())["default_workflow_id"]
         .clone();
     http()
         .delete(format!("{url}/v1/workflows/{retired_id}"))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .query(&[("base_revision", retired["revision"].as_u64().unwrap())])
         .send()
         .unwrap()
         .error_for_status()
         .unwrap();
 
-    let key_file = fixture.root.path().join("workflow-member.key");
+    let key_file = root.path().join("workflow-member.key");
     let key = command()
         .args(["member", "key", "--key-file"])
         .arg(&key_file)
@@ -206,7 +216,7 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
     let key: Value = serde_json::from_slice(&key.stdout).unwrap();
     ok(post(
         &format!("{url}/v1/members"),
-        USER,
+        owner,
         json!({"id":"workflow-editor","fingerprint":key["fingerprint"]}),
     ));
     let member = fs::read_to_string(key_file).unwrap();
@@ -226,9 +236,10 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
     }
     let mut explicit = body("Explicit workflow");
     explicit["workflow_id"] = json!(selected);
-    let result = command()
+    let result = instance
+        .cli()
         .env("SHUNT_API_KEY", member)
-        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_PROJECT", "work/default")
         .args([
             "issue",
             "create",
@@ -243,7 +254,7 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let one: Value = serde_json::from_slice(&result.stdout).unwrap();
-    let show = |number: &str| cli(&url, &["show", number]);
+    let show = |number: &str| instance.issue(&["show", number]);
     assert_eq!(show("1")["issue_id"], one["issue_id"]);
     assert_eq!(show("1")["workflow_state"], live["initial_state_id"]);
     assert_eq!(show("1")["workflow_revision"], live["revision"]);
@@ -259,14 +270,14 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
     live["description"] = json!("Published after the first issue");
     let newer = ok(http()
         .put(format!("{url}/v1/workflows/{selected}"))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .json(&live)
         .send()
         .unwrap());
     assert_ne!(newer["revision"], live["revision"]);
     http()
         .put(format!("{url}/v1/projects/default/default-workflow"))
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .json(&json!({"workflow_id":selected,"base_revision":1}))
         .send()
         .unwrap()
@@ -292,7 +303,7 @@ fn member_selects_live_workflow_once_and_retries_original_intent() {
     assert_eq!(show("3")["workflow_state"], newer["initial_state_id"]);
     assert_eq!(show("3")["workflow_revision"], newer["revision"]);
     assert_eq!(
-        cli(&url, &["list", "--json"])["items"]
+        instance.issue(&["list", "--json"])["items"]
             .as_array()
             .unwrap()
             .len(),

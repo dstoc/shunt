@@ -1,5 +1,4 @@
-use super::blockers::new_default_issue;
-use super::declarations::{install_agent_policy, launch_fixture};
+use super::deployment::NamedInstance;
 use super::transitions::Agent;
 use super::*;
 use reqwest::blocking::Response;
@@ -27,10 +26,10 @@ fn open(
     request.send().unwrap()
 }
 
-fn comment_post(path: &str, base_version: i64, body: &str) -> Value {
+fn comment_post(path: &str, owner: &str, base_version: i64, body: &str) -> Value {
     http()
         .post(path)
-        .bearer_auth(USER)
+        .bearer_auth(owner)
         .json(&json!({"request_id":Uuid::new_v4(),"base_version":base_version,"body":body}))
         .send()
         .unwrap()
@@ -40,10 +39,18 @@ fn comment_post(path: &str, base_version: i64, body: &str) -> Value {
         .unwrap()
 }
 
-fn comment(url: &str, issue: &str, body: &str) -> i64 {
-    let view = default_issue_cli(url, &["show", issue]);
-    let path = format!("{url}/v1/projects/default/issues/{issue}/comments");
-    let result = comment_post(&path, view["version"].as_i64().unwrap(), body);
+fn comment(instance: &NamedInstance, issue: &str, body: &str) -> i64 {
+    let view = instance.issue(&["show", issue]);
+    let path = format!(
+        "{}/v1/projects/default/issues/{issue}/comments",
+        instance.url
+    );
+    let result = comment_post(
+        &path,
+        &instance.owner,
+        view["version"].as_i64().unwrap(),
+        body,
+    );
     result["issue_version"].as_i64().unwrap()
 }
 
@@ -72,30 +79,40 @@ fn change(stream: &mut impl BufRead, phase: &str, issue: &str, kind: &str, versi
 
 #[test]
 fn admitted_run_watches_one_issue_and_reconnects_until_execution_ends() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    install_agent_policy(&url);
-    let issue = new_default_issue(&url, "watch issue");
-    let other = new_default_issue(&url, "unrelated issue");
-    let base = comment(&url, &issue, "before watch");
-    let (_runner_stream, registered) = launch_fixture(&url);
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = instance.origin.as_str();
+    instance.configure_fixed_runner();
+    let create = |title| {
+        instance.issue(&["create", "--title", title])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let issue = create("watch issue");
+    let other = create("unrelated issue");
+    let base = comment(&instance, &issue, "before watch");
+    let (_runner_stream, registered) = instance.launch_default_agent();
     let agent = Agent::registered(&registered);
-    let qualified = endpoint(&url, "default", &issue);
+    let qualified = endpoint(url, "default", &issue);
     let get =
         |path: &str, key: &str, execution, after| open(path, key, &agent, execution, false, after);
     assert_eq!(
         get(&qualified, &agent.key, agent.execution, None).status(),
         403
     );
-    assert_eq!(agent.start(&url).status(), 204);
-    assert_eq!(get(&qualified, USER, agent.execution, None).status(), 403);
+    assert_eq!(agent.start(url).status(), 204);
+    assert_eq!(
+        get(&qualified, &instance.owner, agent.execution, None).status(),
+        404
+    );
     assert_eq!(
         get(&qualified, &agent.key, Uuid::new_v4(), None).status(),
         403
     );
     for foreign in [
-        endpoint(&url, "other", &issue),
-        endpoint(&url, "default", &Uuid::new_v4().to_string()),
+        endpoint(url, "other", &issue),
+        endpoint(url, "default", &Uuid::new_v4().to_string()),
     ] {
         assert_eq!(
             get(&foreign, &agent.key, agent.execution, None).status(),
@@ -104,7 +121,7 @@ fn admitted_run_watches_one_issue_and_reconnects_until_execution_ends() {
     }
     for malformed in ["-1", "default%2F1"] {
         let status = get(
-            &endpoint(&url, "auto", malformed),
+            &endpoint(url, "auto", malformed),
             &agent.key,
             agent.execution,
             None,
@@ -114,7 +131,7 @@ fn admitted_run_watches_one_issue_and_reconnects_until_execution_ends() {
     }
 
     let response = open(
-        &endpoint(&url, "auto", "1"),
+        &endpoint(url, "auto", "1"),
         &agent.key,
         &agent,
         agent.execution,
@@ -139,15 +156,18 @@ fn admitted_run_watches_one_issue_and_reconnects_until_execution_ends() {
     change(&mut stream, "replay", &issue, "comment_added", base);
 
     // Crossing another scan page cannot generate an unrelated checkpoint.
-    let comment_path = format!("{url}/v1/projects/default/issues/{other}/comments");
+    let comment_path = format!(
+        "{}/v1/projects/default/issues/{other}/comments",
+        instance.url
+    );
     for base_version in 1..=70 {
-        comment_post(&comment_path, base_version, "unrelated");
+        comment_post(&comment_path, &instance.owner, base_version, "unrelated");
     }
-    let version = comment(&url, &issue, "first live change");
+    let version = comment(&instance, &issue, "first live change");
     let checkpoint = change(&mut stream, "tail", &issue, "comment_added", version);
     drop(stream);
     for (path, token) in [
-        (endpoint(&url, "default", &other), checkpoint.as_str()),
+        (endpoint(url, "default", &other), checkpoint.as_str()),
         (qualified.clone(), "42"),
         (qualified.clone(), &checkpoint[1..]),
     ] {
@@ -160,11 +180,11 @@ fn admitted_run_watches_one_issue_and_reconnects_until_execution_ends() {
     let response = get(&qualified, &agent.key, agent.execution, Some(&checkpoint));
     let mut stream = BufReader::new(response.error_for_status().unwrap());
     assert_eq!(frame(&mut stream)["type"], "opened");
-    let version = comment(&url, &issue, "after reconnect");
+    let version = comment(&instance, &issue, "after reconnect");
     change(&mut stream, "tail", &issue, "comment_added", version);
 
     agent.finish(
-        &url,
+        url,
         &json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}),
     );
     let mut remaining = Vec::new();

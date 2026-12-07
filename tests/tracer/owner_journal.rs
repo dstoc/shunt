@@ -1,6 +1,7 @@
-use super::blockers::new_issue;
-use super::declarations::{install_agent_policy, launch_fixture};
+use super::deployment::NamedInstance;
+use super::integration_key::register_actor_with;
 use super::quarantine::stop;
+use super::restore::stop_server;
 use super::*;
 use reqwest::{
     Method,
@@ -24,38 +25,54 @@ fn write(method: Method, url: &str, key: &str, body: &Value) -> Response {
         .unwrap()
 }
 
-pub(super) fn journal_cli(url: &str, state: &str, verb: &str, args: &[&str]) -> Value {
-    let output = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", url)
-        .env("SHUNT_PROJECT", "default")
-        .args(["journal", verb, "--state", state])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+pub(super) fn named_journal(
+    instance: &NamedInstance,
+    state: &str,
+    verb: &str,
+    args: &[&str],
+) -> Value {
+    super::deployment::success(
+        instance
+            .cli()
+            .env("SHUNT_PROJECT", "work/default")
+            .args(["journal", verb, "--state", state])
+            .args(args),
+    )
+}
+
+fn held_copy(instance: NamedInstance, server: Process, root: &Path) -> (Process, NamedInstance) {
+    stop_server(server);
+    let restored = root.join("restored");
+    instance.restore_copy(&root.join("bundle"), &restored);
+    NamedInstance::open(restored, "work", instance.owner)
 }
 
 #[test]
 fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_intent() {
-    let mut f = Fixture::new();
-    let (server, url) = f.server("base guidance");
-    install_agent_policy(&url);
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let url = &instance.url;
+    let origin = &instance.origin;
+    let owner = &instance.owner;
+    let (_, integration) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration.key"),
+    );
+    instance.write_prompt(Uuid::new_v4(), 0, "base guidance");
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
     let route = format!("{url}/v1/projects/default/states/{state}/journal");
     let append_id = Uuid::new_v4();
     let entry = "operator journal entry";
     let first_body = json!({"request_id":append_id,"entry":entry});
-    let file = f.root.path().join("journal-entry.txt");
+    let file = root.path().join("journal-entry.txt");
     fs::write(&file, entry).unwrap();
-    assert_eq!(journal_cli(&url, state, "show", &[])["version"], 0);
-    let first = journal_cli(
-        &url,
+    assert_eq!(named_journal(&instance, state, "show", &[])["version"], 0);
+    let first = named_journal(
+        &instance,
         state,
         "append",
         &[
@@ -68,12 +85,12 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     assert_eq!(first["version"], 1);
     assert_eq!(first["state_id"], state);
 
-    new_issue(&url, "read the shared live journal");
-    let (stream, agent) = launch_fixture(&url);
+    instance.issue(&["create", "--title", "read the shared live journal"]);
+    let (stream, agent) = instance.launch_default_agent();
     let run = agent["run_id"].as_str().unwrap();
     let key = agent["run_key"].as_str().unwrap();
     let execution = Uuid::new_v4();
-    let run_route = format!("{url}/v1/runs/{run}");
+    let run_route = format!("{origin}/v1/runs/{run}");
     write(
         Method::POST,
         &format!("{run_route}/start"),
@@ -89,7 +106,7 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
             .unwrap())
     };
     let launch = read_launch();
-    let agent_route = format!("{url}/v1/agents/{run}/journal");
+    let agent_route = format!("{origin}/v1/agents/{run}/journal");
     let read_agent = || {
         ok(get(&agent_route, key)
             .query(&[("execution_id", execution)])
@@ -98,14 +115,14 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     };
     assert_eq!(read_agent()["body"], entry);
     assert_eq!(
-        get(&agent_route, USER)
+        get(&format!("{url}/v1/agents/{run}/journal"), owner)
             .query(&[("execution_id", execution)])
             .send()
             .unwrap()
             .status(),
         403
     );
-    for wrong in [RUNNER, EXTERNAL, key] {
+    for wrong in [RUNNER, integration.as_str(), key] {
         for endpoint in [&route, &format!("{route}/versions")] {
             assert_eq!(get(endpoint, wrong).send().unwrap().status(), 403);
         }
@@ -137,14 +154,14 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     for invalid in [Uuid::nil(), Uuid::new_v4()] {
         let invalid = format!("{url}/v1/projects/default/states/{invalid}/journal");
         assert_eq!(
-            write(Method::POST, &invalid, USER, &first_body).status(),
+            write(Method::POST, &invalid, owner, &first_body).status(),
             422
         );
         assert_eq!(
             write(
                 Method::PUT,
                 &invalid,
-                USER,
+                owner,
                 &json!({
                     "request_id":Uuid::new_v4(),"base_version":0,"body":"wrong state"
                 })
@@ -174,7 +191,7 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
         write(
             Method::POST,
             &route,
-            USER,
+            owner,
             &json!({
                 "request_id":agent_id,"entry":agent_entry
             })
@@ -183,14 +200,14 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
         409
     );
     assert_eq!(
-        journal_cli(&url, state, "show", &[])["body"],
+        named_journal(&instance, state, "show", &[])["body"],
         format!("{entry}\n\n{agent_entry}")
     );
     assert_eq!(
         write(
             Method::PUT,
             &route,
-            USER,
+            owner,
             &json!({
                 "request_id":Uuid::new_v4(),"base_version":1,"body":"stale"
             })
@@ -203,8 +220,8 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     let rewritten = "operator compacted history";
     fs::write(&file, rewritten).unwrap();
     let third_body = json!({"request_id":rewrite_id,"base_version":2,"body":rewritten});
-    let third = journal_cli(
-        &url,
+    let third = named_journal(
+        &instance,
         state,
         "rewrite",
         &[
@@ -222,10 +239,10 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
     );
     assert_eq!(read_agent()["body"], rewritten);
     assert_eq!(read_launch(), launch);
-    let historical = journal_cli(&url, state, "show", &["--version", "2"]);
+    let historical = named_journal(&instance, state, "show", &["--version", "2"]);
     assert_eq!(historical["body"], format!("{entry}\n\n{agent_entry}"));
     assert_eq!(historical["actor"], run);
-    let history = journal_cli(&url, state, "history", &[]);
+    let history = named_journal(&instance, state, "history", &[]);
     assert_eq!(history["through_version"], 3);
     assert_eq!(history["versions"][0]["actor"], "user");
     assert_eq!(history["versions"][1]["actor"], run);
@@ -244,19 +261,23 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
             }
         }),
     ));
-    stop(&url, run, &execution.to_string());
+    stop(origin, run, &execution.to_string());
     drop(stream);
-    f.db = super::restore::restore_copy(&f, server).join("shunt.sqlite");
-    let (_server, url) = f.server("base guidance");
+    let (_server, instance) = held_copy(instance, server, root.path());
+    let url = &instance.url;
+    let owner = &instance.owner;
     let route = format!("{url}/v1/projects/default/states/{state}/journal");
-    assert_eq!(journal_cli(&url, state, "history", &[]), history);
+    assert_eq!(named_journal(&instance, state, "history", &[]), history);
     assert_eq!(
-        journal_cli(&url, state, "show", &["--version", "2"]),
+        named_journal(&instance, state, "show", &["--version", "2"]),
         historical
     );
-    assert_eq!(journal_cli(&url, state, "show", &[])["body"], rewritten);
-    assert_eq!(ok(write(Method::POST, &route, USER, &first_body)), first);
-    assert_eq!(ok(write(Method::PUT, &route, USER, &third_body)), third);
+    assert_eq!(
+        named_journal(&instance, state, "show", &[])["body"],
+        rewritten
+    );
+    assert_eq!(ok(write(Method::POST, &route, owner, &first_body)), first);
+    assert_eq!(ok(write(Method::PUT, &route, owner, &third_body)), third);
     let fresh = json!({"request_id":Uuid::new_v4(),"base_version":3,"body":"after activation"});
     for (method, body) in [
         (
@@ -269,33 +290,35 @@ fn owner_and_agent_share_live_journal_and_restore_replays_only_committed_owner_i
             json!({"request_id":append_id,"entry":"changed intent"}),
         ),
     ] {
-        assert_eq!(write(method, &route, USER, &body).status(), 409);
+        assert_eq!(write(method, &route, owner, &body).status(), 409);
     }
-    assert_eq!(journal_cli(&url, state, "history", &[]), history);
+    assert_eq!(named_journal(&instance, state, "history", &[]), history);
     let restore = format!("{url}/v1/restore");
-    let hold = ok(get(&restore, USER).send().unwrap());
+    let hold = ok(get(&restore, owner).send().unwrap());
     ok(write(
         Method::POST,
         &restore,
-        USER,
+        owner,
         &json!({
             "restore_id":hold["restore_id"],"original_fenced":true
         }),
     ));
-    assert_eq!(ok(write(Method::PUT, &route, USER, &fresh))["version"], 4);
+    assert_eq!(ok(write(Method::PUT, &route, owner, &fresh))["version"], 4);
 }
 
 #[test]
 fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
     let path = format!("{url}/v1/projects/default/states/{state}/journal");
     let append = || {
         ok(write(
             Method::POST,
             &path,
-            USER,
+            owner,
             &json!({
                 "request_id":Uuid::new_v4(),"entry":"private repeated entry"
             }),
@@ -304,7 +327,7 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
     for number in 1..=33 {
         assert_eq!(append()["version"], number);
     }
-    let first = journal_cli(&url, state, "history", &[]);
+    let first = named_journal(&instance, state, "history", &[]);
     let versions = first["versions"].as_array().unwrap();
     assert_eq!(versions.len(), 32);
     assert_eq!(versions[0]["version"], 1);
@@ -316,19 +339,19 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
     );
     let cursor = first["next_cursor"].as_str().unwrap();
     assert_eq!(append()["version"], 34);
-    let second = journal_cli(&url, state, "history", &["--cursor", cursor]);
+    let second = named_journal(&instance, state, "history", &["--cursor", cursor]);
     assert_eq!(second["through_version"], 33);
     assert_eq!(second["versions"].as_array().unwrap().len(), 1);
     assert_eq!(second["versions"][0]["version"], 33);
     assert!(second["next_cursor"].is_null());
     assert_eq!(
-        journal_cli(&url, state, "history", &[])["through_version"],
+        named_journal(&instance, state, "history", &[])["through_version"],
         34
     );
     let wrong = shunt::workflow::WorkflowStateId::DONE.as_str();
     let wrong = format!("{url}/v1/projects/default/states/{wrong}/journal/versions");
     assert_eq!(
-        get(&wrong, USER)
+        get(&wrong, owner)
             .query(&[("cursor", cursor)])
             .send()
             .unwrap()
@@ -341,7 +364,7 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
         versions[31]["activity_sequence"]
     );
     assert_eq!(
-        get(&format!("{path}/versions"), USER)
+        get(&format!("{path}/versions"), owner)
             .query(&[("cursor", forged)])
             .send()
             .unwrap()
@@ -352,20 +375,28 @@ fn owner_history_pages_are_state_bound_and_hold_a_version_cutoff() {
 
 #[test]
 fn owner_journals_keep_shared_state_history_and_replay_in_the_selected_project() {
-    let mut f = Fixture::new();
-    let (server, url) = f.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let owner = &instance.owner;
+    let (_, integration) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        owner,
+        "tracer",
+        &root.path().join("integration.key"),
+    );
     let state = shunt::workflow::WorkflowStateId::IMPLEMENT.as_str();
     let project = format!("{url}/v1/projects");
-    let workflow = ok(get(&format!("{project}/default/pickup"), USER)
+    let workflow = ok(get(&format!("{project}/default/pickup"), owner)
         .send()
         .unwrap());
-    let create = command()
-        .env("SHUNT_API_KEY", USER)
-        .env("SHUNT_SERVER", &url)
+    let create = instance
+        .cli()
         .args([
             "project",
             "create",
-            "ops",
+            "work/ops",
             "--name",
             "Operations",
             "--workflow-id",
@@ -379,20 +410,20 @@ fn owner_journals_keep_shared_state_history_and_replay_in_the_selected_project()
 
     let path =
         |url: &str, project: &str| format!("{url}/v1/projects/{project}/states/{state}/journal");
-    let default = path(&url, "default");
-    let ops = path(&url, "ops");
+    let default = path(url, "default");
+    let ops = path(url, "ops");
     for (id, route) in [("default", &default), ("ops", &ops)] {
-        let live = ok(get(route, USER).send().unwrap());
+        let live = ok(get(route, owner).send().unwrap());
         assert_eq!(live["project_id"], id);
         assert_eq!(live["version"], 0);
     }
     for invalid in ["missing", "auto", "Operations"] {
         assert_eq!(
-            get(&path(&url, invalid), USER).send().unwrap().status(),
+            get(&path(url, invalid), owner).send().unwrap().status(),
             404
         );
     }
-    for key in [RUNNER, EXTERNAL] {
+    for key in [RUNNER, integration.as_str()] {
         assert_eq!(get(&ops, key).send().unwrap().status(), 403);
         assert_eq!(
             get(&format!("{ops}/versions"), key)
@@ -425,13 +456,13 @@ fn owner_journals_keep_shared_state_history_and_replay_in_the_selected_project()
         let rewritten = format!("{project} replacement");
         let append = json!({"request_id":append_id,"entry":entry});
         let rewrite = json!({"request_id":rewrite_id,"base_version":1,"body":rewritten});
-        let one = ok(write(Method::POST, &route, USER, &append));
-        let two = ok(write(Method::PUT, &route, USER, &rewrite));
+        let one = ok(write(Method::POST, &route, owner, &append));
+        let two = ok(write(Method::PUT, &route, owner, &rewrite));
         assert_eq!(one["project_id"], project);
         assert_eq!(one["version"], 1);
         assert_eq!(two["project_id"], project);
         assert_eq!(two["version"], 2);
-        let history = ok(get(&format!("{route}/versions"), USER).send().unwrap());
+        let history = ok(get(&format!("{route}/versions"), owner).send().unwrap());
         assert_eq!(history["project_id"], project);
         assert_eq!(history["versions"].as_array().unwrap().len(), 2);
         assert_eq!(
@@ -443,10 +474,10 @@ fn owner_journals_keep_shared_state_history_and_replay_in_the_selected_project()
             two["activity_sequence"]
         );
         assert_eq!(
-            ok(get(&format!("{route}?version=1"), USER).send().unwrap())["body"],
+            ok(get(&format!("{route}?version=1"), owner).send().unwrap())["body"],
             entry
         );
-        assert_eq!(ok(get(&route, USER).send().unwrap())["body"], rewritten);
+        assert_eq!(ok(get(&route, owner).send().unwrap())["body"], rewritten);
         expected.push((project, append, rewrite, one, two, history));
     }
     assert_ne!(
@@ -459,40 +490,41 @@ fn owner_journals_keep_shared_state_history_and_replay_in_the_selected_project()
         write(
             Method::PUT,
             &format!("{project}/ops/{endpoint}"),
-            USER,
+            owner,
             &body,
         )
         .error_for_status()
         .unwrap();
     }
     let fresh = json!({"request_id":Uuid::new_v4(),"entry":"new entry"});
-    let ops = path(&url, "ops");
-    let archived = write(Method::POST, &ops, USER, &fresh);
+    let ops = path(url, "ops");
+    let archived = write(Method::POST, &ops, owner, &fresh);
     assert_eq!(archived.status(), 409);
     assert_eq!(archived.text().unwrap(), "project is archived");
     assert_eq!(
-        ok(write(Method::POST, &ops, USER, &expected[1].1)),
+        ok(write(Method::POST, &ops, owner, &expected[1].1)),
         expected[1].3
     );
 
-    f.db = super::restore::restore_copy(&f, server).join("shunt.sqlite");
-    let (_server, url) = f.server("");
+    let (_server, instance) = held_copy(instance, server, root.path());
+    let url = &instance.url;
+    let owner = &instance.owner;
     for (project, append, rewrite, one, two, history) in expected {
-        let route = path(&url, project);
+        let route = path(url, project);
         assert_eq!(
-            ok(get(&format!("{route}/versions"), USER).send().unwrap()),
+            ok(get(&format!("{route}/versions"), owner).send().unwrap()),
             history
         );
         assert_eq!(
-            ok(get(&format!("{route}?version=1"), USER).send().unwrap())["body"],
+            ok(get(&format!("{route}?version=1"), owner).send().unwrap())["body"],
             append["entry"]
         );
         assert_eq!(
-            ok(get(&route, USER).send().unwrap())["body"],
+            ok(get(&route, owner).send().unwrap())["body"],
             rewrite["body"]
         );
-        assert_eq!(ok(write(Method::POST, &route, USER, &append)), one);
-        assert_eq!(ok(write(Method::PUT, &route, USER, &rewrite)), two);
-        assert_eq!(write(Method::POST, &route, USER, &fresh).status(), 409);
+        assert_eq!(ok(write(Method::POST, &route, owner, &append)), one);
+        assert_eq!(ok(write(Method::PUT, &route, owner, &rewrite)), two);
+        assert_eq!(write(Method::POST, &route, owner, &fresh).status(), 409);
     }
 }

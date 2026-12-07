@@ -32,6 +32,14 @@ pub(crate) fn select_instance(instance: Option<crate::deployment::Id>) -> Result
         .map_err(|_| anyhow::anyhow!("instance selector was configured twice"))
 }
 
+pub(crate) fn qualify_instance(instance: &crate::deployment::Id, path: String) -> Result<String> {
+    ensure!(
+        SELECTED_INSTANCE.get().and_then(Option::as_ref).is_none(),
+        "use the qualified project reference without a separate instance selector"
+    );
+    Ok(format!("/instances/{instance}{path}"))
+}
+
 #[derive(Clone)]
 pub struct Api {
     client: Client,
@@ -70,18 +78,7 @@ impl Api {
 
     pub(crate) fn list_instances(&self, key: &str) -> Result<Vec<u8>> {
         let url = format!("{}{}", self.endpoint, crate::deployment::INSTANCES_PATH);
-        send(
-            self.client.get(url).bearer_auth(key),
-            Some(4),
-            None,
-            |response| {
-                if response.status() == StatusCode::NOT_FOUND {
-                    rejected(response).context("Instance listing requires a Shunt deployment.")
-                } else {
-                    rejected(response)
-                }
-            },
-        )
+        request(self.client.get(url).bearer_auth(key))
     }
 
     pub fn get(&self, path: &str, key: &str) -> RequestBuilder {
@@ -309,7 +306,7 @@ pub(crate) struct RunnerConfig {
     /// Enable pickup in this scope. Repeat to add scopes.
     #[arg(
         long = "enable-agent",
-        value_name = "[INSTANCE_ID/]PROJECT_ID/WORKFLOW_UUID/STATE_UUID"
+        value_name = "INSTANCE_ID/PROJECT_ID/WORKFLOW_UUID/STATE_UUID"
     )]
     enabled_agents: Vec<EnabledAgent>,
     /// Read local capabilities and slot limits from a declaration file.

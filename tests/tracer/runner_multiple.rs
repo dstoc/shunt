@@ -1,8 +1,6 @@
-use super::blockers::new_issue;
-use super::declarations::{
-    agent_history, claim_fixture, connect_work, generation, install_agent_policy, replace,
-};
-use super::restore::restore_copy;
+use super::declarations::{claim_fixture, connect_work, generation, replace};
+use super::deployment::NamedInstance;
+use super::restore::stop_server;
 use super::*;
 use reqwest::{StatusCode, blocking::Response};
 
@@ -23,26 +21,31 @@ fn received(response: Response) -> Value {
 fn distinct_runner_streams_and_stop_holds_survive_restore() {
     const NAME: &str = "second runner";
     let second_key = format!("sk-shn-{}", "72".repeat(32));
-    let mut f = Fixture::new();
-    let (server, url) = f.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = instance.origin.as_str();
+    instance.configure_fixed_runner();
     let runners = || format!("{url}/v1/runners");
     let existing: Value = http()
         .get(runners())
-        .bearer_auth(USER)
+        .bearer_auth(&instance.owner)
         .send()
         .unwrap()
         .json()
         .unwrap();
     let first_id = existing[0]["id"].as_str().unwrap().to_owned();
     let enroll = json!({"name": NAME,"bearer":second_key});
-    let added = received(post(&runners(), USER, enroll.clone()));
+    let added = received(post(&runners(), &instance.owner, enroll.clone()));
     let second_id = added["id"].as_str().unwrap().to_owned();
     assert_ne!(first_id, second_id);
-    assert_eq!(received(post(&runners(), USER, enroll.clone())), added);
+    assert_eq!(
+        received(post(&runners(), &instance.owner, enroll.clone())),
+        added
+    );
     assert_eq!(
         post(
             &runners(),
-            USER,
+            &instance.owner,
             json!({"name":"another runner","bearer":second_key})
         )
         .status(),
@@ -51,7 +54,7 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
     assert_eq!(
         post(
             &runners(),
-            USER,
+            &instance.owner,
             json!({"name":"fixture runner","bearer":second_key})
         )
         .status(),
@@ -67,12 +70,10 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
         StatusCode::FORBIDDEN
     );
 
-    install_agent_policy(&url);
     for n in 0..3 {
-        new_issue(&url, &format!("independent runner work {n}"));
+        instance.issue(&["create", "--title", &format!("independent runner work {n}")]);
     }
-    let declaration =
-        serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap();
+    let declaration = instance.default_declaration();
     let open = |url: &str, key: &str| {
         BufReader::new(
             connect_work(url, key, &declaration, WAIT)
@@ -80,14 +81,14 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
                 .unwrap(),
         )
     };
-    let mut first = open(&url, RUNNER);
+    let mut first = open(url, RUNNER);
     let first_generation = generation(first.get_ref());
-    let mut second = open(&url, &second_key);
+    let mut second = open(url, &second_key);
     let second_generation = generation(second.get_ref());
     let obsolete_offer = frame(&mut first);
     let second_offer = frame(&mut second);
     assert_ne!(first_generation, second_generation);
-    let mut replacement = open(&url, RUNNER);
+    let mut replacement = open(url, RUNNER);
     let first_offer = frame(&mut replacement);
     let first_generation = generation(replacement.get_ref());
 
@@ -104,8 +105,8 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
     );
     let mut decl2 = declaration.clone();
     decl2["sequence"] = json!(2);
-    assert_eq!(replace(&url, &second_key, first_generation, &decl2), 409);
-    assert_eq!(replace(&url, &second_key, second_generation, &decl2), 204);
+    assert_eq!(replace(url, &second_key, first_generation, &decl2), 409);
+    assert_eq!(replace(url, &second_key, second_generation, &decl2), 204);
 
     assert_eq!(
         reserve(RUNNER, obsolete_offer).status(),
@@ -128,18 +129,18 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
             .status(),
             204
         );
-        (execution, claim_fixture(&url, run, key, execution))
+        (execution, claim_fixture(url, run, key, execution))
     };
     let (first_execution, first_claim) = start(&first_run);
     let (second_execution, second_claim) = start(&second_run);
     assert_ne!(first_claim, second_claim);
-    assert_eq!(agent_history(&url, first_run_id)["runner"], first_id);
-    assert_eq!(agent_history(&url, second_run_id)["runner"], second_id);
+    assert_eq!(instance.history(first_run_id)["runner"], first_id);
+    assert_eq!(instance.history(second_run_id)["runner"], second_id);
 
     let setting = received(
         http()
             .put(format!("{url}/v1/runners/{first_id}/pickup"))
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .json(&json!({"base_revision":1,"paused":true}))
             .send()
             .unwrap(),
@@ -148,7 +149,7 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
     let other = received(
         http()
             .get(format!("{url}/v1/runners/{second_id}/pickup"))
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .send()
             .unwrap(),
     );
@@ -165,56 +166,67 @@ fn distinct_runner_streams_and_stop_holds_survive_restore() {
                 .unwrap(),
         )
     };
-    assert_eq!(holds(&url, RUNNER), json!([first_run_id]));
-    assert_eq!(holds(&url, &second_key), json!([second_run_id]));
+    assert_eq!(holds(url, RUNNER), json!([first_run_id]));
+    assert_eq!(holds(url, &second_key), json!([second_run_id]));
     drop(first);
     drop(replacement);
     drop(second);
 
-    let restored = restore_copy(&f, server);
+    stop_server(server);
+    let restored = root.path().join("restored");
+    instance.restore_copy(&root.path().join("bundle"), &restored);
     let receipt: Value =
         serde_json::from_slice(&fs::read(restored.join("restore-manifest.json")).unwrap()).unwrap();
-    let hold = receipt["restore"]["restore_id"].as_str().unwrap();
-    f.db = restored.join("shunt.sqlite");
-    let (_server, url) = f.server("");
+    let hold = receipt["instances"]["work"]["restore"]["restore_id"]
+        .as_str()
+        .unwrap();
+    let (_server, instance) = NamedInstance::open(restored, "work", instance.owner);
+    let url = instance.origin.as_str();
     assert_eq!(
-        received(post(&format!("{url}/v1/runners"), USER, enroll)),
+        received(post(&format!("{url}/v1/runners"), &instance.owner, enroll)),
         added
     );
-    assert_eq!(holds(&url, RUNNER), json!([first_run_id]));
-    assert_eq!(holds(&url, &second_key), json!([second_run_id]));
+    assert_eq!(holds(url, RUNNER), json!([first_run_id]));
+    assert_eq!(holds(url, &second_key), json!([second_run_id]));
     let stop = |run: &str, key: &str, execution_id| {
         post(
             &format!("{url}/v1/runs/{run}/ownership"),
             key,
             json!({"execution_id":execution_id,"observation":"stopped"}),
         )
-        .error_for_status()
-        .unwrap();
     };
     let activate = || {
         post(
-            &format!("{url}/v1/restore"),
-            USER,
+            &format!("{}/v1/restore", instance.url),
+            &instance.owner,
             json!({"restore_id":hold,"original_fenced":true}),
         )
     };
-    stop(first_run_id, &second_key, first_execution);
-    stop(first_run_id, RUNNER, second_execution);
-    assert_eq!(holds(&url, RUNNER), json!([first_run_id]));
+    assert_eq!(
+        stop(first_run_id, &second_key, first_execution).status(),
+        404
+    );
+    stop(first_run_id, RUNNER, second_execution)
+        .error_for_status()
+        .unwrap();
+    assert_eq!(holds(url, RUNNER), json!([first_run_id]));
     assert_eq!(activate().status(), 409);
-    stop(first_run_id, RUNNER, first_execution);
-    assert_eq!(holds(&url, RUNNER), json!([]));
-    assert_eq!(holds(&url, &second_key), json!([second_run_id]));
+    stop(first_run_id, RUNNER, first_execution)
+        .error_for_status()
+        .unwrap();
+    assert_eq!(holds(url, RUNNER), json!([]));
+    assert_eq!(holds(url, &second_key), json!([second_run_id]));
     assert_eq!(activate().status(), 409);
-    stop(second_run_id, &second_key, second_execution);
+    stop(second_run_id, &second_key, second_execution)
+        .error_for_status()
+        .unwrap();
     assert_eq!(received(activate()), json!({"restore_id":null}));
-    assert_eq!(holds(&url, &second_key), json!([]));
+    assert_eq!(holds(url, &second_key), json!([]));
     assert_eq!(
         received(
             http()
                 .get(format!("{url}/v1/runners/{first_id}/pickup"))
-                .bearer_auth(USER)
+                .bearer_auth(&instance.owner)
                 .send()
                 .unwrap()
         ),
@@ -235,12 +247,14 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
         }
     }
 
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = instance.origin.as_str();
+    instance.configure_fixed_runner();
     let a_id = received(
         http()
             .get(format!("{url}/v1/runners"))
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .send()
             .unwrap(),
     )[0]["id"]
@@ -248,13 +262,12 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
     let b_key = format!("sk-shn-{}", "73".repeat(32));
     let b_id = received(post(
         &format!("{url}/v1/runners"),
-        USER,
+        &instance.owner,
         json!({"name":"independent fixture","bearer":b_key}),
     ))["id"]
         .clone();
-    install_agent_policy(&url);
-    new_issue(&url, "first daemon");
-    new_issue(&url, "second daemon");
+    instance.issue(&["create", "--title", "first daemon"]);
+    instance.issue(&["create", "--title", "second daemon"]);
 
     let launch = |key: &str, marker: &Path, release: &Path| {
         let script = r#"
@@ -269,7 +282,8 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
             "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
         "#;
         Daemon(Process(
-            runner_command(&url)
+            instance
+                .runner(url)
                 .env("SHUNT_API_KEY", key)
                 .process_group(0)
                 .args(["--", "/bin/sh", "-ec", script, "fixture"])
@@ -279,7 +293,7 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
                 .unwrap(),
         ))
     };
-    let root = f.root.path();
+    let root = root.path();
     let a_marker = root.join("a-live");
     let a_release = root.join("a-release");
     let b_marker = root.join("b-live");
@@ -292,19 +306,19 @@ fn two_local_daemons_hold_and_finish_work_at_the_same_time() {
     });
     let a_run = fs::read_to_string(a_marker).unwrap().trim().to_owned();
     let b_run = fs::read_to_string(b_marker).unwrap().trim().to_owned();
-    let a = agent_history(&url, &a_run);
-    let b = agent_history(&url, &b_run);
+    let a = instance.history(&a_run);
+    let b = instance.history(&b_run);
     assert_eq!(a["runner"], a_id);
     assert_eq!(b["runner"], b_id);
     assert_ne!(a["claims"][0]["issue_id"], b["claims"][0]["issue_id"]);
     assert!(a["claims"][0]["outcome"].is_null() && b["claims"][0]["outcome"].is_null());
     fs::write(a_release, "").unwrap();
     wait_until_named("first daemon verifies its stop", || {
-        agent_history(&url, &a_run)["stop_pending"] == false
+        instance.history(&a_run)["stop_pending"] == false
     });
-    assert_eq!(agent_history(&url, &b_run), b);
+    assert_eq!(instance.history(&b_run), b);
     fs::write(b_release, "").unwrap();
     wait_until_named("second daemon verifies its stop", || {
-        agent_history(&url, &b_run)["stop_pending"] == false
+        instance.history(&b_run)["stop_pending"] == false
     });
 }

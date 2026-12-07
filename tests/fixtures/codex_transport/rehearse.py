@@ -17,12 +17,16 @@ import uuid
 BIN = Path(sys.argv[1]).resolve()
 DRIVER = Path(sys.argv[2]).resolve()
 ENV = {"PATH": "/usr/bin:/bin"}
-USER = "sk-shu-synthetic-protocol-test-user"
+INSTANCE = "work"
+PROJECT = "default"
+PROJECT_REF = f"{INSTANCE}/{PROJECT}"
+SEED = "ab" * 32
 RUNNER = "sk-shn-" + "67" * 32
 
 
-def run(args, **kwargs):
-    return subprocess.run(args, env=ENV, capture_output=True, timeout=15, check=True, **kwargs).stdout
+def run(args, credentials=None, **kwargs):
+    return subprocess.run(args, env={**ENV, **(credentials or {})}, capture_output=True,
+                          timeout=15, check=True, **kwargs).stdout
 
 
 @contextlib.contextmanager
@@ -64,31 +68,52 @@ class InjectedFailure(AssertionError):
     pass
 
 
-def cli(url, *args):
-    return json.loads(subprocess.run([BIN, "--project", "default", "issue", *args],
-                                     env={**ENV, "SHUNT_SERVER": url, "SHUNT_API_KEY": USER},
-                                     capture_output=True, check=True, timeout=15).stdout)
+class Deployment:
+    def __init__(self, origin, owner):
+        self.origin = origin
+        self.instance = f"{origin}/instances/{INSTANCE}"
+        self.owner = owner
+
+    def owner_cli(self, *args):
+        return json.loads(run([BIN, *args], {"SHUNT_SERVER": self.origin, "SHUNT_API_KEY": self.owner}))
+
+    def request(self, url, method, body=None):
+        request = urllib.request.Request(
+            url, method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": "Bearer " + self.owner, "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    def policy(self, revision, source):
+        self.request(f"{self.instance}/v1/policy", "PUT",
+                     {"base_revision": revision, "source": source})
+
+    def context(self, name, position, payload):
+        self.request(f"{self.instance}/v1/projects/{PROJECT}/context/items/{uuid.uuid4()}", "PUT",
+                     {"base_revision": 0, "item": {
+                         "scope": {"scope": "project", "project_id": PROJECT},
+                         "name": name, "position": position, "payload": payload,
+                     }})
+
+    def runner_scope(self):
+        pickup = self.owner_cli("--project", PROJECT_REF, "project", "show")
+        workflow = pickup["default_workflow_id"]
+        graph = self.owner_cli("--instance", INSTANCE, "workflow", "definition", "show", workflow)
+        return f"{PROJECT_REF}/{workflow}/{graph['initial_state_id']}"
 
 
-def policy(url, revision, source):
-    request = urllib.request.Request(
-        url + "/v1/policy", method="PUT",
-        data=json.dumps({"base_revision": revision, "source": source}).encode(),
-        headers={"Authorization": "Bearer " + USER, "Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=5) as response:
-        assert 200 <= response.status < 300
-
-
-def attempt(case, code, root, revision, url, policy_revision):
+def attempt(case, code, root, revision, deployment, scope, policy_revision):
     ready = root / (case + ".ready")
-    issue = cli(url, "create", "--title", "No-op protocol rehearsal.")["issue_id"]
+    issue = deployment.owner_cli("--project", PROJECT_REF, "issue", "create", "--title",
+                                 "No-op protocol rehearsal.")["issue_id"]
     source = f'package shunt.routing\ndestination := {{"kind":"agent"}} if {{ input.issue.id == "{issue}" }}'
-    policy(url, policy_revision, source)
-    args = ["runner", "--", DRIVER, "--fixture-command", case, ready, issue]
+    deployment.policy(policy_revision, source)
+    args = ["runner", "--enable-agent", scope, "--", DRIVER, "--fixture-command", case, ready, issue]
     registered = ready.with_suffix(".agent")
     run_id = None
-    with child(args, {"SHUNT_SERVER": url, "SHUNT_API_KEY": RUNNER}) as runner:
+    with child(args, {"SHUNT_SERVER": deployment.origin, "SHUNT_API_KEY": RUNNER}) as runner:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             assert os.waitid(os.P_PID, runner.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
@@ -96,13 +121,10 @@ def attempt(case, code, root, revision, url, policy_revision):
                 raise InjectedFailure("synthetic peer reached the live turn")
             if run_id is None and registered.exists():
                 run_id = registered.read_text()
-                policy(url, policy_revision + 1, "")
+                deployment.policy(policy_revision + 1, "")
                 ready.with_suffix(".go").touch()
             if run_id is not None:
-                attempt = json.loads(subprocess.run(
-                    [BIN, "agent", "history", run_id], env={**ENV, "SHUNT_SERVER": url, "SHUNT_API_KEY": USER},
-                    capture_output=True, check=True, timeout=15,
-                ).stdout)
+                attempt = deployment.owner_cli("--instance", INSTANCE, "agent", "history", run_id)
                 if attempt["settlement"] is not None and not attempt["stop_pending"]:
                     break
             time.sleep(.05)
@@ -152,9 +174,14 @@ def main(root, early_failure=False):
          "commit", "-m", "fixture"], cwd=repo)
     revision = run(["git", "rev-parse", "HEAD"], cwd=repo).decode().strip()
     sentinel.write_text("uncommitted source\n")
-    args = ["serve", "--database", root / "db", "--listen", "127.0.0.1:0",
-            "--guidance", "Synthetic guidance"]
-    with child(args, {"SHUNT_USER_KEY": USER, "SHUNT_SERVER_SEED": "ab" * 32}, stdout=subprocess.PIPE) as server:
+    directory = root / "deployment"
+    directory.mkdir(mode=0o700)
+    key_path = root / "owner.key"
+    owner = json.loads(run([BIN, "member", "key", "--key-file", key_path]))
+    run([BIN, "instance", "init", "--deployment", directory, "--user", "operator",
+         "--fingerprint", owner["fingerprint"], "--initial-instance", INSTANCE], {"SHUNT_SERVER_SEED": SEED})
+    args = ["serve", "--deployment", directory, "--listen", "127.0.0.1:0"]
+    with child(args, {"SHUNT_SERVER_SEED": SEED}, stdout=subprocess.PIPE) as server:
         with selectors.DefaultSelector() as ready:
             ready.register(server.stdout, selectors.EVENT_READ)
             deadline = time.monotonic() + 15
@@ -166,36 +193,22 @@ def main(root, early_failure=False):
                 address.extend(chunk)
         url = address.decode().strip()
         assert url.startswith("http://127.0.0.1:")
-        register = urllib.request.Request(
-            f"{url}/v1/runners",
-            data=json.dumps({"name": "rehearsal runner", "bearer": RUNNER}).encode(),
-            headers={"Authorization": "Bearer " + USER, "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(register, timeout=5) as response:
-            assert 200 <= response.status < 300
-        context = urllib.request.Request(
-            f"{url}/v1/projects/default/context/items/{uuid.uuid4()}",
-            data=json.dumps({"base_revision": 0, "item": {
-                "scope": {"scope": "project", "project_id": "default"},
-                "name": "fixture", "position": 0, "payload": {
-                    "kind": "repository", "source": str(repo), "reference": revision,
-                    "checkout_dir": "source",
-                },
-            }}).encode(),
-            method="PUT",
-            headers={"Authorization": "Bearer " + USER, "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(context, timeout=5) as response:
-            assert 200 <= response.status < 300
+        deployment = Deployment(url, key_path.read_text().strip())
+        deployment.request(f"{url}/v1/runners", "POST", {"name": "rehearsal runner", "bearer": RUNNER})
+        deployment.context("fixture", 0, {
+            "kind": "repository", "source": str(repo), "reference": revision, "checkout_dir": "source",
+        })
+        deployment.context("guidance", 1, {"kind": "prompt", "body": "Synthetic guidance"})
+        scope = deployment.runner_scope()
         if early_failure:
-            attempt("early-assertion", 70, root, revision, url, 1)
+            attempt("early-assertion", 70, root, revision, deployment, scope, 1)
             raise AssertionError("missed the live peer")
         policy_revision = 1
         for case, code in [("completed", 0), ("failed", 1), ("interrupted", 130), ("unsupported", 2),
                            ("drop", 70), ("stale", 0), ("stale-only", 70), ("request", 70),
                            ("wrong-id", 70), ("oversize", 70), ("hang", 70), ("rpc-error", 70),
                            ("partial", 70), ("flood", 70)]:
-            attempt(case, code, root, revision, url, policy_revision)
+            attempt(case, code, root, revision, deployment, scope, policy_revision)
             policy_revision += 2
     assert sentinel.read_text() == "uncommitted source\n"
 

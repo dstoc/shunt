@@ -62,7 +62,7 @@ impl Options {
     pub(crate) fn run(self, project: &ConfiguredProject<'_>, selector: Option<&str>) -> Result<()> {
         anyhow::ensure!(!self.query.claimed, "--claimed requires a run key");
         let selected = project.resolve_owner_project(selector)?;
-        let path = format!("/v1/projects/{selected}/issues");
+        let path = project.owner_collection_path(Some(&selected))?;
         let bytes = client::request(project.api.get(&path, project.owner_key).query(&self.query))?;
         self.display(&bytes, Some(&selected))
     }

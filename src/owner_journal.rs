@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use shunt::context::{JOURNAL_BODY_LIMIT, JOURNAL_ENTRY_LIMIT};
 use uuid::Uuid;
 
-use crate::{client, issue_reference::ConfiguredProject, print_json};
+use crate::{
+    client,
+    issue_reference::{project_path, selected_project},
+    print_json,
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -72,8 +76,10 @@ pub(crate) enum Command {
     },
 }
 
-fn path(project: &str, state: Uuid) -> String {
-    format!("/v1/projects/{project}/states/{state}/journal")
+fn path(reference: &str, state: Uuid) -> Result<String> {
+    project_path(reference, |project| {
+        format!("/v1/projects/{project}/states/{state}/journal")
+    })
 }
 
 fn read_text(file: PathBuf, limit: usize) -> Result<String> {
@@ -89,21 +95,17 @@ impl Command {
     pub fn run(self, server: &str, project: Option<&str>) -> Result<()> {
         let api = client::Api::new(server)?;
         let key = crate::api_key::read()?;
-        let project = ConfiguredProject {
-            api: &api,
-            owner_key: &key,
-        }
-        .resolve_owner_project(project)?;
+        let project = selected_project(project)?;
         let request = match self {
             Self::Show { state, version } => {
-                let request = api.get(&path(&project, state), &key);
+                let request = api.get(&path(&project, state)?, &key);
                 match version {
                     Some(version) => request.query(&[("version", version)]),
                     None => request,
                 }
             }
             Self::History { state, cursor } => {
-                let request = api.get(&format!("{}/versions", path(&project, state)), &key);
+                let request = api.get(&format!("{}/versions", path(&project, state)?), &key);
                 match cursor {
                     Some(cursor) => request.query(&[("cursor", cursor)]),
                     None => request,
@@ -114,7 +116,7 @@ impl Command {
                 request_id,
                 file,
             } => api.post(
-                &path(&project, state),
+                &path(&project, state)?,
                 &key,
                 &Append {
                     request_id,
@@ -127,7 +129,7 @@ impl Command {
                 base_version,
                 file,
             } => api
-                .request(Method::PUT, &path(&project, state), &key)
+                .request(Method::PUT, &path(&project, state)?, &key)
                 .json(&Rewrite {
                     request_id,
                     base_version,

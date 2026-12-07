@@ -22,11 +22,12 @@ const MAX_METADATA_BYTES: u64 = 8 * 1024;
 pub(crate) fn attach(
     project: &ConfiguredProject<'_>,
     issue: &IssueReference,
+    selector: Option<&str>,
     directory: &Path,
     publish: Publish,
 ) -> Result<()> {
     publish.validate()?;
-    let path = project.owner_show_path(issue, None)?;
+    let path = project.owner_show_path(issue, selector)?;
     let body = source::encode(directory)
         .with_context(|| format!("read source directory {directory:?}"))?;
     let request = project

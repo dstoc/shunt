@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use shunt::workflow_graph::ArtifactKind;
 use uuid::Uuid;
 
-use crate::issue_reference::{ConfiguredProject, IssueReference};
+use crate::issue_reference::{ConfiguredProject, IssueReference, RunIssueScope};
 
 use crate::{client, store::Error};
 
@@ -250,7 +250,7 @@ impl ArtifactRevision {
 pub enum Command {
     /// List current artifact versions on an issue.
     List {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         issue: IssueReference,
         #[command(flatten)]
         query: ListNames,
@@ -260,7 +260,7 @@ pub enum Command {
     },
     /// Show an artifact’s versions and folder manifests.
     Show {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         issue: IssueReference,
         #[command(flatten)]
         query: ShowVersions,
@@ -272,7 +272,7 @@ pub enum Command {
     #[command(group(clap::ArgGroup::new("artifact_input").required(true)
         .args(["file", "folder", "text", "link", "pull_request"])))]
     Attach {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         issue: IssueReference,
         /// Case-sensitive artifact name.
         name: String,
@@ -303,7 +303,7 @@ pub enum Command {
     },
     /// Reaffirm the current artifact version for this state visit.
     Reaffirm {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         issue: IssueReference,
         /// Case-sensitive artifact name.
         name: String,
@@ -318,14 +318,14 @@ pub enum Command {
     },
     /// Find the current version of an artifact.
     Current {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         issue: IssueReference,
         /// Case-sensitive artifact name.
         name: String,
     },
     /// Download an artifact to a new local path.
     Get {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         issue: IssueReference,
         /// Case-sensitive artifact name.
         name: String,
@@ -339,7 +339,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn run(self, endpoint: &str) -> Result<()> {
+    pub fn run(self, endpoint: &str, selector: Option<&str>) -> Result<()> {
         let api = client::Api::new(endpoint)?;
         let key = crate::api_key::read()?;
         let project = ConfiguredProject {
@@ -348,7 +348,7 @@ impl Command {
         };
         match self {
             Self::List { issue, query, json } => {
-                let path = project.owner_show_path(&issue, None)?;
+                let path = project.owner_show_path(&issue, selector)?;
                 let bytes = client::request(
                     api.get(&format!("{path}/artifacts/names"), &key)
                         .query(&query),
@@ -372,7 +372,7 @@ impl Command {
                 Ok(())
             }
             Self::Show { issue, query, json } => {
-                let path = project.owner_show_path(&issue, None)?;
+                let path = project.owner_show_path(&issue, selector)?;
                 // At most 33 folder manifests with 16 bounded entries each.
                 let bytes = client::request_bounded(
                     api.get(&format!("{path}/artifacts/versions"), &key)
@@ -420,6 +420,7 @@ impl Command {
                     return folder::attach(
                         &project,
                         &issue,
+                        selector,
                         &directory,
                         folder::Publish {
                             name,
@@ -428,16 +429,21 @@ impl Command {
                         },
                     );
                 }
+                let mut scope = RunIssueScope::default();
                 let (path, key, selected) = if crate::agent_issue_selected() {
+                    ensure!(
+                        selector.is_none(),
+                        "--project is not supported for run artifact attachment"
+                    );
                     let (run, execution, key) = crate::require_agent_work_credentials()?;
-                    let (issue, selected) = issue.relation_path_operand();
+                    let (issue, selected) = scope.operand(&issue)?;
                     (
                         format!("/v1/agents/{run}/executions/{execution}/issues/{issue}"),
                         key,
                         selected.map(str::to_owned),
                     )
                 } else {
-                    (project.owner_show_path(&issue, None)?, key, None)
+                    (project.owner_show_path(&issue, selector)?, key, None)
                 };
                 let (kind, bytes) = match (file, text, link, pull_request) {
                     (Some(file), false, None, None) => {
@@ -472,7 +478,7 @@ impl Command {
                     .request(reqwest::Method::POST, &format!("{path}/artifacts"), &key)
                     .query(&meta)
                     .body(bytes);
-                crate::print_json(&client::request(req)?)
+                crate::print_json(&client::request(scope.apply(req))?)
             }
             Self::Reaffirm {
                 issue,
@@ -481,7 +487,7 @@ impl Command {
                 base_version,
                 request_id,
             } => {
-                let path = project.owner_show_path(&issue, None)?;
+                let path = project.owner_show_path(&issue, selector)?;
                 let body = Reaffirm {
                     name,
                     source_version,
@@ -495,7 +501,7 @@ impl Command {
                 ))?)
             }
             Self::Current { issue, name } => {
-                let path = project.owner_show_path(&issue, None)?;
+                let path = project.owner_show_path(&issue, selector)?;
                 let query = FindVersion {
                     name,
                     version: None,
@@ -508,7 +514,7 @@ impl Command {
                 version,
                 out,
             } => {
-                let path = project.owner_show_path(&issue, None)?;
+                let path = project.owner_show_path(&issue, selector)?;
                 let query = FindVersion { name, version };
                 let bytes = read_version(&project, &path, &query)
                     .with_context(|| format!("find artifact {:?} at {path}", query.name))?;

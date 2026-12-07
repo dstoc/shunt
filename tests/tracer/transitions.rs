@@ -1,7 +1,4 @@
-use super::declarations::{
-    agent_history, availability_stream, install_agent_policy, install_routing_policy,
-    launch_fixture, register,
-};
+use super::declarations::register;
 use super::*;
 use reqwest::blocking::Response;
 use shunt::workflow::WorkflowStateId;
@@ -15,10 +12,6 @@ pub(super) fn post(path: &str, key: &str, body: Value) -> Response {
         .unwrap()
 }
 
-pub(super) fn inspect(url: &str, issue: &str) -> Value {
-    inspect_as(url, issue, EXTERNAL)
-}
-
 fn inspect_as(url: &str, issue: &str, key: &str) -> Value {
     http()
         .get(format!("{url}/v1/issues/{issue}/workflow"))
@@ -29,10 +22,6 @@ fn inspect_as(url: &str, issue: &str, key: &str) -> Value {
         .unwrap()
         .json()
         .unwrap()
-}
-
-pub(super) fn observed(url: &str, issue: &str) -> Value {
-    observed_as(url, issue, EXTERNAL)
 }
 
 pub(super) fn observed_as(url: &str, issue: &str, key: &str) -> Value {
@@ -60,26 +49,8 @@ pub(super) fn actor_write(
     )
 }
 
-fn replace(url: &str, revision: i32, source: &str) {
-    http()
-        .put(format!("{url}/v1/policy"))
-        .bearer_auth(USER)
-        .json(&json!({"base_revision":revision,"source":source}))
-        .send()
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-}
-
 const ACTOR: &str =
     "package shunt.routing\ndestination := {\"kind\":\"external_actor\",\"actor\":\"tracer\"}";
-
-fn create(url: &str, task: &str) -> String {
-    cli(url, &["create", "--title", task])["issue_id"]
-        .as_str()
-        .unwrap()
-        .into()
-}
 
 pub(super) struct Agent {
     pub id: String,
@@ -184,12 +155,57 @@ pub(super) fn revoke(url: &str, issue: &str, claim: &str, key: &str) -> Response
     )
 }
 
+fn named_inspect(named: &deployment::NamedInstance, issue: &str) -> Value {
+    http()
+        .get(format!(
+            "{}/v1/projects/default/issues/{issue}/workflow",
+            named.url
+        ))
+        .bearer_auth(&named.owner)
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap()
+}
+
+fn named_actor_write(
+    named: &deployment::NamedInstance,
+    issue: &str,
+    action: &str,
+    key: &str,
+    observation: &Value,
+    mut body: Value,
+) -> Response {
+    body["workflow_revision"] = observation["workflow_revision"].clone();
+    post(
+        &format!(
+            "{}/v1/integration/projects/default/issues/{issue}/transition/{action}",
+            named.url
+        ),
+        key,
+        body,
+    )
+}
+
+fn confirm_live(origin: &str, agent: &Agent) {
+    post(
+        &agent.path(origin, "ownership"),
+        RUNNER,
+        json!({"execution_id": agent.execution, "observation": "live"}),
+    )
+    .error_for_status()
+    .unwrap();
+}
+
 #[test]
 fn terminal_owner_response_omits_actions_for_the_routed_actor() {
-    let fixture = Fixture::new();
-    let definition = fixture.root.path().join("workflow.json");
-    fs::write(
-        &definition,
+    let root = TempDir::new().unwrap();
+    let (_server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let url = &named.url;
+    let integration = activation::named_actor(&named, root.path());
+    let definition: Value = serde_json::from_str(
         r#"{
     "id": "00000000-0000-0000-0000-000000000061",
     "name": "Fixture graph",
@@ -211,18 +227,17 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
   }"#,
     )
     .unwrap();
-    let (_server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
-    install_routing_policy(&url, ACTOR);
-    select_fixture_definition(&url, &definition);
-    let created = cli(&url, &["create", "--title", "routed work"]);
+    named.install_default_workflow(definition);
+    named.set_policy(1, ACTOR);
+    let created = named.issue(&["create", "--title", "routed work"]);
     let issue = created["issue_id"].as_str().unwrap();
-    let active = observed(&url, issue);
+    let active = activation::named_observation(&named, &integration, issue);
     assert_eq!(active["available_actions"], json!(["complete"]));
-    let terminal: Value = actor_write(
-        &url,
+    let terminal: Value = named_actor_write(
+        &named,
         issue,
         "complete",
-        EXTERNAL,
+        &integration,
         &active,
         json!({"base_version":active["version"]}),
     )
@@ -234,11 +249,11 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
         terminal["workflow_state"],
         "00000000-0000-0000-0000-000000000066"
     );
-    assert!(inspect(&url, issue)["route_decision"].is_null());
+    assert!(named_inspect(&named, issue)["route_decision"].is_null());
 
     let reopened: Value = post(
-        &format!("{url}/v1/issues/{issue}/workflow/reopen"),
-        USER,
+        &format!("{url}/v1/projects/default/issues/{issue}/transition/reopen"),
+        &named.owner,
         json!({"base_version":terminal["version"],
                "workflow_revision":terminal["workflow_revision"]}),
     )
@@ -251,28 +266,30 @@ fn terminal_owner_response_omits_actions_for_the_routed_actor() {
         "00000000-0000-0000-0000-000000000064"
     );
     assert_eq!(reopened["available_actions"], json!([]));
-    let routed = observed(&url, issue);
+    let routed = activation::named_observation(&named, &integration, issue);
     assert_eq!(routed["version"], reopened["version"]);
     assert_eq!(routed["available_actions"], json!(["complete"]));
 }
 
 #[test]
 fn terminal_transition_invalidates_old_availability_and_leaves_slot_free() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    let issue = create(&url, "switch to actor");
-    let mut stream = availability_stream(&url, WAIT);
+    let root = TempDir::new().unwrap();
+    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let origin = &named.origin;
+    let integration = activation::named_actor(&named, root.path());
+    named.configure_fixed_runner();
+    let issue = blockers::named_new_issue(&named, "switch to actor");
+    let mut stream = named.availability(RUNNER, WAIT);
     let available = frame(&mut stream);
-    replace(&url, 2, ACTOR);
-    let view = observed(&url, &issue);
+    named.set_policy(2, ACTOR);
+    let view = activation::named_observation(&named, &integration, &issue);
     assert_eq!(view["available_actions"], json!(["complete"]));
     let base = view["version"].as_i64().unwrap();
-    let done: Value = actor_write(
-        &url,
+    let done: Value = named_actor_write(
+        &named,
         &issue,
         "complete",
-        EXTERNAL,
+        integration.as_str(),
         &view,
         json!({"base_version":base}),
     )
@@ -282,55 +299,55 @@ fn terminal_transition_invalidates_old_availability_and_leaves_slot_free() {
     .unwrap();
     assert_eq!(done["state_entry_version"], base + 1);
     assert_eq!(done["workflow_state"], WorkflowStateId::DONE.as_str());
-    assert_eq!(register(&url, Uuid::new_v4(), &available).status(), 409);
+    assert_eq!(register(origin, Uuid::new_v4(), &available).status(), 409);
     assert_eq!(
-        actor_write(
-            &url,
+        named_actor_write(
+            &named,
             &issue,
             "complete",
-            EXTERNAL,
+            integration.as_str(),
             &view,
             json!({"base_version":base})
         )
         .status(),
-        409
+        403
     );
     drop(stream);
-    drop(server);
+    super::activity::stop_activity_server(server);
 
-    let (server, url) = f.server("");
+    let (server, named) = named.reopen_on_same_origin();
+    let origin = &named.origin;
     assert_eq!(
-        inspect(&url, &issue)["workflow_state"],
+        named_inspect(&named, &issue)["workflow_state"],
         WorkflowStateId::DONE.as_str()
     );
-    replace(
-        &url,
+    named.set_policy(
         3,
         "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
     );
-    let next = create(&url, "next issue");
-    let (stream, registered) = launch_fixture(&url);
+    let next = blockers::named_new_issue(&named, "next issue");
+    let (stream, registered) = named.launch_default_agent();
     let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(&url).status(), 204);
+    assert_eq!(agent.start(origin).status(), 204);
     let queue: Vec<Value> = agent
-        .queue(&url, &agent.key)
+        .queue(origin, &agent.key)
         .error_for_status()
         .unwrap()
         .json()
         .unwrap();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0]["issue"], next);
-    assert!(cli(&url, &["show", &issue])["claim"].is_null());
-    assert_eq!(cli(&url, &["show", &issue])["strikes"], 0);
+    assert!(named.issue(&["show", &issue])["claim"].is_null());
+    assert_eq!(named.issue(&["show", &issue])["strikes"], 0);
     drop(stream);
-    drop(server);
-    let db = Connection::open(&f.db).unwrap();
+    super::activity::stop_activity_server(server);
+    let db = Connection::open(named.database()).unwrap();
     let count: i64 = db.query_row(
         "SELECT count(*) FROM activity WHERE issue_id=? AND kind='issue_transitioned' AND actor='external:tracer' AND run_id IS NULL",
         [&issue], |row| row.get(0)).unwrap();
     assert_eq!(count, 1);
-    let bytes = fs::read(&f.db).unwrap();
-    for secret in [EXTERNAL, &agent.key] {
+    let bytes = fs::read(named.database()).unwrap();
+    for secret in [integration.as_str(), &agent.key] {
         assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
     }
 }
@@ -338,45 +355,49 @@ fn terminal_transition_invalidates_old_availability_and_leaves_slot_free() {
 #[test]
 fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_progress() {
     for agent_wins in [true, false] {
-        let f = Fixture::new();
-        let (server, url) = f.server("");
-        install_agent_policy(&url);
-        let issue = create(&url, "process outcome");
-        let (stream, registered) = launch_fixture(&url);
+        let root = TempDir::new().unwrap();
+        let (server, named) = deployment::NamedInstance::start(root.path(), "work");
+        let origin = &named.origin;
+        let integration = activation::named_actor(&named, root.path());
+        let url = &named.url;
+        named.configure_fixed_runner();
+        let issue = blockers::named_new_issue(&named, "process outcome");
+        let (stream, registered) = named.launch_default_agent();
         let agent = Agent::registered(&registered);
-        let marker = f.root.path().join("started");
-        let release = f.root.path().join("release");
+        let marker = root.path().join("started");
+        let release = root.path().join("release");
         let code = if agent_wins { 7 } else { 0 };
         let shell = format!(
             r#"cat >/dev/null; touch "$1"; for i in $(seq 1 300); do
             if test -e "$2"; then exit {code}; fi; sleep .05; done; exit 98"#
         );
-        let mut executor = blockers::run_executor(&url, &registered, &shell, &[&marker, &release]);
+        let mut executor =
+            blockers::run_executor(origin, &registered, &shell, &[&marker, &release]);
         let agent = Agent {
             execution: Uuid::parse_str(&executor.execution_id()).unwrap(),
             ..agent
         };
         wait_until(|| marker.exists());
-        let (claim, version) = picked(&url, &agent, &issue);
-        let claimed = inspect(&url, &issue);
+        let (claim, version) = picked(origin, &agent, &issue);
+        let claimed = named_inspect(&named, &issue);
         assert!(claimed["route_decision"].is_null());
         assert_eq!(claimed["available_actions"], json!([]));
         assert_eq!(
-            actor_write(
-                &url,
+            named_actor_write(
+                &named,
                 &issue,
                 "complete",
-                EXTERNAL,
+                integration.as_str(),
                 &claimed,
                 json!({"base_version":version})
             )
             .status(),
-            409
+            403
         );
         if agent_wins {
             let receipt: Value = agent
                 .action(
-                    &url,
+                    origin,
                     &claim,
                     "complete",
                     version,
@@ -390,7 +411,7 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
             assert_eq!(
                 agent
                     .action(
-                        &url,
+                        origin,
                         &claim,
                         "complete",
                         version + 1,
@@ -400,14 +421,17 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
                 409
             );
         } else {
-            assert_eq!(revoke(&url, &issue, &claim, USER).status(), 204);
-            replace(&url, 2, ACTOR);
-            let view = observed(&url, &issue);
-            actor_write(
-                &url,
+            assert_eq!(
+                revoke(url, &issue, &claim, named.owner.as_str()).status(),
+                204
+            );
+            named.set_policy(2, ACTOR);
+            let view = activation::named_observation(&named, &integration, &issue);
+            named_actor_write(
+                &named,
                 &issue,
                 "complete",
-                EXTERNAL,
+                integration.as_str(),
                 &view,
                 json!({"base_version":view["version"]}),
             )
@@ -416,7 +440,7 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
             assert_eq!(
                 agent
                     .action(
-                        &url,
+                        origin,
                         &claim,
                         "complete",
                         version,
@@ -426,10 +450,10 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
                 409
             );
         }
-        let running = cli(&url, &["show", &issue]);
+        let running = named.issue(&["show", &issue]);
         assert_eq!(running["workflow_state"], WorkflowStateId::DONE.as_str());
         assert!(running["claim"].is_null());
-        assert_eq!(agent_history(&url, &agent.id)["stop_pending"], true);
+        assert_eq!(named.history(&agent.id)["stop_pending"], true);
         assert_eq!(
             post(
                 &format!("{url}/v1/agents/{}/issues/{issue}/handoff", agent.id),
@@ -439,23 +463,23 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
             .status(),
             403
         );
-        assert_eq!(cli(&url, &["show", &issue]), running);
+        assert_eq!(named.issue(&["show", &issue]), running);
         fs::write(release, "").unwrap();
         assert!(executor.wait_for_exit().success());
-        agent.stop(&url, Uuid::new_v4());
-        assert_eq!(agent_history(&url, &agent.id)["stop_pending"], true);
-        agent.stop(&url, agent.execution);
-        let settled = agent_history(&url, &agent.id);
+        agent.stop(origin, Uuid::new_v4());
+        assert_eq!(named.history(&agent.id)["stop_pending"], true);
+        agent.stop(origin, agent.execution);
+        let settled = named.history(&agent.id);
         assert_eq!(
             settled["settlement"]["outcome"],
             if agent_wins { "progress" } else { "completed" }
         );
         assert_eq!(settled["settlement"]["process"]["code"], code);
-        assert_eq!(cli(&url, &["show", &issue])["strikes"], 0);
+        assert_eq!(named.issue(&["show", &issue])["strikes"], 0);
         assert_eq!(
             agent
                 .action(
-                    &url,
+                    origin,
                     &claim,
                     "complete",
                     version,
@@ -465,8 +489,8 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
             403
         );
         drop(stream);
-        drop(server);
-        let db = Connection::open(&f.db).unwrap();
+        super::activity::stop_activity_server(server);
+        let db = Connection::open(named.database()).unwrap();
         let events: Vec<(String, Option<String>)> = db.prepare(
             "SELECT actor,run_id FROM activity WHERE kind='issue_transitioned' AND issue_id=? AND action='complete'
              AND workflow_revision=2 AND from_state=?2 AND from_entry_version=1 AND workflow_state=?3"
@@ -480,11 +504,12 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
             }
         );
         drop(db);
-        let (_server, url) = f.server("");
-        assert_eq!(agent_history(&url, &agent.id), settled);
+        let (_server, named) = named.reopen_on_same_origin();
+        let origin = &named.origin;
+        assert_eq!(named.history(&agent.id), settled);
         assert_eq!(
             agent.finish(
-                &url,
+                origin,
                 &json!({"process":settled["settlement"]["process"],"usage":null})
             ),
             settled["settlement"]
@@ -494,25 +519,32 @@ fn admitted_commands_keep_process_result_and_only_the_authoring_claim_makes_prog
 
 #[test]
 fn failed_revocation_event_preserves_live_claim_and_original_state_entry() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    let issue = create(&url, "rollback revocation");
-    let (stream, registered) = launch_fixture(&url);
+    let root = TempDir::new().unwrap();
+    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let origin = &named.origin;
+    named.configure_fixed_runner();
+    let issue = blockers::named_new_issue(&named, "rollback revocation");
+    let (stream, registered) = named.launch_default_agent();
     let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(&url).status(), 204);
-    let (claim, _) = picked(&url, &agent, &issue);
-    let before = cli(&url, &["show", &issue]);
-    let history = agent_history(&url, &agent.id);
+    assert_eq!(agent.start(origin).status(), 204);
+    let (claim, _) = picked(origin, &agent, &issue);
+    let before = named.issue(&["show", &issue]);
+    let history = named.history(&agent.id);
     drop(stream);
-    drop(server);
-    fail_activity(&f.db, "claim_revoked");
-    let (server, url) = f.server("");
-    assert_eq!(revoke(&url, &issue, &claim, USER).status(), 500);
-    assert_eq!(cli(&url, &["show", &issue]), before);
-    assert_eq!(agent_history(&url, &agent.id), history);
-    drop(server);
-    let db = Connection::open(&f.db).unwrap();
+    super::activity::stop_activity_server(server);
+    fail_activity(&named.database(), "claim_revoked");
+    let (server, named) = named.reopen_on_same_origin();
+    let _work = named.availability(RUNNER, WAIT);
+    confirm_live(&named.origin, &agent);
+    let url = &named.url;
+    assert_eq!(
+        revoke(url, &issue, &claim, named.owner.as_str()).status(),
+        500
+    );
+    assert_eq!(named.issue(&["show", &issue]), before);
+    assert_eq!(named.history(&agent.id), history);
+    super::activity::stop_activity_server(server);
+    let db = Connection::open(named.database()).unwrap();
     let count: i64 = db
         .query_row(
             "SELECT count(*) FROM activity WHERE kind IN ('claim_revoked','issue_transitioned')",
@@ -523,43 +555,49 @@ fn failed_revocation_event_preserves_live_claim_and_original_state_entry() {
     assert_eq!(count, 0);
     db.execute_batch("DROP TRIGGER injected_failure").unwrap();
     drop(db);
-    let (_server, url) = f.server("");
-    assert_eq!(agent.start(&url).status(), 204);
-    assert_eq!(revoke(&url, &issue, &claim, USER).status(), 204);
+    let (_server, named) = named.reopen_on_same_origin();
+    let origin = &named.origin;
+    let url = &named.url;
+    assert_eq!(agent.start(origin).status(), 204);
     assert_eq!(
-        agent_history(&url, &agent.id)["claims"][0]["outcome"],
-        "revoked"
+        revoke(url, &issue, &claim, named.owner.as_str()).status(),
+        204
     );
+    assert_eq!(named.history(&agent.id)["claims"][0]["outcome"], "revoked");
     assert_eq!(
-        cli(&url, &["show", &issue])["state_entry_version"],
+        named.issue(&["show", &issue])["state_entry_version"],
         before["state_entry_version"]
     );
 }
 
 #[test]
 fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    install_routing_policy(
-        &url,
+    let root = TempDir::new().unwrap();
+    let (_server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let origin = &named.origin;
+    let integration = activation::named_actor(&named, root.path());
+    let url = &named.url;
+    named.configure_fixed_runner();
+    named.set_policy(
+        2,
         r#"package shunt.routing
         destination := {"kind":"agent"} if input.issue.task == "agent fixture"
         destination := {"kind":"external_actor","actor":"tracer"} if input.issue.task != "agent fixture"
     "#,
     );
-    let issue = create(&url, "agent fixture");
-    let actor_issue = create(&url, "actor fixture");
-    let observation = observed(&url, &actor_issue);
-    let (_stream, registered) = launch_fixture(&url);
+    let issue = blockers::named_new_issue(&named, "agent fixture");
+    let actor_issue = blockers::named_new_issue(&named, "actor fixture");
+    let observation = activation::named_observation(&named, &integration, &actor_issue);
+    let (_stream, registered) = named.launch_default_agent();
     let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(&url).status(), 204);
-    let (claim, version) = picked(&url, &agent, &issue);
-    let external = format!("{url}/v1/issues/{actor_issue}/workflow");
+    assert_eq!(agent.start(origin).status(), 204);
+    let (claim, version) = picked(origin, &agent, &issue);
+    let external = format!("{url}/v1/projects/default/issues/{actor_issue}/workflow");
     let actor_body = json!({"base_version":observation["version"]});
     let body = json!({"execution_id":agent.execution,"action":"complete","body":{"base_version":version,"workflow_revision":shunt::workflow::WORKFLOW_REVISION}});
     let owner_view: Value = http()
         .get(&external)
-        .bearer_auth(USER)
+        .bearer_auth(named.owner.as_str())
         .send()
         .unwrap()
         .error_for_status()
@@ -579,10 +617,10 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
             403
         );
     }
-    for wrong in [USER, RUNNER, &agent.key] {
+    for wrong in [named.owner.as_str(), RUNNER, &agent.key] {
         assert_eq!(
-            actor_write(
-                &url,
+            named_actor_write(
+                &named,
                 &actor_issue,
                 "complete",
                 wrong,
@@ -593,37 +631,43 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
             403
         );
     }
-    for wrong in [USER, RUNNER, EXTERNAL] {
-        assert_eq!(agent.queue(&url, wrong).status(), 403);
+    for wrong in [named.owner.as_str(), RUNNER, integration.as_str()] {
+        // The registry cannot resolve a run from another credential domain.
+        assert_eq!(agent.queue(origin, wrong).status(), 404);
+        assert_eq!(agent.queue(url, wrong).status(), 403);
         assert_eq!(
-            post(&agent.action_path(&url, &claim), wrong, body.clone()).status(),
+            post(&agent.action_path(url, &claim), wrong, body.clone()).status(),
             403
         );
     }
     assert_eq!(
         post(
-            &agent.action_path(&url, &Uuid::new_v4().to_string()),
+            &agent.action_path(url, &Uuid::new_v4().to_string()),
             &agent.key,
             body.clone()
         )
         .status(),
         403
     );
-    for path in [format!("/v1/issues/{issue}"), "/v1/runner/holds".into()] {
+    for path in [
+        format!("{url}/v1/projects/default/issues/{issue}"),
+        format!("{origin}/v1/runner/holds"),
+    ] {
         assert_eq!(
             http()
-                .get(format!("{url}{path}"))
-                .bearer_auth(EXTERNAL)
+                .get(&path)
+                .bearer_auth(integration.as_str())
                 .send()
                 .unwrap()
                 .status(),
-            403
+            403,
+            "integration read via {path}"
         );
     }
     assert_eq!(
         post(
-            &format!("{url}/v1/issues"),
-            EXTERNAL,
+            &format!("{url}/v1/projects/default/issues"),
+            integration.as_str(),
             json!({"title":"denied","request_id":Uuid::new_v4()})
         )
         .status(),
@@ -631,8 +675,8 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
     );
     assert_eq!(
         declarations::connect_work(
-            &url,
-            EXTERNAL,
+            origin,
+            integration.as_str(),
             &serde_json::to_value(shunt::runner_declaration::Declaration::local_command()).unwrap(),
             WAIT
         )
@@ -641,31 +685,31 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
     );
     assert_eq!(
         post(
-            &agent.path(&url, "start"),
-            EXTERNAL,
+            &agent.path(origin, "start"),
+            integration.as_str(),
             json!({"execution_id":agent.execution})
         )
         .status(),
-        403
+        404
     );
     assert_eq!(
         http()
-            .get(agent.path(&url, "launch"))
-            .bearer_auth(EXTERNAL)
+            .get(agent.path(origin, "launch"))
+            .bearer_auth(integration.as_str())
             .query(&[("execution_id", agent.execution)])
             .send()
             .unwrap()
             .status(),
-        403
+        404
     );
     let mut forged = actor_body;
     forged["run_id"] = json!(agent.id);
     assert_eq!(
-        actor_write(
-            &url,
+        named_actor_write(
+            &named,
             &actor_issue,
             "complete",
-            EXTERNAL,
+            integration.as_str(),
             &observation,
             forged
         )
@@ -675,35 +719,37 @@ fn workflow_routes_enforce_credential_domains_and_reject_forged_authority() {
     let mut forged = body;
     forged["body"]["issue_id"] = json!(actor_issue);
     assert_eq!(
-        post(&agent.action_path(&url, &claim), &agent.key, forged).status(),
+        post(&agent.action_path(url, &claim), &agent.key, forged).status(),
         422
     );
-    assert_eq!(cli(&url, &["show", &issue])["version"], version);
+    assert_eq!(named.issue(&["show", &issue])["version"], version);
 }
 
 #[test]
 fn simultaneous_claim_action_and_stale_actor_write_commit_one_entry() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_routing_policy(&url, ACTOR);
-    let issue = create(&url, "concurrent stale actor");
-    let old = observed(&url, &issue);
-    replace(
-        &url,
-        2,
+    let root = TempDir::new().unwrap();
+    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let origin = &named.origin;
+    let integration = activation::named_actor(&named, root.path());
+    named.configure_fixed_runner();
+    named.set_policy(2, ACTOR);
+    let issue = blockers::named_new_issue(&named, "concurrent stale actor");
+    let old = activation::named_observation(&named, &integration, &issue);
+    named.set_policy(
+        3,
         "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
     );
-    let (stream, registered) = launch_fixture(&url);
+    let (stream, registered) = named.launch_default_agent();
     let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(&url).status(), 204);
-    let (claim, version) = picked(&url, &agent, &issue);
+    assert_eq!(agent.start(origin).status(), 204);
+    let (claim, version) = picked(origin, &agent, &issue);
     let barrier = std::sync::Barrier::new(2);
     let outcomes = thread::scope(|scope| {
         let run = scope.spawn(|| {
             barrier.wait();
             agent
                 .action(
-                    &url,
+                    origin,
                     &claim,
                     "complete",
                     version,
@@ -713,11 +759,11 @@ fn simultaneous_claim_action_and_stale_actor_write_commit_one_entry() {
                 .as_u16()
         });
         barrier.wait();
-        let actor = actor_write(
-            &url,
+        let actor = named_actor_write(
+            &named,
             &issue,
             "complete",
-            EXTERNAL,
+            integration.as_str(),
             &old,
             json!({"base_version":version}),
         )
@@ -725,13 +771,13 @@ fn simultaneous_claim_action_and_stale_actor_write_commit_one_entry() {
         .as_u16();
         (run.join().unwrap(), actor)
     });
-    assert_eq!(outcomes, (200, 409));
-    let done = inspect(&url, &issue);
+    assert_eq!(outcomes, (200, 403));
+    let done = named_inspect(&named, &issue);
     assert_eq!(done["version"], version + 1);
     assert_eq!(done["state_entry_version"], version + 1);
     drop(stream);
-    drop(server);
-    let db = Connection::open(&f.db).unwrap();
+    super::activity::stop_activity_server(server);
+    let db = Connection::open(named.database()).unwrap();
     let (author,run,claim_id,count): (String,String,String,i64) = db.query_row(
         "SELECT actor,run_id,claim_id,count(*) FROM activity WHERE kind='issue_transitioned' AND issue_id=?",
         [&issue],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
@@ -743,59 +789,68 @@ fn simultaneous_claim_action_and_stale_actor_write_commit_one_entry() {
 
 #[test]
 fn issue_completed_before_pickup_stays_terminal_and_is_skipped_by_agents() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_routing_policy(&url, ACTOR);
-    let done = create(&url, "complete before pickup");
-    let view = observed(&url, &done);
-    actor_write(
-        &url,
+    let root = TempDir::new().unwrap();
+    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let origin = &named.origin;
+    let integration = activation::named_actor(&named, root.path());
+    named.configure_fixed_runner();
+    named.set_policy(2, ACTOR);
+    let done = blockers::named_new_issue(&named, "complete before pickup");
+    let view = activation::named_observation(&named, &integration, &done);
+    named_actor_write(
+        &named,
         &done,
         "complete",
-        EXTERNAL,
+        integration.as_str(),
         &view,
         json!({"base_version":view["version"]}),
     )
     .error_for_status()
     .unwrap();
-    replace(
-        &url,
-        2,
+    named.set_policy(
+        3,
         "package shunt.routing\ndestination := {\"kind\":\"agent\"}",
     );
-    let waiting = create(&url, "next");
-    let (stream, registered) = launch_fixture(&url);
+    let repo = root.path().join("repository");
+    fixture_repository(&repo);
+    named.declare_repo(&repo, "main", "repository");
+    let waiting = blockers::named_new_issue(&named, "next");
+    let (stream, registered) = named.launch_default_agent();
     let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(&url).status(), 204);
-    picked(&url, &agent, &waiting);
-    let view = cli(&url, &["show", &done]);
+    assert_eq!(agent.start(origin).status(), 204);
+    picked(origin, &agent, &waiting);
+    let view = named.issue(&["show", &done]);
     assert_eq!(view["workflow_state"], WorkflowStateId::DONE.as_str());
     assert!(view["claim"].is_null());
     drop(stream);
-    drop(server);
-    fs::rename(&f.repo, f.root.path().join("missing-repo")).unwrap();
-    let (_server, url) = f.server("");
-    assert_eq!(cli(&url, &["show", &done]), view);
+    super::activity::stop_activity_server(server);
+    fs::rename(&repo, root.path().join("missing-repo")).unwrap();
+    let (_server, named) = named.reopen_on_same_origin();
+    assert_eq!(named.issue(&["show", &done]), view);
 }
 
 #[test]
 fn failed_claim_transition_cannot_earn_progress_at_finish() {
-    let f = Fixture::new();
-    let (server, url) = f.server("");
-    install_agent_policy(&url);
-    let issue = create(&url, "failed transition");
-    let (stream, registered) = launch_fixture(&url);
+    let root = TempDir::new().unwrap();
+    let (server, named) = deployment::NamedInstance::start(root.path(), "work");
+    let origin = &named.origin;
+    named.configure_fixed_runner();
+    let issue = blockers::named_new_issue(&named, "failed transition");
+    let (stream, registered) = named.launch_default_agent();
     let agent = Agent::registered(&registered);
-    assert_eq!(agent.start(&url).status(), 204);
-    let (claim, version) = picked(&url, &agent, &issue);
+    assert_eq!(agent.start(origin).status(), 204);
+    let (claim, version) = picked(origin, &agent, &issue);
     drop(stream);
-    drop(server);
-    fail_activity(&f.db, "issue_transitioned");
-    let (_server, url) = f.server("");
+    super::activity::stop_activity_server(server);
+    fail_activity(&named.database(), "issue_transitioned");
+    let (_server, named) = named.reopen_on_same_origin();
+    let _work = named.availability(RUNNER, WAIT);
+    confirm_live(&named.origin, &agent);
+    let origin = &named.origin;
     assert_eq!(
         agent
             .action(
-                &url,
+                origin,
                 &claim,
                 "complete",
                 version,
@@ -804,14 +859,14 @@ fn failed_claim_transition_cannot_earn_progress_at_finish() {
             .status(),
         500
     );
-    let view = cli(&url, &["show", &issue]);
+    let view = named.issue(&["show", &issue]);
     assert_eq!(view["version"], version);
     assert_eq!(view["workflow_state"], WorkflowStateId::IMPLEMENT.as_str());
     assert_eq!(view["claim"]["id"], claim);
     let receipt = agent.finish(
-        &url,
+        origin,
         &json!({"process":{"status":"exited","code":0,"checkouts":[]},"usage":null}),
     );
     assert_eq!(receipt["outcome"], "stalled");
-    assert_eq!(cli(&url, &["show", &issue])["strikes"], 1);
+    assert_eq!(named.issue(&["show", &issue])["strikes"], 1);
 }

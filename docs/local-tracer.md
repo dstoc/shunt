@@ -6,6 +6,8 @@ Run the blocks in order through [Reopen the result](#reopen-the-result) in a fre
 
 To install a binary and operate it outside the checkout, see [Run an installed server](installed-server.md).
 
+The fixture selects `work/default`. Further examples use `work/ops` for the project with ID `ops` in that instance. Use `instance/project` for human project selection. HTTP paths below are relative to `/instances/{instance}` except deployment health, runner registry and availability, and run-key requests, which use the server origin.
+
 ## Build and prepare the fixture
 
 ```bash
@@ -40,21 +42,24 @@ git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid \
     -c commit.gpgsign=false commit -qm fixture
 ```
 
-Generate disposable values for this session. The user key authorizes the owner. The server seed derives executor run keys and verifies the registered runner. The runner and integration each start without a credential. Register them after startup and keep the same values across restarts.
-
-Set `SHUNT_API_KEY` for CLI requests. The public prefixes select offline help for owner (`sk-shu-`), integration (`sk-she-`), runner (`sk-shn-`), and server-issued run keys (`sk-shr-`). The CLI sends the complete value as the bearer. The server authenticates the key against the requested operation. The server uses the two bootstrap variables below. The owner key must have the owner prefix.
-
-Settle active runs and verify their stops with the old build before switching to a fresh database. `SHUNT_RUNNER_KEY` and `SHUNT_EXTERNAL_KEY` are not server settings. Keep the seed separate from both credentials.
+Generate a disposable owner key and server seed. Initialize one named instance in a private deployment directory. Save both values for restarts and backups. The runner and integration get separate credentials after startup.
 
 ```bash
-user_key=sk-shu-$(openssl rand -hex 32)
 seed=$(openssl rand -hex 32)
+mkdir -m 700 "$work/deployment"
+fingerprint=$("$bin" member key --key-file "$work/owner-key" | jq -er .fingerprint)
+read -r user_key < "$work/owner-key"
+SHUNT_SERVER_SEED="$seed" "$bin" instance init --deployment "$work/deployment" \
+    --user fixture --fingerprint "$fingerprint" --initial-instance work
 start_server() {
-    SHUNT_USER_KEY="$user_key" SHUNT_SERVER_SEED="$seed" \
-        "$bin" serve --listen "$1" --database "$work/shunt.db" > "$work/address" &
+    SHUNT_SERVER_SEED="$seed" \
+        "$bin" serve --listen "$1" --deployment "$work/deployment" > "$work/address" &
     server_pid=$!
     for ((i=0; i<100; i++)); do
-        if read -r url < "$work/address" && [[ $url == http://* ]]; then return 0; fi
+        if read -r url < "$work/address" && [[ $url == http://* ]]; then
+            instance_url="$url/instances/work"
+            return 0
+        fi
         sleep 0.05
     done
     return 1
@@ -83,12 +88,12 @@ in the routing examples below.
 
 ```bash
 owner_key_command() {
-    SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" integration key "$@"
+    SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work integration key "$@"
 }
 owner_key_command register tracer --key-out "$work/integration-key"
 read -r external_key < "$work/integration-key"
 owner_grant_command() {
-    SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" integration grant "$@"
+    SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work integration grant "$@"
 }
 observed=$(owner_grant_command show tracer)
 owner_grant_command set tracer default \
@@ -113,15 +118,15 @@ The fresh store starts without a routing program. Install a destination policy t
 ```bash
 policy() {
     curl --silent --show-error --fail-with-body \
-        --header @<(printf 'Authorization: Bearer %s\n' "$user_key") "$@" "$url/v1/policy"
+        --header @<(printf 'Authorization: Bearer %s\n' "$user_key") "$@" "$instance_url/v1/policy"
 }
 base=$(policy | jq -er .revision)
 jq -n --argjson base "$base" --arg source $'package shunt.routing\ndestination := {"kind":"agent"}' \
     '{base_revision: $base, source: $source}' |
     policy --request PUT --header 'Content-Type: application/json' --data-binary @- > /dev/null
 
-issue() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" SHUNT_PROJECT=default "$bin" issue "$@"; }
-history_for() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent history "$1"; }
+issue() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue "$@"; }
+history_for() { SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work agent history "$1"; }
 repo_item=$(cat /proc/sys/kernel/random/uuid)
 jq -n --arg source "$work/repo" '{
     base_revision: 0, item: {
@@ -132,10 +137,15 @@ jq -n --arg source "$work/repo" '{
 }' | curl --silent --show-error --fail-with-body \
     --header @<(printf 'Authorization: Bearer %s\n' "$user_key") \
     --request PUT --header 'Content-Type: application/json' --data-binary @- \
-    "$url/v1/projects/default/context/items/$repo_item" > /dev/null
+    "$instance_url/v1/projects/default/context/items/$repo_item" > /dev/null
 id=$(issue create --title 'Verify the fixture checkout' | jq -er .issue_id)
+state=$(issue show "$id" | jq -er .workflow_state)
+workflow=$(curl --silent --show-error --fail-with-body \
+    --header @<(printf 'Authorization: Bearer %s\n' "$user_key") \
+    "$instance_url/v1/projects/default/pickup" | jq -er .default_workflow_id)
 
-SHUNT_API_KEY="$runner_key" SHUNT_SERVER="$url" "$bin" runner -- /bin/sh -ec '
+SHUNT_API_KEY="$runner_key" SHUNT_SERVER="$url" "$bin" runner \
+    --enable-agent "work/default/$workflow/$state" -- /bin/sh -ec '
     cat >/dev/null
     test "$(cat source/fixture.txt)" = shunt-fixture
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --arg id "$1" ".[] | select(.issue == \$id)")
@@ -188,18 +198,19 @@ wait "$server_pid" 2>/dev/null || true
 server_pid=
 ```
 
-A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and database for inspection. A missing repository source does not prevent startup or settled history reads. If an agent tries to start with that declaration, admission fails and issue detail shows the repository hold. Restore the source or update the declaration before attempting a fresh launch.
+A silent, successful `cmp` confirms the new server returned the same record. The temporary directory contains the fixture and deployment for inspection. Use [offline deployment maintenance](offline-backup.md) to back up, verify, or restore it. A missing repository source does not prevent startup or settled history reads. If an agent tries to start with that declaration, admission fails and issue detail shows the repository hold. Restore the source or update the declaration before attempting a fresh launch.
 
 ## Find issues
 
-Use the direct user key to list issues. The text view shows a self-contained project/number reference for every issue, along with the workflow state and a single-line task summary. Copy the full reference to use it with a different shell project default. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
+Use the direct user key in `SHUNT_API_KEY` and the listener URL in `SHUNT_SERVER` for the following owner examples. The list's text view shows a self-contained instance/project/number reference for every issue, along with the workflow state and a single-line task summary. Copy the full reference to use it with a different shell project default. A dash means the issue has never entered a workflow. Use `--json` for the issue UUID, number, full task, version, current workflow definition revision, and state.
 
-Use the printed reference with `issue show` or `issue edit` for a selected project's issue. Use the project ID, not its display name, for example `shunt issue show ops/42`. A bare number requires `SHUNT_PROJECT` or, for `issue show`, `--project ID`. A qualified reference takes precedence. A UUID follows the existing UUID endpoint. A numbered `issue show` makes one request to `GET /v1/projects/{project_id}/issues/{number}`. The scoped detail and edit API also accepts an issue UUID.
+Use the printed reference with `issue show` or `issue edit` for a selected project's issue. Use the project ID, not its display name, for example `shunt issue show work/ops/42`. A bare number requires `SHUNT_PROJECT` or, for `issue show`, `--project INSTANCE/PROJECT`. A qualified reference supplies the project. For a UUID, select `instance/project` with `--project` or `SHUNT_PROJECT`. A numbered `issue show` makes one request to `GET /v1/projects/{project_id}/issues/{number}`. The scoped detail and edit API also accepts an issue UUID.
+
 ```sh
 issue list --number 1
 state=$(issue show "$id" | jq -er .workflow_state)
 issue list --search 'review checklist' --state "$state" --workflow-revision 2 --limit 10
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue list --number 1 --json
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue list --number 1 --json
 ```
 
 Search matches a literal substring of the title with ASCII case folding. Supply 1 to 256 bytes of search text. State IDs match exactly. Combine filters to narrow the result. Select the owner project using the top-level `--project` flag or `SHUNT_PROJECT`. The HTTP form is `GET /v1/projects/{project_id}/issues` with `number`, `search`, `state`, `workflow_revision`, `limit` and `cursor` as optional query parameters.
@@ -210,23 +221,23 @@ Pages return up to 32 items in ascending issue-number order. For smaller pages, 
 
 An owner can get the issue detail with `GET /v1/projects/{project_id}/issues/{issue}`. The project must be an ID, not a display name. The issue can be a UUID or its positive number in that project.
 
-A live run can use `GET /v1/projects/auto/issues/{issue}?run_id={run_id}&execution_id={execution_id}` with its run key. Shunt uses the admitted execution's project and returns the same issue fields as the unqualified run read. This only applies to this GET route. The ID `auto` is reserved; a project can still use it as its display name.
+A live run can use `GET /v1/projects/auto/issues/{issue}?run_id={run_id}&execution_id={execution_id}` with its run key. Shunt uses the admitted execution's project and returns the same issue fields as the unqualified run read. For a human request, select the actual project ID. The ID `auto` is reserved; a project can still use it as its display name.
 
 ## Create an issue
 
 ```sh
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue create --title 'Review the checklist'
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue create --title 'Review the checklist'
 ```
 
 Supply a title and, optionally, a Markdown description of at most 8,192 bytes. Pass literal text with `--description` or read exact UTF-8 text from standard input with `--description -`, for example:
 
 ```sh
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project default issue create --title 'Review the checklist' --description - < checklist.md
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --project work/default issue create --title 'Review the checklist' --description - < checklist.md
 ```
 
 The same flags apply to issues created by runs. `issue show` exposes both fields; `issue list` shows the title only.
 
-The same project selection applies to `issue create`. The HTTP forms are `POST /v1/projects/{project_id}/issues` and `POST /v1/issues`. A direct member can pass `--workflow-id UUID` (JSON `workflow_id`) to start an issue in another active workflow in the instance. Omit it to use the project default. Creation uses the initial state of the current definition; it does not accept a revision override. An exact retry returns the original issue even if the default or definition changes. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
+The same project selection applies to `issue create`. The HTTP form is `POST /v1/projects/{project_id}/issues`. A direct member can pass `--workflow-id UUID` (JSON `workflow_id`) to start an issue in another active workflow in the instance. Omit it to use the project default. Creation uses the initial state of the current definition; it does not accept a revision override. An exact retry returns the original issue even if the default or definition changes. An unknown project returns HTTP 404 before the server looks up a receipt or creates an issue.
 
 For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to the project where the issue is created. Qualified numbers and issue UUIDs must identify issues in that same project.
 
@@ -235,40 +246,40 @@ For `--blocked-by`, `--blocks`, and `--duplicate-of`, a bare number refers to th
 Read the current issue version with `issue show`. Use the direct user key to replace the title at that version. The description is unchanged.
 
 ```sh
-SHUNT_SERVER="$url" "$bin" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue edit "$id" --task 'Review the updated checklist' --base-version "$version"
 ```
 
-The HTTP equivalent is `PATCH /v1/issues/{id}`, or `PATCH /v1/projects/{project}/issues/{issue}` with a project ID and issue UUID or number. Both take JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use `issue show` or `GET /v1/issues/{id}` to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
+The HTTP equivalent is `PATCH /v1/projects/{project}/issues/{issue}` with a project ID and issue UUID or number. It takes JSON fields `task` and `base_version`. Success returns HTTP 204, advances the issue version, and records `issue_edited`. If the version changed, the server returns HTTP 409. After a conflict or lost response, use the same selected `issue show` or the corresponding project-qualified GET to inspect the current title and version before deciding whether to edit again. An edit invalidates a previously observed candidate. Read the queue again before claiming the issue.
 
 ## Add, read, and edit issue comments
 
 For owner access, use the direct user key. Set `id` to the `issue_id` returned by `issue create` or `issue list --json`, `version` to the version you observed in `issue show`, and `request_id` to a new UUID you can keep for retries.
 
 ```sh
-SHUNT_SERVER="$url" "$bin" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the updated checklist.'
-SHUNT_SERVER="$url" "$bin" issue comments "$id"
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue comment "$id" --base-version "$version" --request-id "$request_id" --body 'Reviewed the updated checklist.'
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue comments "$id"
 ```
 
-Use `PROJECT/NUMBER` for either command, or set `SHUNT_PROJECT` and pass the issue number. The HTTP route for a selected project is `/v1/projects/{project}/issues/{issue}/comments`. It takes the project ID and an issue number or UUID. Numbered comment commands send one request. Bare UUIDs on the CLI use the configured-project route.
+Use `INSTANCE/PROJECT/NUMBER` for either command, or set `SHUNT_PROJECT` and pass the issue number. The HTTP route for a selected project is `/v1/projects/{project}/issues/{issue}/comments`. It takes the project ID and an issue number or UUID. Numbered comment commands send one request. For a UUID, select the project with `--project` or `SHUNT_PROJECT`.
 
 Use `--body -` to read a comment from a file redirection, pipe, or heredoc. For example, replace the text argument above with `--body - < note.txt`. Standard input must be noninteractive UTF-8 and at most 4096 bytes. It must contain nonblank text and no NUL bytes. The command preserves whitespace, including a final newline. Use `--body=-text` for an argument beginning with a dash. An argument such as `--body '@note.txt'` posts the literal text.
 
 Use `--blind` for an observation that does not depend on the issue version you saw. Every successful new append advances the issue version and records `comment_added`. The comment body is available through the owner’s comment read. Activity carries the change and its metadata.
 
-The HTTP equivalent is `POST /v1/issues/{id}/comments` with `body`, `request_id`, and either `base_version` or `blind: true`. The body can contain up to 4096 UTF-8 bytes. After a lost response, retry with the same issue, request ID, body, and version or blind mode. An exact retry returns the original version and activity sequence. A stale new write or a changed request with the same ID returns HTTP 409.
+The HTTP equivalent is `POST /v1/projects/{project}/issues/{id}/comments` with `body`, `request_id`, and either `base_version` or `blind: true`. The body can contain up to 4096 UTF-8 bytes. After a lost response, retry with the same issue, request ID, body, and version or blind mode. An exact retry returns the original version and activity sequence. A stale new write or a changed request with the same ID returns HTTP 409.
 
-`GET /v1/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
+`GET /v1/projects/{project}/issues/{id}/comments` returns up to 32 comments in ascending issue version order. To continue, pass `next_after` as `--after` or the HTTP query parameter `after`. A null value means the page reached the current end. A restored server retains existing comments and allows owner comments while dispatch is held.
 
 A direct member can edit a comment they wrote, including after rotating their
 key. Take the comment's `issue_version` and `revision` from `issue comments`.
 Use the original `issue_version` to identify the comment and the current
-`revision` as `--base-revision`. Both commands take a `PROJECT/NUMBER` reference.
+`revision` as `--base-revision`. Both commands take a `INSTANCE/PROJECT/NUMBER` reference.
 For a UUID or bare number, select the project with `--project` or
 `SHUNT_PROJECT`. An explicit project must match a qualified reference.
 
 ```sh
-shunt issue comment-edit ops/42 6 --base-revision 1 --body 'Corrected note'
-shunt issue comment-history ops/42 6
+shunt issue comment-edit work/ops/42 6 --base-revision 1 --body 'Corrected note'
+shunt issue comment-history work/ops/42 6
 ```
 
 The edit sends `PATCH /v1/projects/{project}/issues/{issue}/comments/{comment}`
@@ -304,7 +315,7 @@ publication for that name, regardless of its kind. For a pull-request reference,
 reaffirmation stores the same URL without opening it; it does not verify the PR.
 
 ```bash
-shunt artifact reaffirm "$issue" "$name" "$source_version" \
+shunt --project work/ops artifact reaffirm "$issue" "$name" "$source_version" \
   --base-version "$issue_version" --request-id "$request_id"
 ```
 
@@ -313,16 +324,16 @@ Use its returned `version_id` and `issue_version` for subsequent actions. The
 workflow state and earlier evidence pins stay intact. If the response is lost,
 send the same issue, name, source UUID, base version, and request UUID to get the
 original receipt. The HTTP equivalent is
-`POST /v1/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
+`POST /v1/projects/{project}/issues/{id}/artifacts/reaffirm` with JSON fields `name`,
 `source_version`, `base_version`, and `request_id`.
 
-To reaffirm an artifact in a selected project, use `PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The HTTP route is `POST /v1/projects/{project}/issues/{issue}/artifacts/reaffirm` with the project ID and an issue number or UUID. Bare UUIDs use the configured-project route. An archived project allows exact retries, but not new reaffirmations.
+To reaffirm an artifact in a selected project, use `INSTANCE/PROJECT/NUMBER` or set `SHUNT_PROJECT` and pass the issue number. The HTTP route is `POST /v1/projects/{project}/issues/{issue}/artifacts/reaffirm` with the project ID and an issue number or UUID. For a UUID, select the project with `--project` or `SHUNT_PROJECT`. An archived project allows exact retries, but not new reaffirmations.
 
 ## Follow qualified project activity
 
-An integration with a current explicit grant can open `GET /v1/projects/{project}/activity` for a sibling project. Send its integration bearer on every connection. A fresh connection sends one complete snapshot frame. Apply the whole frame before saving its SSE event ID. Reconnect with that ID in `Last-Event-ID` to receive later scoped pages. The ID is opaque, and this endpoint takes no query parameters.
+An integration with a current explicit grant can open `GET /v1/projects/{project}/activity` for a selected project. Send its integration bearer on every connection. A fresh connection sends one complete snapshot frame. Apply the whole frame before saving its SSE event ID. Reconnect with that ID in `Last-Event-ID` to receive later scoped pages. The ID is opaque, and this endpoint takes no query parameters.
 
-The server accepts up to four qualified streams at once, including snapshot preparation. Snapshot reads examine up to 8,192 routed candidates and return up to 1,024 issues in a frame capped at 256 KiB. Replay frames contain up to 64 events and are capped at 16 KiB. A snapshot that exceeds a bound is refused before streaming. Idle polls send no progress checkpoint. The configured-project activity endpoint retains its existing format.
+The server accepts up to four qualified streams at once, including snapshot preparation. Snapshot reads examine up to 8,192 routed candidates and return up to 1,024 issues in a frame capped at 256 KiB. Replay frames contain up to 64 events and are capped at 16 KiB. A snapshot that exceeds a bound is refused before streaming. Idle polls send no progress checkpoint. The separate compatibility stream at `/v1/activity` still serves the instance’s `default` project with numeric checkpoints.
 
 The server checks the grant on each read and again before yielding a prepared frame. Withdrawal or a restore hold closes the stream at the next check. A frame already handed to HTTP delivery can still arrive. Resume IDs have no clock expiry. They depend on the current credential, grant, server seed, and retained position. A fresh grant after withdrawal or restore requires a new snapshot.
 
@@ -334,37 +345,37 @@ The CLI prints one JSON object per line. The stream starts with `opened` or `sna
 
 ## Take a workflow action
 
-Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry. Run action commands also accept a bare issue number in the run’s project or that project’s `PROJECT/NUMBER`. Send a number in the issue path and, if supplied, the matching project ID in the `project` query parameter.
+Inside the executor, run `"$SHUNT_AGENT_CLI" issue actions "$issue_uuid"` to read the task, issue version, workflow revision, state entry, and available actions for a live claim. The HTTP equivalent is `GET /v1/agents/{id}/issues/{issue}/workflow?execution_id=UUID` with the run key. The claim must belong to that live execution and still hold the current state entry. Run action commands also accept a bare issue number in the run’s project or that project’s `INSTANCE/PROJECT/NUMBER`. Send a number in the issue path and, if supplied, the matching project ID in the `project` query parameter.
 
 Post to `/v1/agents/{id}/issues/{issue}/action` with `execution_id`, the named `action`, and a `body` containing the observed `base_version`, `workflow_revision`, and the ordered `evidence_versions` array for gated actions. `issue transition ISSUE ACTION` requires `--base-version` and `--workflow-revision`. Repeat `--evidence-version UUID` for each satisfied gate shown by `issue actions`, in definition order. An action that changes the state ends that claim. An exact replay with the original revision returns the committed result while the same execution remains authorized.
 
 A gated action requires the latest version of the exact artifact name on the issue, published during the current state visit. The latest publication must match the configured kind and, for file or text evidence, the declared media-type prefix when specified. A newer publication of the wrong kind does not fall back to an older one. After returning to a state, publish the evidence again and read the new issue version before taking the action. Earlier versions remain available through exact downloads.
 
-External workflow inspection and actions use issue UUIDs in the configured project. A foreign issue UUID returns the same HTTP 404 as an unknown issue.
+For external workflow inspection and actions, use an `instance/project/number` reference, or select `instance/project` explicitly for an issue UUID or bare number. The integration must have a grant and the current route.
 
-For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `issue actions "$id"` and pass the observed issue version and workflow revision to `issue transition`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
+For a ready issue routed to the external actor, set `SHUNT_API_KEY` to the integration key. Read `issue actions` with the selected project and pass the observed issue version and workflow revision to `issue transition`. Set `action` to a name from `available_actions` in the inspection. If the action requires evidence, read its `artifact_gates` preflight from the same observation. Supply one `--evidence-version UUID` for each satisfied gate, in definition order. The server checks the set against the current named versions and pins it atomically. A gate conflict returns the same typed status details. Owner issue inspection lists the pinned versions under `transition_evidence.artifacts` in definition order.
 
 ```bash
-observation=$(SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue actions "$id")
-SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" issue transition "$id" "$action" \
+observation=$(SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" --project work/default issue actions "$id")
+SHUNT_API_KEY="$external_key" SHUNT_SERVER="$url" "$bin" --project work/default issue transition "$id" "$action" \
     --base-version "$(jq -er .version <<< "$observation")" \
     --workflow-revision "$(jq -er .workflow_revision <<< "$observation")"
 ```
 
-The HTTP form uses the same observations with `POST /v1/integration/issues/{id}/transition/{action}`. The server checks that the current route and workflow authorize the named integration before applying the action. On HTTP 409, inspect again before deciding whether to retry.
+The HTTP form uses the same observations with `POST /v1/integration/projects/{project}/issues/{id}/transition/{action}`. The server checks that the current route and workflow authorize the named integration before applying the action. On HTTP 409, inspect again before deciding whether to retry.
 
-For an active issue routed to a person, set `SHUNT_API_KEY` to that user's key. Use `PROJECT/NUMBER`, a number with `SHUNT_PROJECT`, or `--project` with a number or UUID. Inspect and transition the issue as follows:
+For an active issue routed to a person, set `SHUNT_API_KEY` to that user's key. Use `INSTANCE/PROJECT/NUMBER`, a number with `SHUNT_PROJECT`, or `--project` with a number or UUID. Inspect and transition the issue as follows:
 
 ```sh
-shunt issue actions ops/1
-shunt issue transition ops/1 accept --base-version "$version" --workflow-revision "$revision"
+shunt issue actions work/ops/1
+shunt issue transition work/ops/1 accept --base-version "$version" --workflow-revision "$revision"
 ```
 
 Use the observed versions and exact action name. Pass one `--evidence-version UUID` per required artifact in definition order. Shunt checks the current destination in the same transaction as the action; a prior inspection does not authorize a user after rerouting. Pausing agent pickup does not stop routed users. Blocking, parking, archive, and a restore hold prevent an ordinary action.
 
 The direct-user HTTP endpoints are `GET /v1/projects/{project}/issues/{id}/workflow` and `POST /v1/projects/{project}/issues/{id}/transition/{action}`. Both accept an issue UUID or number. The direct-user response has a null `route_decision`. Each CLI command sends one request.
 
-Backlog and terminal issues stay outside normal route queues. Use `shunt issue actions ops/1` to inspect a configured backlog activation or terminal reopening action, then `shunt issue transition ops/1 ACTION` with the observed versions and any required evidence. Neither action needs a route. Reopening can block dependent issues again. The unqualified lifecycle-only HTTP endpoints retain their configured-project behavior. No actions are offered for archived projects or while dispatch is held after restore.
+Backlog and terminal issues stay outside normal route queues. Use `shunt issue actions work/ops/1` to inspect a configured backlog activation or terminal reopening action, then `shunt issue transition work/ops/1 ACTION` with the observed versions and any required evidence. Neither action needs a route. Reopening can block dependent issues again. No actions are offered for archived projects or while dispatch is held after restore.
 
 Workflow states use UUIDs. The fixture above uses the checked-in default workflow.
 
@@ -373,13 +384,13 @@ Workflow states use UUIDs. The fixture above uses the checked-in default workflo
 Direct members and explicitly authorized external actors can move an issue between distinct active states. A move may also change the issue's workflow. Read the issue's current version and choose the destination state UUID from the workflow definition.
 
 ```bash
-shunt issue move ops/42 --state "$destination" --base-version "$version"
-shunt issue move ops/42 --state "$destination" --base-version "$version" --workflow-id "$target_workflow"
+shunt issue move work/ops/42 --state "$destination" --base-version "$version"
+shunt issue move work/ops/42 --state "$destination" --base-version "$version" --workflow-id "$target_workflow"
 ```
 
-Use a project-qualified reference, or select the project with `--project` or `SHUNT_PROJECT`. An external actor must name an authorized project. A direct member with a bare UUID can pass `--project` explicitly or use the configured-project endpoint. An external actor may use `SHUNT_PROJECT` for either a bare UUID or a bare number.
+Use a project-qualified reference, or select the project with `--project` or `SHUNT_PROJECT`. An external actor must name an authorized project. For a UUID or bare number, select `instance/project`.
 
-Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and optional `workflow_id`. The member-only configured-project form is `POST /v1/issues/{id}/move`. Omitting the workflow ID keeps the current workflow. Shunt validates both endpoints against the current definitions. The move records the graph revisions and authorization at the time of the change. It starts a new state entry without applying a configured action or artifact gate. An earlier evidence pin remains historical. Any live claim on the issue ends without a strike. Other claims, blockers, strikes, and the runner's stop obligation are unchanged. Routing is evaluated again for the new entry.
+Use `POST /v1/projects/{project}/issues/{id}/move` with `state`, `base_version`, and optional `workflow_id`. Omitting the workflow ID keeps the current workflow. Shunt validates both endpoints against the current definitions. The move records the graph revisions and authorization at the time of the change. It starts a new state entry without applying a configured action or artifact gate. An earlier evidence pin remains historical. Any live claim on the issue ends without a strike. Other claims, blockers, strikes, and the runner's stop obligation are unchanged. Routing is evaluated again for the new entry.
 
 On a stale move, refresh the observed issue version and check the destination definition before retrying. A restore hold, an archived project, or an issue without an approved active entry prevents the move. Rejected qualified moves do not commit recovery changes. If the live claim has already passed its deadline, a successful move records its expiry before the move instead of revoking it.
 
@@ -388,34 +399,34 @@ On a stale move, refresh the observed issue version and check the destination de
 Use the direct user key. Prepare a JSON definition with a new workflow UUID, a unique name, and stable state and transition UUIDs. Leave out `revision`. Shunt assigns it on creation.
 
 ```bash
-SHUNT_SERVER="$url" "$bin" workflow definition create workflow.json
+SHUNT_SERVER="$url" "$bin" --instance work workflow definition create workflow.json
 ```
 
 The HTTP equivalent is `POST /v1/workflows` with the definition as its JSON body. The CLI and API use the same size limits as workflow edits. Retry with the same UUID and graph to recover the original definition and revision. A UUID already used for a different graph returns a conflict. A restore hold prevents fresh creation until activation.
 
-The server records one publication per workflow revision, including bootstrap and startup installation. Creation leaves the project's default unchanged. To use the new workflow for future issues, [change the project default workflow](#change-the-project-default-workflow).
+The server records one publication per workflow revision, including bootstrap. Creation leaves the project's default unchanged. To use the new workflow for future issues, [change the project default workflow](#change-the-project-default-workflow).
 
 ## Edit a workflow definition
 
 Use the direct user key. Read the current definition, edit the JSON, and submit the file with its original `id` and `revision`.
 
 ```bash
-SHUNT_SERVER="$url" "$bin" workflow definition show "$workflow_id" > workflow.json
-SHUNT_SERVER="$url" "$bin" workflow definition edit "$workflow_id" workflow.json
-SHUNT_SERVER="$url" "$bin" workflow definition show "$workflow_id" --revision "$old_revision"
+SHUNT_SERVER="$url" "$bin" --instance work workflow definition show "$workflow_id" > workflow.json
+SHUNT_SERVER="$url" "$bin" --instance work workflow definition edit "$workflow_id" workflow.json
+SHUNT_SERVER="$url" "$bin" --instance work workflow definition show "$workflow_id" --revision "$old_revision"
 ```
 
 The edit publishes a new revision. Preserve the initial state and the IDs of retained states. A state UUID keeps its category, including when the original workflow re-adds it. Use a fresh UUID for a different category. An edit can remove one noninitial state after clearing its live references and removing its incident transitions. A conflict identifies a remaining reference. Earlier revisions stay readable. If the observed revision is stale, read the current definition before editing again. Issues keep their current entry, and the server refreshes routes for the edited workflow. Inspect the issue or claim again before taking an action.
 
-The CLI writes compact JSON. The edit endpoint allows up to 68,881 bytes for a complete definition, including the space required to canonicalize UUIDs from a 64 KiB startup file. The CLI also accepts formatted files up to 275,524 bytes and compacts them before sending. Startup still requires a workflow definition of 64 KiB or less.
+The CLI writes compact JSON. The edit endpoint allows up to 68,881 bytes for a complete definition. The CLI accepts formatted files up to 275,524 bytes and compacts them before sending.
 
-To retire an unused definition, use the owner key and run `shunt workflow definition retire "$workflow_id" --base-revision "$revision"` with the observed current revision. The HTTP equivalent is `DELETE /v1/workflows/{id}?base_revision=N`. A stale revision or a live reference returns HTTP 409. References in archived projects still count. When several projects share a workflow, change every project default and move every current issue off the workflow before retiring it. Explicit historical revision reads and exact workflow-create replay remain available, including during a restore hold. Fresh issue creation and project defaults require a current workflow.
+To retire an unused definition, use the owner key and run `shunt --instance work workflow definition retire "$workflow_id" --base-revision "$revision"` with the observed current revision. The HTTP equivalent is `DELETE /v1/workflows/{id}?base_revision=N`. A stale revision or a live reference returns HTTP 409. References in archived projects still count. When several projects share a workflow, change every project default and move every current issue off the workflow before retiring it. Explicit historical revision reads and exact workflow-create replay remain available, including during a restore hold. Fresh issue creation and project defaults require a current workflow.
 
-The HTTP equivalents are `GET /v1/workflows/{id}` with optional `revision` and `PUT /v1/workflows/{id}` with the edited definition as its JSON body. An owner can read definitions during a restore hold. Workflow edits resume after restore activation. Startup accepts an exact existing definition without moving the head.
+The HTTP equivalents are `GET /v1/workflows/{id}` with optional `revision` and `PUT /v1/workflows/{id}` with the edited definition as its JSON body. An owner can read definitions during a restore hold. Workflow edits resume after restore activation.
 
 ## Check the server
 
-Send an unauthenticated `GET /healthz` on the loopback listener to check that the HTTP process responds. Send `GET /readyz` to check that the server can immediately read its required policy row through the application's SQLite connection. Both probes return an empty body and disable caching.
+Send an unauthenticated `GET /healthz` on the loopback listener to check that the HTTP process responds. Send `GET /readyz` to check that the server can read the registry and each named instance store. Both probes return an empty body and disable caching.
 
 Shunt binds the TCP listener before opening the database and prints the loopback URL after initialization. A TCP connection can succeed before Shunt serves HTTP. Use HTTP 200 from `GET /readyz` as the readiness signal. A busy store or failed read returns 503. Retry a transient 503 before declaring the service unavailable. During shutdown a readiness check can receive 503 or a closed connection. Use a short client timeout for each probe.
 
@@ -431,9 +442,9 @@ The runner renews ownership every 20 seconds. If it reports that the matching ac
 
 On server restart, the same admitted execution has a persisted five-minute window to renew or deliver a retained report. Another restart preserves that deadline.
 
-Check `stop_pending` with `agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
+Check `stop_pending` with `shunt --instance work agent history RUN`. An ordinary finish or owner cancellation can settle the run while the slot remains reserved. The supervising daemon stops and reaps its managed descendants before sending the matching acknowledgement. A replacement daemon cannot certify stop for the former process tree. Leave the slot held while investigating. There is no administrative release command.
 
-For older databases and backups, keep their matching binaries. See [Offline database maintenance](offline-backup.md).
+For older databases and backups, keep their matching binaries. See [Offline deployment maintenance](offline-backup.md).
 
 ## Pause runner pickup
 
@@ -446,17 +457,17 @@ shunt runner pause "$runner_id" --base-revision 1
 shunt runner resume "$runner_id" --base-revision 2
 ```
 
-The pause holds new offers, launch reservations, admissions, and claims for that runner across projects. Other runners continue. If pause wins the race with admission, the executor can exit without starting work. The reservation still occupies the slot until a valid start, cancellation, or the existing assignment timeout. Use `shunt agent cancel RUN` to release an abandoned reservation immediately. An already admitted agent can finish work it has claimed and report completion and stop. Exact retries of committed operations keep their original results. Issue detail reports `runner_pickup_paused` when the matching runners are all paused.
+The pause holds new offers, launch reservations, admissions, and claims for that runner across projects. Other runners continue. If pause wins the race with admission, the executor can exit without starting work. The reservation still occupies the slot until a valid start, cancellation, or the existing assignment timeout. Use `shunt --instance work agent cancel RUN` to release an abandoned reservation immediately. An already admitted agent can finish work it has claimed and report completion and stop. Exact retries of committed operations keep their original results. Issue detail reports `runner_pickup_paused` when the matching runners are all paused.
 
 `GET /v1/runners` lists registered runners without credential material. `GET /v1/runners/{id}/pickup` returns `paused`, `revision`, and the active `backoff_until` as Unix seconds (or `null`). `PUT /v1/runners/{id}/pickup` accepts `paused` and `base_revision` and returns only the saved `paused` and `revision` fields. A stale change returns HTTP 409. Resuming does not unpause projects or release a restore hold. The runner's saved setting survives restart and backup/restore.
 
 ## Park and resume an issue
 
-Use the direct user key and the version from `issue show ISSUE`.
+Use the direct user key and the version from `shunt issue show work/ops/42`.
 
 ```sh
-shunt issue park ISSUE --base-version N
-shunt issue resume ISSUE --base-version N
+shunt issue park work/ops/42 --base-version N
+shunt issue resume work/ops/42 --base-version N
 ```
 
 Repeated stalls park an issue automatically. Both kinds of parking keep the issue out of the agent and external actor queues. Manual parking adds no strike. A manual park revokes only the issue's current claim; the run and its other claims continue. Resume clears the park and lets the router choose again. An agent needs a fresh claim, and an external actor needs a current route. If the issue parked for both reasons, resume clears both. A manual park remains recorded if the issue closes and later reopens.
@@ -467,16 +478,16 @@ Restore keeps the backup's recorded parks, not later changes on the source. The 
 
 ## Cancel an agent or revoke a claim
 
-Use the direct user key. List runs that still occupy the configured runner's slot, then inspect the run before canceling it.
+Use the direct user key. List runs in the selected instance that still hold a runner slot, then inspect a run before canceling it.
 
 ```sh
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent list
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work agent list
 ```
 
-`agent list` calls `GET /v1/agents`. Its JSON array shows the run ID, project, workflow, state, runner, model, effort, and status: `assigned`, `running`, or `stop_pending`. A run awaiting verified stop stays in the list until its runner acknowledges stop. Completed runs without a stop hold are omitted. Use `agent history RUN` to inspect a run after it leaves the list.
+`agent list` calls `GET /v1/agents`. Its JSON array shows the run ID, project, workflow, state, runner, model, effort, and status: `assigned`, `running`, or `stop_pending`. A run awaiting verified stop stays in the list until its runner acknowledges stop. Completed runs without a stop hold are omitted. Use `shunt --instance work agent history RUN` to inspect a run after it leaves the list.
 
 ```sh
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" agent cancel "$run"
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" --instance work agent cancel "$run"
 ```
 
 Cancellation ends the run's authority and revokes its outstanding claims without strikes. Each released issue keeps its current workflow entry and returns to ordinary eligibility checks. An admitted run retains the runner slot until the matching executor and its managed descendants have stopped and the supervising daemon has reported exact stop proof. A replacement daemon cannot verify stop for the prior daemon's process tree.
@@ -487,26 +498,26 @@ Use the claim ID from `issue show` to release only one claim on a running agent.
 issue revoke "$id" --claim "$claim"
 ```
 
-The issue keeps its workflow entry, and the agent keeps its other claims. Cancel uses `POST /v1/agents/{id}/cancel`. With a selected project, revoke uses `POST /v1/projects/{project}/issues/{id}/claims/{claim}/revoke`; the issue and owning run must belong to that project. A bare issue UUID still uses the configured-project revoke path. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
+The issue keeps its workflow entry, and the agent keeps its other claims. Cancel uses `POST /v1/agents/{id}/cancel`. With a selected project, revoke uses `POST /v1/projects/{project}/issues/{id}/claims/{claim}/revoke`; the issue and owning run must belong to that project. For a UUID, select its project. A successful request and an exact replay return HTTP 204. Replays of an old run or claim do not change its replacement.
 
 ## Resume a parked issue
 
 An issue parks after three consecutive stalls and stays out of both the agent and external actor queues. An accepted finish adds a strike to each outstanding claim still on its current entry. A verified exit or crash of the matching active executor before an accepted finish also adds a strike. Lease expiry, owner cancellation, and claim revocation leave existing strikes unchanged. An agent transition or confirmed blocker handoff clears the issue's strikes.
 
-Use the direct owner key and the version you observed in `issue show`. Set `id` to a project-qualified issue reference such as `ops/42`, or use a number with `SHUNT_PROJECT` set. A bare UUID still uses the configured project.
+Use the direct owner key and the version you observed in `issue show`. Set `id` to a project-qualified issue reference such as `work/ops/42`, or select the project for a UUID or bare number.
 
 ```bash
-version=$(SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue show "$id" | jq -er .version)
-SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" "$bin" issue resume "$id" --base-version "$version"
+version=$(SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue show "$id" | jq -er .version)
+SHUNT_API_KEY="$user_key" SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" issue resume "$id" --base-version "$version"
 ```
 
 Resume clears that issue's strikes, advances its version once, and records `issue_retry_resumed`. The issue keeps its workflow entry and returns to ordinary routing and pickup checks. Resolve open prerequisites before resuming. Resume uses `POST /v1/projects/{project}/issues/{id}/resume` for selected projects. A stale version or a restore hold returns HTTP 409. A stale version on the project-qualified path tells you where to fetch that exact issue. After a lost response, read the current issue and its activity before attempting another resume.
 
 ## Configure project agent pairs
 
-A fresh database enables `local-command` with effort `fixed` for the default project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. Without a declaration file, the local command runner offers only the fixed pair.
+A fresh named instance enables `local-command` with effort `fixed` for the `default` project's Starter Implement state. Other project and state combinations require an explicit setting. A missing setting holds fresh pickup as unconfigured. An empty pair list disables pickup for that state. Without a declaration file, the local command runner offers only the fixed pair.
 
-Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt workflow definition show "$workflow_id"`. Select a project by ID. If you omit `--project`, set `SHUNT_PROJECT`. This example starts with an unconfigured state.
+Use the direct-user key. Find the default workflow with `shunt --project "$project" project show`, then read its state UUIDs with `shunt --instance work workflow definition show "$workflow_id"`. Set `project` to an `instance/project` reference such as `work/ops`. If you omit `--project`, set `SHUNT_PROJECT`. This example starts with an unconfigured state.
 
 ```bash
 shunt --project "$project" project agent-pairs "$state_id"
@@ -525,30 +536,35 @@ A stale revision returns HTTP 409. Read the setting again before retrying a chan
 The daemon uses its runner key to open `POST /v1/work-availability` with its declaration. To run more than one local command at once, use `shunt runner --declaration PATH -- COMMAND`. The JSON file supplies a runner-wide slot limit and group limits. Each group lists the model and effort pairs that the trusted command can handle. For example:
 
 ```json
-{"version":1,"sequence":1,"total_slots":2,"groups":[
-  {"id":"a","slots":1,"pairs":[{"model":"fixture-a","effort":"high","harness":"local-command"}]},
-  {"id":"b","slots":1,"pairs":[{"model":"fixture-b","effort":"low","harness":"local-command"}]}
-]}
+{
+  "version": 1,
+  "sequence": 1,
+  "total_slots": 2,
+  "groups": [
+    {"id":"a","slots":1,"pairs":[{"model":"fixture-a","effort":"high","harness":"local-command"}]},
+    {"id":"b","slots":1,"pairs":[{"model":"fixture-b","effort":"low","harness":"local-command"}]}
+  ],
+  "enabled_agents": [{
+    "instance_id": "work",
+    "project_id": "default",
+    "workflow": "66978f1f-b3c7-4f83-8af8-a5a69c2b8b0d",
+    "state": "b27b9e16-41d0-486a-90cf-b0681f9a0056"
+  }]
+}
 ```
 
-Configure the same pairs for the project state. Shunt passes the selected pair to the command in the launch JSON; it does not install or discover a model for the command. To scope a file-based declaration to selected states, put the `enabled_agents` list in the file rather than also passing `--enable-agent`.
-
-Without a file, the daemon sends this declaration:
-
-```json
-{"version":1,"sequence":1,"total_slots":1,"groups":[{"id":"local","slots":1,"pairs":[{"model":"local-command","effort":"fixed","harness":"local-command"}]}]}
-```
+Configure the same pairs for the project state. Shunt passes the selected pair to the command in the launch JSON; it does not install or discover a model for the command. A file-based declaration must include the `enabled_agents` list with an `instance_id`, `project_id`, `workflow`, and `state` per scope. Do not also pass `--enable-agent`. Without a file, the daemon uses one slot and the fixed `local-command` pair.
 
 The response header `Shunt-Runner-Generation` identifies the active connection. A new connection with the same runner key supersedes it without affecting other runners. Use that runner's key and `PUT /v1/runner/declarations/{generation}` to replace the declaration with a higher sequence. Both declaration routes accept up to 4 KiB of JSON. A stale generation returns HTTP 409. A group with a reservation must retain its ID even if its pairs are withdrawn.
 
-Use `shunt runner --enable-agent PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND` to limit this daemon to an exact tuple. Repeat the flag to enable more tuples within the 4 KiB declaration limit. The default declaration has one slot. Use canonical IDs. Without an explicit tuple list, the runner accepts eligible work only in the configured project. With explicit tuples, the next offer starts after the last project that reserved the slot and skips projects without eligible work. Offer and queue selection use issue-number order within a project. A previously offered tuple can still register if it remains eligible and the project still has the next turn. The flag sends an `enabled_agents` list of objects with `project_id`, `workflow`, and `state`. A declaration replacement with an empty list withdraws all tuples. Withdrawing a tuple holds new launches and claims for it. Existing claims can finish, and the runner slot remains reserved until the existing recovery or verified-stop path releases it.
+Use `shunt runner --enable-agent INSTANCE_ID/PROJECT_ID/WORKFLOW_UUID/STATE_UUID -- COMMAND` to enable an exact scope without a declaration file. Repeat it to enable more scopes within the 4 KiB limit. Use canonical IDs and select at least one scope to get work. The slot budget is shared across every enabled instance and project. A declaration replacement with an empty list withdraws all tuples. Withdrawing a tuple holds new launches and claims for it. Existing claims can finish, and the runner slot remains reserved until the existing recovery or verified-stop path releases it.
 
-1. Each availability frame contains `generation`, `project_id`, `workflow`, and `state`. Explicit tuples can offer work in sibling projects. With an omitted tuple list, offers remain in the configured project. An offer reserves no issue.
+1. Each availability frame identifies a generation and an instance, project, workflow, and state. An offer reserves no issue.
 2. The runner posts the observation as `available` with a request UUID in `request` to `POST /v1/agent-launches`. Registration uses a permitted model and effort pair with room in both its group and the runner, reserves one slot, and returns `run_id`, `run_key`, `model`, and `effort`. An authorized retry on the active connection with the same request ID, project, workflow, and state returns the same live run.
 3. The executor admits the run at `POST /v1/runs/{id}/start` with its execution ID. It reads the frozen launch with `GET /v1/runs/{id}/launch?execution_id=UUID`. Start can return HTTP 503 if there is no longer eligible work for that state or capacity cannot support the registered pair. A run that has started retains its reservation until verified stop.
 4. The admitted command reads `issue queue`, chooses a candidate, and sends the complete candidate to `issue claim --candidate`. A candidate contains the issue UUID, issue number, and version. The server checks the observed version and current route and eligibility when committing the claim. It records the state entry itself. A route change alone leaves the candidate usable if the issue becomes eligible for that agent again at the same version. Re-entry advances the issue version, so an earlier candidate is stale. Use the same request ID and candidate to retry a claim after a lost response. An agent can hold multiple claims on its slot.
 
-Use `issue list --claimed` with a run key to list your outstanding claims in acquisition order. The usual filters and JSON output still apply. Continue with `--claimed --cursor` and the same filters. Later pages stay within the first page's claim horizon: new claims do not appear, released claims disappear, and visible issue details reflect their current values. The server rejects a cursor for another execution, another filter, or an ordinary issue list.
+Use `issue list --claimed` with a run key to list your outstanding claims in acquisition order. The CLI sends one request to `GET /v1/issues` at the deployment origin, with `run_id`, `execution_id`, `claimed=true`, and any list filters. The usual filters and JSON output still apply. Continue with `--claimed --cursor` and the same filters. Later pages stay within the first page's claim horizon: new claims do not appear, released claims disappear, and visible issue details reflect their current values. The server rejects a cursor for another execution, another filter, or an ordinary issue list.
 
 When the local daemon runs several agents, each has a separate supervisor. One does not acknowledge a stop for another. If a supervisor disappears, the daemon stops accepting work and reaps its adopted children without stopping healthy siblings. The missing supervisor’s reservation stays held. If the daemon disappears but a supervisor survives, that supervisor stops and reaps its own executor before reporting the exact stop. A replacement daemon cannot certify the former process tree.
 
@@ -562,7 +578,7 @@ A successful replacement returns its revision and source. HTTP 409 means the bas
 
 ## Direct blockers
 
-Use the direct user key to create and edit blocking relations. Pass the blocker first and the blocked issue second. In the existing shell, set `p` to the prerequisite and `d` to the issue it blocks. Each can be a project-local issue number, a qualified reference such as `"ops/42"`, or a UUID.
+Use the direct user key to create and edit blocking relations. Pass the blocker first and the blocked issue second. In the existing shell, set `p` to the prerequisite and `d` to the issue it blocks. Each can be a project-local issue number, a qualified reference such as `"work/ops/42"`, or a UUID.
 
 ```bash
 issue block "$p" "$d"
@@ -573,7 +589,7 @@ issue unblock "$p" "$d"
 
 At creation, repeat `--blocked-by ID` for prerequisites and `--blocks ID` for existing dependents. Shunt commits the new issue and the complete set of links together. Reuse the request ID and the same task and sets after a lost response. A retry returns the original issue ID even if someone later edits its links. Repeated additions and absent removals succeed silently. A cycle or self-link fails the whole write.
 
-The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Direct-owner duplicate edits stay in the configured project. With the run key and admitted execution's environment, use the same commands. Both endpoints must be in the run's project, and the run must have a live claim on at least one of them. The server finds that claim; the CLI does not need its ID.
+The direct owner can add or remove a blocker between existing issues in two projects in this instance. Both projects must be open for an actual edit. Initial links stay in the new issue’s project. Duplicate edits stay within one project. With the run key and admitted execution's environment, use the same commands. Both endpoints must be in the run's project, and the run must have a live claim on at least one of them. The server finds that claim; the CLI does not need its ID.
 
 For HTTP, use `PUT` or `DELETE` on `/v1/issues/{dependent}/blockers/{prerequisite}`. For a numbered owner operand, also send its project ID as `dependent_project` or `prerequisite_project` in the query. Shunt resolves both operands in the write request. A run can also use bare numbers in its own project. If it sends a project ID for either operand, that ID must match the run’s project or be `auto`. It sends `run_id` and `execution_id` in the query and its run key in the authorization header. The server checks authority even for repeated additions or absent removals. A restore hold prevents the write.
 
@@ -585,7 +601,7 @@ A prerequisite clears its hold when the canonical issue reaches its terminal sta
 
 Only an issue without a duplicate target can enter an agent queue. If A points to B and B points to C, C is the canonical issue for both aliases. Each alias keeps its own workflow, prerequisites and run history. A prerequisite declared only on A does not hold C.
 
-Use the direct user key for issues in the configured project. Operands accept UUIDs or `PROJECT/NUMBER`; bare numbers use `SHUNT_PROJECT`. Each numbered operand selects its project independently, and all operands must belong to the same project. The owner CLI sends the operands in one write request; the server looks up the numbers. With references in `alias`, `first` and `second`, run these commands in the guide's shell.
+Use the direct user key for issues in a selected project. Operands accept UUIDs or `INSTANCE/PROJECT/NUMBER`; bare numbers use `SHUNT_PROJECT`. Each numbered operand selects its project independently, and all operands must belong to the same project. The owner CLI sends the operands in one write request; the server looks up the numbers. With references in `alias`, `first` and `second`, run these commands in the guide's shell.
 
 ```bash
 issue duplicate add "$alias" "$first"
@@ -594,7 +610,7 @@ issue show "$alias"
 issue duplicate remove "$alias" "$second"
 ```
 
-With a run key, use UUIDs, bare numbers, or `PROJECT/NUMBER` from the run’s project. The CLI makes one request and uses `auto` when the alias does not name the project. Add and remove require a live claim on either endpoint in its current state entry. Move requires a live claim on the alias or live claims on both the old and new direct targets.
+With a run key, use UUIDs, bare numbers, or `INSTANCE/PROJECT/NUMBER` from the run’s project. The CLI makes one request and uses `auto` when the alias does not name the project. Add and remove require a live claim on either endpoint in its current state entry. Move requires a live claim on the alias or live claims on both the old and new direct targets.
 
 To create an alias, include `--duplicate-of ID` with the task and any initial blocker links. A create retry must use the original declared target. The server commits the issue and all its links together.
 
@@ -613,7 +629,7 @@ SHUNT_SERVER="$url" "$bin" issue create --request-id "$request_id" \
     --title 'Review this proposed prerequisite' --blocks "$issue_uuid"
 ```
 
-Save the returned issue ID. Use `--blocked-by` for an existing prerequisite, or omit both flags for a standalone issue. Both flags accept an issue UUID, a bare number in the run’s project, or `PROJECT/NUMBER` in that same project. Neither requires a claim. Retry with the same request ID and fields to recover the original issue while the run remains authorized.
+Save the returned issue ID. Use `--blocked-by` for an existing prerequisite, or omit both flags for a standalone issue. Both flags accept an issue UUID, a bare number in the run’s project, or `INSTANCE/PROJECT/NUMBER` in that same project. Neither requires a claim. Retry with the same request ID and fields to recover the original issue while the run remains authorized.
 
 Each child starts in quarantine. A member or an explicitly authorized integration reviews the child at the version they inspected. Set `decision` to `approve` or `reject` and use that child’s ID and version.
 
@@ -621,7 +637,7 @@ Each child starts in quarantine. A member or an explicitly authorized integratio
 issue "$decision" "$child" --base-version "$child_version"
 ```
 
-Use `PROJECT/NUMBER` or select a project for a UUID. The configured-project HTTP form `POST /v1/issues/{id}/review` remains direct-user only. `POST /v1/projects/{project}/issues/{id}/review` also accepts an integration with `review-proposals` in that project. Both take `decision` and `base_version`.
+Use `INSTANCE/PROJECT/NUMBER` or select a project for a UUID. Use `POST /v1/projects/{project}/issues/{id}/review` with `decision` and `base_version`. This endpoint also accepts an integration with `review-proposals` in that project.
 
 Approval starts the proposal’s first workflow entry in the current initial state. Rejection retains the issue and withdraws its blocking effect, including through aliases. A withdrawn blocker row has `withdrawn: true`. Its `complete` field still describes the canonical issue’s workflow. Review records the direct user or named integration and does not change execution consent. A second decision returns HTTP 409.
 
@@ -635,7 +651,7 @@ Use the issue reference and version you observed. The command reads `SHUNT_AGENT
 
 A handoff records the effective blockers and releases that claim in one transaction, including when every blocker is in another project. The agent receipt lists only the blocker pairs visible in its project. If any pairs were omitted, the receipt includes `has_hidden_blocker: true`. An identical retry while the run remains active returns the same projected receipt after blockers clear. Owner history retains the full recorded proof. An ordinary finish credits the handoff as progress even if the process exits with an error. Inspect the claim’s `handoff` in `agent history` or `issue show --run`.
 
-Use `agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. `runner_name` and `harness` are launch-time values. The runner declares a bounded harness ID on each model/effort pair; the built-in local command declares `local-command`. This records the runner's configuration, not a verified provider identity or an executable path. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. Both accept the same project-qualified references and shell default as plain owner `issue show`. For a numbered issue reference, the CLI reads history in one request via `GET /v1/projects/{project}/issues/{number}/runs/{run_id}` and usage via the same path with `/usage` appended. Both reads require the issue and run to belong to that project and the run to have claimed that issue. A bare issue UUID still uses the corresponding unqualified path. The usage response returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
+Use `shunt --instance work agent history "$run_id"` to inspect the run’s stable `project_id`, requested model and effort, claim outcomes, logs, and settlement. `runner_name` and `harness` are launch-time values. The runner declares a bounded harness ID on each model/effort pair; the built-in local command declares `local-command`. This records the runner's configuration, not a verified provider identity or an executable path. The `issue show --run` response includes the same project ID in `run.project_id`. `issue show` lists up to 32 entries in `recent_claims`. Its `--run` option and `issue usage "$issue_id" --run "$run_id"` require that the run claimed that issue. Both accept the same project-qualified references and shell default as plain owner `issue show`. For a numbered issue reference, the CLI reads history in one request via `GET /v1/projects/{project}/issues/{number}/runs/{run_id}` and usage via the same path with `/usage` appended. Both reads require the issue and run to belong to that project and the run to have claimed that issue. Select the project for a UUID. The usage response returns `usage_scope: "agent_run"`, which identifies the run as the unit of reporting. The report's own `usage.scope` carries provider or harness measurement scope. A run with several claims can be inspected through each claimed issue. These reads return the same run-level report with no per-issue allocation. Usage is null unless a finish includes accepted usage. Unknown counters are null, and a reported zero remains zero. The original JSON is preserved in `usage.raw` and is limited to 16 KiB at ingestion.
 
 The executor passes a fresh `SHUNT_USAGE_FILE` path to the trusted command for each attempt. Write the complete JSON report there before the command exits, including on a nonzero exit. The executor reads the report and removes its temporary capture directory on normal exit. The daemon removes the attempt directory after it verifies that the execution tree has stopped. This also covers an executor killed while the daemon remains in control. A missing, invalid or oversized report leaves usage unknown. Keep credentials out of the report.
 
@@ -643,27 +659,27 @@ Loss of the daemon or host before cleanup, failure to verify local stop, or a fi
 
 ### Export settled agent runs by time
 
-Use the direct user key with `usage export` to extract usage and settlements. Set `SHUNT_PROJECT` or put `--project` with the project ID before `usage`.
+Use the direct user key with `usage export` to extract usage and settlements. Set `SHUNT_PROJECT` or put `--project` with `instance/project` before `usage`.
 
 ```sh
-SHUNT_SERVER="$url" SHUNT_PROJECT=default "$bin" usage export --since 1767225600 --until 1767312000
-SHUNT_SERVER="$url" "$bin" --project ops usage export --since 1767225600 --until 1767312000
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" usage export --since 1767225600 --until 1767312000
+SHUNT_SERVER="$url" "$bin" --project work/ops usage export --since 1767225600 --until 1767312000
 ```
 
 The time window uses Unix seconds in UTC and includes the start but excludes the end. The settlement event supplies the timestamp. Rows follow settlement time, then activity sequence, then run ID. Each row includes a run ID, settlement timestamp, outcome or recovery reason, and recorded usage with `usage_scope: "agent_run"`. There is one row per settled run. Runs without accepted usage have a null usage value. Keep the raw report and its scope when processing cumulative counters.
 
-The API is `GET /v1/runs/usage` for the configured project or `GET /v1/projects/{project}/runs/usage` with a stable project ID. Both use the query parameters `since` and `until` and return an `items` array and `next_cursor`. Pass that cursor with the same project and time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
+The API is `GET /v1/projects/{project}/runs/usage` with a stable project ID. It uses the query parameters `since` and `until` and return an `items` array and `next_cursor`. Pass that cursor with the same project and time bounds to continue. Each page returns up to 32 settled runs. The query uses an index to seek directly into the time window. A null cursor ends the export. The first page fixes the last activity sequence, so subsequent pages exclude settlements committed after the scan began.
 
 ## Attach issue evidence
 
 ```sh
-SHUNT_SERVER="$url" "$bin" artifact attach "$id" test-output --file ./result.txt \
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact attach "$id" test-output --file ./result.txt \
     --base-version "$issue_version" --request-id "$request_id"
-SHUNT_SERVER="$url" "$bin" artifact list "$id"
-SHUNT_SERVER="$url" "$bin" artifact current "$id" test-output
-SHUNT_SERVER="$url" "$bin" artifact show "$id" test-output --json
-SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --out ./saved-result.txt
-SHUNT_SERVER="$url" "$bin" artifact get "$id" test-output --version 1 --out ./earlier-result.txt
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact list "$id"
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact current "$id" test-output
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact show "$id" test-output --json
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact get "$id" test-output --out ./saved-result.txt
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact get "$id" test-output --version 1 --out ./earlier-result.txt
 ```
 
 Each exact name on an issue has one history, numbered from 1. Attaching or reaffirming appends a version, even when the new value has a different kind. The receipt includes `version` (the number for this name), `version_id` (the immutable UUID for workflow evidence), and `issue_version` at publication. Use the current issue version from `issue show` when attaching. Keep the request UUID to recover the same receipt after a lost response. An exact retry keeps its number. A changed request, including reuse of the request ID for a different source kind, or a stale issue version returns HTTP 409.
@@ -674,21 +690,21 @@ An admitted agent can attach a non-folder artifact using its live claim, an issu
 
 ### Inspect and download a version
 
-Owner commands accept `PROJECT/NUMBER`. A bare number uses `SHUNT_PROJECT`. A bare UUID uses the configured-project endpoint. Numbered metadata commands send one request. File and folder transfers use the issue reference in their existing requests: upload still sends the content, and download still fetches the chosen version and its bytes or manifest and members.
+Owner commands accept `INSTANCE/PROJECT/NUMBER`. A bare number uses `SHUNT_PROJECT`. Select the project for a UUID. Numbered metadata commands send one request. File and folder transfers use the issue reference in their existing requests: upload still sends the content, and download still fetches the chosen version and its bytes or manifest and members.
 
 `artifact list` returns up to 32 names in ascending order. Pass `next_after` to `--after` for the next page. `artifact show` returns the current version and up to 32 older versions in descending numeric order. Pass `next_before` to `--before` for the next page. Only `show` prints folder manifests. Use `--json` for machine-readable list and show output.
 
 `artifact get` downloads the current version by default. Use `--version` with a positive number to select an older version. Pass a fresh path to `--out`: Shunt creates a file for file, text, and URL artifacts, or a directory for folder snapshots. An existing path stays intact.
 
-The owner API resolves metadata at `GET /v1/projects/{project}/issues/{id}/artifacts?name=...` with optional numeric `version`. The configured-project form omits `/projects/{project}`. List names at `/artifacts/names` with optional `after`, or read history at `/artifacts/versions` with `name` and optional `before`. To read immutable contents, use the returned `version_id` at `/artifacts/{version_id}`, or use `/folders/{version_id}` and `/folders/{version_id}/member?path=...` for a folder’s manifest and members.
+The owner API resolves metadata at `GET /v1/projects/{project}/issues/{id}/artifacts?name=...` with optional numeric `version`. List names at `/artifacts/names` with optional `after`, or read history at `/artifacts/versions` with `name` and optional `before`. To read immutable contents, use the returned `version_id` at `/artifacts/{version_id}`, or use `/folders/{version_id}` and `/folders/{version_id}/member?path=...` for a folder’s manifest and members.
 
 ### Attach and retrieve a folder snapshot
 
 ```sh
-SHUNT_SERVER="$url" "$bin" artifact attach "$id" proof --folder ./results \
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact attach "$id" proof --folder ./results \
     --base-version "$issue_version" --request-id "$request_id"
-SHUNT_SERVER="$url" "$bin" artifact show "$id" proof
-SHUNT_SERVER="$url" "$bin" artifact get "$id" proof --version 1 --out ./saved-proof
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact show "$id" proof
+SHUNT_SERVER="$url" SHUNT_PROJECT=work/default "$bin" artifact get "$id" proof --version 1 --out ./saved-proof
 ```
 
 On Linux with procfs at `/proc`, choose a source directory you control and keep it stable during the upload. Shunt snapshots regular files, including dotfiles and empty files. It rejects symlinks, special files, empty directories, and invalid paths. Download requires an existing parent directory you control, on a case-sensitive filesystem with no-replace rename. Shunt validates the manifest, checks every member's length and SHA-256, and publishes the complete directory without replacing anything.
@@ -699,28 +715,24 @@ Offline backup includes all versions and validates their numbering, content hash
 
 ## Create and list projects
 
-Use the direct owner key. Run `shunt project list` to see project IDs, names, and default workflows. Names may contain 1 to 512 UTF-8 bytes. Shunt preserves case and spaces. Continue with `--after` using the returned `next_after` when present. To create a project, first inspect the shared workflow definition to get its current revision.
+Use the direct owner key. Run `shunt --instance work project list` to see project IDs, names, and default workflows. Names may contain 1 to 512 UTF-8 bytes. Shunt preserves case and spaces. Continue with `--after` using the returned `next_after` when present. To create a project, first inspect the shared workflow definition to get its current revision.
 
 ```sh
-shunt project create ops --name 'Ops / Night Shift' --workflow-id "$workflow_id" --workflow-revision "$revision"
-shunt --project ops issue list
+shunt project create work/ops --name 'Ops / Night Shift' --workflow-id "$workflow_id" --workflow-revision "$revision"
+shunt --project work/ops issue list
 ```
 
 ## Select an owner project
 
-Set `SHUNT_PROJECT` to a project ID. Project names are labels, not selectors. For owner issue list, create and show, context, usage export, and project settings, `--project ID` overrides the environment. Commands that need a project fail if neither a qualified reference nor a project ID is supplied. Use `shunt project list` to find IDs.
+Set `SHUNT_PROJECT=work/ops` for a local CLI default. Project IDs are references; names are labels. An explicit `--project work/ops` overrides the environment on commands that accept it. An `instance/project/number` issue operand supplies the project directly. Use `shunt --instance work project list` to find project IDs. There is no server-selected default for a human request: even the bootstrap project is selected as `work/default`.
 
-Run commands that take an issue reference accept a UUID, a project ID followed by `/NUMBER`, or a bare number in the run's project. `SHUNT_PROJECT` does not change that project. A numbered `issue show` uses the supplied project ID or the reserved `auto` path. The server accepts `auto` only for an authenticated live run and checks that any explicit ID matches the run's project. All command permissions still apply. Integration actions and transitions, and the existing workflow activity stream, still take issue UUIDs.
+With a run key, use an issue UUID, a bare number, or a qualified number that matches the admitted instance and project. `SHUNT_PROJECT` does not change that scope. A numbered `issue show` without a selector uses the run-only `auto` path. An explicit `--project work/ops` for `issue show` must also match the admitted scope. Integration actions and transitions can use the explicit qualified paths; the compatibility workflow activity stream still takes issue UUIDs in the explicitly selected instance.
 
-For owner issue operations and the artifact commands that take an issue, `PROJECT/NUMBER` overrides `SHUNT_PROJECT`. Owner edit, move, park, resume, revoke, approve, and reject send numbered references with the write, without a lookup request. Bare numbers use the shell's `SHUNT_PROJECT`. UUIDs skip project lookup. Blocker operands can name separate projects.
-
-Project list and create, workflow definition commands, offline commands, and run-key operations ignore the shell default. Numbered references for resume, claim revoke, duplicate edits, and folder operations follow the same project rules. Duplicate edits remain limited to the configured project. UUID handling is unchanged.
-
-Additional projects support owner issue creation, list, detail, and task edits. Enable a sibling project and state explicitly in the local runner declaration. The unqualified external actor queue uses the configured project. For granted sibling access, see [Follow qualified project activity](#follow-qualified-project-activity). Backup and held restore retain all project records and their issue histories.
+Use `--instance work` for instance-wide workflow, integration, membership grant, and agent commands. Runner registry commands, member account key management, and offline deployment maintenance do not use that selector.
 
 ## Change the project default workflow
 
-Use the direct owner key. Run `shunt --project ID project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt --project ID project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. The selector takes a project ID. Omitting it uses `SHUNT_PROJECT`. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
+Use the direct owner key. Run `shunt --project INSTANCE/PROJECT project show` to read `default_workflow_id` and `default_workflow_revision`. Run `shunt --project INSTANCE/PROJECT project set-default-workflow WORKFLOW_ID --base-revision N` with that revision and an installed workflow ID. The selector takes `instance/project`. Omitting it uses `SHUNT_PROJECT`. If the revision is stale, inspect the project again. A restore hold prevents changing the default until activation.
 
 New owner-created issues use the current revision of the project default. Existing issues keep their workflow, current state, and claim. To retry a create, reuse its request ID, project, task, and links.
 
@@ -731,10 +743,10 @@ The HTTP update uses `PUT /v1/projects/{project_id}/default-workflow` with `base
 Use the owner key to manage one named actor's explicit project grant:
 
 ```sh
-shunt integration grant show tracer
-shunt integration grant set tracer ops --capability direct-move --base-version VERSION
-shunt integration grant set tracer --all --base-version VERSION
-shunt integration grant revoke tracer --base-version VERSION
+shunt --instance work integration grant show tracer
+shunt --instance work integration grant set tracer ops --capability direct-move --base-version VERSION
+shunt --instance work integration grant set tracer --all --base-version VERSION
+shunt --instance work integration grant revoke tracer --base-version VERSION
 ```
 
 Copy the current `version` from `show` before each change. Pass it unchanged as
@@ -765,7 +777,7 @@ Add `--capability review-proposals` to `integration grant set ACTOR PROJECT` wit
 
 Add `--capability manage-context` or `--capability manage-journals` to `integration grant set` with the observed grant version. Each capability grants read and write access to that resource only, in the granted projects. Both are off by default. Replacing the grant without a capability removes it.
 
-Use the ordinary `context` and `journal` commands with an explicit project ID. With `--capability manage-context`, listing and revision reads include only items in that project. Writes cannot take over an item in another scope or move it into or out of the project. Neither capability grants access to instance-wide context, including historical revisions.
+Use the ordinary `context` and `journal` commands with an explicit `instance/project` selector. With `--capability manage-context`, listing and revision reads include only items in that project. Writes cannot take over an item in another scope or move it into or out of the project. Neither capability grants access to instance-wide context, including historical revisions.
 
 With `--capability manage-journals`, append and rewrite retain the named integration as author. An exact retry can recover the receipt after key rotation if the original grant is still current. Replacing or revoking the grant ends that retry authority. Archived projects reject new writes, and restore disables integration credentials and withdraws their grants.
 
@@ -774,7 +786,7 @@ With `--capability manage-journals`, append and rewrite retain the named integra
 Add `--capability create-issue` when setting a grant to allow that actor to create ordinary issues in the granted scope. The capability does not allow direct moves, changes to personal runner consent, or quarantine approval. Replacing the grant without `--capability create-issue` removes creation authority.
 
 ```sh
-shunt --project ops issue create --title "Check the scheduled build" --blocked-by ops/42
+shunt --project work/ops issue create --title "Check the scheduled build" --blocked-by work/ops/42
 ```
 
 The HTTP equivalent is `POST /v1/projects/{project}/issues`. Select a project explicitly and use references from that project. New issues start in its default workflow and do not enter quarantine. The request does not accept a requested state. A workflow cannot start in a terminal state, so this endpoint does not create done issues.
@@ -783,20 +795,20 @@ In a never-shared instance, the owner's runners are opted in by default. In an i
 
 ## Pause project pickup
 
-Use the direct owner key. Run `shunt --project ID project show` to read the saved `paused` setting and its `revision`. Pass that revision to `shunt --project ID project pause --base-revision N` or `shunt --project ID project resume --base-revision N`. The selector takes a project ID. Omitting it uses `SHUNT_PROJECT`.
+Use the direct owner key. Run `shunt --project INSTANCE/PROJECT project show` to read the saved `paused` setting and its `revision`. Pass that revision to `shunt --project INSTANCE/PROJECT project pause --base-revision N` or `shunt --project INSTANCE/PROJECT project resume --base-revision N`. The selector takes `instance/project`. Omitting it uses `SHUNT_PROJECT`.
 
 Read or update pickup at `/v1/projects/{project_id}/pickup`. PUT accepts `base_revision` and `paused`.
 
-`agent_pickup_supported` is true for the configured project and for sibling projects named by the connected runner. The saved `paused` setting is separate. Issue detail shows `runner_unavailable` for a sibling issue without a matching tuple and `project_pickup_paused` when the project is paused.
+The `agent_pickup_supported` field is true for the bootstrap project and for projects declared by a connected runner. It does not mean a compatible slot is available. The saved `paused` setting is separate.
 
-Both the configured project and sibling projects use repository declarations resolved from launch context. With no declaration, work can run in an empty workspace. Invalid declarations keep the tuple out of offers and fresh registration; issue detail shows `repository_declaration_invalid`. If a Git lookup fails during admission, issue detail shows `repository_unavailable` while that reservation and declaration remain current. Correct the declaration and cancel an abandoned pending run as the owner, or let it expire. A failed lookup does not release the slot by itself.
+All projects use repository declarations resolved from launch context. With no declaration, work can run in an empty workspace. Invalid declarations keep the tuple out of offers and fresh registration; issue detail shows `repository_declaration_invalid`. If a Git lookup fails during admission, issue detail shows `repository_unavailable` while that reservation and declaration remain current. Correct the declaration and cancel an abandoned pending run as the owner, or let it expire. A failed lookup does not release the slot by itself.
 
 A pause holds new agent work. Existing claims can finish, and authorized actor actions remain available while the project is unarchived. Resume rechecks the current route and capacity. A restore hold still requires separate fenced activation.
 
 ## Archive or unarchive a project
 
-Pause pickup first. Use `shunt --project ID project show` to read `archived` and `archive_revision`. Run `shunt --project ID project archive --base-revision N` with that archive revision. Archive refuses while the project has a pending reservation, live claim, running agent, or unresolved verified-stop hold. Let the existing run finish or cancel it explicitly with `shunt agent cancel RUN`. For an admitted run, wait for its supervising runner to verify stop. Omitting `--project` uses `SHUNT_PROJECT`.
+Pause pickup first. Use `shunt --project INSTANCE/PROJECT project show` to read `archived` and `archive_revision`. Run `shunt --project INSTANCE/PROJECT project archive --base-revision N` with that archive revision. Archive refuses while the project has a pending reservation, live claim, running agent, or unresolved verified-stop hold. Let the existing run finish or cancel it explicitly with `shunt --instance work agent cancel RUN`. For an admitted run, wait for its supervising runner to verify stop. Omitting `--project` uses `SHUNT_PROJECT`.
 
-Archived projects remain readable, including their agent-pair settings. They accept no fresh work or project writes, including changes to agent-pair settings. Run `shunt --project ID project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `project resume --base-revision N` with the pickup `revision` from `project show`.
+Archived projects remain readable, including their agent-pair settings. They accept no fresh work or project writes, including changes to agent-pair settings. Run `shunt --project INSTANCE/PROJECT project unarchive --base-revision N` with the current archive revision to restore writes. Pickup stays paused. To resume pickup, run `shunt --project INSTANCE/PROJECT project resume --base-revision N` with the pickup `revision` from `project show`.
 
 The HTTP update uses `PUT /v1/projects/{project_id}/archive` with `base_revision` and `archived`. An exact retry of a committed change returns the current project status without repeating the update.

@@ -6,24 +6,30 @@ pub(crate) use record_activity::verify_persisted_runs;
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use ring::digest::{Context as Digest, SHA256};
-use rusqlite::{
-    Connection, OpenFlags,
-    backup::{Backup, StepResult},
-};
+use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tempfile::TempDir;
+#[cfg(test)]
+use {
+    rusqlite::backup::{Backup, StepResult},
+    serde::Deserialize,
+    std::io::Write,
+};
 
+#[cfg(test)]
 const DATABASE: &str = "shunt.sqlite";
+#[cfg(test)]
 const MANIFEST: &str = "manifest.json";
 
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -491,6 +497,7 @@ pub(crate) fn publish(staging: TempDir, target: &Path) -> Result<()> {
         .context("destination published but parent sync failed; verify durability before use")
 }
 
+#[cfg(test)]
 fn require_standalone(db: &Connection) -> Result<()> {
     ensure!(
         !db.query_row(
@@ -503,6 +510,7 @@ fn require_standalone(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn backup(source: &Path, target: &Path, reference: &Connection) -> Result<Report> {
     let source = path(source)?;
     let target = path(target)?;
@@ -561,6 +569,7 @@ pub fn backup(source: &Path, target: &Path, reference: &Connection) -> Result<Re
     Ok(report)
 }
 
+#[cfg(test)]
 fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Report> {
     let names: Vec<_> = fs::read_dir(bundle)?
         .take(3)
@@ -597,12 +606,14 @@ fn checked_copy(bundle: &Path, dest: &Path, reference: &Connection) -> Result<Re
     Ok(report)
 }
 
+#[cfg(test)]
 pub fn verify(bundle: &Path, reference: &Connection) -> Result<Report> {
     let scratch = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
     checked_copy(&path(bundle)?, &scratch.path().join(DATABASE), reference)
 }
+#[cfg(test)]
 pub fn restore(bundle: &Path, target: &Path, reference: &Connection) -> Result<Report> {
     let bundle = path(bundle)?;
     let target = path(target)?;
@@ -662,45 +673,6 @@ pub(crate) fn prepare_restore(
         restored_sha256: fingerprint(file)?.1,
     });
     Ok(report)
-}
-
-#[derive(clap::Subcommand)]
-pub enum Command {
-    /// Back up a stopped database.
-    Create {
-        /// Source database file.
-        database: PathBuf,
-        /// New bundle directory.
-        bundle: PathBuf,
-    },
-    /// Verify a backup bundle.
-    Verify {
-        /// Backup bundle directory.
-        bundle: PathBuf,
-    },
-    /// Restore a database without starting Shunt.
-    Restore {
-        /// Backup bundle directory.
-        bundle: PathBuf,
-        /// New directory for the restored database.
-        destination: PathBuf,
-    },
-}
-
-impl Command {
-    pub fn run(self) -> Result<()> {
-        let reference = crate::store::schema_reference()?;
-        let report = match self {
-            Self::Create { database, bundle } => backup(&database, &bundle, &reference)?,
-            Self::Verify { bundle } => verify(&bundle, &reference)?,
-            Self::Restore {
-                bundle,
-                destination,
-            } => restore(&bundle, &destination, &reference)?,
-        };
-        println!("{}", serde_json::to_string(&report)?);
-        Ok(())
-    }
 }
 
 #[cfg(test)]

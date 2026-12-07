@@ -34,7 +34,7 @@ use std::ffi::OsString;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use issue_reference::{ConfiguredProject, IssueReference};
+use issue_reference::{ConfiguredProject, IssueReference, RunIssueScope};
 use shunt::protocol::{
     ChangeDuplicate, ConfirmHandoff, CreateIssue, DirectMove, LifecycleAction, ProposeIssue,
     Review, ReviewDecision, TakeClaimAction,
@@ -49,7 +49,7 @@ struct Cli {
     /// Instance ID in a deployment.
     #[arg(long, env = "SHUNT_INSTANCE", hide_env = true, global = true)]
     instance: Option<deployment::Id>,
-    /// Project ID.
+    /// Project reference as instance/project.
     #[arg(long)]
     project: Option<String>,
     #[command(subcommand)]
@@ -91,11 +91,6 @@ enum Command {
     Instance {
         #[command(subcommand)]
         command: deployment::Command,
-    },
-    /// Maintain an offline single-database backup.
-    Backup {
-        #[command(subcommand)]
-        command: backup::Command,
     },
     /// Export settled run usage for a project and time window.
     Usage {
@@ -272,12 +267,12 @@ enum Issue {
     },
     #[command(about = "Show available workflow actions.")]
     Actions {
-        /// Issue UUID, project/number, or bare number in scope.
+        /// Issue UUID, instance/project/number, or bare number in scope.
         issue: IssueReference,
     },
     /// Take a workflow action.
     Transition {
-        /// Issue UUID, project/number, or bare number in scope.
+        /// Issue UUID, instance/project/number, or bare number in scope.
         #[arg(index = 1)]
         issue: IssueReference,
         /// Exact action ID from the workflow observation.
@@ -297,14 +292,14 @@ enum Issue {
     List(issue_list::Options),
     /// Append a comment to an issue.
     Comment {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
         comment: issue_comments::AppendComment,
     },
     /// Read one page of issue comments.
     Comments {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
         page: issue_comments::ListComments,
@@ -316,7 +311,7 @@ enum Issue {
     },
     /// Edit a comment you wrote.
     CommentEdit {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Original issue version shown on the comment.
         comment: i64,
@@ -325,7 +320,7 @@ enum Issue {
     },
     /// Read one page of comment history.
     CommentHistory {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Original issue version shown on the comment.
         comment: i64,
@@ -334,14 +329,14 @@ enum Issue {
     },
     /// Change an issue title.
     Edit {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         #[command(flatten)]
         edit: issue_edit::EditIssue,
     },
     /// Move an issue to another active state or workflow.
     Move {
-        /// Issue UUID, project/number, or number in the selected project.
+        /// Issue UUID, instance/project/number, or number in the selected project.
         id: IssueReference,
         /// Destination state UUID.
         #[arg(long)]
@@ -355,7 +350,7 @@ enum Issue {
     },
     /// Park an issue to stop dispatch.
     Park {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Issue version from issue show.
         #[arg(long)]
@@ -363,7 +358,7 @@ enum Issue {
     },
     /// Resume a parked issue.
     Resume {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Issue version from issue show.
         #[arg(long)]
@@ -371,7 +366,7 @@ enum Issue {
     },
     /// Revoke an issue claim.
     Revoke {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Claim UUID.
         #[arg(long)]
@@ -379,7 +374,7 @@ enum Issue {
     },
     /// Release your claim when a dependency still blocks the issue.
     Handoff {
-        /// Issue UUID, project/number, or number in this run's project.
+        /// Issue UUID, instance/project/number, or number in this run's project.
         issue: IssueReference,
         /// Issue version from issue show.
         #[arg(long)]
@@ -387,7 +382,7 @@ enum Issue {
     },
     /// Approve a quarantined issue.
     Approve {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Observed issue version.
         #[arg(long)]
@@ -395,7 +390,7 @@ enum Issue {
     },
     /// Reject a quarantined issue.
     Reject {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Observed issue version.
         #[arg(long)]
@@ -436,7 +431,7 @@ enum Issue {
     },
     /// Show usage for a run that claimed the issue.
     Usage {
-        /// Issue UUID, project/number, or number in scope.
+        /// Issue UUID, instance/project/number, or number in scope.
         id: IssueReference,
         /// Run UUID.
         #[arg(long)]
@@ -444,7 +439,7 @@ enum Issue {
     },
     #[command(about = "Show an issue.")]
     Show {
-        /// Issue UUID, project/number, or number in the selected project.
+        /// Issue UUID, instance/project/number, or number in the selected project.
         id: IssueReference,
         /// Show the run and its ordered logs.
         #[arg(long)]
@@ -454,9 +449,9 @@ enum Issue {
 
 #[derive(clap::Args)]
 struct BlockerArgs {
-    /// Prerequisite issue reference (UUID, project/number, or number).
+    /// Prerequisite issue reference (UUID, instance/project/number, or number).
     blocker: IssueReference,
-    /// Dependent issue reference (UUID, project/number, or number).
+    /// Dependent issue reference (UUID, instance/project/number, or number).
     blocked: IssueReference,
 }
 
@@ -523,39 +518,22 @@ fn require_agent_work_credentials() -> Result<(Uuid, Uuid, String)> {
     Ok((run, execution, key))
 }
 
-fn integration_issue_path(
-    issue: &IssueReference,
-    selected: Option<&str>,
-) -> Result<Option<String>> {
-    let (reference, qualified) = issue.relation_path_operand();
-    anyhow::ensure!(
-        qualified
-            .zip(selected)
-            .is_none_or(|(given, flag)| given == flag),
-        "--project does not match the issue reference"
-    );
-    if let Some(project) = qualified.or(selected) {
-        let project = issue_reference::explicit_project_id(project)?;
-        return Ok(Some(format!(
-            "/v1/integration/projects/{project}/issues/{reference}"
-        )));
-    }
-    anyhow::ensure!(
-        matches!(issue, IssueReference::Id(_)),
-        "provide an issue UUID or an explicit project"
-    );
-    Ok(None)
+fn integration_issue_path(issue: &IssueReference, selector: Option<&str>) -> Result<String> {
+    let (reference, project) = issue_reference::selected_issue_project(issue, selector)?;
+    issue_reference::project_path(&project, |project| {
+        format!("/v1/integration/projects/{project}/issues/{reference}")
+    })
 }
 
-fn agent_comment_path(reference: &IssueReference) -> String {
-    let (id, project) = reference.relation_path_operand();
-    match reference {
+fn agent_comment_path(reference: &IssueReference, scope: &mut RunIssueScope) -> Result<String> {
+    let (id, project) = scope.operand(reference)?;
+    Ok(match reference {
         IssueReference::Id(_) => format!("/v1/issues/{id}/comments"),
         IssueReference::Number { .. } => {
             let project = project.unwrap_or(store::AUTO_PROJECT_ID);
             format!("/v1/projects/{project}/issues/{id}/comments")
         }
-    }
+    })
 }
 
 fn path() -> OsString {
@@ -573,13 +551,33 @@ fn main() -> Result<()> {
     }
     let mut matches = cli_help::matches(Cli::command());
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    let human_issue_selector = !agent_issue_selected()
+        && matches!(
+            &cli.command,
+            Command::Issue {
+                command: Issue::Comment { .. }
+                    | Issue::Comments { .. }
+                    | Issue::Edit { .. }
+                    | Issue::Consent(_)
+                    | Issue::Park { .. }
+                    | Issue::Resume { .. }
+                    | Issue::Revoke { .. }
+                    | Issue::Usage { .. }
+                    | Issue::Block(_)
+                    | Issue::Unblock(_)
+                    | Issue::Duplicate { .. }
+                    | Issue::Show { run: Some(_), .. }
+            }
+        );
     anyhow::ensure!(
         cli.project.is_none()
+            || human_issue_selector
             || matches!(
                 &cli.command,
                 Command::Context { .. }
                     | Command::Journal { .. }
                     | Command::Usage { .. }
+                    | Command::Artifact { .. }
                     | Command::Issue {
                         command: Issue::List(_)
                             | Issue::Watch(_)
@@ -605,7 +603,7 @@ fn main() -> Result<()> {
                             | project_pause::Command::SetAgentPairs { .. }
                     }
             ),
-        "--project is supported only by context, journal, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
+        "--project is supported only by context, journal, artifacts, usage export, issue list/label/create/show/watch/actions/transition/move/approve/reject/comment-edit/comment-history, and project show/pause/resume/archive/unarchive/set-default-workflow/agent-pairs/set-agent-pairs"
     );
     client::select_instance(cli.instance)?;
     let configured_server = std::env::var_os(client::SERVER_ENV);
@@ -627,8 +625,7 @@ fn main() -> Result<()> {
         Command::Config(options) => options.run(server()?, server_source),
         Command::Context { command } => command.run(server()?, cli.project.as_deref()),
         Command::Journal { command } => command.run(server()?, cli.project.as_deref()),
-        Command::Artifact { command } => command.run(server()?),
-        Command::Backup { command } => command.run(),
+        Command::Artifact { command } => command.run(server()?, cli.project.as_deref()),
         Command::Instance { command } => command.run(server),
         Command::Serve(options) => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -678,7 +675,8 @@ fn main() -> Result<()> {
         } => {
             let api = client::Api::new(server()?)?;
             let (run, execution_id, key) = agent_issue_credentials()?;
-            let (issue, project) = issue.relation_path_operand();
+            let mut scope = RunIssueScope::default();
+            let (issue, project) = scope.operand(&issue)?;
             let request = api.post(
                 &format!("/v1/agents/{run}/issues/{issue}/handoff"),
                 &key,
@@ -691,7 +689,7 @@ fn main() -> Result<()> {
                 Some(project) => request.query(&[("project", project)]),
                 None => request,
             };
-            print_json(&client::request_action(request)?)
+            print_json(&client::request_action(scope.apply(request))?)
         }
         Command::Issue { command } => {
             let api = client::Api::new(server()?)?;
@@ -729,7 +727,8 @@ fn main() -> Result<()> {
                     );
                     if agent_issue_selected() {
                         let (run, execution_id, key) = require_agent_work_credentials()?;
-                        let (issue, project) = issue.relation_path_operand();
+                        let mut scope = RunIssueScope::default();
+                        let (issue, project) = scope.operand(&issue)?;
                         let request = api
                             .get(&format!("/v1/agents/{run}/issues/{issue}/workflow"), &key)
                             .query(&[("execution_id", execution_id)]);
@@ -737,7 +736,7 @@ fn main() -> Result<()> {
                             Some(project) => request.query(&[("project", project)]),
                             None => request,
                         };
-                        return print_json(&client::request_action(request)?);
+                        return print_json(&client::request_action(scope.apply(request))?);
                     }
                     let key = api_key::read()?;
                     let path = if api_key::Kind::of(&key) == Some(api_key::Kind::Owner) {
@@ -748,12 +747,8 @@ fn main() -> Result<()> {
                         .owner_show_path(&issue, cli.project.as_deref())?
                     } else if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
                         integration_issue_path(&issue, cli.project.as_deref())?
-                            .unwrap_or_else(|| format!("/v1/issues/{}", issue.wire_reference()))
                     } else {
-                        let IssueReference::Id(id) = issue else {
-                            anyhow::bail!("provide an issue UUID or an explicit project");
-                        };
-                        format!("/v1/issues/{id}")
+                        anyhow::bail!("this credential cannot inspect issue actions")
                     };
                     return print_json(&client::request(
                         api.get(&format!("{path}/workflow"), &key),
@@ -784,19 +779,15 @@ fn main() -> Result<()> {
                             api: &api,
                             owner_key: &key,
                         };
-                        let path = project.owner_show_path(&issue, cli.project.as_deref())?;
-                        let operation = if path.starts_with("/v1/projects/") {
-                            "transition"
-                        } else {
-                            "activation"
-                        };
+                        let path =
+                            project.owner_scoped_issue_path(&issue, cli.project.as_deref())?;
                         let body = LifecycleAction {
                             base_version,
                             workflow_revision,
                             evidence_versions,
                         };
                         return print_json(&client::request_action(api.post(
-                            &format!("{path}/{operation}/{action}"),
+                            &format!("{path}/transition/{action}"),
                             &key,
                             &body,
                         ))
@@ -816,10 +807,7 @@ fn main() -> Result<()> {
                             shunt::workflow::valid_id(&action),
                             "invalid workflow action ID"
                         );
-                        let path = integration_issue_path(&issue, cli.project.as_deref())?
-                            .unwrap_or_else(|| {
-                                format!("/v1/integration/issues/{}", issue.wire_reference())
-                            });
+                        let path = integration_issue_path(&issue, cli.project.as_deref())?;
                         let key = api_key::read()?;
                         let result = client::request_action(api.post(
                             &format!("{path}/transition/{action}"),
@@ -830,7 +818,8 @@ fn main() -> Result<()> {
                         return print_json(&result);
                     }
                     let (run, execution_id, key) = require_agent_work_credentials()?;
-                    let (issue, project) = issue.relation_path_operand();
+                    let mut scope = RunIssueScope::default();
+                    let (issue, project) = scope.operand(&issue)?;
                     let request = api.post(
                         &format!("/v1/agents/{run}/issues/{issue}/action"),
                         &key,
@@ -844,7 +833,7 @@ fn main() -> Result<()> {
                         Some(project) => request.query(&[("project", project)]),
                         None => request,
                     };
-                    return print_json(&client::request_action(request)?);
+                    return print_json(&client::request_action(scope.apply(request))?);
                 }
                 Issue::Watch(watch) => {
                     if agent_issue_selected() {
@@ -876,46 +865,41 @@ fn main() -> Result<()> {
                 }
                 Issue::Comments { id, page } if agent_issue_selected() => {
                     let (run, execution, key) = require_agent_work_credentials()?;
-                    return print_json(&client::request(
-                        api.get(&agent_comment_path(&id), &key)
-                            .query(&[("run_id", run), ("execution_id", execution)])
-                            .query(&page),
-                    )?);
+                    let mut scope = RunIssueScope::default();
+                    let path = agent_comment_path(&id, &mut scope)?;
+                    let request = api
+                        .get(&path, &key)
+                        .query(&[("run_id", run), ("execution_id", execution)])
+                        .query(&page);
+                    return print_json(&client::request(scope.apply(request))?);
                 }
                 Issue::Show { id, run } if agent_issue_selected() => {
                     anyhow::ensure!(run.is_none(), "agent issue show does not support --run");
                     let (run, execution, key) = agent_issue_credentials()?;
-                    let path = match id {
-                        IssueReference::Id(id) => match cli.project.as_deref() {
-                            Some(project) => {
-                                shunt::context::validate_id(project, "invalid project ID")
-                                    .map_err(anyhow::Error::msg)?;
-                                format!("/v1/projects/{project}/issues/{id}")
-                            }
-                            None => format!("/v1/issues/{id}"),
-                        },
-                        IssueReference::Number { project, number } => {
-                            let project = project
-                                .as_deref()
-                                .or(cli.project.as_deref())
-                                .unwrap_or(store::AUTO_PROJECT_ID);
-                            shunt::context::validate_id(project, "invalid project ID")
-                                .map_err(anyhow::Error::msg)?;
-                            format!("/v1/projects/{project}/issues/{number}")
-                        }
+                    let mut scope = RunIssueScope::default();
+                    let (reference, project) =
+                        scope.operand_with_selector(&id, cli.project.as_deref())?;
+                    let path = if let Some(project) = project {
+                        format!("/v1/projects/{project}/issues/{reference}")
+                    } else if matches!(id, IssueReference::Id(_)) {
+                        format!("/v1/issues/{reference}")
+                    } else {
+                        format!("/v1/projects/{}/issues/{reference}", store::AUTO_PROJECT_ID)
                     };
                     let request = api
                         .get(&path, &key)
                         .query(&[("run_id", run), ("execution_id", execution)]);
-                    return print_json(&client::request(request)?);
+                    return print_json(&client::request(scope.apply(request))?);
                 }
                 Issue::Comment { id, comment } if agent_issue_selected() => {
                     let (run, execution, key) = agent_issue_credentials()?;
                     let comment = comment.resolve_cli_body()?;
+                    let mut scope = RunIssueScope::default();
+                    let path = agent_comment_path(&id, &mut scope)?;
                     let request = api
-                        .post(&agent_comment_path(&id), &key, &comment)
+                        .post(&path, &key, &comment)
                         .query(&[("run_id", run), ("execution_id", execution)]);
-                    let bytes = client::request(request)
+                    let bytes = client::request(scope.apply(request))
                         .context("comment failed. Inspect with `shunt issue show` using the same issue reference and agent environment")?;
                     return print_json(&bytes);
                 }
@@ -930,19 +914,14 @@ fn main() -> Result<()> {
                 Issue::List(options) => return options.run(&project, cli.project.as_deref()),
                 Issue::Comment { id, comment } => {
                     let comment = comment.resolve_cli_body()?;
-                    let path = project.owner_show_path(&id, None)?;
+                    let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(api.post(&format!("{path}/comments"), &key, &comment))
-                        .with_context(|| match path.strip_prefix("/v1/issues/") {
-                            Some(id) => {
-                                format!("comment failed. Inspect with `shunt issue show {id}`")
-                            }
-                            None => {
-                                format!("comment failed. Fetch the current issue with GET {path}")
-                            }
+                        .with_context(|| {
+                            format!("comment failed. Fetch the current issue with GET {path}")
                         })?
                 }
                 Issue::Comments { id, page } => {
-                    let path = project.owner_show_path(&id, None)?;
+                    let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(api.get(&format!("{path}/comments"), &key).query(&page))?
                 }
                 Issue::Label { command } => return command.run(&project, cli.project.as_deref()),
@@ -974,15 +953,11 @@ fn main() -> Result<()> {
                     )?
                 }
                 Issue::Edit { id, edit } => {
-                    let path = project.owner_show_path(&id, None)?;
+                    let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(api.request(reqwest::Method::PATCH, &path, &key).json(&edit))
-                        .with_context(|| match path.strip_prefix("/v1/issues/") {
-                        Some(id) => format!("edit failed. Inspect with `shunt issue show {id}`"),
-                        None => {
-                            "edit failed. Inspect the same project-qualified issue before retrying"
-                                .into()
-                        }
-                    })?;
+                        .context(
+                        "edit failed. Inspect the same project-qualified issue before retrying",
+                    )?;
                     return Ok(());
                 }
                 Issue::Move {
@@ -991,16 +966,7 @@ fn main() -> Result<()> {
                     base_version,
                     workflow_id,
                 } => {
-                    let selected = if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
-                        let explicit = match &id {
-                            IssueReference::Number { project, .. } => project.as_deref(),
-                            IssueReference::Id(_) => None,
-                        };
-                        Some(project.resolve_owner_project(explicit.or(cli.project.as_deref()))?)
-                    } else {
-                        cli.project.clone()
-                    };
-                    let path = project.owner_show_path(&id, selected.as_deref())?;
+                    let path = project.owner_scoped_issue_path(&id, cli.project.as_deref())?;
                     client::request_issue_move(api.post(
                         &format!("{path}/move"),
                         &key,
@@ -1013,7 +979,7 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Consent(options) => {
-                    let path = project.owner_show_path(&options.id, None)?;
+                    let path = project.owner_show_path(&options.id, cli.project.as_deref())?;
                     let path = format!("{path}/runner-consent");
                     let request = if options.allow || options.deny {
                         api.request(reqwest::Method::PUT, &path, &key).json(
@@ -1034,7 +1000,7 @@ fn main() -> Result<()> {
                     return print_json(&client::request_action(request)?);
                 }
                 Issue::Park { id, base_version } => {
-                    let path = project.owner_show_path(&id, None)?;
+                    let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(api.post(
                         &format!("{path}/park"),
                         &key,
@@ -1046,19 +1012,15 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 Issue::Resume { id, base_version } => {
-                    let path = project.owner_show_path(&id, None)?;
-                    let result = client::request(api.post(
+                    let path = project.owner_scoped_issue_path(&id, cli.project.as_deref())?;
+                    client::request(api.post(
                         &format!("{path}/resume"),
                         &key,
                         &serde_json::json!({"base_version": base_version}),
-                    ));
-                    if path.starts_with("/v1/projects/") {
-                        result.with_context(|| {
-                            format!("resume failed. Fetch the current issue with GET {path}")
-                        })?;
-                    } else {
-                        result?;
-                    }
+                    ))
+                    .with_context(|| {
+                        format!("resume failed. Fetch the current issue with GET {path}")
+                    })?;
                     return Ok(());
                 }
                 Issue::Handoff { .. }
@@ -1068,7 +1030,7 @@ fn main() -> Result<()> {
                 | Issue::Actions { .. }
                 | Issue::Transition { .. } => unreachable!(),
                 Issue::Revoke { id, claim } => {
-                    let path = project.owner_show_path(&id, None)?;
+                    let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(api.post(&format!("{path}/claims/{claim}/revoke"), &key, &()))?;
                     return Ok(());
                 }
@@ -1080,16 +1042,7 @@ fn main() -> Result<()> {
                     ref id,
                     base_version,
                 } => {
-                    let selected = if api_key::Kind::of(&key) == Some(api_key::Kind::Integration) {
-                        let qualified = match id {
-                            IssueReference::Number { project, .. } => project.as_deref(),
-                            IssueReference::Id(_) => None,
-                        };
-                        Some(project.resolve_owner_project(qualified.or(cli.project.as_deref()))?)
-                    } else {
-                        cli.project.clone()
-                    };
-                    let path = project.owner_show_path(id, selected.as_deref())?;
+                    let path = project.owner_scoped_issue_path(id, cli.project.as_deref())?;
                     let decision = if matches!(command, Issue::Approve { .. }) {
                         ReviewDecision::Approve
                     } else {
@@ -1126,42 +1079,45 @@ fn main() -> Result<()> {
                             cli.project.is_none() && duplicate_of.is_none(),
                             "agent issue create does not accept --project or --duplicate-of"
                         );
-                        let run_relations = |refs: Vec<IssueReference>| {
+                        let mut scope = RunIssueScope::default();
+                        let mut run_relations = |refs: Vec<IssueReference>| {
                             refs.into_iter()
-                                .map(|reference| reference.wire_reference())
-                                .collect()
+                                .map(|reference| scope.wire(&reference))
+                                .collect::<Result<_>>()
                         };
-                        let bytes = client::request_action(api.post(
-                            &format!("/v1/agents/{run}/issues"),
-                            &key,
-                            &ProposeIssue {
-                                execution_id,
-                                request_id,
-                                title,
-                                description,
-                                blocked_by: run_relations(blocked_by),
-                                blocks: run_relations(blocks),
-                            },
-                        ))?;
+                        let body = ProposeIssue {
+                            execution_id,
+                            request_id,
+                            title,
+                            description,
+                            blocked_by: run_relations(blocked_by)?,
+                            blocks: run_relations(blocks)?,
+                        };
+                        let request = api.post(&format!("/v1/agents/{run}/issues"), &key, &body);
+                        let bytes = client::request_action(scope.apply(request))?;
                         print_json(&bytes)?;
                         eprintln!("Submitted for approval.");
                         return Ok(());
                     }
-                    let path = project.owner_collection_path(cli.project.as_deref())?;
+                    let scope = project.resolve_owner_project(cli.project.as_deref())?;
+                    let path = project.owner_collection_path(Some(&scope))?;
                     let body = CreateIssue {
                         workflow_id,
                         title,
                         description,
-                        duplicate_of: duplicate_of.map(|issue| issue.wire_reference()),
+                        duplicate_of: duplicate_of
+                            .as_ref()
+                            .map(|issue| project.wire_in_project(issue, &scope))
+                            .transpose()?,
                         request_id,
                         blocked_by: blocked_by
-                            .into_iter()
-                            .map(|issue| issue.wire_reference())
-                            .collect(),
+                            .iter()
+                            .map(|issue| project.wire_in_project(issue, &scope))
+                            .collect::<Result<_>>()?,
                         blocks: blocks
-                            .into_iter()
-                            .map(|issue| issue.wire_reference())
-                            .collect(),
+                            .iter()
+                            .map(|issue| project.wire_in_project(issue, &scope))
+                            .collect::<Result<_>>()?,
                     };
                     client::request(api.post(&path, &key, &body))?
                 }
@@ -1174,24 +1130,66 @@ fn main() -> Result<()> {
                     let agent = (api_key::Kind::of(&key) == Some(api_key::Kind::Run))
                         .then(require_agent_work_credentials)
                         .transpose()?;
+                    let mut run_scope = RunIssueScope::default();
                     let ((dependent, dp), (prerequisite, pp)) = if agent.is_some() {
-                        let (dep, dp) = args.blocked.relation_path_operand();
-                        let (pre, pp) = args.blocker.relation_path_operand();
+                        let (dep, dp) = run_scope.operand(&args.blocked)?;
+                        let (pre, pp) = run_scope.operand(&args.blocker)?;
                         ((dep, dp.map(str::to_owned)), (pre, pp.map(str::to_owned)))
                     } else {
                         (
-                            project.owner_relation_operand(&args.blocked)?,
-                            project.owner_relation_operand(&args.blocker)?,
+                            project
+                                .owner_relation_operand(&args.blocked, cli.project.as_deref())?,
+                            project
+                                .owner_relation_operand(&args.blocker, cli.project.as_deref())?,
                         )
                     };
                     let path = format!("/v1/issues/{dependent}/blockers/{prerequisite}");
-                    let query: Vec<_> = [
-                        ("dependent_project", dp.as_deref()),
-                        ("prerequisite_project", pp.as_deref()),
-                    ]
-                    .into_iter()
-                    .filter_map(|(name, value)| value.map(|value| (name, value)))
-                    .collect();
+                    let (path, dp, pp) = if agent.is_none() {
+                        let dep = dp
+                            .as_deref()
+                            .map(issue_reference::qualified_project)
+                            .transpose()?;
+                        let pre = pp
+                            .as_deref()
+                            .map(issue_reference::qualified_project)
+                            .transpose()?;
+                        let dep_instance = dep.as_ref().map(|(instance, _)| instance);
+                        let pre_instance = pre.as_ref().map(|(instance, _)| instance);
+                        anyhow::ensure!(
+                            dep_instance
+                                .zip(pre_instance)
+                                .is_none_or(|(left, right)| left == right),
+                            "issue relations cannot cross instances"
+                        );
+                        let operand_instance = dep_instance.or(pre_instance);
+                        let fallback = if operand_instance.is_none() || cli.project.is_some() {
+                            Some(issue_reference::selected_project(cli.project.as_deref())?)
+                        } else {
+                            None
+                        };
+                        let fallback_instance = fallback
+                            .as_deref()
+                            .map(issue_reference::qualified_project)
+                            .transpose()?
+                            .map(|(instance, _)| instance);
+                        anyhow::ensure!(
+                            operand_instance
+                                .zip(fallback_instance.as_ref())
+                                .is_none_or(|(operand, selected)| operand == selected),
+                            "--project does not match the issue instance"
+                        );
+                        let instance = operand_instance
+                            .or(fallback_instance.as_ref())
+                            .context("select a project as instance/project")?;
+                        let path = client::qualify_instance(instance, path)?;
+                        (path, dep.map(|(_, id)| id), pre.map(|(_, id)| id))
+                    } else {
+                        (path, dp.as_deref(), pp.as_deref())
+                    };
+                    let query: Vec<_> = [("dependent_project", dp), ("prerequisite_project", pp)]
+                        .into_iter()
+                        .filter_map(|(name, value)| value.map(|value| (name, value)))
+                        .collect();
                     let request = match agent {
                         Some((run, execution, key)) => api
                             .request(method, &path, &key)
@@ -1199,7 +1197,7 @@ fn main() -> Result<()> {
                             .query(&[("run_id", run), ("execution_id", execution)]),
                         None => api.request(method, &path, &key).query(&query),
                     };
-                    client::request(request)?;
+                    client::request(run_scope.apply(request))?;
                     return Ok(());
                 }
                 Issue::Duplicate { command } => {
@@ -1216,18 +1214,20 @@ fn main() -> Result<()> {
                     };
                     let request = if agent_issue_selected() {
                         let (run, execution, key) = require_agent_work_credentials()?;
-                        let (issue, selected) = issue.relation_path_operand();
+                        let mut scope = RunIssueScope::default();
+                        let (issue, selected) = scope.operand(&issue)?;
                         let selected = selected.unwrap_or(store::AUTO_PROJECT_ID);
                         let path = format!("/v1/projects/{selected}/issues/{issue}/duplicate");
-                        let edit = edit.try_map(|reference| {
-                            Ok::<_, anyhow::Error>(reference.wire_reference())
-                        })?;
-                        api.post(&path, &key, &edit)
-                            .query(&[("run_id", run), ("execution_id", execution)])
+                        let edit = edit.try_map(|reference| scope.wire(&reference))?;
+                        scope.apply(
+                            api.post(&path, &key, &edit)
+                                .query(&[("run_id", run), ("execution_id", execution)]),
+                        )
                     } else {
-                        let mut selected = None;
+                        let mut selected = cli.project.clone();
                         let mut resolve = |reference| {
-                            let (operand, scope) = project.owner_relation_operand(&reference)?;
+                            let (operand, scope) = project
+                                .owner_relation_operand(&reference, cli.project.as_deref())?;
                             if let Some(scope) = scope {
                                 if let Some(selected) = &selected {
                                     anyhow::ensure!(
@@ -1241,23 +1241,20 @@ fn main() -> Result<()> {
                         };
                         let issue = resolve(issue)?;
                         let edit = edit.try_map(resolve)?;
-                        let collection = match selected {
-                            Some(project) => format!("/v1/projects/{project}/issues"),
-                            None => "/v1/issues".to_owned(),
-                        };
+                        let collection = project.owner_collection_path(selected.as_deref())?;
                         api.post(&format!("{collection}/{issue}/duplicate"), &key, &edit)
                     };
                     client::request(request)?;
                     return Ok(());
                 }
                 Issue::Usage { id, run } => {
-                    let path = project.owner_show_path(&id, None)?;
+                    let path = project.owner_show_path(&id, cli.project.as_deref())?;
                     client::request(api.get(&format!("{path}/runs/{run}/usage"), &key))?
                 }
                 Issue::Show { id, run } => {
                     let path = match run {
                         Some(run) => {
-                            let path = project.owner_show_path(&id, None)?;
+                            let path = project.owner_show_path(&id, cli.project.as_deref())?;
                             format!("{path}/runs/{run}")
                         }
                         None => project.owner_show_path(&id, cli.project.as_deref())?,

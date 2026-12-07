@@ -1,10 +1,10 @@
 # Guidance and state journals
 
-The local tracer has one configured project. The server records an instance activity cutoff when it admits an agent. The launch combines the server's `--guidance` with prompts resolved from scoped context at that cutoff. The agent reads the live journal for its registered project and state separately.
+The local tracer selects project `work/default` in the named instance `work`. The server records an instance activity cutoff when it admits an agent. The launch uses prompts resolved from scoped context at that cutoff. The agent reads the live journal for its registered project and state separately.
 
 ## Maintain scoped context
 
-Use the direct user key in `SHUNT_API_KEY`. Choose a non-nil UUID for a new context item. Save one item in a JSON file, for example:
+Use the direct user key in `SHUNT_API_KEY`. Select a project as `instance/project`. HTTP paths in this guide are relative to `/instances/{instance}` except the agent journal path, which uses the server origin and infers the instance from the run key. Choose a non-nil UUID for a new context item. Save one item in a JSON file, for example:
 
 ```json
 {
@@ -17,20 +17,20 @@ Use the direct user key in `SHUNT_API_KEY`. Choose a non-nil UUID for a new cont
 
 ```sh
 item=fe137938-f7bf-4f72-9d00-a18e245cc144
-shunt context put "$item" --base-revision 0 --file context.json
-shunt context list
-shunt context show "$item"
-shunt context show "$item" --revision 1
-shunt context delete "$item" --base-revision 1
+shunt --project work/default context put "$item" --base-revision 0 --file context.json
+shunt --project work/default context list
+shunt --project work/default context show "$item"
+shunt --project work/default context show "$item" --revision 1
+shunt --project work/default context delete "$item" --base-revision 1
 ```
 
 Use the observed revision for a replacement or deletion. Read the current record again after a stale write returns HTTP 409. A deletion records a new revision with a null payload. An older revision remains readable from its own project or, for shared revisions, from any selected project.
 
-Use `/v1/projects/{project}/context/items` for metadata pages and `/v1/projects/{project}/context/items/{item}` for individual records. Use the stable project ID in the path. Pass `revision` on a GET of an item to inspect a retained version. Use PUT on the item path with `{"base_revision":0,"item":{...}}`, where `item` has the file format above. Use DELETE on that path with `base_revision` in the query. The unqualified `/v1/context/items` and `/v1/context/items/{item}` paths remain read-only views of the configured project and shared context.
+Use `/v1/projects/{project}/context/items` for metadata pages and `/v1/projects/{project}/context/items/{item}` for individual records. Use the stable project ID in the path. Pass `revision` on a GET of an item to inspect a retained version. Use PUT on the item path with `{"base_revision":0,"item":{...}}`, where `item` has the file format above. Use DELETE on that path with `base_revision` in the query. The unqualified `/v1/context/items` and `/v1/context/items/{item}` paths remain read-only compatibility views of the selected instance’s `default` project and shared context.
 
-The metadata list returns up to 32 visible items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt context list --cursor CURSOR` to continue in the same project at the same activity cutoff.
+The metadata list returns up to 32 visible items in stable UUID order, including tombstones. Pass `next_cursor` as `cursor` or use `shunt --project work/default context list --cursor CURSOR` to continue in the same project at the same activity cutoff.
 
-Use `shunt --project ops context list` to select project ID `ops`. The same selector works with `show`, `put`, and `delete`. A selected project shows its own revisions and shared instance revisions. To write a project-scoped item, set the item's `project_id` to the selected project's stable ID. To write a shared instance item, select the configured project (`default`).
+Use `shunt --project work/ops context list` to select project ID `ops`. The same selector works with `show`, `put`, and `delete`. A selected project shows its own revisions and shared instance revisions. To write a project-scoped item, set the item's `project_id` to the selected project's stable ID. To write a shared instance item, select `work/default`; sibling projects can read shared revisions but cannot write them.
 
 The scope tag is one of `global`, `global_state`, `project`, or `project_state`. Use the installed state UUID for state scope and the selected project's stable ID for project scope. Owner reads are available on a held restore. Writes return HTTP 409 until owner activation.
 
@@ -54,7 +54,7 @@ Use `GET /v1/prompts` with the direct user key to find item IDs. Each row gives 
 
 The response contains up to 32 `items` in item creation order. Pass `next_cursor` back as `cursor` to read the next page of the same snapshot. Continue until `next_cursor` is null. Begin a new listing to see edits and new items.
 
-These endpoints use the legacy prompt record store. Edits here do not change an agent's scoped launch context. Use `shunt context` to edit scoped launch context and `--guidance` to set baseline instructions.
+These endpoints use the legacy prompt record store. Edits here do not change an agent's scoped launch context. Use `shunt context` to manage prompts for new launches.
 
 ## Read and update the live journal
 
@@ -68,7 +68,7 @@ Use the same request ID and intent to retry an append or rewrite from the same r
 
 ## Scoped launch context storage
 
-Agent launches use the [proposal's context and journal model](proposal.md#guidance-and-journals). Only resolved prompt items contribute to the launch guidance text alongside the server's `--guidance`. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor leaves scoped skill files uninstalled. Each resolved named repository supplies an absolute local Git root, an explicit ref, and a relative checkout directory. Use HEAD, a short local branch name such as main, or a full commit ID for the ref. Admission freezes every commit and the corresponding context item revision at the same cutoff. An unavailable source, unknown ref, or invalid or overlapping destination prevents launch.
+Agent launches use the [proposal's context and journal model](proposal.md#guidance-and-journals). Only resolved prompt items contribute to the launch guidance text. Skills, environment values, and live journal text stay separate from that text. The trusted command receives the launch JSON on stdin, including the resolved context. The local executor leaves scoped skill files uninstalled. Each resolved named repository supplies an absolute local Git root, an explicit ref, and a relative checkout directory. Use HEAD, a short local branch name such as main, or a full commit ID for the ref. Admission freezes every commit and the corresponding context item revision at the same cutoff. An unavailable source, unknown ref, or invalid or overlapping destination prevents launch.
 
 The command starts at the root of a fresh workspace. If no repository is declared, the workspace starts empty. Otherwise, each repository is checked out under its declared directory before the command starts. Shunt does not select a primary repository. Execution reports list the checkout directory and exact commit for each prepared checkout. Because the command starts above the checkout directories, use launch guidance to tell agents to read the applicable repository-local AGENTS.md before editing there.
 
@@ -93,15 +93,15 @@ Each `(project_id, state_id)` pair has at most one live journal row in `journals
 
 ### Maintain a live journal as owner
 
-Select the project by ID with `--project` or `SHUNT_PROJECT` and the state by UUID. The same workflow state has a separate journal in each project.
+Select `instance/project` with `--project` or `SHUNT_PROJECT` and the state by UUID. The same workflow state has a separate journal in each project.
 
 ```sh
 state=b27b9e16-41d0-486a-90cf-b0681f9a0056
-shunt --project ops journal show --state "$state"
-shunt --project ops journal append --state "$state" --request-id 1b377b25-d3cc-4fd8-a735-a861ab4fb7bf --file entry.txt
-shunt --project ops journal history --state "$state"
-shunt --project ops journal show --state "$state" --version 1
-shunt --project ops journal rewrite --state "$state" --request-id e27f5a23-8f0a-4779-bcd1-e085e10b9473 --base-version 1 --file replacement.txt
+shunt --project work/ops journal show --state "$state"
+shunt --project work/ops journal append --state "$state" --request-id 1b377b25-d3cc-4fd8-a735-a861ab4fb7bf --file entry.txt
+shunt --project work/ops journal history --state "$state"
+shunt --project work/ops journal show --state "$state" --version 1
+shunt --project work/ops journal rewrite --state "$state" --request-id e27f5a23-8f0a-4779-bcd1-e085e10b9473 --base-version 1 --file replacement.txt
 ```
 
 The owner and active agents in the same scope see the same live journal. History returns up to 32 versions of metadata per page. Pass `next_cursor` unchanged as `--cursor` for the same project and state to continue through the version observed on the first page. Use `show --version` to read a retained body.
@@ -109,9 +109,3 @@ The owner and active agents in the same scope see the same live journal. History
 The API uses `GET /v1/projects/{project}/states/{state}/journal` for the live journal and accepts a `version` query for an exact read. Use `GET /v1/projects/{project}/states/{state}/journal/versions` for history and pass `next_cursor` as the `cursor` query. Send `request_id` and `entry` to the journal path with `POST`, or `request_id`, `base_version`, and `body` with `PUT`. Keep the same request ID and text when recovering a lost response. The same ID with a different writer or intent returns HTTP 409.
 
 New writes require a current state and wait for owner activation on a held restore. Owner reads and exact retries of that owner's committed writes remain available while held.
-
-### Pending cutover seams
-
-- Add `projects` and live-reference delete guards in the project and workflow slices without adding foreign keys from immutable context/journal revision tables to deletable live state rows.
-
-

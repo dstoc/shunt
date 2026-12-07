@@ -1,4 +1,4 @@
-use super::declarations::{agent_history, install_agent_policy};
+use super::deployment::NamedInstance;
 use super::*;
 
 const PICK: &str = r#"
@@ -6,9 +6,11 @@ const PICK: &str = r#"
     candidate=$("$SHUNT_AGENT_CLI" issue queue | jq -ce --argjson index "$index" '.[$index]')
     "$SHUNT_AGENT_CLI" issue claim --candidate "$candidate" >/dev/null
     issue=$(printf '%s' "$candidate" | jq -er .issue)
-    version=$(printf '%s' "$candidate" | jq -er .version)
     complete() {
-        "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision 2 >/dev/null
+        actions=$("$SHUNT_AGENT_CLI" issue actions "$issue")
+        version=$(printf '%s' "$actions" | jq -er .version)
+        revision=$(printf '%s' "$actions" | jq -er .workflow_revision)
+        "$SHUNT_AGENT_CLI" issue transition "$issue" complete --base-version "$version" --workflow-revision "$revision" >/dev/null
     }
     if ! test -e "$1.$index"; then
         printf '%s\n' "$SHUNT_AGENT_RUN" > "$1.$index.tmp"
@@ -16,16 +18,16 @@ const PICK: &str = r#"
     fi
 "#;
 
-fn history_after_stop(url: &str, marker: &Path, index: &str) -> Value {
+fn history_after_stop(instance: &NamedInstance, marker: &Path, index: &str) -> Value {
     let path = marker.with_extension(index);
     wait_until(|| path.exists());
     let run = fs::read_to_string(path).unwrap();
     let run = run.trim();
     wait_until(|| {
-        let history = agent_history(url, run);
+        let history = instance.history(run);
         history["settlement"].is_object() && history["stop_pending"] == false
     });
-    agent_history(url, run)
+    instance.history(run)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -51,15 +53,15 @@ struct LaunchInputs {
 
 #[test]
 fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
-    let fixture = Fixture::new();
-    let (server, url) = fixture.server("");
-    install_agent_policy(&url);
-    let marker = fixture.root.path().join("background-child");
-    let first = cli(&url, &["create", "--title", "leave both pipes open"]);
-    let next = cli(&url, &["create", "--title", "check cleanup"]);
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    let marker = root.path().join("background-child");
+    let first = instance.issue(&["create", "--title", "leave both pipes open"]);
+    let next = instance.issue(&["create", "--title", "check cleanup"]);
     let mut sibling = Process(Command::new("/bin/sleep").arg("30").spawn().unwrap());
-    let runner = run_runner(
-        &url,
+    let runner = instance.run_command(
+        &instance.origin,
         &format!(
             r#"{PICK}
         if test -f "$1"; then
@@ -79,8 +81,8 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
         ),
         &[&marker],
     );
-    let next_run = history_after_stop(&url, &marker, "-1");
-    let first_run = history_after_stop(&url, &marker, "0");
+    let next_run = history_after_stop(&instance, &marker, "-1");
+    let first_run = history_after_stop(&instance, &marker, "0");
     assert_eq!(first_run["claims"][0]["issue_id"], first["issue_id"]);
     assert_eq!(next_run["claims"][0]["issue_id"], next["issue_id"]);
     assert_eq!(first_run["stop_pending"], false);
@@ -106,7 +108,7 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
 
     drop(runner);
     drop(server);
-    let db = Connection::open(&fixture.db).unwrap();
+    let db = Connection::open(instance.database()).unwrap();
     let sequence = |run: &Value, kind: &str| {
         db.query_row(
             "SELECT sequence FROM activity WHERE run_id=? AND kind=?",
@@ -120,17 +122,18 @@ fn inherited_writers_do_not_hold_the_executor_after_command_exit() {
 
 #[test]
 fn inherited_reader_cannot_block_a_large_launch_after_command_exit() {
-    let fixture = Fixture::new();
-    // The escaped guidance in both launch and resolved context exceeds
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    instance.configure_fixed_runner();
+    // The escaped prompt in both launch guidance and resolved context exceeds
     // a 64 KiB pipe without requiring a repository checkout.
     let text = "prompt".to_owned() + &"\u{1b}".repeat(8192 - 6);
-    let (server, url) = fixture.server(&text);
-    install_agent_policy(&url);
-    let first = cli(&url, &["create", "--title", "hold stdin"]);
-    let next = cli(&url, &["create", "--title", "read the complete launch"]);
-    let marker = fixture.root.path().join("stdin-holder");
-    let runner = run_runner(
-        &url,
+    instance.write_prompt(Uuid::new_v4(), 0, &text);
+    let first = instance.issue(&["create", "--title", "hold stdin"]);
+    let next = instance.issue(&["create", "--title", "read the complete launch"]);
+    let marker = root.path().join("stdin-holder");
+    let runner = instance.run_command(
+        &instance.origin,
         &format!(
             r#"{PICK}
         if test -f "$1"; then
@@ -157,15 +160,15 @@ with urllib.request.urlopen(request, timeout=5) as response:
         ),
         &[&marker],
     );
-    let run = history_after_stop(&url, &marker, "-1");
-    let former = history_after_stop(&url, &marker, "0");
+    let run = history_after_stop(&instance, &marker, "-1");
+    let former = history_after_stop(&instance, &marker, "0");
     assert_eq!(former["claims"][0]["issue_id"], first["issue_id"]);
     assert_eq!(run["claims"][0]["issue_id"], next["issue_id"]);
     assert_eq!(former["settlement"]["process"]["code"], 7);
     assert_eq!(former["stop_pending"], false);
     drop(runner);
     drop(server);
-    let db = Connection::open(&fixture.db).unwrap();
+    let db = Connection::open(instance.database()).unwrap();
     let launch: String = db
         .query_row(
             "SELECT launch FROM runs WHERE id=?",
@@ -182,10 +185,16 @@ with urllib.request.urlopen(request, timeout=5) as response:
         serde_json::from_slice::<Value>(&payload).unwrap(),
         serde_json::from_slice::<Value>(&response).unwrap()
     );
-    assert_eq!(
-        serde_json::to_value(&inputs.launch).unwrap(),
-        serde_json::from_str::<Value>(&launch).unwrap()
+    // Launch guidance is populated from resolved context, not the stored launch.
+    let mut stored_launch: Value = serde_json::from_str(&launch).unwrap();
+    assert_eq!(stored_launch["guidance"], "");
+    assert!(
+        inputs.launch.guidance == text,
+        "launch guidance lost the prompt"
     );
+    assert!(inputs.launch.repositories.is_empty());
+    stored_launch["guidance"] = run["launch_context"]["instructions"].clone();
+    assert_eq!(serde_json::to_value(&inputs.launch).unwrap(), stored_launch);
     assert_eq!(json!(inputs.activity_cutoff), run["activity_cutoff"]);
     assert_eq!(
         serde_json::to_value(&inputs.context).unwrap(),

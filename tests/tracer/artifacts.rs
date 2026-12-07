@@ -1,20 +1,19 @@
+use super::deployment::{NamedInstance, maintenance, success};
+use super::restore::stop_server;
 use super::*;
-use anyhow::Context;
+use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use uuid::Uuid;
 
-const USER: &str = "sk-shu-synthetic-test-user";
-fn owner_cli(url: &str) -> Command {
-    let mut cmd = cli();
-    cmd.env("SHUNT_API_KEY", USER).env("SHUNT_SERVER", url);
-    cmd
+fn owner_cli(instance: &NamedInstance) -> Command {
+    let mut command = instance.cli();
+    command.env("SHUNT_PROJECT", "work/default");
+    command
 }
 
-fn run(url: &str, args: &[&str]) -> Result<Value> {
-    let output = owner_cli(url).args(args).output()?;
+fn run(instance: &NamedInstance, args: &[&str]) -> Result<Value> {
+    let output = owner_cli(instance).args(args).output()?;
     ensure!(
         output.status.success(),
         "{}",
@@ -39,17 +38,18 @@ fn file_metadata(receipt: &Value) -> Value {
 #[test]
 fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (_server, url) = start_server(&root.path().join("metadata.sqlite"), root.path())?;
-    let issue = run(&url, &["issue", "create", "--title", "find files"])?;
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let issue = run(&instance, &["issue", "create", "--title", "find files"])?;
     let id = issue["issue_id"].as_str().unwrap();
-    let number = run(&url, &["issue", "show", id])?["number"].to_string();
-    let other = run(&url, &["issue", "create", "--title", "empty issue"])?;
+    let number = run(&instance, &["issue", "show", id])?["number"].to_string();
+    let other = run(&instance, &["issue", "create", "--title", "empty issue"])?;
     let other = other["issue_id"].as_str().unwrap();
     let name = "QA/Result & notes?";
     let path = root.path().join("input");
     fs::write(&path, b"content only available through download")?;
     let receipt = run(
-        &url,
+        &instance,
         &[
             "artifact",
             "attach",
@@ -62,14 +62,14 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
         ],
     )?;
     assert_eq!(
-        run(&url, &["artifact", "current", id, name])?,
+        run(&instance, &["artifact", "current", id, name])?,
         file_metadata(&receipt)
     );
     assert_eq!(
-        run(&url, &["artifact", "show", id, name, "--json"])?,
+        run(&instance, &["artifact", "show", id, name, "--json"])?,
         serde_json::json!({"name": name, "current": file_metadata(&receipt), "history": [], "next_before": null})
     );
-    let help = owner_cli(&url)
+    let help = owner_cli(&instance)
         .args(["artifact", "show", "--help"])
         .output()?;
     assert!(help.status.success());
@@ -81,17 +81,19 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     for field in receipt.as_object().unwrap().keys() {
         assert!(help.contains(&format!("\n  {field}: ")));
     }
-    let short = owner_cli(&url).args(["artifact", "show", "-h"]).output()?;
+    let short = owner_cli(&instance)
+        .args(["artifact", "show", "-h"])
+        .output()?;
     assert!(short.status.success());
     assert!(!String::from_utf8(short.stdout)?.contains("JSON Output"));
     assert_eq!(
-        run(&url, &["artifact", "list", &number, "--json"])?,
+        run(&instance, &["artifact", "list", &number, "--json"])?,
         serde_json::json!({
             "items": [{"name": name, "version_id": receipt["version_id"], "version": 1, "issue_version": 2, "kind": "file", "content_type": null}],
             "next_after": null
         })
     );
-    let help = owner_cli(&url)
+    let help = owner_cli(&instance)
         .args(["artifact", "list", "--help"])
         .output()?;
     assert!(help.status.success());
@@ -103,15 +105,15 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
     assert!(help.contains("issue_version: number"));
     assert!(!help.contains("current:"));
     assert_eq!(
-        run(&url, &["artifact", "list", other, "--json"])?,
+        run(&instance, &["artifact", "list", other, "--json"])?,
         serde_json::json!({"items": [], "next_after": null})
     );
-    assert_eq!(run(&url, &["issue", "show", id])?["version"], 2);
+    assert_eq!(run(&instance, &["issue", "show", id])?["version"], 2);
     for args in [
         &["artifact", "list", &number][..],
         &["artifact", "show", id, name][..],
     ] {
-        let output = owner_cli(&url).args(args).output()?;
+        let output = owner_cli(&instance).args(args).output()?;
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout)?;
         assert!(text.contains("VERSION ID") && text.contains(name));
@@ -122,18 +124,18 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
         &["artifact", "show", other, name, "--json"][..],
         &["artifact", "list", &Uuid::new_v4().to_string(), "--json"][..],
     ] {
-        let output = owner_cli(&url).args(args).output()?;
+        let output = owner_cli(&instance).args(args).output()?;
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("HTTP 404"));
         assert!(output.stdout.is_empty());
     }
 
     let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
-    let base = format!("{url}/v1/issues/{id}/artifacts");
+    let base = format!("{url}/v1/projects/default/issues/{id}/artifacts");
     for tail in ["names", "versions?name=QA%2FResult%20%26%20notes%3F"] {
         let response = web
             .get(format!("{base}/{tail}"))
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .send()?
             .error_for_status()?;
         assert_eq!(response.headers()["cache-control"], "no-store");
@@ -158,7 +160,7 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
             );
         }
     }
-    let denied = owner_cli(&url)
+    let denied = owner_cli(&instance)
         .env("SHUNT_API_KEY", "sk-shn-synthetic-test-runner")
         .args(["artifact", "list", id, "--json"])
         .output()?;
@@ -170,21 +172,22 @@ fn metadata_reads_exact_file_names_in_the_owners_issue() -> Result<()> {
 #[test]
 fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (_server, url) = start_server(&root.path().join("pages.sqlite"), root.path())?;
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
     let issue = run(
-        &url,
+        &instance,
         &["issue", "create", "--title", "page artifact metadata"],
     )?;
     let id = issue["issue_id"].as_str().unwrap();
     let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
-    let endpoint = format!("{url}/v1/issues/{id}/artifacts");
+    let endpoint = format!("{url}/v1/projects/default/issues/{id}/artifacts");
     let data = b"synthetic file";
     let sha256 = hex::encode(ring::digest::digest(&ring::digest::SHA256, data));
     let mut version = 1;
     let mut publish = |name: &str| -> Result<Value> {
         let response = web
             .post(&endpoint)
-            .bearer_auth(USER)
+            .bearer_auth(&instance.owner)
             .query(&[
                 ("name", name),
                 ("base_version", &version.to_string()),
@@ -207,12 +210,12 @@ fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let mut versions: Vec<_> = versions.iter().map(file_metadata).collect();
     versions.reverse();
-    let first = run(&url, &["artifact", "list", id, "--json"])?;
+    let first = run(&instance, &["artifact", "list", id, "--json"])?;
     assert_eq!(first["items"].as_array().unwrap().len(), 32);
     assert_eq!(first["items"][0]["version_id"], versions[0]["version_id"]);
     assert_eq!(first["next_after"], "file-31");
     let names_tail = run(
-        &url,
+        &instance,
         &[
             "artifact",
             "list",
@@ -234,13 +237,13 @@ fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
         (0..34).map(|n| format!("file-{n:02}")).collect::<Vec<_>>()
     );
     assert!(names_tail["next_after"].is_null());
-    let show = run(&url, &["artifact", "show", id, "file-00", "--json"])?;
+    let show = run(&instance, &["artifact", "show", id, "file-00", "--json"])?;
     assert_eq!(show["current"], versions[0]);
     assert_eq!(show["history"].as_array().unwrap(), &versions[1..33]);
     assert_eq!(show["next_before"], versions[32]["version"]);
     let newer = publish("file-00")?;
     let tail = run(
-        &url,
+        &instance,
         &[
             "artifact",
             "show",
@@ -260,9 +263,13 @@ fn artifact_name_and_version_pages_continue_across_replacement() -> Result<()> {
 #[test]
 fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = root.path().join("original.sqlite");
-    let (server, url) = start_server(&db, root.path())?;
-    let created = run(&url, &["issue", "create", "--title", "publish evidence"])?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let db = instance.database();
+    let url = &instance.url;
+    let created = run(
+        &instance,
+        &["issue", "create", "--title", "publish evidence"],
+    )?;
     let issue = created["issue_id"].as_str().unwrap();
     let path = root.path().join("input");
     let file = path.to_str().unwrap();
@@ -281,9 +288,9 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         "--request-id",
         &req,
     ];
-    let v1 = run(&url, &upload)?;
+    let v1 = run(&instance, &upload)?;
     let id1 = v1["version_id"].as_str().unwrap();
-    assert_eq!(run(&url, &upload)?, v1);
+    assert_eq!(run(&instance, &upload)?, v1);
     let req2 = Uuid::new_v4().to_string();
     let replace = [
         "artifact",
@@ -299,20 +306,21 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     ];
     let current = ["artifact", "current", issue, "log"];
     // Incomplete HTTP body. Close just the write half and wait for the server's response or EOF.
-    let mut socket = TcpStream::connect(url.trim_start_matches("http://"))?;
+    let mut socket = TcpStream::connect(instance.origin.trim_start_matches("http://"))?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     write!(
         socket,
-        "POST /v1/issues/{issue}/artifacts?name=log&request_id={req2}&base_version=2&sha256={} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {USER}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
-        "0".repeat(64)
+        "POST /instances/work/v1/projects/default/issues/{issue}/artifacts?name=log&request_id={req2}&base_version=2&sha256={} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+        "0".repeat(64),
+        instance.owner
     )?;
     socket.shutdown(Shutdown::Write)?;
     let mut response = String::new();
     socket.read_to_string(&mut response)?;
     assert!(!response.starts_with("HTTP/1.1 2"));
-    assert_eq!(run(&url, &current)?, file_metadata(&v1));
+    assert_eq!(run(&instance, &current)?, file_metadata(&v1));
     let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
-    let endpoint = format!("{url}/v1/issues/{issue}/artifacts");
+    let endpoint = format!("{url}/v1/projects/default/issues/{issue}/artifacts");
     let params = [
         ("name", "log"),
         ("base_version", "2"),
@@ -322,7 +330,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     for (body, status) in [(vec![0; 65537], 413), (vec![0; 1], 422)] {
         assert_eq!(
             web.post(&endpoint)
-                .bearer_auth(USER)
+                .bearer_auth(&instance.owner)
                 .query(&params)
                 .body(body)
                 .send()?
@@ -340,44 +348,44 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
             .as_u16(),
         403
     );
-    let other = run(&url, &["issue", "create", "--title", "other issue"])?;
+    let other = run(&instance, &["issue", "create", "--title", "other issue"])?;
     assert_eq!(
         web.get(format!(
-            "{url}/v1/issues/{}/artifacts/{id1}",
+            "{url}/v1/projects/default/issues/{}/artifacts/{id1}",
             other["issue_id"].as_str().unwrap()
         ))
-        .bearer_auth(USER)
+        .bearer_auth(&instance.owner)
         .send()?
         .status()
         .as_u16(),
         404
     );
-    let served = web.get(download).bearer_auth(USER).send()?;
+    let served = web.get(download).bearer_auth(&instance.owner).send()?;
     assert_eq!(served.headers()["content-disposition"], "attachment");
     assert_eq!(served.headers()["content-type"], "application/octet-stream");
-    server.stop()?;
+    stop_server(server);
 
     Connection::open(&db)?.execute_batch("CREATE TRIGGER fail_event BEFORE INSERT ON activity WHEN NEW.kind='artifact_published' BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
-    let (server, url) = start_server(&db, root.path())?;
+    let (server, instance) = instance.reopen();
     fs::write(&path, b"<html>second version</html>")?;
-    assert!(run(&url, &replace).is_err());
-    assert_eq!(run(&url, &current)?, file_metadata(&v1));
-    server.stop()?;
+    assert!(run(&instance, &replace).is_err());
+    assert_eq!(run(&instance, &current)?, file_metadata(&v1));
+    stop_server(server);
     {
         let sql = Connection::open(&db)?;
         let counts:(i64,i64,i64)=sql.query_row("SELECT (SELECT count(*) FROM artifact_blobs),(SELECT count(*) FROM artifact_versions),(SELECT version FROM issues WHERE id=?)",[issue],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         assert_eq!(counts, (1, 1, 2));
         sql.execute_batch("DROP TRIGGER fail_event")?;
     }
-    let (server, url) = start_server(&db, root.path())?;
-    assert!(run(&url, &upload).is_err());
-    let v2 = run(&url, &replace)?;
+    let (server, instance) = instance.reopen();
+    assert!(run(&instance, &upload).is_err());
+    let v2 = run(&instance, &replace)?;
     assert_ne!(v2["version_id"], v1["version_id"]);
-    assert_eq!(run(&url, &current)?, file_metadata(&v2));
+    assert_eq!(run(&instance, &current)?, file_metadata(&v2));
     fs::write(&path, &first)?;
-    assert_eq!(run(&url, &upload)?, v1);
+    assert_eq!(run(&instance, &upload)?, v1);
     run(
-        &url,
+        &instance,
         &[
             "artifact",
             "attach",
@@ -389,22 +397,23 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
             "3",
         ],
     )?;
-    server.stop()?;
+    stop_server(server);
 
     let bundle = root.path().join("bundle");
     let dest = root.path().join("restored");
-    let report = maintenance("create", &[&db, &bundle])?;
-    assert_eq!(maintenance("verify", &[&bundle])?, report);
-    assert!(maintenance("restore", &[&bundle, &dest])?["restore"]["restore_id"].is_string());
-    let restored = dest.join("shunt.sqlite");
+    let report = success(&mut instance.backup(&bundle));
+    assert_eq!(success(maintenance("verify").arg(&bundle)), report);
+    let restored_report = success(maintenance("restore").arg(&bundle).arg(&dest));
+    assert!(restored_report["instances"]["work"]["restore"]["restore_id"].is_string());
+    let restored = dest.join("instances").join(db.file_name().unwrap());
     {
         let sql = Connection::open(&restored)?;
         let counts:(i64,i64,i64)=sql.query_row("SELECT (SELECT count(*) FROM artifact_blobs),(SELECT count(*) FROM artifact_versions),(SELECT count(*) FROM activity WHERE kind='artifact_published')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         assert_eq!(counts, (2, 3, 3));
     }
-    let (_server, url) = start_server(&restored, root.path())?;
-    assert_eq!(run(&url, &current)?, file_metadata(&v2));
-    let shown = run(&url, &["artifact", "show", issue, "log", "--json"])?;
+    let (_server, instance) = NamedInstance::open(dest, "work", instance.owner);
+    assert_eq!(run(&instance, &current)?, file_metadata(&v2));
+    let shown = run(&instance, &["artifact", "show", issue, "log", "--json"])?;
     assert_eq!(shown["current"], file_metadata(&v2));
     assert_eq!(shown["history"], serde_json::json!([file_metadata(&v1)]));
     for (version, expected) in [
@@ -413,7 +422,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     ] {
         let dest = root.path().join(version);
         run(
-            &url,
+            &instance,
             &[
                 "artifact",
                 "get",
@@ -428,7 +437,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         assert_eq!(fs::read(&dest)?, expected);
         assert!(
             run(
-                &url,
+                &instance,
                 &[
                     "artifact",
                     "get",
@@ -445,7 +454,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         assert_eq!(fs::read(&dest)?, expected);
     }
 
-    let number = run(&url, &["issue", "show", issue])?["number"].to_string();
+    let number = run(&instance, &["issue", "show", issue])?["number"].to_string();
     let latest_path = root.path().join("current-by-name");
     let latest = [
         "artifact",
@@ -455,7 +464,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         "--out",
         latest_path.to_str().unwrap(),
     ];
-    run(&url, &latest)?;
+    run(&instance, &latest)?;
     assert_eq!(fs::read(&latest_path)?, b"<html>second version</html>");
 
     let historical_path = root.path().join("historical-by-name");
@@ -469,7 +478,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         "--out",
         historical_path.to_str().unwrap(),
     ];
-    run(&url, &historical)?;
+    run(&instance, &historical)?;
     assert_eq!(fs::read(&historical_path)?, first);
 
     let rejected_path = root.path().join("rejected");
@@ -477,7 +486,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         (issue, "copy"),
         (other["issue_id"].as_str().unwrap(), "log"),
     ] {
-        let output = owner_cli(&url)
+        let output = owner_cli(&instance)
             .args(["artifact", "get", scope, name, "--version", "2", "--out"])
             .arg(&rejected_path)
             .output()?;
@@ -486,7 +495,7 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
         assert!(!rejected_path.exists());
     }
 
-    let denied = owner_cli(&url)
+    let denied = owner_cli(&instance)
         .env("SHUNT_API_KEY", "sk-shn-synthetic-test-runner")
         .args(["artifact", "get", issue, "log", "--version", "1", "--out"])
         .arg(&rejected_path)
@@ -496,20 +505,24 @@ fn versions_survive_partial_upload_rollback_replacement_and_restore() -> Result<
     assert!(!rejected_path.exists());
 
     fs::write(&latest_path, b"local report")?;
-    assert!(run(&url, &latest).is_err());
+    assert!(run(&instance, &latest).is_err());
     assert_eq!(fs::read(&latest_path)?, b"local report");
-    assert_eq!(run(&url, &["issue", "show", issue])?["version"], 4);
+    assert_eq!(run(&instance, &["issue", "show", issue])?["version"], 4);
     Ok(())
 }
 
 #[test]
 fn one_publication_wins_each_observed_issue_version() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let db = root.path().join("race.sqlite");
-    let (server, url) = start_server(&db, root.path())?;
-    let created = run(&url, &["issue", "create", "--title", "concurrent evidence"])?;
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let db = instance.database();
+    let url = &instance.url;
+    let created = run(
+        &instance,
+        &["issue", "create", "--title", "concurrent evidence"],
+    )?;
     let issue = created["issue_id"].as_str().unwrap();
-    let endpoint = format!("{url}/v1/issues/{issue}/artifacts");
+    let endpoint = format!("{url}/v1/projects/default/issues/{issue}/artifacts");
     let web = Client::builder().timeout(Duration::from_secs(5)).build()?;
     let submit = |base: i64, req: Uuid, key: &str| -> Result<(u16, Vec<u8>)> {
         let payload = b"fixture";
@@ -533,7 +546,7 @@ fn one_publication_wins_each_observed_issue_version() -> Result<()> {
         let barrier = std::sync::Barrier::new(2);
         let once = |id| {
             barrier.wait();
-            submit(base, id, USER)
+            submit(base, id, &instance.owner)
         };
         thread::scope(|s| {
             let a = s.spawn(|| once(left));
@@ -547,7 +560,7 @@ fn one_publication_wins_each_observed_issue_version() -> Result<()> {
     let mut codes = race(2, Uuid::new_v4(), Uuid::new_v4())?.map(|(status, _)| status);
     codes.sort();
     assert_eq!(codes, [200, 409]);
-    server.stop()?;
+    stop_server(server);
     let db = Connection::open(db)?;
     let counts:(usize,usize,usize)=db.query_row("SELECT (SELECT count(*) FROM artifact_blobs),(SELECT count(*) FROM artifact_versions),(SELECT version FROM issues WHERE id=?)",[issue],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     assert_eq!(counts, (1, 2, 3));

@@ -1,10 +1,13 @@
-use super::blockers::{Agent, new_issue};
-use super::declarations::install_agent_policy;
-use super::integration_key::register_actor;
+use super::blockers::Agent;
+use super::declarations::{connect_work, register};
+use super::deployment::{NamedInstance, success};
+use super::integration_key::register_actor_with;
+use super::named_backup::Snapshot;
 use super::quarantine::{post, proposal_path};
-use super::restore::{restore_copy, stop_server};
+use super::restore::stop_server;
 use super::*;
 use reqwest::{Method, blocking::Response};
+use shunt::runner_declaration::Declaration;
 
 const GRANT: &str = "/v1/integrations/supervisor/grant";
 const KEY: &str = "/v1/integrations/supervisor/key";
@@ -22,8 +25,14 @@ fn request(url: &str, path: &str, key: &str, method: Method, body: Option<Value>
     .unwrap()
 }
 
-fn read(url: &str, path: &str) -> Value {
-    ok(request(url, path, USER, Method::GET, None))
+fn read(instance: &NamedInstance, path: &str) -> Value {
+    ok(request(
+        &instance.url,
+        path,
+        &instance.owner,
+        Method::GET,
+        None,
+    ))
 }
 
 fn ok(response: Response) -> Value {
@@ -49,59 +58,81 @@ fn review(url: &str, path: &str, key: &str, decision: &str, version: i64) -> u16
 
 #[test]
 fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history() {
-    let mut fixture = Fixture::new();
-    let definition = fixture.root.path().join("supervisor-review-workflow.json");
+    let root = tempfile::tempdir().unwrap();
+    let (server, instance) = NamedInstance::start(root.path(), "work");
+    let url = &instance.url;
+    let origin = &instance.origin;
     let workflow = Uuid::new_v4().to_string();
     let initial_state = Uuid::new_v4().to_string();
     let next_state = Uuid::new_v4().to_string();
-    fs::write(
-        &definition,
-        json!({
-            "id":workflow,"revision":13,"name":"Review fixture","initial_state_id":initial_state,
-            "states":[
-                {"id":initial_state,"name":"Initial","position":0,"category":"active"},
-                {"id":next_state,"name":"Next","position":1,"category":"active"}
-            ],"transitions":[]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let (server, url) = fixture.server_with_workflow("", "127.0.0.1:0", Some(&definition));
-    select_fixture_workflow(&url, "default", &workflow);
-    allow_fixed_pair(&url, "default", &initial_state);
-    let (credential, supervisor) = register_actor(
-        &url,
+    instance.install_default_workflow(json!({
+        "id":workflow,"name":"Review fixture","initial_state_id":initial_state,
+        "states":[
+            {"id":initial_state,"name":"Initial","position":0,"category":"active"},
+            {"id":next_state,"name":"Next","position":1,"category":"active"}
+        ],"transitions":[]
+    }));
+    success(instance.cli().args([
+        "--project",
+        "work/default",
+        "project",
+        "set-agent-pairs",
+        &initial_state,
+        "--base-revision",
+        "0",
+        "--pair",
+        "local-command",
+        "fixed",
+    ]));
+    let (credential, supervisor) = register_actor_with(
+        instance.instance_cli(),
+        url,
+        &instance.owner,
         "supervisor",
-        &fixture.root.path().join("synthetic-supervisor"),
+        &root.path().join("synthetic-supervisor"),
     );
-    let initial = read(&url, GRANT);
+    let initial = read(&instance, GRANT);
     assert_eq!(initial["capabilities"], json!([]));
     let change_grant = |expected: &Value, grant: Value| {
         ok(request(
-            &url,
+            url,
             GRANT,
-            USER,
+            instance.owner.as_str(),
             Method::PUT,
             Some(json!({"expected":expected,"grant":grant})),
         ))
     };
     let workflow_path = format!("/v1/workflows/{workflow}");
-    let original = read(&url, &workflow_path);
+    let original = read(&instance, &workflow_path);
     ok(post(
         &format!("{url}/v1/projects"),
-        USER,
+        instance.owner.as_str(),
         json!({"id":"ops","name":"Ops","workflow_id":workflow,"workflow_revision":original["revision"]}),
     ));
-    install_agent_policy(&url);
-    let dependent = new_issue(&url, "Wait for the proposed prerequisite");
-    let agent = Agent::start(&url);
+    instance.configure_fixed_runner();
+    let dependent = blockers::named_new_issue(&instance, "Wait for the proposed prerequisite");
+    let declared =
+        serde_json::to_value(Declaration::local_command().with_enabled_agents(Some(vec![
+        format!("work/default/{workflow}/{initial_state}").parse().unwrap(),
+    ])))
+        .unwrap();
+    let mut stream = BufReader::new(
+        connect_work(origin, RUNNER, &declared, WAIT)
+            .error_for_status()
+            .unwrap(),
+    );
+    let offer = frame(&mut stream);
+    let agent = Agent::admit(
+        origin,
+        (stream, ok(register(origin, Uuid::new_v4(), &offer))),
+    );
     let foreign = ok(post(
         &format!("{url}/v1/projects/ops/issues"),
-        USER,
+        instance.owner.as_str(),
         json!({"request_id":Uuid::new_v4(),"title":"Outside the review grant"}),
     ));
     let propose = |title, blocks: Vec<&str>| {
-        ok(post(&proposal_path(&url, agent.id()), agent.key(), json!({
+        ok(post(&proposal_path(origin, agent.id()), agent.key(), json!({
             "execution_id":agent.execution,"request_id":Uuid::new_v4(),"title":title,"blocks":blocks,
         })))["issue_id"].as_str().unwrap().to_owned()
     };
@@ -109,10 +140,10 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     let rejected = propose("Reject the only effective blocker", vec![&dependent]);
     let pending = propose("Remain quarantined after withdrawal", vec![]);
     let path = |issue: &str| format!("/v1/projects/default/issues/{issue}");
-    let show = |issue: &str| read(&url, &path(issue));
+    let show = |issue: &str| read(&instance, &path(issue));
     assert_eq!(show(&approved)["status"], "quarantined");
     assert_eq!(
-        review(&url, &path(&approved), &supervisor, "approve", 1),
+        review(url, &path(&approved), &supervisor, "approve", 1),
         403
     );
     let create_only = change_grant(
@@ -122,7 +153,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         }),
     );
     assert_eq!(
-        review(&url, &path(&approved), &supervisor, "approve", 1),
+        review(url, &path(&approved), &supervisor, "approve", 1),
         403
     );
     let allowed = change_grant(
@@ -133,11 +164,11 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     );
     assert_eq!(allowed["capabilities"], json!(["review-proposals"]));
     for key in [RUNNER, agent.key()] {
-        assert_eq!(review(&url, &path(&approved), key, "approve", 1), 403);
+        assert_eq!(review(url, &path(&approved), key, "approve", 1), 403);
     }
     assert_eq!(
         review(
-            &url,
+            url,
             &format!("/v1/issues/{approved}"),
             &supervisor,
             "approve",
@@ -147,7 +178,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     );
     assert_eq!(
         review(
-            &url,
+            url,
             &format!("/v1/projects/missing/issues/{approved}"),
             &supervisor,
             "approve",
@@ -159,10 +190,10 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         "/v1/projects/ops/issues/{}",
         foreign["issue_id"].as_str().unwrap()
     );
-    assert_eq!(review(&url, &foreign_path, &supervisor, "approve", 1), 403);
+    assert_eq!(review(url, &foreign_path, &supervisor, "approve", 1), 403);
     assert_eq!(
         review(
-            &url,
+            url,
             &path(&Uuid::nil().to_string()),
             &supervisor,
             "approve",
@@ -171,23 +202,23 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         404
     );
     assert_eq!(
-        review(&url, &path(&dependent), &supervisor, "reject", 1),
+        review(url, &path(&dependent), &supervisor, "reject", 1),
         409
     );
     assert_eq!(
-        review(&url, &path(&approved), &supervisor, "approve", 2),
+        review(url, &path(&approved), &supervisor, "approve", 2),
         409
     );
     assert_eq!(
-        request(&url, &path(&approved), &supervisor, Method::GET, None).status(),
+        request(url, &path(&approved), &supervisor, Method::GET, None).status(),
         403
     );
     let consent_path = format!("{}/runner-consent", path(&approved));
     assert_eq!(
-        request(&url, &consent_path, &supervisor, Method::GET, None).status(),
+        request(url, &consent_path, &supervisor, Method::GET, None).status(),
         403
     );
-    let consent_before = read(&url, &consent_path)["allowed"].clone();
+    let consent_before = read(&instance, &consent_path)["allowed"].clone();
 
     let mut updated = original.clone();
     let states = updated["states"].as_array_mut().unwrap();
@@ -195,9 +226,9 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         json!({"id":Uuid::new_v4(),"name":"Staged","position":states.len(),"category":"backlog"}),
     );
     let publication = ok(request(
-        &url,
+        url,
         &workflow_path,
-        USER,
+        instance.owner.as_str(),
         Method::PUT,
         Some(updated),
     ));
@@ -208,11 +239,11 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     assert_ne!(publication["revision"], original["revision"]);
 
     let result = command()
-        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_SERVER", origin)
         .env("SHUNT_API_KEY", &supervisor)
         .args([
             "--project",
-            "default",
+            "work/default",
             "issue",
             "approve",
             &approved,
@@ -229,16 +260,16 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     assert_eq!(entered["workflow_state"], initial_state);
     assert_eq!(entered["state_entry_version"], 2);
     assert_eq!(entered["proposal"]["reviewer"], "external:supervisor");
-    assert_eq!(read(&url, &consent_path)["allowed"], consent_before);
+    assert_eq!(read(&instance, &consent_path)["allowed"], consent_before);
     assert_eq!(
-        review(&url, &path(&approved), &supervisor, "approve", 1),
+        review(url, &path(&approved), &supervisor, "approve", 1),
         409
     );
 
     let rotated = ok(request(
-        &url,
+        url,
         KEY,
-        USER,
+        instance.owner.as_str(),
         Method::PUT,
         Some(json!({
             "operation":"rotate","expected":credential["version"],
@@ -249,26 +280,25 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
         &allowed["version"],
         json!({"scope":"all","capabilities":["review-proposals"]}),
     );
-    assert_eq!(
-        review(&url, &path(&rejected), &supervisor, "reject", 1),
-        403
-    );
+    assert_eq!(review(url, &path(&rejected), &supervisor, "reject", 1), 403);
     let before = show(&dependent);
     assert_eq!(before["status"], "blocked");
     let mut feed = sse_stream(
-        &format!("{url}/v1/issues/{dependent}/activity?kind=blocker_resolution_changed"),
-        USER,
+        &format!(
+            "{url}/v1/projects/default/issues/{dependent}/activity?kind=blocker_resolution_changed"
+        ),
+        instance.owner.as_str(),
         WAIT,
     );
     assert_eq!(frame(&mut feed)["type"], "opened");
     let issue = show(&rejected);
     let result = command()
-        .env("SHUNT_SERVER", &url)
+        .env("SHUNT_SERVER", origin)
         .env("SHUNT_API_KEY", active)
         .args([
             "issue",
             "reject",
-            &format!("default/{}", issue["number"]),
+            &format!("work/default/{}", issue["number"]),
             "--base-version",
             &issue["version"].to_string(),
         ])
@@ -298,7 +328,7 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     // Restore must accept a valid later entry, not just the approval entry.
     post(
         &format!("{url}{}/move", path(&approved)),
-        USER,
+        instance.owner.as_str(),
         json!({"state":next_state,"base_version":entered["version"]}),
     )
     .error_for_status()
@@ -309,36 +339,38 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
 
     let withdrawn = change_grant(&wildcard["version"], json!({"scope":"revoked"}));
     assert_eq!(withdrawn["capabilities"], json!([]));
-    assert_eq!(review(&url, &path(&pending), active, "approve", 1), 403);
+    assert_eq!(review(url, &path(&pending), active, "approve", 1), 403);
     assert_eq!(show(&pending)["status"], "quarantined");
-    agent.finish(&url, 0);
-    agent.stop(&url);
-    fixture.db = restore_copy(&fixture, server).join("shunt.sqlite");
-    let (restored, endpoint) = fixture.server("");
+    agent.finish(origin, 0);
+    agent.stop(origin);
+    drop(agent);
+    stop_server(server);
+    let snapshot = Snapshot::new(root.path(), &instance).unwrap();
+    let restored_path = root.path().join("restored");
+    let restored_database = snapshot.verify_and_restore(&restored_path);
+    let (restored, instance) = NamedInstance::open(restored_path, "work", instance.owner);
+    let endpoint = &instance.url;
     assert_eq!(
-        read(&endpoint, &path(&approved))["proposal"],
+        read(&instance, &path(&approved))["proposal"],
         entered["proposal"]
     );
     assert_eq!(
-        read(&endpoint, &path(&approved))["state_entry_version"],
+        read(&instance, &path(&approved))["state_entry_version"],
         advanced["state_entry_version"]
     );
     assert_eq!(
-        read(&endpoint, &path(&approved))["workflow_state"],
+        read(&instance, &path(&approved))["workflow_state"],
         next_state
     );
-    assert_eq!(read(&endpoint, &path(&rejected))["status"], "rejected");
+    assert_eq!(read(&instance, &path(&rejected))["status"], "rejected");
     assert_eq!(
-        read(&endpoint, &path(&dependent))["version"],
+        read(&instance, &path(&dependent))["version"],
         after["version"]
     );
-    assert_eq!(
-        review(&endpoint, &path(&pending), active, "approve", 1),
-        403
-    );
+    assert_eq!(review(endpoint, &path(&pending), active, "approve", 1), 403);
     stop_server(restored);
 
-    let db = Connection::open(&fixture.db).unwrap();
+    let db = Connection::open(restored_database).unwrap();
     for (issue, key, kind, grant) in [
         (
             &approved,
@@ -371,28 +403,14 @@ fn supervisor_grant_controls_quarantine_decisions_and_preserves_restore_history(
     }
     drop(db);
     let invalid_history = |name: &str, change: &str, value: &str| {
-        let source = fixture.root.path().join(format!("{name}.sqlite"));
-        fs::copy(&fixture.db, &source).unwrap();
-        let altered = Connection::open(&source).unwrap();
-        assert_eq!(
-            altered.execute(change, [value, approved.as_str()]).unwrap(),
-            1
-        );
-        drop(altered);
-
-        let invalid = fixture.root.path().join(name);
-        let output = command()
-            .args(["backup", "create"])
-            .arg(&source)
-            .arg(&invalid)
-            .output()
+        snapshot
+            .reject_with(
+                change,
+                [value, approved.as_str()],
+                "inconsistent integration proposal review",
+                &root.path().join(name),
+            )
             .unwrap();
-        assert!(!output.status.success() && !invalid.exists(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("inconsistent integration proposal review"),
-            "{output:?}"
-        );
     };
     invalid_history(
         "approval-with-stale-state",

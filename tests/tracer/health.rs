@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    deployment::{initialize_one, serve},
+    *,
+};
 use rustix::process::{Pid, Signal, kill_process};
 
 fn status(url: &str, path: &str) -> (u16, String, String) {
@@ -22,14 +25,31 @@ fn check(url: &str, path: &str, expected: u16) {
 
 #[test]
 fn probes_report_api_availability_with_no_runner_or_resolvable_source() {
-    let f = Fixture::new();
-    fs::rename(&f.repo, f.root.path().join("offline-source")).unwrap();
-    let (mut server, url) = f.server("private-fixture-guidance");
+    let root = tempfile::tempdir().unwrap();
+    let deployment = root.path().join("deployment");
+    let owner = initialize_one(&deployment, "work");
+    let (mut server, url) = serve(&deployment);
     check(&url, "healthz", 200);
     wait_until(|| status(&url, "readyz") == (200, "no-store".into(), String::new()));
-    let issue = cli(&url, &["create", "--title", "disposable private task"]);
-    let id = issue["issue_id"].as_str().unwrap();
-    let held = cli(&url, &["show", id]);
+    let issue = |args: &[&str]| -> Value {
+        let output = command()
+            .env("SHUNT_SERVER", &url)
+            .env("SHUNT_API_KEY", owner.trim())
+            .env("SHUNT_PROJECT", "work/default")
+            .arg("issue")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let created = issue(&["create", "--title", "disposable private task"]);
+    let id = created["issue_id"].as_str().unwrap();
+    let held = issue(&["show", id]);
     assert_eq!(held["status"], "ready");
     assert_eq!(held["hold_reason"], "missing_policy");
     assert!(held["claim"].is_null());
@@ -40,33 +60,40 @@ fn probes_report_api_availability_with_no_runner_or_resolvable_source() {
 
 #[test]
 fn liveness_survives_an_unreadable_required_policy_row() {
-    let f = Fixture::new();
-    let (mut server, _) = f.server("");
+    let root = tempfile::tempdir().unwrap();
+    let deployment = root.path().join("deployment");
+    initialize_one(&deployment, "work");
+    let (mut server, _) = serve(&deployment);
     kill_process(Pid::from_child(&server.0), Signal::TERM).unwrap();
     assert!(server.wait_for_exit().success());
-    let db = Connection::open(&f.db).unwrap();
+    let db_path = fs::read_dir(deployment.join("instances"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let db = Connection::open(db_path).unwrap();
     assert_eq!(
         db.execute("DELETE FROM routing_policy WHERE singleton=1", [])
             .unwrap(),
         1
     );
     drop(db);
-    let (_server, url) = f.server("");
+    let (_server, url) = serve(&deployment);
     check(&url, "healthz", 200);
     check(&url, "readyz", 503);
 }
 
 #[test]
-fn unusable_database_fails_before_publishing_the_listener() {
+fn unusable_deployment_fails_before_publishing_the_listener() {
     use std::io::Read;
 
-    let f = Fixture::new();
+    let root = tempfile::tempdir().unwrap();
     let mut server = Process(
         command()
-            .env("SHUNT_USER_KEY", USER)
             .env("SHUNT_SERVER_SEED", SEED)
-            .args(["serve", "--listen", "127.0.0.1:0", "--database"])
-            .arg(f.root.path()) // Directory in place of a database file.
+            .args(["serve", "--listen", "127.0.0.1:0", "--deployment"])
+            .arg(root.path()) // No initialized deployment registry.
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

@@ -1,21 +1,48 @@
-use super::declarations::{agent_history, launch_fixture};
+use super::deployment::NamedInstance;
 use super::quarantine::stop;
-use super::usage_export::route_agent;
 use super::*;
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn usage_capture_belongs_to_one_real_agent_run() {
-    let f = Fixture::new();
-    let (_server, url) = f.server("");
-    declare_fixture_repository(&url, &f.repo, "main", "source");
-    let unrelated = blockers::new_issue(&url, "unrelated issue");
-    let harness = f.root.path().join("harness");
-    let stale = f.root.path().join("prior-usage.json");
-    let paths = f.root.path().join("paths");
-    let expanding_report = f.root.path().join("expanding-usage.json");
-    let scenario = f.root.path().join("scenario");
-    let run_record = f.root.path().join("run");
+    let root = tempfile::tempdir().unwrap();
+    let (_server, instance) = NamedInstance::start(root.path(), "work");
+    let repo = root.path().join("repo");
+    let revision = fixture_repository(&repo);
+    instance.declare_repo(&repo, "main", "source");
+    register_fixture_runner_as(&instance.origin, &instance.owner, RUNNER).unwrap();
+    let create = |title: &str| {
+        instance.issue(&["create", "--title", title])["issue_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let policy = Cell::new(1);
+    let route = |issue: &str| {
+        instance.set_policy(
+            policy.get(),
+            &format!(
+                r#"package shunt.routing
+destination := {{"kind":"agent"}} if input.issue.id == "{issue}""#
+            ),
+        );
+        policy.set(policy.get() + 1);
+    };
+    let (_, integration) = super::integration_key::register_actor_with(
+        instance.instance_cli(),
+        &instance.url,
+        &instance.owner,
+        "tracer",
+        &root.path().join("integration.key"),
+    );
+    let unrelated = create("unrelated issue");
+    let harness = root.path().join("harness");
+    let stale = root.path().join("prior-usage.json");
+    let paths = root.path().join("paths");
+    let expanding_report = root.path().join("expanding-usage.json");
+    let scenario = root.path().join("scenario");
+    let run_record = root.path().join("run");
     let raw = format!(
         r#"{{"input_tokens":99,"numbers":[1e1{}]}}"#,
         ",1e1".repeat(3500)
@@ -69,7 +96,8 @@ echo success-marker
     .unwrap();
     fs::set_permissions(&harness, fs::Permissions::from_mode(0o700)).unwrap();
     let runner = Process(
-        runner_command(&url)
+        instance
+            .runner(&instance.origin)
             .env("SHUNT_USAGE_FILE", &stale)
             .arg("--")
             .args([
@@ -88,20 +116,23 @@ echo success-marker
             fs::remove_file(&run_record).unwrap();
         }
         fs::write(&scenario, task).unwrap();
-        let issue = blockers::new_issue(&url, task);
-        route_agent(&url, &format!(r#"input.issue.id == "{issue}""#));
+        let issue = create(task);
+        route(&issue);
         wait_until(|| run_record.exists());
         let id = fs::read_to_string(&run_record).unwrap();
         wait_until(|| {
-            let run = agent_history(&url, &id);
+            let run = instance.history(&id);
             run["phase"] == "settled" && run["stop_pending"] == false
         });
-        let view = agent_history(&url, &id);
-        assert_eq!(cli(&url, &["show", &issue, "--run", &id])["run"], view);
-        let usage = cli(&url, &["usage", &issue, "--run", &id]);
+        let view = instance.history(&id);
+        assert_eq!(instance.issue(&["show", &issue, "--run", &id])["run"], view);
+        let usage = instance.issue(&["usage", &issue, "--run", &id]);
         let endpoint = |issue: &str, key: &str| {
             http()
-                .get(format!("{url}/v1/issues/{issue}/runs/{id}/usage"))
+                .get(format!(
+                    "{}/v1/projects/default/issues/{issue}/runs/{id}/usage",
+                    instance.url
+                ))
                 .bearer_auth(key)
                 .send()
                 .unwrap()
@@ -117,15 +148,15 @@ echo success-marker
             })
         );
         assert_eq!(
-            endpoint(&issue, USER)
+            endpoint(&issue, &instance.owner)
                 .error_for_status()
                 .unwrap()
                 .json::<Value>()
                 .unwrap(),
             usage
         );
-        assert_eq!(endpoint(&unrelated, USER).status(), 404);
-        for key in [RUNNER, EXTERNAL] {
+        assert_eq!(endpoint(&unrelated, &instance.owner).status(), 404);
+        for key in [RUNNER, integration.as_str()] {
             assert_eq!(endpoint(&issue, key).status(), 403);
         }
         view
@@ -135,7 +166,7 @@ echo success-marker
     assert_eq!(failed["settlement"]["process"]["code"], 7);
     assert_eq!(
         failed["settlement"]["process"]["checkouts"][0]["commit"],
-        f.revision
+        revision
     );
     assert_eq!(failed["settlement"]["usage"]["input_tokens"], 11);
     assert_eq!(failed["settlement"]["usage"]["output_tokens"], 0);
@@ -156,7 +187,7 @@ echo success-marker
         assert_eq!(ran["settlement"]["process"]["code"], 0);
         assert_eq!(
             ran["settlement"]["process"]["checkouts"][0]["commit"],
-            f.revision
+            revision
         );
         assert!(ran["settlement"]["usage"].is_null());
         assert_eq!(ran["logs"][0]["text"], "success-marker\n");
@@ -164,14 +195,14 @@ echo success-marker
 
     drop(runner);
     let failed_launch = |task, prepare: &dyn Fn()| {
-        let issue = blockers::new_issue(&url, task);
-        route_agent(&url, &format!(r#"input.issue.id == "{issue}""#));
-        let (_stream, registration) = launch_fixture(&url);
+        let issue = create(task);
+        route(&issue);
+        let (_stream, registration) = instance.launch_default_agent();
         let run = registration["run_id"].as_str().unwrap();
         prepare();
         let mut executor = Process(
             command()
-                .env("SHUNT_SERVER", &url)
+                .env("SHUNT_SERVER", &instance.origin)
                 .args(["execute", "--"])
                 .arg(&harness)
                 .stdin(Stdio::piped())
@@ -182,12 +213,12 @@ echo success-marker
         serde_json::to_writer(executor.0.stdin.take().unwrap(), &registration).unwrap();
         let execution = executor.execution_id();
         assert!(executor.wait_for_exit().success());
-        let before_stop = agent_history(&url, run);
+        let before_stop = instance.history(run);
         assert_eq!(before_stop["stop_pending"], true);
         assert_eq!(before_stop["claims"], json!([]));
-        stop(&url, run, &execution);
-        assert_eq!(agent_history(&url, run)["stop_pending"], false);
-        let history = agent_history(&url, run);
+        stop(&instance.origin, run, &execution);
+        assert_eq!(instance.history(run)["stop_pending"], false);
+        let history = instance.history(run);
         assert_eq!(history["settlement"]["process"]["status"], "launch_failed");
         assert!(history["settlement"]["usage"].is_null());
         history
@@ -197,7 +228,7 @@ echo success-marker
     });
     assert_eq!(
         spawn_failed["settlement"]["process"]["checkouts"][0]["commit"],
-        f.revision
+        revision
     );
 
     let paths = fs::read_to_string(paths).unwrap();

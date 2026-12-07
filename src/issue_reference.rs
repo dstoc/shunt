@@ -22,10 +22,14 @@ impl FromStr for IssueReference {
         if let Ok(id) = Uuid::parse_str(value) {
             return Ok(Self::Id(id));
         }
-        let invalid = "expected a positive issue number, project/number, or issue UUID";
-        let (project, number) = match value.split_once('/') {
+        let invalid = "expected a positive issue number, instance/project/number, project/number, or issue UUID";
+        let (project, number) = match value.rsplit_once('/') {
             Some((project, number)) => {
-                shunt::context::validate_id(project, invalid)?;
+                if project.contains('/') {
+                    project_scope(project).map_err(|_| invalid)?;
+                } else {
+                    shunt::context::validate_id(project, invalid)?;
+                }
                 (Some(project), number)
             }
             None => (None, value),
@@ -70,6 +74,74 @@ impl IssueReference {
     }
 }
 
+/// Carry explicit instance assertions with one run request. Project and issue
+/// authorization are still checked by the endpoint against the admitted run.
+#[derive(Default)]
+pub(crate) struct RunIssueScope(Option<crate::deployment::Id>);
+
+impl RunIssueScope {
+    pub(crate) fn operand<'a>(
+        &mut self,
+        reference: &'a IssueReference,
+    ) -> Result<(String, Option<&'a str>)> {
+        self.operand_with_selector(reference, None)
+    }
+
+    pub(crate) fn operand_with_selector<'a>(
+        &mut self,
+        reference: &'a IssueReference,
+        selector: Option<&'a str>,
+    ) -> Result<(String, Option<&'a str>)> {
+        let (id, project) = reference.relation_path_operand();
+        let embedded = project
+            .map(|project| self.assert_project(project))
+            .transpose()?;
+        let selected = selector
+            .map(|project| self.assert_project(project))
+            .transpose()?;
+        ensure!(
+            !matches!((embedded, selected), (Some(left), Some(right)) if left != right),
+            "--project does not match the issue reference"
+        );
+        Ok((id, embedded.or(selected)))
+    }
+
+    fn assert_project<'a>(&mut self, project: &'a str) -> Result<&'a str> {
+        if project == crate::store::AUTO_PROJECT_ID {
+            return Ok(project);
+        }
+        let (instance, local) = project_scope(project)?;
+        if let Some(instance) = instance {
+            ensure!(
+                self.0.as_ref().is_none_or(|seen| seen == &instance),
+                "run issue references cannot cross instances"
+            );
+            self.0 = Some(instance);
+        }
+        Ok(local)
+    }
+
+    pub(crate) fn wire(&mut self, reference: &IssueReference) -> Result<String> {
+        let (id, project) = self.operand(reference)?;
+        Ok(match project {
+            Some(project) => format!("{project}/{id}"),
+            None => id,
+        })
+    }
+
+    pub(crate) fn apply(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+    ) -> reqwest::blocking::RequestBuilder {
+        match &self.0 {
+            Some(instance) => {
+                request.header(crate::deployment::EXPECT_RUN_INSTANCE, instance.to_string())
+            }
+            None => request,
+        }
+    }
+}
+
 /// Build the selected owner's project and issue paths without network lookups.
 pub(crate) struct ConfiguredProject<'a> {
     pub api: &'a client::Api,
@@ -85,6 +157,14 @@ pub(crate) fn explicit_project_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
+/// Validate a project reference and split the optional deployment prefix.
+pub(crate) fn project_scope(reference: &str) -> Result<(Option<crate::deployment::Id>, &str)> {
+    match reference.split_once('/') {
+        Some((instance, project)) => Ok((Some(instance.parse()?), explicit_project_id(project)?)),
+        None => Ok((None, explicit_project_id(reference)?)),
+    }
+}
+
 fn environment_project() -> Result<Option<String>> {
     match std::env::var("SHUNT_PROJECT") {
         Ok(id) => Ok(Some(id)),
@@ -93,19 +173,51 @@ fn environment_project() -> Result<Option<String>> {
     }
 }
 
+/// Resolve a human project reference without consulting the server.
+pub(crate) fn qualified_project(reference: &str) -> Result<(crate::deployment::Id, &str)> {
+    let (instance, project) = project_scope(reference)?;
+    Ok((
+        instance.context("expected a project reference as instance/project")?,
+        project,
+    ))
+}
+
+pub(crate) fn selected_project(selector: Option<&str>) -> Result<String> {
+    let reference = match selector {
+        Some(reference) => reference.to_owned(),
+        None => environment_project()?.context("select a project as instance/project")?,
+    };
+    qualified_project(&reference)?;
+    Ok(reference)
+}
+
+pub(crate) fn project_path(reference: &str, path: impl FnOnce(&str) -> String) -> Result<String> {
+    let (instance, project) = qualified_project(reference)?;
+    crate::client::qualify_instance(&instance, path(project))
+}
+
+pub(crate) fn selected_issue_project(
+    reference: &IssueReference,
+    selector: Option<&str>,
+) -> Result<(String, String)> {
+    let (operand, embedded) = reference.relation_path_operand();
+    ensure!(
+        !matches!((selector, embedded), (Some(explicit), Some(project)) if explicit != project),
+        "--project does not match the issue reference"
+    );
+    Ok((operand, selected_project(embedded.or(selector))?))
+}
+
 impl ConfiguredProject<'_> {
     pub(crate) fn owner_collection_path(&self, selector: Option<&str>) -> Result<String> {
-        let id = self.resolve_owner_project(selector)?;
-        Ok(format!("/v1/projects/{id}/issues"))
+        let reference = selected_project(selector)?;
+        project_path(&reference, |project| {
+            format!("/v1/projects/{project}/issues")
+        })
     }
 
     pub(crate) fn resolve_owner_project(&self, selector: Option<&str>) -> Result<String> {
-        let id = match selector {
-            Some(id) => id.to_owned(),
-            None => environment_project()?.context("provide a project ID or set SHUNT_PROJECT")?,
-        };
-        explicit_project_id(&id)?;
-        Ok(id)
+        selected_project(selector)
     }
 
     pub(crate) fn owner_scoped_issue_path(
@@ -113,12 +225,8 @@ impl ConfiguredProject<'_> {
         reference: &IssueReference,
         selector: Option<&str>,
     ) -> Result<String> {
-        let (operand, embedded) = reference.relation_path_operand();
-        ensure!(
-            !matches!((selector, embedded), (Some(explicit), Some(project)) if explicit != project),
-            "--project does not match the issue reference"
-        );
-        let collection = self.owner_collection_path(embedded.or(selector))?;
+        let (operand, project) = selected_issue_project(reference, selector)?;
+        let collection = self.owner_collection_path(Some(&project))?;
         Ok(format!("{collection}/{operand}"))
     }
 
@@ -127,31 +235,34 @@ impl ConfiguredProject<'_> {
         reference: &IssueReference,
         selector: Option<&str>,
     ) -> Result<String> {
-        match reference {
-            IssueReference::Id(id) => match selector {
-                Some(project) => Ok(format!(
-                    "{}/{id}",
-                    self.owner_collection_path(Some(project))?
-                )),
-                None => Ok(format!("/v1/issues/{id}")),
-            },
-            IssueReference::Number { project, number } => {
-                let path = self.owner_collection_path(project.as_deref().or(selector))?;
-                Ok(format!("{path}/{number}"))
-            }
-        }
+        self.owner_scoped_issue_path(reference, selector)
+    }
+
+    // A relation's body carries project-local references. The request path
+    // supplies the instance, which must be the same for all explicit operands.
+    pub(crate) fn wire_in_project(&self, issue: &IssueReference, selected: &str) -> Result<String> {
+        let (_, embedded) = issue.relation_path_operand();
+        let Some(embedded) = embedded else {
+            return Ok(issue.wire_reference());
+        };
+        let (given, project) = qualified_project(embedded)?;
+        let (instance, _) = qualified_project(selected)?;
+        ensure!(instance == given, "issue relations cannot cross instances");
+        let (number, _) = issue.relation_path_operand();
+        Ok(format!("{project}/{number}"))
     }
 
     /// Pair a numeric relation operand with an explicit project without a lookup.
     pub(crate) fn owner_relation_operand(
         &self,
         reference: &IssueReference,
+        selector: Option<&str>,
     ) -> Result<(String, Option<String>)> {
         match reference {
             IssueReference::Id(id) => Ok((id.to_string(), None)),
             IssueReference::Number { project, number } => Ok((
                 number.to_string(),
-                Some(self.resolve_owner_project(project.as_deref())?),
+                Some(self.resolve_owner_project(project.as_deref().or(selector))?),
             )),
         }
     }
